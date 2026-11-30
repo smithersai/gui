@@ -14,6 +14,9 @@ importers:
       '@types/node':
         specifier: 26.4.1
         version: 26.4.1
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
       vibelang:
         specifier: 0.0.13
         version: 0.0.13(effect@4.1.1)(typescript@5.9.3)
@@ -457,6 +460,9 @@ packages:
     peerDependenciesMeta:
       picomatch:
         optional: true
+
+  fflate@0.8.3:
+    resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
 
   fsevents@2.3.2:
     resolution: {integrity: sha512-xiqMQR4xAeHTuB9uWm+fFRcIOgKBMiOBP+eXiyT7jsgVCq1bkVygt00oASowB7EdtpOHaaPgKt812P9ab+DDKA==}
@@ -1033,6 +1039,8 @@ snapshots:
   fdir@6.5.0(picomatch@4.0.7):
     optionalDependencies:
       picomatch: 4.0.7
+
+  fflate@0.8.3: {}
 
   fsevents@2.3.2:
     optional: true

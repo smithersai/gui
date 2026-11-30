@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { gzipSync } from 'fflate'
 import release from '../library-release.json' with { type: 'json' }
 
 /** Emit npm-compatible tarballs for the original private package names. */
@@ -55,6 +57,10 @@ export async function packUi({ web, ui, scratch }) {
     await writeFile(join(dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
     for (const target of [join(out, file), join(scratch, file)]) {
       execFileSync('pnpm', ['pack', '--out', target], { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] })
+      // pnpm emits the same tar on macOS and Linux, while native gzip varies
+      // by host. Pin both the compressor and its timestamp for release locks.
+      const archive = gunzipSync(await readFile(target))
+      await writeFile(target, gzipSync(archive, { level: 6, mtime: 0 }))
     }
     local[manifest.name] = 'file:' + join(out, file)
     const bytes = await readFile(join(out, file))
