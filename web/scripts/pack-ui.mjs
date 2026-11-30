@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import release from '../library-release.json' with { type: 'json' }
 
 /** Emit npm-compatible tarballs for the original private package names. */
 export async function packUi({ web, ui, scratch }) {
+  const { build } = createRequire(join(ui, 'package.json'))('esbuild')
   const out = join(web, 'library-assets')
   await mkdir(out, { recursive: true })
   const packages = await Promise.all(['', 'ui-css', 'ui-styleguide', 'repo-view', 'terminal-frame'].map(async folder => {
@@ -25,6 +27,23 @@ export async function packUi({ web, ui, scratch }) {
       await cp(join(source, path), join(dir, path), { recursive: true })
     }
     await cp(join(web, 'LICENSE'), join(dir, 'LICENSE'))
+    // Node does not strip TypeScript in node_modules. Keep typed source for
+    // browsers (including Vite's worker detection) and emit Node ESM at every
+    // runtime export. Entry names and source comments are relative to the package.
+    const entryPoints = {}
+    for (const [subpath, conditions] of Object.entries(manifest.exports)) {
+      if (subpath === './package.json') continue
+      const sourceEntry = conditions.import ?? conditions.default
+      const entry = sourceEntry.replace(/^\.\/src\//, '').replace(/\.tsx?$/, '')
+      entryPoints[entry] = sourceEntry
+      const esm = `./dist/${entry}.js`
+      manifest.exports[subpath] = { types: conditions.types, browser: sourceEntry, import: esm, default: esm }
+    }
+    await build({
+      absWorkingDir: source, entryPoints, outdir: join(dir, 'dist'), format: 'esm', platform: 'neutral',
+      bundle: true, packages: 'external', splitting: true, jsx: 'automatic', target: 'es2022', logLevel: 'warning',
+    })
+    manifest.files = [...manifest.files, 'dist/']
     // The archive contains the exported typed source. Its tests and development
     // commands live in GUI. All remaining dependencies must resolve outside GUI.
     delete manifest.devDependencies
@@ -52,8 +71,9 @@ export async function packUi({ web, ui, scratch }) {
     dependencies: { ...local, react: devDependencies.react, 'react-dom': devDependencies['react-dom'] },
   }))
   await writeFile(join(consumer, 'pnpm-workspace.yaml'), `packages: [.]\noverrides: ${JSON.stringify(local)}\nallowBuilds: {esbuild: false}\n`)
-  await cp(join(web, 'scripts/library-consumer-smoke.tsx'), join(consumer, 'smoke.tsx'))
+  await cp(join(web, 'scripts/library-consumer-smoke.mjs'), join(consumer, 'smoke.mjs'))
   execFileSync('pnpm', ['install', '--no-frozen-lockfile', '--ignore-scripts'], { cwd: consumer, stdio: 'inherit' })
-  execFileSync('bun', ['run', 'smoke.tsx'], { cwd: consumer, stdio: 'inherit' })
+  execFileSync('node', ['smoke.mjs'], { cwd: consumer, stdio: 'inherit' })
+  execFileSync('bun', ['run', 'smoke.mjs'], { cwd: consumer, stdio: 'inherit' })
   await writeFile(join(out, 'smthrs-ui-libraries.sha256'), checksums.sort().join('\n') + '\n')
 }
