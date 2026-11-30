@@ -9,10 +9,11 @@
   "type": "module",
   "version": "0.1.0",
   "devDependencies": {
+    "@playwright/test": "1.62.1",
     "@types/node": "26.4.1",
+    "happy-dom": "20.13.2",
     "typescript": "^5.9.3",
     "vite": "8.3.4",
-    "@playwright/test": "1.62.1",
     "vitest": "5.0.0"
   },
   "scripts": {

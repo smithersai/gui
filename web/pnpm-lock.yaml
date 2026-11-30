@@ -67,6 +67,9 @@ importers:
       '@types/node':
         specifier: 26.4.1
         version: 26.4.1
+      happy-dom:
+        specifier: 20.13.2
+        version: 20.13.2
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
