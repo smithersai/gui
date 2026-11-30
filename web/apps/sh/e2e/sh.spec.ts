@@ -1,0 +1,446 @@
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { expect, test } from "@playwright/test"
+
+const isProduction = (baseURL: string | undefined): boolean =>
+  Boolean(baseURL && !baseURL.includes("127.0.0.1") && !baseURL.includes("localhost"))
+
+const resolveProdSessionFile = (): string | null => {
+  const candidates = [
+    process.env["E2E_SESSION_FILE"],
+    path.join(os.homedir(), ".smithers-e2e", "smithers.sh", "session.json"),
+  ].filter((p): p is string => Boolean(p))
+  for (const file of candidates) {
+    if (fs.existsSync(file)) return file
+  }
+  return null
+}
+
+test.describe("smithers.sh E2E (runs locally pre-deploy AND against production post-deploy)", () => {
+  test("landing page / renders with zero errors and Start App / Explore navigate cleanly", async ({
+    page,
+  }) => {
+    const errors: Array<string> = []
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`))
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(`console.error: ${m.text()}`)
+    })
+
+    await page.goto("/", { waitUntil: "networkidle" })
+    await expect(page).toHaveTitle("Smithers")
+    await expect(page.locator(".landing-tagline")).toHaveText("Automate maintaining your codebase")
+    expect(await page.locator(".landing-wordmark path").count()).toBeGreaterThan(300)
+    await expect(page.locator(".landing-card")).toHaveCount(3)
+
+    // Clicking "Get started for free" opens /app (our minimal terminal app)
+    await page.locator("a", { hasText: "Get started for free" }).click()
+    await expect(page).toHaveURL(/\/app$/)
+    await expect(page.locator(".sh-auth-gate h1")).toHaveText("smithers.sh")
+
+    // Going back to / and clicking "Explore live repo" opens /smithersai/smithers
+    await page.goto("/", { waitUntil: "networkidle" })
+    await page.locator("a", { hasText: "Explore live repo" }).click()
+    await expect(page).toHaveURL(/\/smithersai\/smithers$/)
+    await expect(page.locator(".sh-auth-gate p")).toContainText("smithersai/smithers")
+
+    expect(errors).toEqual([])
+  })
+
+  test("/sw.js kill-switch evicts legacy PWA caches and missing assets return 404", async ({
+    request,
+  }) => {
+    const swRes = await request.get("/sw.js")
+    expect(swRes.status()).toBe(200)
+    expect(swRes.headers()["content-type"]).toContain("application/javascript")
+    expect(swRes.headers()["cache-control"]).toContain("no-store")
+    const swBody = await swRes.text()
+    expect(swBody).toContain("skipWaiting")
+    expect(swBody).toContain("caches.keys")
+    expect(swBody).toContain("unregister")
+
+    // Retired/missing hashed assets must never return 200 text/html
+    const missing = await request.get("/assets/Landing-NONEXISTENT.js")
+    expect(missing.status()).toBe(404)
+
+    // Unauthenticated API access is refused with 401
+    const unauth = await request.get("/api/sandboxes")
+    expect(unauth.status()).toBe(401)
+  })
+
+  test("Layer 1 CitC Hub health, fail-closed auth, and SFS1/BCH1 round-trip", async ({
+    request,
+    baseURL,
+  }) => {
+    const prod = isProduction(baseURL)
+
+    // Public health endpoint reports live storage backend (r2+do-sqlite on Cloudflare prod, memory locally)
+    const healthRes = await request.get("/api/hub/v1/health")
+    expect(healthRes.status()).toBe(200)
+    expect(await healthRes.json()).toEqual({
+      ok: true,
+      service: "smithers-hub",
+      storage: prod ? "r2+do-sqlite" : "memory",
+    })
+
+    // Fail-closed 401 for unauthenticated CitC Hub repo access
+    const unauthRepos = await request.get("/api/hub/v1/repos")
+    expect(unauthRepos.status()).toBe(401)
+
+    if (!prod) {
+      // Local dev sign-in -> mint sh1. bearer -> create repo -> put blob -> commit -> fetch SFS1 + BCH1
+      const loginRes = await request.get("/auth/github?login=will&role=maintainer", {
+        maxRedirects: 0,
+      })
+      expect(loginRes.status()).toBe(302)
+
+      const mintRes = await request.post("/api/hub/token", { data: {} })
+      expect(mintRes.status()).toBe(200)
+      const { token } = (await mintRes.json()) as { token: string }
+      expect(token.startsWith("sh1.")).toBe(true)
+
+      const createRes = await request.post("/api/hub/v1/repos", {
+        headers: { authorization: `Bearer ${token}` },
+        data: { org: "e2e", name: "virtual-mono", visibility: "private" },
+      })
+      expect(createRes.status()).toBe(201)
+
+      const putRes = await request.put("/api/hub/v1/blobs/auto", {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/octet-stream",
+        },
+        data: Buffer.from("console.log('citc-e2e-ok')\n"),
+      })
+      expect(putRes.status()).toBe(201)
+      const { sha256 } = (await putRes.json()) as { sha256: string }
+
+      const commitRes = await request.post("/api/hub/v1/repos/e2e/virtual-mono/commits", {
+        headers: { authorization: `Bearer ${token}` },
+        data: {
+          targetRef: "main",
+          message: "feat: e2e citc commit",
+          delta: [{ path: "index.js", op: "put", sha256, mode: 0o100644 }],
+        },
+      })
+      expect(commitRes.status()).toBe(201)
+      const { commitId } = (await commitRes.json()) as { commitId: string }
+
+      const treeRes = await request.get(
+        `/api/hub/v1/repos/e2e/virtual-mono/commits/${commitId}/tree.sfs1`,
+        { headers: { authorization: `Bearer ${token}` } },
+      )
+      expect(treeRes.status()).toBe(200)
+      expect(treeRes.headers()["cache-control"]).toBe("private, no-store")
+      const treeBuf = await treeRes.body()
+      expect(treeBuf.subarray(0, 4).toString("utf8")).toBe("SFS1")
+
+      const batchRes = await request.post("/api/hub/v1/blobs/batch", {
+        headers: { authorization: `Bearer ${token}` },
+        data: { sha256s: [sha256] },
+      })
+      expect(batchRes.status()).toBe(200)
+      const batchBuf = await batchRes.body()
+      expect(batchBuf.subarray(0, 4).toString("utf8")).toBe("BCH1")
+    }
+  })
+
+  test("clicking Sign in with GitHub on / and /app hits the server (never swallowed by BrowserRouter)", async ({
+    page,
+    baseURL,
+  }) => {
+    const prod = isProduction(baseURL)
+
+    // 1. From /app sign-in gate
+    await page.goto("/app", { waitUntil: "networkidle" })
+    await page.waitForSelector(".sh-auth-gate a.primary")
+
+    const appAuthRequests: Array<string> = []
+    page.on("request", (req) => {
+      const u = req.url()
+      if (u.includes("/api/auth/sign-in") || u.includes("/auth/github")) appAuthRequests.push(u)
+    })
+
+    if (prod) {
+      await Promise.all([
+        page.waitForURL((u) => u.hostname === "github.com", { timeout: 15_000 }),
+        page.locator(".sh-auth-gate a.primary").click(),
+      ])
+      expect(page.url()).toContain("client_id=")
+      expect(decodeURIComponent(decodeURIComponent(page.url()))).toContain(
+        "https://smithers.sh/api/auth/callback",
+      )
+    } else {
+      await Promise.all([
+        page.waitForResponse((res) => res.url().includes("/auth/github")),
+        page.locator(".sh-auth-gate a.primary").click(),
+      ])
+      await expect(page).toHaveURL(/\/app$/)
+      await expect(page.locator(".sh-shell")).toBeVisible()
+    }
+    expect(appAuthRequests.length).toBeGreaterThan(0)
+
+    // 2. From landing page / top nav Sign in link (use fresh unauthenticated context)
+    const fresh = await page.context().browser()!.newContext(baseURL ? { baseURL } : {})
+    const freshPage = await fresh.newPage()
+    const landingAuthRequests: Array<string> = []
+    freshPage.on("request", (req) => {
+      const u = req.url()
+      if (u.includes("/api/auth/sign-in") || u.includes("/auth/github")) landingAuthRequests.push(u)
+    })
+
+    await freshPage.goto("/", { waitUntil: "networkidle" })
+    await freshPage.waitForSelector(".landing-signin")
+    if (prod) {
+      await Promise.all([
+        freshPage.waitForURL((u) => u.hostname === "github.com", { timeout: 15_000 }),
+        freshPage.locator(".landing-signin").click(),
+      ])
+    } else {
+      await Promise.all([
+        freshPage.waitForResponse((res) => res.url().includes("/auth/github")),
+        freshPage.locator(".landing-signin").click(),
+      ])
+      await expect(freshPage.locator(".sh-shell")).toBeVisible()
+    }
+    expect(landingAuthRequests.length).toBeGreaterThan(0)
+    await fresh.close()
+  })
+
+  test("production OAuth contract, /api/health, and /docs navigation", async ({
+    page,
+    request,
+    baseURL,
+  }) => {
+    test.skip(!isProduction(baseURL), "Production-only checks (GitHub OAuth cookie, /docs Worker)")
+
+    const healthRes = await request.get("/api/health")
+    expect(healthRes.status()).toBe(200)
+    expect(healthRes.headers()["x-smithers-request-id"]).toBeTruthy()
+    expect(await healthRes.json()).toMatchObject({ ok: true, service: "smithers-sh" })
+
+    const sessionRes = await request.get("/api/session")
+    expect(sessionRes.status()).toBe(200)
+    expect(await sessionRes.json()).toMatchObject({ authenticated: false, authMode: "github" })
+
+    // Verify /api/auth/sign-in sets PKCE cookie and redirects to GitHub App
+    const signInRes = await request.get("/api/auth/sign-in?return=%2Fapp", { maxRedirects: 0 })
+    expect(signInRes.status()).toBe(302)
+    expect(signInRes.headers()["location"]).toContain("https://github.com/login/oauth/authorize")
+    expect(signInRes.headers()["set-cookie"]).toContain("__Host-smithers_sign_in=")
+
+    // Clicking Docs on / must perform a full navigation to the docs Worker
+    await page.goto("/", { waitUntil: "networkidle" })
+    await Promise.all([
+      page.waitForURL("**/docs**", { timeout: 15_000 }),
+      page.locator("nav.landing-top a", { hasText: "Docs" }).click(),
+    ])
+    await expect(page).toHaveTitle(/Smithers/)
+  })
+
+  test("signed-in production flow on smithers.sh: /api/session, live WebSocket terminal, fork, MCP token, and zero 5xx", async ({
+    browser,
+    baseURL,
+  }) => {
+    const prod = isProduction(baseURL)
+    const sessionFile = resolveProdSessionFile()
+    test.skip(!prod || !sessionFile, "Requires production BASE_URL and ~/.smithers-e2e/smithers.sh/session.json")
+    test.setTimeout(90_000)
+
+    const ctx = await browser.newContext({
+      ...(baseURL ? { baseURL } : {}),
+      storageState: sessionFile!,
+    })
+    const page = await ctx.newPage()
+    const errors: Array<string> = []
+    const serverErrors: Array<string> = []
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`))
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(`console.error: ${m.text()}`)
+    })
+    page.on("response", (res) => {
+      if (res.status() >= 500) {
+        serverErrors.push(`${res.status()} ${res.request().method()} ${res.url()}`)
+      }
+    })
+
+    // 1. Verify /api/session returns 200 authenticated: true with real GitHub cookie
+    const sessionRes = await page.request.get("/api/session")
+    expect(sessionRes.status()).toBe(200)
+    const sessionJson = (await sessionRes.json()) as {
+      authenticated: boolean
+      user: { login: string; role: string } | null
+      quota: { activeSandboxes: number } | null
+    }
+    expect(sessionJson.authenticated).toBe(true)
+    expect(sessionJson.user?.login).toBeTruthy()
+    expect(sessionJson.quota).not.toBeNull()
+
+    // 2. Open /app -> terminal sandbox loads, WebSocket connects live, user drives, typing echoes & executes
+    await page.goto("/app", { waitUntil: "networkidle" })
+    await expect(page.locator(".sh-shell")).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(".sh-footer")).toContainText(`@${sessionJson.user!.login}`)
+    await expect(page.locator(".sh-section-title", { hasText: "live" })).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.locator(".sh-pill.driving")).toContainText("Driving", { timeout: 10_000 })
+
+    const term = page.locator(".sh-terminal-host pre")
+    await expect(term).toContainText("smithers.sh", { timeout: 10_000 })
+    await term.click()
+    await page.keyboard.type("echo PROD_LIVE_OK && jj --version && ls /usr/local/bin/sfs")
+    await page.keyboard.press("Enter")
+    await expect(term).toContainText("jj 0.39.0", { timeout: 45_000 })
+    await expect(term).toContainText("/usr/local/bin/sfs", { timeout: 10_000 })
+
+    // 2b. Verify live Layer 1 CitC Hub (R2 ShBlobs + DO SQLite citc_kv) end-to-end on smithers.sh!
+    const mintHubRes = await page.request.post("/api/hub/token", { data: {} })
+    expect(mintHubRes.status()).toBe(200)
+    const { token: hubToken } = (await mintHubRes.json()) as { token: string }
+    expect(hubToken.startsWith("sh1.")).toBe(true)
+
+    const prodBlobText = `smithers-citc-prod-e2e-${Date.now()}\n`
+    const putBlobRes = await page.request.put("/api/hub/v1/blobs/auto", {
+      headers: {
+        authorization: `Bearer ${hubToken}`,
+        "content-type": "application/octet-stream",
+      },
+      data: Buffer.from(prodBlobText),
+    })
+    expect(putBlobRes.status()).toBe(201)
+    const { sha256: prodBlobSha } = (await putBlobRes.json()) as { sha256: string }
+    expect(prodBlobSha).toHaveLength(64)
+
+    const getBlobRes = await page.request.get(`/api/hub/v1/blobs/${prodBlobSha}`, {
+      headers: { authorization: `Bearer ${hubToken}` },
+    })
+    expect(getBlobRes.status()).toBe(200)
+    expect(getBlobRes.headers()["cache-control"]).toBe("private, no-store")
+    expect((await getBlobRes.body()).toString("utf8")).toBe(prodBlobText)
+
+    const batchRes = await page.request.post("/api/hub/v1/blobs/batch", {
+      headers: { authorization: `Bearer ${hubToken}` },
+      data: { sha256s: [prodBlobSha] },
+    })
+    expect(batchRes.status()).toBe(200)
+    expect((await batchRes.body()).subarray(0, 4).toString("utf8")).toBe("BCH1")
+
+    // 3. Mint MCP / CLI token from the sidebar
+    await page.locator("button", { hasText: "MCP / CLI" }).click()
+    await expect(page.locator(".sh-mcp-box")).toContainText("/api/mcp", { timeout: 10_000 })
+    await expect(page.locator(".sh-mcp-box")).toContainText("smithers-sh attach")
+
+    // 4. Open /smithersai/smithers -> main sandbox connects live; fork & clean up forked sandbox
+    await page.goto("/smithersai/smithers", { waitUntil: "networkidle" })
+    await expect(page.locator(".sh-shell")).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(".sh-item.active")).toContainText("main", { timeout: 10_000 })
+    await expect(page.locator(".sh-section-title", { hasText: "live" })).toBeVisible({
+      timeout: 15_000,
+    })
+
+    // Fork main and verify we become driver on the forked sandbox, then stop the fork to keep quota clean
+    const [forkRes] = await Promise.all([
+      page.waitForResponse(
+        (res) => res.url().includes("/fork") && res.request().method() === "POST",
+        { timeout: 15_000 },
+      ),
+      page.locator("button", { hasText: "Fork" }).click(),
+    ])
+    expect(forkRes.status()).toBe(201)
+    const forkedPayload = (await forkRes.json()) as { sandbox: { id: string } }
+    await expect(page.locator(".sh-pill.driving")).toContainText("Driving", { timeout: 10_000 })
+
+    // Verify live Cloudflare Container `/s` FUSE mount + write/read overlay + loopback Hub inside the forked sandbox
+    const fuseExecRes = await page.request.post(
+      `/api/sandboxes/${encodeURIComponent(forkedPayload.sandbox.id)}/exec`,
+      {
+        data: {
+          command:
+            "cat /tmp/sfsd.ready.json && echo --- && echo citc-fuse-prod-ok > /s/smithersai/smithers/e2e-check.txt && cat /s/smithersai/smithers/e2e-check.txt && curl -sS http://169.254.1.1:80/v1/health",
+        },
+      },
+    )
+    expect(fuseExecRes.status()).toBe(200)
+    const fuseExec = (await fuseExecRes.json()) as { exitCode: number; output: string }
+    expect(fuseExec.exitCode).toBe(0)
+    expect(fuseExec.output).toContain('"ready":true')
+    expect(fuseExec.output).toContain('"mount":"/s"')
+    expect(fuseExec.output).toContain("citc-fuse-prod-ok")
+    expect(fuseExec.output).toContain('"storage":"r2+do-sqlite"')
+
+    // Clean up forked sandbox so test user quota stays clear across repeated deploys
+    const stopRes = await page.request.post(`/api/sandboxes/${encodeURIComponent(forkedPayload.sandbox.id)}/stop`)
+    expect(stopRes.status()).toBe(200)
+
+    expect(serverErrors).toEqual([])
+    expect(errors).toEqual([])
+    await ctx.close()
+  })
+
+  test("full local terminal, multiplayer driver/viewer, fork, stacked changesets, and MCP flow", async ({
+    browser,
+    baseURL,
+  }) => {
+    test.skip(isProduction(baseURL), "Interactive dev sign-in E2E runs locally pre-deploy")
+
+    // --- Maintainer context ---
+    const maintainerCtx = await browser.newContext(baseURL ? { baseURL } : {})
+    const mPage = await maintainerCtx.newPage()
+    const mErrors: Array<string> = []
+    mPage.on("pageerror", (e) => mErrors.push(e.message))
+
+    // Sign in as maintainer on /app -> empty sandbox connects and runs real shell command
+    await mPage.goto("/app", { waitUntil: "networkidle" })
+    await mPage.locator("a", { hasText: "Sign in (Maintainer)" }).click()
+    await expect(mPage.locator(".sh-shell")).toBeVisible()
+    await expect(mPage.locator(".sh-pill.driving")).toContainText("Driving")
+    await expect(mPage.locator(".sh-section-title", { hasText: "live" })).toBeVisible()
+
+    // Type a real command into the mounted terminal and see real shell output
+    const term = mPage.locator(".sh-terminal-host pre")
+    await term.click()
+    await mPage.keyboard.type("echo E2E_TERMINAL_OK")
+    await mPage.keyboard.press("Enter")
+    await expect(term).toContainText("E2E_TERMINAL_OK")
+
+    // Visit /smithersai/smithers -> main branch sandbox -> fork -> create changeset -> merge to main
+    await mPage.goto("/smithersai/smithers", { waitUntil: "networkidle" })
+    await expect(mPage.locator(".sh-item.active")).toContainText("main")
+    await expect(mPage.locator(".sh-pill.driving")).toContainText("Driving")
+
+    await mPage.locator("button", { hasText: "Fork" }).click()
+    await expect(mPage.locator(".sh-item.active")).not.toContainText("main ★")
+
+    await mPage.locator("input.sh-input").fill("E2E stacked fix")
+    await mPage.locator(".sh-section:has-text('Changesets') button", { hasText: "+" }).click()
+    await expect(mPage.locator(".sh-cs-card")).toContainText("E2E stacked fix")
+    await expect(mPage.locator(".sh-cs-card")).toContainText("open")
+
+    await mPage.locator(".sh-cs-card button", { hasText: "Merge to main" }).click()
+    await expect(mPage.locator(".sh-cs-card")).toContainText("merged")
+
+    // --- Non-maintainer context (multiplayer viewer on main + quota-limited fork + MCP token) ---
+    const userCtx = await browser.newContext(baseURL ? { baseURL } : {})
+    const uPage = await userCtx.newPage()
+
+    await uPage.goto("/smithersai/smithers", { waitUntil: "networkidle" })
+    await uPage.locator("a", { hasText: "Sign in (Non-maintainer)" }).click()
+    await expect(uPage.locator(".sh-shell")).toBeVisible()
+    await expect(uPage.locator(".sh-pill.viewing")).toContainText("Viewing")
+    await expect(uPage.locator(".sh-muted", { hasText: "main is maintainer-only" })).toBeVisible()
+
+    // Non-maintainer forks main -> becomes driver of their own fork & quota updates to 1/2
+    await uPage.locator("button", { hasText: "Fork" }).click()
+    await expect(uPage.locator(".sh-pill.driving")).toContainText("Driving")
+    await expect(uPage.locator(".sh-footer")).toContainText("1/2 boxes")
+
+    // Mint MCP / CLI token from the sidebar
+    await uPage.locator("button", { hasText: "MCP / CLI" }).click()
+    await expect(uPage.locator(".sh-mcp-box")).toContainText("/api/mcp")
+    await expect(uPage.locator(".sh-mcp-box")).toContainText("smithers-sh attach")
+
+    expect(mErrors).toEqual([])
+    await maintainerCtx.close()
+    await userCtx.close()
+  })
+})

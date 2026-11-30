@@ -1,0 +1,23 @@
+{
+  "name": "@smthrs/sh-browser",
+  "description": "The browser client for the Smithers terminal service.",
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@e0ea92fc40",
+    "effect": "4.1.6"
+  },
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "devDependencies": {
+    "@types/node": "26.4.1",
+    "typescript": "^5.9.3",
+    "vite": "8.3.4",
+    "@playwright/test": "1.62.1"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "e2e": "playwright test"
+  }
+}

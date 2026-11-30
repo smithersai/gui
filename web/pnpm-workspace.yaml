@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+  - packages/smithers/ui/*
+allowBuilds:
+  esbuild: false
+  playwright: false
+overrides:
+  "vitest@5.0.0>happy-dom": "20.13.2"

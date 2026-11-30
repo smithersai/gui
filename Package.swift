@@ -61,6 +61,7 @@ let package = Package(
             dependencies: ["CGhosttyKit", "CSmithersKit", "SmithersAuth", "SmithersRuntime", "SmithersStore", "SmithersE2ESupport"],
             path: ".",
             exclude: [
+                "web",
                 "ghostty",
                 "CGhosttyKit",
                 "CSmithersKit",

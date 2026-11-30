@@ -1,0 +1,5 @@
+{
+  "name": "smithers-gui-web",
+  "private": true,
+  "packageManager": "pnpm@11.25.0"
+}

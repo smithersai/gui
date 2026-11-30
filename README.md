@@ -6,6 +6,8 @@ Requires **macOS 14 (Sonoma)** or later, **Apple Silicon (arm64)**.
 
 > **Status: early / unstable.** SmithersGUI is in active development and is **not expected to be stable until ~mid-March 2027**. Expect crashes, broken flows, and breaking changes between releases. If you hit a bug, please send logs (see [Reporting bugs](#reporting-bugs) below).
 
+The terminal-first web client, script debugger view, and shared browser styles live in [web/](web/README.md).
+
 ## Download
 
 [**Download SmithersGUI.dmg**](https://download.smithers.sh/SmithersGUI.dmg)

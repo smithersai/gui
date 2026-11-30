@@ -1,0 +1,26 @@
+{
+  "name": "@smthrs/debugger-browser",
+  "description": "Local script debugger view for the Smithers command service.",
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@e0ea92fc40",
+    "effect": "4.1.1",
+    "@smthrs/ui-styleguide": "workspace:*"
+  },
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "devDependencies": {
+    "@types/node": "26.4.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.4",
+    "happy-dom": "20.13.2",
+    "vitest": "5.0.0",
+    "@effect/vitest": "4.1.1"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  }
+}
