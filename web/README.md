@@ -29,6 +29,8 @@ pnpm workbench verify          # one install for the four commands above
 
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).
 
+Hosted workbench builds record the release tag and the first twelve hex digits of the tracked `web/` tree in `/version.json`. This identifies the browser sources across pull request, main and tag builds. The browser archive normalizes file order, timestamps, owners and permissions.
+
 Browser CI publishes `smithers-browser-assets`, containing a SHA-256 manifest and a tarball that preserves `apps/sh/dist`, `apps/debugger/dist/ui` and `workbench/dist`, including the Cloudflare `_headers` files.
 A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a `web-*` tag under the repository’s existing tag permissions. Host builds pin the release and its expected SHA-256 before unpacking.
 

@@ -32,6 +32,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @smthrs/sh-browser exec playwright install --with-deps chromium
       - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
+      - name: Identify the browser sources for this release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$GITHUB_SHA" --jq '.tree[] | select(.path == "web" and .type == "tree") | .sha')
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          build=$(jq -er --arg tree "$tree" '.tag | select(test("^web-[a-zA-Z0-9._+-]+$")) | . + "+" + $tree[:12] | select(length <= 64)' library-release.json)
+          echo "SMITHERS_BUILD=$build" >> "$GITHUB_ENV"
       - name: Verify and build the workbench
         env:
           GUI_COMMAND_MAX_SECONDS: ${{ vars.SANDBOX_COMMAND_MAX_SECONDS }}
@@ -39,11 +48,20 @@ jobs:
           if [ -n "$GUI_COMMAND_MAX_SECONDS" ]; then export SANDBOX_COMMAND_MAX_SECONDS="$GUI_COMMAND_MAX_SECONDS"; fi
           pnpm workbench verify
       - name: Package browser assets
+        shell: bash
         run: |
           test -s apps/sh/dist/_headers && test -s apps/debugger/dist/ui/index.html && test -s workbench/dist/_headers
           test -s workbench/dist/smithers-host-contract.json
-          tar -czf smithers-browser-assets.tar.gz apps/sh/dist apps/debugger/dist/ui workbench/dist
+          jq -e --arg build "$SMITHERS_BUILD" '.build == $build' workbench/dist/version.json >/dev/null
+          archive() {
+            LC_ALL=C tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              --mode='a=,a+r,u+w,a+X' -cf - apps/sh/dist apps/debugger/dist/ui workbench/dist | gzip -n
+          }
+          archive > smithers-browser-assets.tar.gz
           sha256sum smithers-browser-assets.tar.gz > smithers-browser-assets.sha256
+          # A rebuild may give identical assets different filesystem timestamps.
+          touch -d @1 apps/sh/dist/_headers
+          archive | cmp - smithers-browser-assets.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: smithers-browser-assets
