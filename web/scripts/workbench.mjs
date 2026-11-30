@@ -120,7 +120,7 @@ try {
     await rename(join(dir, 'SourceTargets.ts'), join(dir, 'PACKAGE.ts'))
   }
   const terminal = join(sdk, 'apps/sh')
-  for (const path of ['src/ui', 'src/client', 'src/protocol']) {
+  for (const path of ['src/ui', 'src/client/LocalStore.ts']) {
     await rm(join(terminal, path), { recursive: true, force: true })
     await cp(join(web, 'apps/sh', path), join(terminal, path), { recursive: true, filter: sourceOnly })
   }

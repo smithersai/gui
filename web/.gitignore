@@ -4,3 +4,6 @@ playwright-report/
 *.tsbuildinfo
 apps/mvp/
 library-assets/
+apps/sh/src/client/HubClient.ts
+apps/sh/src/protocol/Errors.ts
+apps/sh/src/protocol/Schemas.ts

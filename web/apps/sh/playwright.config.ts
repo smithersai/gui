@@ -1,5 +1,5 @@
 import { defineConfig } from "@playwright/test"
-import { resolve } from "node:path"
+import { dirname, resolve } from "node:path"
 
 const baseURL = process.env.BASE_URL ?? "http://127.0.0.1:4173"
 const server = process.env.SMITHERS_SH_SERVER
@@ -22,7 +22,7 @@ export default defineConfig({
     ? {}
     : {
         webServer: {
-          command: "pnpm run build && node --input-type=module -e \"import { pathToFileURL } from 'node:url'; const host = await import(pathToFileURL(process.env.SMITHERS_SH_SERVER)); await host.startLocalServer();\"",
+          command: `pnpm run build && pnpm --dir ${JSON.stringify(resolve(dirname(server!), "../.."))} run dev:server --temporary`,
           env: {
             PORT: "4173", SMITHERS_SH_DIST: distDir,
             SH_PUBLIC_APPROVED_REPOSITORIES: "smithersai/smithers,e2e/virtual-mono,e2e/awaiting-setup",

@@ -1,3 +1,3 @@
 // The original private RPC and app-state package roots used by this client.
-export const sdkRevision = '89213bb4dab92092f9ceffa8db833afd932ae276'
-export const sdkSha256 = 'b38523abb30fd6a205947f0f72fc6cf522c418cc4092ebddd9e71a694a776e3d'
+export const sdkRevision = '0d3b284f1a246ff439e7d52288211dcd9140ead8'
+export const sdkSha256 = '8d2b4191c6625a1f900a1279dbd393b795203e2cc90990543d250ca29937590e'
