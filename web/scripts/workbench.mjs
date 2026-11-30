@@ -150,7 +150,7 @@ try {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
       pnpm(['--filter', '@smthrs/workbench-browser', 'exec', 'vitest', 'run', '--coverage.enabled=false', 'src/features/waitlist/waitlist.test.ts'], env)
-      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/' + reconnectSuite], env)
+      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceHttp.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/' + reconnectSuite], env)
       run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, { ...env, SMITHERS_SH_SERVER: join(terminal, 'src/server/LocalServer.ts') })
     } else if (stage !== 'test-components') {
       const output = stage === 'build' ? ['--outDir', join(workbench, 'dist'), '--emptyOutDir'] : []
