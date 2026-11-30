@@ -25,7 +25,7 @@ pnpm workbench test-host       # real terminal router, client, and Worker contra
 pnpm workbench verify          # one install for the four commands above
 ```
 
-`pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/0d3b284f1a24/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
+`pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/b5b1775fc438/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
 
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).
 

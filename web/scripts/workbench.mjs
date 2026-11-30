@@ -120,7 +120,7 @@ try {
     await rename(join(dir, 'SourceTargets.ts'), join(dir, 'PACKAGE.ts'))
   }
   const terminal = join(sdk, 'apps/sh')
-  for (const path of ['src/ui', 'src/client/LocalStore.ts']) {
+  for (const path of ['index.html', 'public', 'src/ui', 'src/client/LocalStore.ts']) {
     await rm(join(terminal, path), { recursive: true, force: true })
     await cp(join(web, 'apps/sh', path), join(terminal, path), { recursive: true, filter: sourceOnly })
   }
@@ -147,7 +147,7 @@ try {
     } else if (stage === 'dev') {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
-      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts'], env)
+      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceBrowser.test.ts'], env)
       run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, { ...env, SMITHERS_SH_SERVER: join(terminal, 'src/server/LocalServer.ts') })
     } else if (stage !== 'test-components') {
       const output = stage === 'build' ? ['--outDir', join(workbench, 'dist'), '--emptyOutDir'] : []
