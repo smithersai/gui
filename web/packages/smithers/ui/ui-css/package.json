@@ -25,7 +25,13 @@
   "dependencies": {
     "@smthrs/ui-styleguide": "workspace:*"
   },
-  "devDependencies": {
-    "vibelang": "0.0.13"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/smithersai/gui.git",
+    "directory": "web/packages/smithers/ui/ui-css"
+  },
+  "homepage": "https://github.com/smithersai/gui/tree/main/web/packages/smithers/ui/ui-css",
+  "bugs": {
+    "url": "https://github.com/smithersai/gui/issues"
   }
 }

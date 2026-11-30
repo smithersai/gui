@@ -13,4 +13,19 @@ The terminal client in `apps/sh` builds to `dist/`. Smithers serves its same-ori
 
 The debugger in `apps/debugger` builds to `dist/ui/`. Its host serves those assets and handles script execution and the command API. The styleguide and CSS packages live under `packages/smithers/ui/`.
 
+The workbench in `workbench/` owns the browser shell, routes, plugins, PWA, and browser tests. The component library, repository viewer, and terminal frame live in `packages/smithers/ui/`. Their build uses the Smithers SDK’s pinned pnpm lock, compiler patches, original private package roots and service fixtures. The build verifies the source archive against its SHA-256 before installing dependencies into a temporary directory. Set `SMITHERS_SDK_ARCHIVE` to reuse a downloaded archive offline.
+
+```sh
+pnpm workbench build           # writes workbench/dist, including the service worker and version.json
+pnpm workbench check           # browser and component typechecks
+pnpm workbench test-components # Bun component suites, including editor, DOM and terminal behavior
+pnpm workbench test-host       # real terminal router, client, and Worker contracts
+pnpm workbench verify          # one install for the four commands above
+```
+
+`pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/b27d6b95153a/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
+
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).
+
+Browser CI publishes `smithers-browser-assets`, containing a SHA-256 manifest and a tarball that preserves `apps/sh/dist`, `apps/debugger/dist/ui` and `workbench/dist`, including the Cloudflare `_headers` files.
+A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a protected `web-*` tag. Host builds pin the release and its expected SHA-256 before unpacking.

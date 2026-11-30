@@ -1,0 +1,68 @@
+name: Browser clients
+on:
+  pull_request:
+    paths: ['web/**', '.github/workflows/web.yml']
+  push:
+    branches: [main]
+    tags: ['web-*']
+    paths: ['web/**', '.github/workflows/web.yml']
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.1'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
+      - run: pnpm workbench verify
+      - name: Package browser assets
+        run: |
+          test -s apps/sh/dist/_headers && test -s apps/debugger/dist/ui/index.html && test -s workbench/dist/_headers
+          tar -czf smithers-browser-assets.tar.gz apps/sh/dist apps/debugger/dist/ui workbench/dist
+          sha256sum smithers-browser-assets.tar.gz > smithers-browser-assets.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smithers-browser-assets
+          path: |
+            web/smithers-browser-assets.tar.gz
+            web/smithers-browser-assets.sha256
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/web-')
+    needs: web
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: smithers-browser-assets
+      - name: Publish verified browser assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WEB_TAG: ${{ github.ref_name }}
+          PROTECTED_TAG: ${{ github.ref_protected }}
+        run: |
+          if [ "$PROTECTED_TAG" != true ]; then echo 'A protected web release tag is required.' >&2; exit 1; fi
+          relationship=$(gh api "repos/$GH_REPO/compare/$WEB_TAG...main" --jq .status)
+          case "$relationship" in ahead|identical) ;; *) echo 'The tagged revision must be on main.' >&2; exit 1 ;; esac
+          sha256sum --check smithers-browser-assets.sha256
+          gh release create "$WEB_TAG" --verify-tag --title "$WEB_TAG" --latest=false \
+            --notes "Browser assets for Smithers GUI $WEB_TAG." smithers-browser-assets.tar.gz smithers-browser-assets.sha256

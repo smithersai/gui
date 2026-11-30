@@ -24,8 +24,15 @@
   },
   "devDependencies": {
     "@shikijs/themes": "4.4.3",
-    "playwright": "1.62.1",
-    "vibelang": "0.0.13",
-    "@types/node": "26.4.1"
+    "playwright": "1.62.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/smithersai/gui.git",
+    "directory": "web/packages/smithers/ui/ui-styleguide"
+  },
+  "homepage": "https://github.com/smithersai/gui/tree/main/web/packages/smithers/ui/ui-styleguide",
+  "bugs": {
+    "url": "https://github.com/smithersai/gui/issues"
   }
 }

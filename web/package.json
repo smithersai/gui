@@ -1,5 +1,12 @@
 {
   "name": "smithers-gui-web",
   "private": true,
-  "packageManager": "pnpm@11.25.0"
+  "packageManager": "pnpm@11.25.0",
+  "devDependencies": {
+    "@types/node": "26.4.1",
+    "vibelang": "0.0.13"
+  },
+  "scripts": {
+    "workbench": "node scripts/workbench.mjs"
+  }
 }

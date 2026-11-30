@@ -9,7 +9,14 @@ overrides:
 
 importers:
 
-  .: {}
+  .:
+    devDependencies:
+      '@types/node':
+        specifier: 26.4.1
+        version: 26.4.1
+      vibelang:
+        specifier: 0.0.13
+        version: 0.0.13(effect@4.1.1)(typescript@5.9.3)
 
   apps/debugger:
     dependencies:
@@ -69,25 +76,15 @@ importers:
       '@smthrs/ui-styleguide':
         specifier: workspace:*
         version: link:../ui-styleguide
-    devDependencies:
-      vibelang:
-        specifier: 0.0.13
-        version: 0.0.13(effect@4.1.1)(typescript@5.9.3)
 
   packages/smithers/ui/ui-styleguide:
     devDependencies:
       '@shikijs/themes':
         specifier: 4.4.3
         version: 4.4.3
-      '@types/node':
-        specifier: 26.4.1
-        version: 26.4.1
       playwright:
         specifier: 1.62.1
         version: 1.62.1
-      vibelang:
-        specifier: 0.0.13
-        version: 0.0.13(effect@4.1.1)(typescript@5.9.3)
 
 packages:
 

@@ -1,6 +1,7 @@
 packages:
   - apps/*
-  - packages/smithers/ui/*
+  - packages/smithers/ui/ui-css
+  - packages/smithers/ui/ui-styleguide
 allowBuilds:
   esbuild: false
   playwright: false
