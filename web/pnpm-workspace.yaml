@@ -3,6 +3,7 @@ packages:
   - packages/smithers/ui/ui-css
   - packages/smithers/ui/ui-styleguide
 allowBuilds:
+  dprint: false
   esbuild: false
   playwright: false
 overrides:
