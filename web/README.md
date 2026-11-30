@@ -29,3 +29,5 @@ The initial browser sources and service contracts came from [Smithers at b27d6b9
 
 Browser CI publishes `smithers-browser-assets`, containing a SHA-256 manifest and a tarball that preserves `apps/sh/dist`, `apps/debugger/dist/ui` and `workbench/dist`, including the Cloudflare `_headers` files.
 A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a protected `web-*` tag. Host builds pin the release and its expected SHA-256 before unpacking.
+
+`workbench/dist/smithers-host-contract.json` records `schemaVersion: 1`, the immutable `sdkRevision`, and the `sandboxCommandMaxSeconds` embedded in the browser. Browser CI accepts the repository variable `SANDBOX_COMMAND_MAX_SECONDS`; the SDK selects and validates its default when unset. Hosts compare these fields against their API and command configuration before serving the release.

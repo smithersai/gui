@@ -30,10 +30,16 @@ jobs:
           bun-version: '1.4.1'
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
-      - run: pnpm workbench verify
+      - name: Verify and build the workbench
+        env:
+          GUI_COMMAND_MAX_SECONDS: ${{ vars.SANDBOX_COMMAND_MAX_SECONDS }}
+        run: |
+          if [ -n "$GUI_COMMAND_MAX_SECONDS" ]; then export SANDBOX_COMMAND_MAX_SECONDS="$GUI_COMMAND_MAX_SECONDS"; fi
+          pnpm workbench verify
       - name: Package browser assets
         run: |
           test -s apps/sh/dist/_headers && test -s apps/debugger/dist/ui/index.html && test -s workbench/dist/_headers
+          test -s workbench/dist/smithers-host-contract.json
           tar -czf smithers-browser-assets.tar.gz apps/sh/dist apps/debugger/dist/ui workbench/dist
           sha256sum smithers-browser-assets.tar.gz > smithers-browser-assets.sha256
       - uses: actions/upload-artifact@v4

@@ -6,11 +6,10 @@ import { tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildOf } from '../workbench/dev/build.ts'
+import { sdkRevision as revision, sdkSha256 as digest } from '../workbench/dev/sdk.ts'
 
 // The published SDK omits the state machine and RPC types used by this client.
 // Build against their original package roots and the matching patched pnpm lock.
-const revision = 'b27d6b95153a375ee7000625cc4253de0b2c7018'
-const digest = 'bd97412692b8d9b4cd0390db2ab0d4de90a2de4af51367387f4bfe30ef18f8aa'
 const web = fileURLToPath(new URL('../', import.meta.url))
 const workbench = join(web, 'workbench')
 const [action, ...args] = process.argv.slice(2)
@@ -133,6 +132,7 @@ try {
         pnpm(['--filter', name, 'run', stage === 'check' ? 'check' : 'test'], { ...env, TZ: 'UTC' })
       }
     }
+    if (stage === 'check') run('node', ['--test', 'dev/host-contract.test.mjs'], app, env)
     if (stage === 'dev') {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
