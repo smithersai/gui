@@ -3,3 +3,4 @@ test-results/
 playwright-report/
 *.tsbuildinfo
 apps/mvp/
+library-assets/

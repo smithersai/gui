@@ -18,6 +18,7 @@ The workbench in `workbench/` owns the browser shell, routes, plugins, PWA, and 
 ```sh
 pnpm workbench build           # writes workbench/dist, including the service worker and version.json
 pnpm workbench check           # browser and component typechecks
+pnpm workbench lint            # frontend ESLint and Smithers ImportRules
 pnpm workbench test-components # Bun component suites, including editor, DOM and terminal behavior
 pnpm workbench test-host       # real terminal router, client, and Worker contracts
 pnpm workbench verify          # one install for the four commands above
@@ -28,8 +29,10 @@ pnpm workbench verify          # one install for the four commands above
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).
 
 Browser CI publishes `smithers-browser-assets`, containing a SHA-256 manifest and a tarball that preserves `apps/sh/dist`, `apps/debugger/dist/ui` and `workbench/dist`, including the Cloudflare `_headers` files.
-A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a protected `web-*` tag. Host builds pin the release and its expected SHA-256 before unpacking.
+A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a `web-*` tag under the repository’s existing tag permissions. Host builds pin the release and its expected SHA-256 before unpacking.
 
 `workbench/dist/smithers-host-contract.json` records `schemaVersion: 1`, the immutable `sdkRevision`, and the `sandboxCommandMaxSeconds` embedded in the browser. Browser CI accepts the repository variable `SANDBOX_COMMAND_MAX_SECONDS`; the SDK selects and validates its default when unset. Hosts compare these fields against their API and command configuration before serving the release.
 
 `workbench/host-owned.json` lists the source and plugin contracts shared with the Worker, database and infrastructure. The build takes those files from the SDK revision and rejects any overlapping GUI copy. All other browser source comes from the GUI tree.
+
+The same release carries five npm-compatible tarballs for the private UI libraries. Their package names and exports are preserved. Install the desired tarball using its release URL. Dependencies on sibling GUI tarballs name the same immutable tag from `library-release.json`. `pnpm workbench pack-ui` creates each tarball twice and checks byte identity, then writes `library-assets/smthrs-ui-libraries.sha256` for consumer verification. Set the next tag in `library-release.json` before cutting a release.

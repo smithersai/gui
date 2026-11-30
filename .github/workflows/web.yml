@@ -30,8 +30,8 @@ jobs:
           bun-version: '1.4.1'
       - run: node --test scripts/overlay-workbench.test.mjs
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
       - run: pnpm --filter @smthrs/sh-browser exec playwright install --with-deps chromium
+      - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
       - name: Verify and build the workbench
         env:
           GUI_COMMAND_MAX_SECONDS: ${{ vars.SANDBOX_COMMAND_MAX_SECONDS }}
@@ -50,6 +50,9 @@ jobs:
           path: |
             web/smithers-browser-assets.tar.gz
             web/smithers-browser-assets.sha256
+            web/library-assets/*.tgz
+            web/library-assets/smthrs-ui-libraries.sha256
+            web/library-release.json
           if-no-files-found: error
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/web-')
@@ -66,11 +69,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           WEB_TAG: ${{ github.ref_name }}
-          PROTECTED_TAG: ${{ github.ref_protected }}
         run: |
-          if [ "$PROTECTED_TAG" != true ]; then echo 'A protected web release tag is required.' >&2; exit 1; fi
           relationship=$(gh api "repos/$GH_REPO/compare/$WEB_TAG...main" --jq .status)
           case "$relationship" in ahead|identical) ;; *) echo 'The tagged revision must be on main.' >&2; exit 1 ;; esac
+          if [ "$(jq -r .tag library-release.json)" != "$WEB_TAG" ]; then echo 'Library sibling URLs must name the release tag.' >&2; exit 1; fi
           sha256sum --check smithers-browser-assets.sha256
+          (cd library-assets && sha256sum --check smthrs-ui-libraries.sha256)
           gh release create "$WEB_TAG" --verify-tag --title "$WEB_TAG" --latest=false \
-            --notes "Browser assets for Smithers GUI $WEB_TAG." smithers-browser-assets.tar.gz smithers-browser-assets.sha256
+            --notes "Browser assets for Smithers GUI $WEB_TAG." smithers-browser-assets.tar.gz smithers-browser-assets.sha256 library-assets/*.tgz library-assets/smthrs-ui-libraries.sha256

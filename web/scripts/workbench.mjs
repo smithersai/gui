@@ -9,13 +9,14 @@ import { buildOf } from '../workbench/dev/build.ts'
 import { sdkRevision as revision, sdkSha256 as digest } from '../workbench/dev/sdk.ts'
 import hostOwned from '../workbench/host-owned.json' with { type: 'json' }
 import { overlayWorkbench } from './overlay-workbench.mjs'
+import { packUi } from './pack-ui.mjs'
 
 // The published SDK omits the state machine and RPC types used by this client.
 // Build against their original package roots and the matching patched pnpm lock.
 const web = fileURLToPath(new URL('../', import.meta.url))
 const workbench = join(web, 'workbench')
 const [action, ...args] = process.argv.slice(2)
-const actions = ['build', 'check', 'test', 'test-components', 'test-host', 'verify', 'dev', 'e2e']
+const actions = ['build', 'check', 'test', 'test-components', 'test-host', 'pack-ui', 'lint', 'verify', 'dev', 'e2e']
 if (!actions.includes(action)) throw new Error(`Choose ${actions.join(', ')}`)
 
 function run(command, argv, cwd, env = process.env) {
@@ -125,7 +126,7 @@ try {
   }
   const pnpm = (argv, env) => run('pnpm', argv, sdk, env)
   pnpm(['--filter', '@smthrs/workbench-browser...', '--filter', '@smthrs/repo-targets...', '--filter', '@smithers/release-workflows...', '--filter', '@smthrs/sh...', 'install', '--frozen-lockfile', '--ignore-scripts'])
-  const stages = action === 'verify' ? ['check', 'test-components', 'test-host', 'build'] : [action]
+  const stages = action === 'verify' ? ['check', 'test-components', 'test-host', 'build', 'pack-ui'] : [action]
   const env = {
     ...process.env,
     SMITHERS_BUILD: buildOf({ SMITHERS_BUILD: process.env.SMITHERS_BUILD || process.env.GITHUB_SHA }, web),
@@ -134,10 +135,16 @@ try {
     if (stage === 'test-components' || stage === 'check') {
       for (const name of ['@smthrs/ui', '@smthrs/repo-view', '@smthrs/terminal-frame']) {
         pnpm(['--filter', name, 'run', stage === 'check' ? 'check' : 'test'], { ...env, TZ: 'UTC' })
+        if (stage === 'test-components') pnpm(['--filter', name, 'exec', 'bun', 'test', 'browser'], env)
       }
     }
     if (stage === 'check') run('node', ['--test', 'dev/host-contract.test.mjs'], app, env)
-    if (stage === 'dev') {
+    if (stage === 'lint') {
+      pnpm(['--filter', '@smthrs/workbench-browser', 'exec', 'eslint', '--config', 'eslint.config.js', 'src', 'plugins', '--max-warnings=0'], env)
+      run('node', ['--import=vibelang/register', join(web, 'scripts/lint-workbench.mjs'), sdk, workbench], sdk, env)
+    } else if (stage === 'pack-ui') {
+      await packUi({ web, ui, scratch })
+    } else if (stage === 'dev') {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
       pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts'], env)
