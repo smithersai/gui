@@ -124,6 +124,8 @@ try {
     await rm(join(terminal, path), { recursive: true, force: true })
     await cp(join(web, 'apps/sh', path), join(terminal, path), { recursive: true, filter: sourceOnly })
   }
+  const reconnectSuite = 'TerminalReconnectBrowser.test.ts'
+  await cp(join(web, 'integration/terminal', reconnectSuite), join(terminal, 'test', reconnectSuite))
   const pnpm = (argv, env) => run('pnpm', argv, sdk, env)
   pnpm(['--filter', '@smthrs/workbench-browser...', '--filter', '@smthrs/repo-targets...', '--filter', '@smithers/release-workflows...', '--filter', '@smthrs/sh...', 'install', '--frozen-lockfile', '--ignore-scripts'])
   const stages = action === 'verify' ? ['check', 'test-components', 'test-host', 'build', 'pack-ui'] : [action]
@@ -147,7 +149,8 @@ try {
     } else if (stage === 'dev') {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
-      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceBrowser.test.ts'], env)
+      pnpm(['--filter', '@smthrs/workbench-browser', 'exec', 'vitest', 'run', '--coverage.enabled=false', 'src/features/waitlist/waitlist.test.ts'], env)
+      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/' + reconnectSuite], env)
       run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, { ...env, SMITHERS_SH_SERVER: join(terminal, 'src/server/LocalServer.ts') })
     } else if (stage !== 'test-components') {
       const output = stage === 'build' ? ['--outDir', join(workbench, 'dist'), '--emptyOutDir'] : []

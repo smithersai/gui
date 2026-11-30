@@ -1,16 +1,6 @@
 import { Route } from "@effect/ui"
 import { Schema } from "effect"
-
-const RESERVED_TOP_LEVEL = new Set([
-  "api",
-  "auth",
-  "docs",
-  "changelogs",
-  "assets",
-  "app",
-  "sw.js",
-  "favicon.ico",
-])
+import { canonicalSlug, isRepositoryOwnerRoute } from "../protocol/Repository.ts"
 
 /**
  * Valid GitHub org/owner segment — explicitly excludes server-handled top-level prefixes
@@ -18,15 +8,26 @@ const RESERVED_TOP_LEVEL = new Set([
  * intercepts clicks to server routes like `/api/auth/sign-in`, `/auth/logout`, or `/docs`.
  */
 const RepoOrg = Schema.String.check(
-  Schema.makeFilter((s) => !RESERVED_TOP_LEVEL.has(s.toLowerCase()), {
+  Schema.makeFilter(isRepositoryOwnerRoute, {
     title: "RepoOrg",
     description: "GitHub organization or owner name (excluding reserved server prefixes)",
   }),
 )
 
+// Reserved owner names need a route that cannot be intercepted as a site or API endpoint.
+const ReservedOwner = Schema.String.check(Schema.makeFilter(
+  owner => !isRepositoryOwnerRoute(owner) && canonicalSlug(owner, "repo") !== undefined,
+))
+
 export const AppRoute = Route.union({
   Landing: Route.make("/"),
+  Host: Route.make("/host"),
   App: Route.make("/app"),
+  AppSandbox: Route.make("/app/:sandboxId", { params: { sandboxId: Schema.String } }),
+  ReservedRepo: Route.make("/app/repos/:org/:repo", { params: { org: ReservedOwner, repo: Schema.String } }),
+  ReservedRepoSandbox: Route.make("/app/repos/:org/:repo/:sandboxId", {
+    params: { org: ReservedOwner, repo: Schema.String, sandboxId: Schema.String },
+  }),
   Repo: Route.make("/:org/:repo", {
     params: {
       org: RepoOrg,
@@ -43,3 +44,16 @@ export const AppRoute = Route.union({
 })
 
 export type AppRoute = typeof AppRoute.Type
+
+export const isRepositorySandboxRoute = (route: AppRoute): route is Extract<AppRoute, { _tag: "RepoSandbox" | "ReservedRepoSandbox" }> =>
+  route._tag === "RepoSandbox" || route._tag === "ReservedRepoSandbox"
+
+export const isRepositoryRoute = (route: AppRoute): route is Extract<AppRoute, { _tag: "Repo" | "ReservedRepo" | "RepoSandbox" | "ReservedRepoSandbox" }> =>
+  route._tag === "Repo" || route._tag === "ReservedRepo" || isRepositorySandboxRoute(route)
+
+export const repositoryRoute = (org: string, repo: string, sandboxId?: string) => {
+  if (sandboxId === undefined) return isRepositoryOwnerRoute(org)
+    ? AppRoute.Repo({ params: { org, repo } }) : AppRoute.ReservedRepo({ params: { org, repo } })
+  return isRepositoryOwnerRoute(org)
+    ? AppRoute.RepoSandbox({ params: { org, repo, sandboxId } }) : AppRoute.ReservedRepoSandbox({ params: { org, repo, sandboxId } })
+}

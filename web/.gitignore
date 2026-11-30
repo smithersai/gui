@@ -8,3 +8,5 @@ apps/sh/src/client/HubClient.ts
 apps/sh/src/protocol/Errors.ts
 apps/sh/src/protocol/Schemas.ts
 apps/sh/src/protocol/RepositorySource.ts
+apps/sh/src/protocol/Repository.ts
+apps/sh/e2e/mounted-fork.ts

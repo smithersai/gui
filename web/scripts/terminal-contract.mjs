@@ -8,11 +8,14 @@ import { sdkRevision } from '../workbench/dev/sdk.ts'
 // Terminal clients and host code import these service contracts from the same
 // paths. Standalone GUI builds materialize the pinned host sources there.
 const contracts = {
+  'apps/mvp/src/features/auth/contract.ts': 'e3f443dfe95fc814a33c04cf625d8e0a75cb4c888b0c5d0e187ca0ca61294234',
   'apps/mvp/src/features/waitlist/contract.ts': '686d01586877c581aa92301d32a43e3ee99966579035dab26cc58b3697879591',
-  'apps/sh/src/client/HubClient.ts': '35cfd54c6293b995437a4dfd53c7d81be9fe506599bc36be6bce243500a722dc',
-  'apps/sh/src/protocol/Errors.ts': 'c746f41ff324f8ddb4115da46b07a64e6c894fe71db220a1e7336087224a2cb2',
-  'apps/sh/src/protocol/RepositorySource.ts': 'ea86386c32fe142e4a95f3b1252b7d02bd483272006752512b5c59f23a0ec18e',
-  'apps/sh/src/protocol/Schemas.ts': '566fd84ea9cd70f513456d102049544be178bc6aa858dfc70023da7667994017',
+  'apps/sh/src/client/HubClient.ts': '0fa1eb7b2185b3eda4e717672e28eda86b2a9b42dc6d96cd3470db1d740e9a28',
+  'apps/sh/src/protocol/Errors.ts': '1b54bdc0256eb02923a4b254b7e186f70d0f0a1f27a5148e6c2a666917a1b37a',
+  'apps/sh/src/protocol/RepositorySource.ts': 'c3a9523b95c136d89279e793f69e56e597829cb9d23f560fbbacb0ad12f824d3',
+  'apps/sh/src/protocol/Repository.ts': 'a2be7bfebed5a22cb24ffe8ba810fe08c5d16a97786098c110a8c0e3d4c85f2a',
+  'apps/sh/e2e/mounted-fork.ts': '28bc33a291abef668ce30ac2434f9c47b004c3c4c55dcf293e70ed63df10a6c1',
+  'apps/sh/src/protocol/Schemas.ts': '7aeb48a37ec794baa731e47543c73ce942fe7776945c3ab016b6a0c7a3053178',
 }
 for (const [path, digest] of Object.entries(contracts)) {
   const dest = fileURLToPath(new URL(`../${path}`, import.meta.url))
