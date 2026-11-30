@@ -28,8 +28,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.1'
+      - run: node --test scripts/overlay-workbench.test.mjs
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r run check && pnpm -r run test && pnpm -r run build
+      - run: pnpm --filter @smthrs/sh-browser exec playwright install --with-deps chromium
       - name: Verify and build the workbench
         env:
           GUI_COMMAND_MAX_SECONDS: ${{ vars.SANDBOX_COMMAND_MAX_SECONDS }}

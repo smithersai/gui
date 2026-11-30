@@ -7,6 +7,8 @@ import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildOf } from '../workbench/dev/build.ts'
 import { sdkRevision as revision, sdkSha256 as digest } from '../workbench/dev/sdk.ts'
+import hostOwned from '../workbench/host-owned.json' with { type: 'json' }
+import { overlayWorkbench } from './overlay-workbench.mjs'
 
 // The published SDK omits the state machine and RPC types used by this client.
 // Build against their original package roots and the matching patched pnpm lock.
@@ -65,6 +67,11 @@ async function develop(sdk, app, ui, owned, env) {
     watch(source, { recursive: true }, (_event, name) => {
       if (!name || name.split(sep).some(part => !sourceOnly(part))) return
       if (source === workbench && !owned.some(path => path === name || name.startsWith(path + sep))) return
+      if (source === workbench && hostOwned.includes(name.split(sep).join('/'))) {
+        failure = new Error(`GUI contains a host-owned file: ${name}`)
+        child.kill()
+        return
+      }
       if (basename(name) === 'SourceTargets.ts') return
       pending = pending.then(async () => {
         const destination = join(target, name)
@@ -102,11 +109,8 @@ try {
   // Keep host-only fixtures for the browser/Worker integration tests. Every GUI-owned
   // directory is replaced as a whole, including files deleted since the SDK revision.
   const owned = ['src', 'dev', 'public', 'plugins', 'tests', 'e2e', 'index.html', 'vite.config.ts', 'tsconfig.json',
-    'vitest.config.ts', 'vitest.fuzz.config.ts', 'playwright.config.ts', 'package.json', 'docs/design/timeline/timeline.html']
-  for (const path of owned) {
-    await rm(join(app, path), { recursive: true, force: true })
-    await cp(join(workbench, path), join(app, path), { recursive: true, filter: sourceOnly })
-  }
+    'vitest.config.ts', 'vitest.fuzz.config.ts', 'playwright.config.ts', 'playwright.progress.config.ts', 'package.json', 'docs/design/timeline/timeline.html']
+  await overlayWorkbench({ app, gui: workbench, scratch, owned, hostOwned, filter: sourceOnly })
   for (const name of await readdir(ui)) {
     if (name !== 'views') await rm(join(ui, name), { recursive: true, force: true })
   }
@@ -136,7 +140,8 @@ try {
     if (stage === 'dev') {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
-      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts'], env)
+      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts'], env)
+      run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, { ...env, SMITHERS_SH_SERVER: join(terminal, 'src/server/LocalServer.ts') })
     } else if (stage !== 'test-components') {
       const output = stage === 'build' ? ['--outDir', join(workbench, 'dist'), '--emptyOutDir'] : []
       pnpm(['--filter', '@smthrs/workbench-browser', 'run', stage, ...output, ...args], env)

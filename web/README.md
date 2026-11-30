@@ -1,6 +1,6 @@
 # Smithers web clients
 
-Use Node 26.4 or later, pnpm 11.25.0, and Bun 1.4 or later. Run these commands from this directory.
+Use Node 26.4 or later, pnpm 11.25.0, and Bun 1.4 or later. Run these commands from this directory. For the workbench verification, also install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -9,7 +9,7 @@ pnpm -r run build
 pnpm -r run test
 ```
 
-The terminal client in `apps/sh` builds to `dist/`. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`. For browser tests, install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout, and run `pnpm --filter @smthrs/sh-browser e2e`.
+The terminal client in `apps/sh` builds to `dist/`. Its normal commands fetch and verify the small waitlist contract from the pinned SDK and reuse it on subsequent runs. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`. For browser tests, install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout, and run `pnpm --filter @smthrs/sh-browser e2e`.
 
 The debugger in `apps/debugger` builds to `dist/ui/`. Its host serves those assets and handles script execution and the command API. The styleguide and CSS packages live under `packages/smithers/ui/`.
 
@@ -31,3 +31,5 @@ Browser CI publishes `smithers-browser-assets`, containing a SHA-256 manifest an
 A maintainer can publish that same archive as a GitHub release by tagging a commit on GUI `main` with a protected `web-*` tag. Host builds pin the release and its expected SHA-256 before unpacking.
 
 `workbench/dist/smithers-host-contract.json` records `schemaVersion: 1`, the immutable `sdkRevision`, and the `sandboxCommandMaxSeconds` embedded in the browser. Browser CI accepts the repository variable `SANDBOX_COMMAND_MAX_SECONDS`; the SDK selects and validates its default when unset. Hosts compare these fields against their API and command configuration before serving the release.
+
+`workbench/host-owned.json` lists the source and plugin contracts shared with the Worker, database and infrastructure. The build takes those files from the SDK revision and rejects any overlapping GUI copy. All other browser source comes from the GUI tree.

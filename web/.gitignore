@@ -2,3 +2,4 @@ dist/
 test-results/
 playwright-report/
 *.tsbuildinfo
+apps/mvp/

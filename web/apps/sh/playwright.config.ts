@@ -23,7 +23,11 @@ export default defineConfig({
     : {
         webServer: {
           command: "pnpm run build && node --input-type=module -e \"import { pathToFileURL } from 'node:url'; const host = await import(pathToFileURL(process.env.SMITHERS_SH_SERVER)); await host.startLocalServer();\"",
-          env: { PORT: "4173", SMITHERS_SH_DIST: distDir },
+          env: {
+            PORT: "4173", SMITHERS_SH_DIST: distDir,
+            SH_PUBLIC_APPROVED_REPOSITORIES: "smithersai/smithers,e2e/virtual-mono,e2e/awaiting-setup",
+            SH_REPOSITORY_PROVISIONERS: "will",
+          },
           url: "http://127.0.0.1:4173/api/session",
           reuseExistingServer: false,
           timeout: 60_000,

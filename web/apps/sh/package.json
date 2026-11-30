@@ -12,12 +12,14 @@
     "@types/node": "26.4.1",
     "typescript": "^5.9.3",
     "vite": "8.3.4",
-    "@playwright/test": "1.62.1"
+    "@playwright/test": "1.62.1",
+    "vitest": "5.0.0"
   },
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "check": "tsc --noEmit -p tsconfig.json",
-    "e2e": "playwright test"
+    "dev": "node ../../scripts/terminal-contract.mjs && vite",
+    "build": "node ../../scripts/terminal-contract.mjs && vite build",
+    "check": "node ../../scripts/terminal-contract.mjs && tsc --noEmit -p tsconfig.json",
+    "e2e": "node ../../scripts/terminal-contract.mjs && playwright test",
+    "test": "node ../../scripts/terminal-contract.mjs && vitest run test"
   }
 }
