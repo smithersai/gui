@@ -5,7 +5,6 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { gzipSync } from 'fflate'
-import release from '../library-release.json' with { type: 'json' }
 
 /** Emit npm-compatible tarballs for the original private package names. */
 export async function packUi({ web, ui, scratch }) {
@@ -18,8 +17,7 @@ export async function packUi({ web, ui, scratch }) {
     const file = `${manifest.name.slice(1).replace('/', '-')}-${manifest.version}.tgz`
     return { source, manifest, file }
   }))
-  const siblings = new Map(packages.map(({ manifest, file }) => [manifest.name,
-    `https://github.com/smithersai/gui/releases/download/${release.tag}/${file}`]))
+  const siblings = new Map(packages.map(({ manifest }) => [manifest.name, manifest.version]))
   const checksums = []
   const local = {}
   for (const { source, manifest, file } of packages) {
@@ -52,7 +50,15 @@ export async function packUi({ web, ui, scratch }) {
     delete manifest.scripts
     for (const [name, specifier] of Object.entries(manifest.dependencies ?? {})) {
       if (!specifier.startsWith('workspace:')) continue
-      manifest.dependencies[name] = siblings.get(name) ?? JSON.parse(await readFile(join(source, 'node_modules', name, 'package.json'), 'utf8')).version
+      if (siblings.has(name)) {
+        // The consumer supplies sibling release archives directly. A nested
+        // archive URL would violate pnpm's default exotic-subdependency policy.
+        manifest.peerDependencies ??= {}
+        manifest.peerDependencies[name] = siblings.get(name)
+        delete manifest.dependencies[name]
+      } else {
+        manifest.dependencies[name] = JSON.parse(await readFile(join(source, 'node_modules', name, 'package.json'), 'utf8')).version
+      }
     }
     await writeFile(join(dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
     for (const target of [join(out, file), join(scratch, file)]) {
@@ -67,8 +73,7 @@ export async function packUi({ web, ui, scratch }) {
     if (!bytes.equals(await readFile(join(scratch, file)))) throw new Error(`Unreproducible package: ${file}`)
     checksums.push(`${createHash('sha256').update(bytes).digest('hex')}  ${file}`)
   }
-  // Install the built files in a clean consumer. The overrides stand in for the
-  // release URLs before a maintainer creates the tag and promotes these same bytes.
+  // Resolve a clean consumer with all release archives supplied directly.
   const consumer = join(scratch, 'library-consumer')
   await mkdir(consumer)
   const { devDependencies } = JSON.parse(await readFile(join(ui, 'package.json'), 'utf8'))
@@ -76,7 +81,7 @@ export async function packUi({ web, ui, scratch }) {
     private: true, type: 'module', packageManager: 'pnpm@11.25.0',
     dependencies: { ...local, react: devDependencies.react, 'react-dom': devDependencies['react-dom'] },
   }))
-  await writeFile(join(consumer, 'pnpm-workspace.yaml'), `packages: [.]\noverrides: ${JSON.stringify(local)}\nallowBuilds: {esbuild: false}\n`)
+  await writeFile(join(consumer, 'pnpm-workspace.yaml'), `packages: [.]\nallowBuilds: {esbuild: false}\n`)
   await cp(join(web, 'scripts/library-consumer-smoke.mjs'), join(consumer, 'smoke.mjs'))
   execFileSync('pnpm', ['install', '--no-frozen-lockfile', '--ignore-scripts'], { cwd: consumer, stdio: 'inherit' })
   execFileSync('node', ['smoke.mjs'], { cwd: consumer, stdio: 'inherit' })

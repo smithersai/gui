@@ -72,7 +72,7 @@ jobs:
         run: |
           relationship=$(gh api "repos/$GH_REPO/compare/$WEB_TAG...main" --jq .status)
           case "$relationship" in ahead|identical) ;; *) echo 'The tagged revision must be on main.' >&2; exit 1 ;; esac
-          if [ "$(jq -r .tag library-release.json)" != "$WEB_TAG" ]; then echo 'Library sibling URLs must name the release tag.' >&2; exit 1; fi
+          if [ "$(jq -r .tag library-release.json)" != "$WEB_TAG" ]; then echo 'The tag must match library-release.json.' >&2; exit 1; fi
           sha256sum --check smithers-browser-assets.sha256
           (cd library-assets && sha256sum --check smthrs-ui-libraries.sha256)
           gh release create "$WEB_TAG" --verify-tag --title "$WEB_TAG" --latest=false \
