@@ -289,14 +289,14 @@ describe("explicit repository source consent", () => {
         }))
         .send(AppMessage.ClickedMintMcp())
         .resolve(MintMcpTokenCmd, AppMessage.McpTokenMinted({
-          routeVersion: 0, snippet: "MCP: /api/mcp\nBearer: secret-will-token\nCLI: smithers-sh attach",
+          routeVersion: 0, mcpUrl: "/api/mcp", cliCommand: "smithers-sh attach",
         }))
         .send(AppMessage.ChangedChangesetTitle({ value: "Draft by will" }))
         .send(AppMessage.ClickedCreateChangeset())
         .keepPending(CreateChangesetCmd)
         .send(AppMessage.ClickedMergeChangeset({ changesetId: openChangeset.id }))
         .keepPending(MergeChangesetCmd)
-      expect(scene.current.model.mcpSnippet).toContain("secret-will-token")
+      expect(scene.current.model.pairing).toEqual({ mcpUrl: "/api/mcp", cliCommand: "smithers-sh attach" })
       expect(scene.current.model.creatingChangeset).toBe(true)
       expect(scene.current.model.mergingChangesets).toEqual([openChangeset.id])
 
@@ -313,11 +313,13 @@ describe("explicit repository source consent", () => {
           routeVersion: 0, changeset: { ...openChangeset, status: "merged" }, mainSandbox: forkSandbox,
         }))
         .keepPending(CheckRepositoryAdmission)
-        .send(AppMessage.McpTokenMinted({ routeVersion: 0, snippet: "Bearer: late-will-token" }))
+        .send(AppMessage.McpTokenMinted({ routeVersion: 0, mcpUrl: "/api/mcp", cliCommand: "smithers-sh attach" }))
+        .send(AppMessage.PairingCopied({ routeVersion: 0, target: "command" }))
         .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 1, approved: false }))
         .expectNone()
 
-      expect(scene.current.model.mcpSnippet).toBeNull()
+      expect(scene.current.model.pairing).toBeNull()
+      expect(scene.current.model.pairingCopied).toBeNull()
       expect(scene.current.model.changesetTitle).toBe("")
       expect(scene.current.model.creatingChangeset).toBe(false)
       expect(scene.current.model.createRequest).toBeNull()

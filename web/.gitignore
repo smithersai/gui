@@ -12,3 +12,5 @@ apps/sh/src/protocol/Repository.ts
 apps/sh/e2e/mounted-fork.ts
 apps/sh/e2e/repository-navigation.spec.ts
 apps/sh/e2e/sh.spec.ts
+apps/sh/src/protocol/TerminalInput.ts
+apps/sh/e2e/credential-smoke.spec.ts
