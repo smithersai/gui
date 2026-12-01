@@ -21,6 +21,7 @@ import { TerminalMount, TerminalMountEvent } from "./TerminalMount.ts"
 const AppModel = Schema.Struct({
   route: AppRoute,
   loading: Schema.Boolean,
+  sessionChecked: Schema.Boolean,
   routeVersion: Schema.Number,
   hostingInputInvalid: Schema.Boolean,
   admission: Schema.Literals(["none", "checking", "approved", "unapproved", "error"]),
@@ -437,6 +438,7 @@ export const App = Html.component({
     const step = $.set({
       route: $.props.route,
       loading: true,
+      sessionChecked: false,
       routeVersion: 0,
       hostingInputInvalid: false,
       admission: isRepositoryRoute($.props.route) ? "checking" : "none",
@@ -490,11 +492,36 @@ export const App = Html.component({
     },
 
     SessionLoaded: ($, { info }) => {
-      const accountChanged = ($.model.user !== null || !$.model.loading) && $.model.user?.id !== info.user?.id
+      const accountChanged = $.model.sessionChecked && ($.model.user?.id !== info.user?.id || $.model.authenticated !== info.authenticated)
       const version = $.model.routeVersion + (accountChanged ? 1 : 0)
       const step = $.evolve({
-        ...(accountChanged ? { admission: isRepositoryRoute($.model.route) ? "checking" as const : "none" as const, routeVersion: version, requestStatus: "idle" as const, requestPosition: null, source: null, sourceBusy: false, sourceWorkspace: false, sourceError: null, sandboxes: [], activeSandboxId: null, changesets: [], connected: false, youAreDriver: false, canDrive: false, driverCommand: null, stopRequests: [], terminalConnecting: true, terminalAttachment: $.model.terminalAttachment + 1 } : {}),
+        ...(accountChanged ? {
+          admission: isRepositoryRoute($.model.route) ? "checking" as const : "none" as const,
+          routeVersion: version,
+          requestStatus: "idle" as const,
+          requestPosition: null,
+          source: null,
+          sourceBusy: false,
+          sourceWorkspace: false,
+          sourceError: null,
+          sandboxes: [],
+          activeSandboxId: null,
+          changesets: [],
+          connected: false,
+          youAreDriver: false,
+          canDrive: false,
+          driverCommand: null,
+          mcpSnippet: null,
+          changesetTitle: "",
+          creatingChangeset: false,
+          createRequest: null,
+          mergingChangesets: [],
+          stopRequests: [],
+          terminalConnecting: true,
+          terminalAttachment: $.model.terminalAttachment + 1,
+        } : {}),
         loading: false,
+        sessionChecked: true,
         authenticated: info.authenticated,
         authMode: info.authMode,
         user: info.user,
@@ -518,33 +545,33 @@ export const App = Html.component({
         ? step.run(CheckRepositorySource.make({ ...$.model.route.params, routeVersion })) : step
     },
     SourceLoaded: ($, { routeVersion, status }) => {
-      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route)) return $.model
+      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route) || $.model.admission !== "approved") return $.model
       const opens = status.workspaceAvailable === true || status.state === "existing" || status.state === "ready"
       const step = $.evolve({ source: status, sourceBusy: false, sourceError: null, sourceWorkspace: $.model.sourceWorkspace || opens })
       return opens && !$.model.activeSandboxId ? step.run(OpenWorkspaceForRoute.make({ route: $.model.route, routeVersion })) : step
     },
     SourceRequested: ($, { routeVersion, status }) => {
-      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route) || !$.model.sourceBusy) return $.model
-      if (status.state === "ready") return $.evolve({ source: status, sourceBusy: false, sourceWorkspace: true }).run(OpenWorkspaceForRoute.make({ route: $.model.route, routeVersion }))
+      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route) || $.model.admission !== "approved" || !$.model.sourceBusy) return $.model
+      if (status.state === "ready") return $.evolve({ source: status, sourceBusy: false, sourceError: null, sourceWorkspace: true }).run(OpenWorkspaceForRoute.make({ route: $.model.route, routeVersion }))
       if (!status.requestId || !status.canResume) return $.evolve({ source: status, sourceBusy: false, sourceError: null })
       return $.evolve({ source: status, sourceBusy: true, sourceError: null }).run(LaunchRepositorySource.make({ ...$.model.route.params, requestId: status.requestId, routeVersion }))
     },
     SourceLaunched: ($, { routeVersion, status }) => {
-      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route)) return $.model
+      if (routeVersion !== $.model.routeVersion || !$.model.authenticated || !isRepositoryRoute($.model.route) || $.model.admission !== "approved") return $.model
       const ready = status.state === "ready"
       const step = $.evolve({ source: status, sourceBusy: false, sourceError: ready ? null : "Import did not complete.", sourceWorkspace: $.model.sourceWorkspace || ready })
       return ready ? step.run(OpenWorkspaceForRoute.make({ route: $.model.route, routeVersion })) : step
     },
     SourceLaunchFailed: ($, { routeVersion, message }) => {
-      if (routeVersion !== $.model.routeVersion || !isRepositoryRoute($.model.route)) return $.model
+      if (routeVersion !== $.model.routeVersion || !isRepositoryRoute($.model.route) || $.model.admission !== "approved") return $.model
       return $.evolve({ sourceBusy: true, sourceError: message }).run(CheckRepositorySource.make({ ...$.model.route.params, routeVersion }))
     },
     SourceFailed: ($, { routeVersion, message }) => routeVersion !== $.model.routeVersion ? $.model : $.evolve({ sourceBusy: false, sourceError: message }),
-    ClickedAddSource: ($) => !isRepositoryRoute($.model.route) || !$.model.authenticated || !$.model.source?.canAdd || $.model.sourceBusy ? $.model
+    ClickedAddSource: ($) => !isRepositoryRoute($.model.route) || $.model.admission !== "approved" || !$.model.authenticated || !$.model.source?.canAdd || $.model.sourceBusy ? $.model
       : $.evolve({ sourceBusy: true, sourceError: null }).run(AddRepositorySource.make({ ...$.model.route.params, routeVersion: $.model.routeVersion })),
-    ClickedResumeSource: ($) => !isRepositoryRoute($.model.route) || !$.model.authenticated || !$.model.source?.canResume || !$.model.source.requestId || $.model.sourceBusy ? $.model
+    ClickedResumeSource: ($) => !isRepositoryRoute($.model.route) || $.model.admission !== "approved" || !$.model.authenticated || !$.model.source?.canResume || !$.model.source.requestId || $.model.sourceBusy ? $.model
       : $.evolve({ sourceBusy: true, sourceError: null }).run(LaunchRepositorySource.make({ ...$.model.route.params, requestId: $.model.source.requestId, routeVersion: $.model.routeVersion })),
-    ClickedRefreshSource: ($) => !isRepositoryRoute($.model.route) || !$.model.authenticated || $.model.sourceBusy ? $.model
+    ClickedRefreshSource: ($) => !isRepositoryRoute($.model.route) || $.model.admission !== "approved" || !$.model.authenticated || $.model.sourceBusy ? $.model
       : $.evolve({ sourceError: null, sourceBusy: true }).run(CheckRepositorySource.make({ ...$.model.route.params, routeVersion: $.model.routeVersion })),
     AdmissionFailed: ($, { routeVersion }) => routeVersion === $.model.routeVersion
       ? $.evolve({ admission: "error" }) : $.model,
@@ -668,7 +695,7 @@ export const App = Html.component({
 
     McpTokenMinted: ($, { snippet, routeVersion }) => routeVersion !== $.model.routeVersion ? $.model : $.evolve({ mcpSnippet: snippet }),
 
-    RequestFailed: ($, { message }) => $.evolve({ loading: false, error: message }),
+    RequestFailed: ($, { message }) => $.evolve({ loading: false, sessionChecked: true, error: message }),
 
     ClickedToggleSidebar: ($) => {
       const sidebarOpen = !$.model.sidebarOpen

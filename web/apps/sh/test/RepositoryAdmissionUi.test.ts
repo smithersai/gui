@@ -1,7 +1,9 @@
 import { HtmlLocator, HtmlScene } from "@effect/ui/html/testing"
 import { Story } from "@effect/ui/testing"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
 import { describe, expect, it } from "vitest"
+import { HubClient, type HubClientService } from "../src/client/HubClient.ts"
+import { HubTransportError } from "../src/protocol/Errors.ts"
 import {
   App, AppMessage, CheckRepositoryAdmission, CheckRepositorySource, LoadSession, OpenWorkspaceForRoute, RequestRepository,
 } from "../src/ui/App.ts"
@@ -78,6 +80,60 @@ describe("repository admission UI state", () => {
         .expect(HtmlLocator.role("alert")).toHaveText("Repository not added.")
         .expectNone()
     }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("re-checks hosting-owner admission after an anonymous visitor checks account and signs in", () => {
+    Effect.gen(function* () {
+      const scene = yield* HtmlScene.make(App, { route })
+      scene.expectExact(LoadSession.make(), CheckRepositoryAdmission.make({ ...route.params, routeVersion: 0 }))
+        .resolve(LoadSession, AppMessage.SessionLoaded({
+          info: { authenticated: false, authMode: "github", quota: null, user: null },
+        }))
+        .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 0, approved: false }))
+        .click(HtmlLocator.role("button", { name: "Request to add repo" }))
+        .expectExact(RequestRepository.make({ ...route.params, routeVersion: 0 }))
+        .resolve(RequestRepository, AppMessage.RepositoryRequestFailed({ routeVersion: 0, checkAccount: true }))
+        .click(HtmlLocator.role("button", { name: "Check account" }))
+        .expectExact(LoadSession.make())
+        .resolve(LoadSession, AppMessage.SessionLoaded({
+          info: {
+            authenticated: true, authMode: "github", quota: null,
+            user: { id: "gh:will", login: "will", role: "maintainer", avatarUrl: "" },
+          },
+        }))
+        .expectExact(CheckRepositoryAdmission.make({ ...route.params, routeVersion: 1 }))
+        .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 1, approved: true }))
+        .expectExact(CheckRepositorySource.make({ ...route.params, routeVersion: 1 }))
+        .resolve(CheckRepositorySource, AppMessage.SourceLoaded({
+          routeVersion: 1,
+          status: { state: "unadded", canAdd: true, canResume: false },
+        }))
+        .expect(HtmlLocator.role("button", { name: "Add repo" })).toBeDisabled(false)
+        .expectNone()
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("maps host-owner canAdd responses in CheckRepositoryAdmission.layer", () => {
+    const runWith = (repositoryAdmission: HubClientService["repositoryAdmission"]) =>
+      Effect.gen(function* () {
+        const check = yield* CheckRepositoryAdmission
+        return yield* (check({ ...route.params, routeVersion: 3 }) as Effect.Effect<AppMessage>)
+      }).pipe(
+        Effect.provide(CheckRepositoryAdmission.layer),
+        Effect.provide(Layer.succeed(HubClient, { repositoryAdmission } as HubClientService)),
+        Effect.runSync,
+      )
+
+    expect(runWith(() => Effect.succeed({ approved: false, canAdd: true })))
+      .toEqual(AppMessage.AdmissionLoaded({ routeVersion: 3, approved: true }))
+    expect(runWith(() => Effect.succeed({ approved: true })))
+      .toEqual(AppMessage.AdmissionLoaded({ routeVersion: 3, approved: true }))
+    expect(runWith(() => Effect.succeed({ approved: false, canAdd: false })))
+      .toEqual(AppMessage.AdmissionLoaded({ routeVersion: 3, approved: false }))
+    expect(runWith(() => Effect.succeed({ approved: false })))
+      .toEqual(AppMessage.AdmissionLoaded({ routeVersion: 3, approved: false }))
+    expect(runWith(() => Effect.fail(new HubTransportError({ status: 503, message: "unavailable" }))))
+      .toEqual(AppMessage.AdmissionFailed({ routeVersion: 3 }))
   })
 
 })

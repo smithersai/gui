@@ -8,8 +8,11 @@ import {
   AddRepositorySource,
   CheckRepositoryAdmission,
   CheckRepositorySource,
+  CreateChangesetCmd,
   LaunchRepositorySource,
   LoadSession,
+  MergeChangesetCmd,
+  MintMcpTokenCmd,
   OpenWorkspaceForRoute,
 } from "../src/ui/App.ts"
 import { AppRoute } from "../src/ui/routes.ts"
@@ -248,6 +251,94 @@ describe("explicit repository source consent", () => {
           routeVersion: 2, status: { state: "unadded", canAdd: true, canResume: false },
         }))
       expect(scene.current.model.source?.canAdd).toBe(true)
+      expect(scene.current.model.activeSandboxId).toBeNull()
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("clears minted tokens and in-flight changeset state when switching account", () => {
+    Effect.gen(function* () {
+      const quota = {
+        activeSandboxes: 1, maxSandboxes: 2, forksToday: 0, maxForksPerDay: 10,
+        computeMinutesToday: 0, maxComputeMinutesPerDay: 100, unlimited: true,
+      }
+      const forkSandbox = {
+        id: "sb-fork-1", kind: "repo" as const,
+        repo: { org: "approved", repo: "source", defaultBranch: "main" },
+        branch: "will/fix", isMain: false, parentSandboxId: "sb-main",
+        ownerId: session.user.id, ownerLogin: session.user.login, status: "ready" as const,
+        headCommit: null, commits: [],
+        lease: { driver: null, viewers: [], acquiredAt: null },
+        createdAt: 1, updatedAt: 1,
+      }
+      const openChangeset = {
+        id: "cs-1", repo: { org: "approved", repo: "source", defaultBranch: "main" },
+        sandboxId: forkSandbox.id, branch: forkSandbox.branch, baseBranch: "main",
+        parentChangesetId: null, title: "Pending merge", status: "open" as const,
+        commits: [], authorId: session.user.id, authorLogin: session.user.login,
+        stackIndex: 0, createdAt: 1, mergedAt: null,
+      }
+      const scene = yield* Story.make(App, { route })
+      scene
+        .resolve(LoadSession, AppMessage.SessionLoaded({ info: session }))
+        .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 0, approved: true }))
+        .resolve(CheckRepositorySource, AppMessage.SourceLoaded({
+          routeVersion: 0, status: { state: "ready", canAdd: false, canResume: false },
+        }))
+        .resolve(OpenWorkspaceForRoute, AppMessage.WorkspaceLoaded({
+          routeVersion: 0, activeSandbox: forkSandbox, sandboxes: [forkSandbox], changesets: [openChangeset], quota,
+        }))
+        .send(AppMessage.ClickedMintMcp())
+        .resolve(MintMcpTokenCmd, AppMessage.McpTokenMinted({
+          routeVersion: 0, snippet: "MCP: /api/mcp\nBearer: secret-will-token\nCLI: smithers-sh attach",
+        }))
+        .send(AppMessage.ChangedChangesetTitle({ value: "Draft by will" }))
+        .send(AppMessage.ClickedCreateChangeset())
+        .keepPending(CreateChangesetCmd)
+        .send(AppMessage.ClickedMergeChangeset({ changesetId: openChangeset.id }))
+        .keepPending(MergeChangesetCmd)
+      expect(scene.current.model.mcpSnippet).toContain("secret-will-token")
+      expect(scene.current.model.creatingChangeset).toBe(true)
+      expect(scene.current.model.mergingChangesets).toEqual([openChangeset.id])
+
+      scene.send(AppMessage.SessionLoaded({
+        info: { ...session, user: { ...session.user, id: "dev:guest", login: "guest", role: "user" } },
+      }))
+        .expectExact(
+          CreateChangesetCmd,
+          MergeChangesetCmd,
+          CheckRepositoryAdmission.make({ ...route.params, routeVersion: 1 }),
+        )
+        .resolve(CreateChangesetCmd, AppMessage.ChangesetCreated({ routeVersion: 0, changeset: openChangeset }))
+        .resolve(MergeChangesetCmd, AppMessage.ChangesetMerged({
+          routeVersion: 0, changeset: { ...openChangeset, status: "merged" }, mainSandbox: forkSandbox,
+        }))
+        .keepPending(CheckRepositoryAdmission)
+        .send(AppMessage.McpTokenMinted({ routeVersion: 0, snippet: "Bearer: late-will-token" }))
+        .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 1, approved: false }))
+        .expectNone()
+
+      expect(scene.current.model.mcpSnippet).toBeNull()
+      expect(scene.current.model.changesetTitle).toBe("")
+      expect(scene.current.model.creatingChangeset).toBe(false)
+      expect(scene.current.model.createRequest).toBeNull()
+      expect(scene.current.model.mergingChangesets).toEqual([])
+      expect(scene.current.model.changesets).toEqual([])
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("ignores source events and mutations while repository admission is not approved", () => {
+    Effect.gen(function* () {
+      const scene = yield* Story.make(App, { route })
+      scene
+        .resolve(LoadSession, AppMessage.SessionLoaded({ info: session }))
+        .resolve(CheckRepositoryAdmission, AppMessage.AdmissionLoaded({ routeVersion: 0, approved: false }))
+        .send(AppMessage.SourceLoaded({
+          routeVersion: 0, status: { state: "ready", canAdd: true, canResume: false, workspaceAvailable: true },
+        }))
+        .send(AppMessage.ClickedRefreshSource())
+        .expectNone()
+      expect(scene.current.model.source).toBeNull()
+      expect(scene.current.model.sourceWorkspace).toBe(false)
       expect(scene.current.model.activeSandboxId).toBeNull()
     }).pipe(Effect.scoped, Effect.runSync)
   })
