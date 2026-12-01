@@ -121,7 +121,7 @@ try {
     await rename(join(dir, 'SourceTargets.ts'), join(dir, 'PACKAGE.ts'))
   }
   const terminal = join(sdk, 'apps/sh')
-  for (const path of ['index.html', 'public', 'src/ui', 'src/client/LocalStore.ts']) {
+  for (const path of ['index.html', 'public', 'src/ui', 'src/client/LocalStore.ts', 'src/client/PairingCredential.ts']) {
     await rm(join(terminal, path), { recursive: true, force: true })
     await cp(join(web, 'apps/sh', path), join(terminal, path), { recursive: true, filter: sourceOnly })
   }
@@ -151,7 +151,7 @@ try {
       await develop(sdk, app, ui, owned, env)
     } else if (stage === 'test-host') {
       pnpm(['--filter', '@smthrs/workbench-browser', 'exec', 'vitest', 'run', '--coverage.enabled=false', 'src/features/waitlist/waitlist.test.ts'], env)
-      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceHttp.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/' + reconnectSuite], env)
+      pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceHttp.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/TerminalInput.test.ts', 'test/' + reconnectSuite], env)
       run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, {
         ...env,
         SMITHERS_SDK_ARCHIVE: process.env.SMITHERS_SDK_ARCHIVE ?? sdkArchive,
