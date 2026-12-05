@@ -146,3 +146,59 @@ test "format JSON-RPC notification" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"session_id\":\"sess-1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"argv\":[\"git\",\"status\"]") != null);
 }
+
+test "parseRequest rejects non-object JSON, missing method, and non-string method" {
+    try std.testing.expectError(error.InvalidRequest, parseRequest(std.testing.allocator, "[]"));
+    try std.testing.expectError(error.InvalidRequest, parseRequest(std.testing.allocator, "\"ping\""));
+    try std.testing.expectError(error.InvalidRequest, parseRequest(std.testing.allocator, "42"));
+    try std.testing.expectError(error.InvalidRequest, parseRequest(std.testing.allocator, "{\"id\":1}"));
+    try std.testing.expectError(error.InvalidRequest, parseRequest(std.testing.allocator, "{\"id\":1,\"method\":123}"));
+}
+
+test "parseRequest defaults omitted id to null and preserves string id quoting" {
+    var no_id = try parseRequest(std.testing.allocator, "{\"method\":\"daemon.ping\"}");
+    defer no_id.deinit();
+    try std.testing.expectEqualStrings("null", no_id.id_json);
+    try std.testing.expect(no_id.params() == null);
+
+    var str_id = try parseRequest(std.testing.allocator, "{\"id\":\"req-1\",\"method\":\"session.list\",\"params\":{\"all\":true}}");
+    defer str_id.deinit();
+    try std.testing.expectEqualStrings("\"req-1\"", str_id.id_json);
+    try std.testing.expectEqualStrings("session.list", str_id.method);
+    try std.testing.expect(str_id.params() != null);
+}
+
+test "result, resultRaw, escaped error, and SessionExitedParams emit valid JSON-RPC frames" {
+    const res = try result(std.testing.allocator, "\"r1\"", .{ .ok = true, .version = version });
+    defer std.testing.allocator.free(res);
+    try std.testing.expect(std.mem.endsWith(u8, res, "\n"));
+    var parsed_res = try std.json.parseFromSlice(Value, std.testing.allocator, res, .{});
+    defer parsed_res.deinit();
+    try std.testing.expectEqualStrings("2.0", parsed_res.value.object.get("jsonrpc").?.string);
+    try std.testing.expectEqualStrings("r1", parsed_res.value.object.get("id").?.string);
+    try std.testing.expect(parsed_res.value.object.get("result").?.object.get("ok").?.bool);
+
+    const raw = try resultRaw(std.testing.allocator, "9", "{\"sessions\":[]}");
+    defer std.testing.allocator.free(raw);
+    var parsed_raw = try std.json.parseFromSlice(Value, std.testing.allocator, raw, .{});
+    defer parsed_raw.deinit();
+    try std.testing.expectEqual(@as(i64, 9), parsed_raw.value.object.get("id").?.integer);
+
+    const err_frame = try @"error"(std.testing.allocator, "null", ErrorCode.session_error, "bad \"quote\"\nline");
+    defer std.testing.allocator.free(err_frame);
+    var parsed_err = try std.json.parseFromSlice(Value, std.testing.allocator, err_frame, .{});
+    defer parsed_err.deinit();
+    try std.testing.expectEqualStrings("bad \"quote\"\nline", parsed_err.value.object.get("error").?.object.get("message").?.string);
+
+    const exited = try notification(std.testing.allocator, session_exited_method, SessionExitedParams{
+        .session_id = "s-42",
+        .pid = 999,
+        .exit_code = 0,
+        .signal = null,
+    });
+    defer std.testing.allocator.free(exited);
+    var parsed_exited = try std.json.parseFromSlice(Value, std.testing.allocator, exited, .{});
+    defer parsed_exited.deinit();
+    try std.testing.expectEqualStrings(session_exited_method, parsed_exited.value.object.get("method").?.string);
+    try std.testing.expectEqual(@as(i64, 0), parsed_exited.value.object.get("params").?.object.get("exit_code").?.integer);
+}

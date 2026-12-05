@@ -120,13 +120,13 @@ continue reconnecting from the last acknowledged sequence.
 
 ### Build-only
 
-| Dependency | Version | Purpose |
-|---|---|---|
-| **macOS** | 14.0+ (Sonoma), Apple Silicon | Target platform — no Intel/Linux/Windows support |
-| **Xcode** / Swift | 15+ / Swift 5.9+ | Compiler toolchain (`xcode-select --install` for CLI tools only is not enough — needs full Xcode for `xcodebuild`) |
-| **Rust** | stable (1.80+) | Builds `libcodex_ffi.a` from `codex-ffi/` | Install via [rustup](https://rustup.rs) |
-| **Zig** | **exactly 0.15.2** (pinned in `.zigversion`) | Build driver (`build.zig`) + required for rebuilding the Ghostty xcframework | Install via [zvm](https://github.com/tristanisham/zvm): `zvm install 0.15.2 && zvm use 0.15.2` |
+| Dependency | Version | Purpose | Install |
+|---|---|---|---|
+| **macOS** | 14.0+ (Sonoma), Apple Silicon | Target platform for `SmithersGUI` (macOS) and `SmithersiOS` builds; Linux shell lives in `linux/`, web clients in `web/` | — |
+| **Xcode** / Swift | 15+ (CI uses Xcode 26.3) / Swift 5.9+ | Compiler toolchain (`xcode-select --install` for CLI tools only is not enough — needs full Xcode for `xcodebuild`) | App Store / Apple Developer |
+| **Zig** | **exactly 0.15.2** (pinned in `.zigversion`) | Build driver (`build.zig`), `libsmithers` static library/C ABI, `linux/` GTK shell, and rebuilding `GhosttyKit.xcframework` | Install via [zvm](https://github.com/tristanisham/zvm): `zvm install 0.15.2 && zvm use 0.15.2` |
 | **xcodegen** | 2.43+ | Regenerates `SmithersGUI.xcodeproj` from `project.yml` | `brew install xcodegen` |
+| **pnpm** | 11+ | Builds and tests the browser clients under `web/` | `corepack enable` / `brew install pnpm` |
 | **ViewInspector** (Swift package) | auto | Test-only dependency, fetched automatically | — |
 
 > Zig has no official LTS release. We pin **0.15.2** (matching ghostty's `minimum_zig_version`) via `.zigversion`. `zvm` picks this up automatically when you `cd` into the repo. `build.zig` will hard-fail at compile time if the Zig version doesn't match.
@@ -140,7 +140,7 @@ git clone --recursive https://github.com/smithersai/gui.git
 cd gui
 zvm use                 # picks up .zigversion (0.15.2)
 zig build ghostty       # one-time, slow (~3-10 min). Builds GhosttyKit.xcframework.
-zig build               # builds codex-ffi + SmithersGUI
+zig build               # builds libsmithers + SmithersGUI
 ```
 
 If you already cloned without `--recursive`:
@@ -157,17 +157,27 @@ The project uses `build.zig` as a Makefile-style entrypoint. All common tasks go
 
 | Command | What it does |
 |---|---|
-| `zig build` | Build everything needed to run the app (codex-ffi + `swift build`). Default step. |
+| `zig build` | Build everything needed to run the macOS app (`libsmithers` + `swift build`). Default step. |
 | `zig build run` | Build then launch `.build/debug/SmithersGUI`. |
-| `zig build codex-ffi` | Just the Rust FFI staticlib (`codex-ffi/target/release/libcodex_ffi.a`). |
+| `zig build libsmithers` | Just the Zig core static library (`libsmithers/zig-out/lib/libsmithers.a`) and session helpers. |
+| `zig build libsmithers-ios` | Build `libsmithers-ios.xcframework` (iOS device + simulator slices). |
 | `zig build swift` | Just the Swift app via `swift build`. |
 | `zig build xcode` | Build via `xcodebuild` (Debug). Pass `-Drelease=true` for Release. |
 | `zig build xcodegen` | Regenerate `SmithersGUI.xcodeproj` from `project.yml`. Run this after editing `project.yml`. |
-| `zig build test` | Run `cargo test` + `swift test`. |
-| `zig build ghostty` | Rebuild `ghostty/macos/GhosttyKit.xcframework` from source. Slow; only needed if the vendored xcframework is missing or you want to update it. |
-| `zig build clean` | `cargo clean` + `swift package clean`. |
+| `zig build test` | Run `swift test` (after checking Ghostty and building `libsmithers`). |
+| `zig build ghostty` | Rebuild `ghostty/macos/GhosttyKit.xcframework` from source. Slow; only needed if the xcframework is missing or you want to update it. |
+| `zig build gtk` / `zig build gtk-run` | Build (or build and run) the GTK4/libadwaita Linux shell under `linux/`. |
+| `zig build everything-up` | Bring up the local Plue backend stack and launch `SmithersiOS` signed in on an iOS simulator. |
+| `zig build clean` | Run `swift package clean`. |
 
 Pass `-Drelease=true` to any build step for release-mode compilation.
+
+For incremental CI checks across `libsmithers`, `.smithers` hygiene/workflows, and the hermetic `Shared` SwiftPM package:
+
+```bash
+smthrs ci //...              # libsmithers build/test/fmt + repo hygiene + factory & workflow tests
+smthrs test //Shared:test    # hermetic Shared SwiftPM package tests (macOS)
+```
 
 ### iOS Device Preview Backend
 
@@ -222,13 +232,16 @@ curl -fsS "$LAN_URL/api/health"
 
 ### What actually gets built
 
-- **`codex-ffi/`** — a standalone Rust crate in this repo that wraps `codex-core` via C ABI. Produces `libcodex_ffi.a` (~115 MB static archive) which Swift links against. Depends on codex crates via path into the `codex/` submodule.
-- **`ghostty/macos/GhosttyKit.xcframework/`** — a prebuilt xcframework checked into the ghostty submodule. You normally don't need to rebuild this; `zig build ghostty` is only for toolchain updates.
-- **SmithersGUI** — the Swift app itself, linking both of the above.
+- **`libsmithers/`** — Zig core library exposing the C ABI (`libsmithers/include/smithers.h`, static archive `libsmithers/zig-out/lib/libsmithers.a`, and session daemon/connect helpers) shared across Apple, Linux, and Android targets.
+- **`ghostty/macos/GhosttyKit.xcframework/`** — Ghostty terminal framework built from the `ghostty/` submodule via `zig build ghostty`.
+- **`Shared/`** — hermetic SwiftPM package (`SmithersAuth`, `SmithersFlags`, `SmithersRuntime`, `SmithersStore`, `SmithersE2ESupport`) shared by macOS and iOS.
+- **`SmithersGUI` / `SmithersiOS`** — the native SwiftUI apps linking `libsmithers` and Ghostty.
+- **`linux/`** — GTK4/libadwaita Linux shell built with `zig build gtk`.
+- **`web/`** — terminal-first browser client (`@smthrs/sh-browser`), workbench, debugger, and shared UI packages (see [`web/README.md`](web/README.md)).
 
 ### Troubleshooting
 
 - **`error: This project requires Zig 0.15.2. You have ...`** — run `zvm use` (reads `.zigversion`).
-- **`ld: library 'codex_ffi' not found`** — you skipped the codex-ffi step. Run `zig build codex-ffi` (or just `zig build`).
-- **`ld: library 'ghostty-fat' not found`** — the ghostty submodule wasn't initialized. Run `git submodule update --init --recursive`. If the `.xcframework` directory exists but is empty, you need to rebuild it with `zig build ghostty` (requires a working Zig toolchain with macOS SDK support).
+- **`ld: library 'smithers' not found`** — you skipped the `libsmithers` step. Run `zig build libsmithers` (or just `zig build`).
+- **`ld: library 'ghostty-fat' not found`** — the ghostty submodule wasn't initialized or `GhosttyKit.xcframework` hasn't been built yet. Run `git submodule update --init --recursive` and `zig build ghostty` (requires Zig 0.15.2 with macOS SDK support).
 - **Submodule clone fails or is empty** — make sure you cloned with `--recursive`, or run `git submodule update --init --recursive` after the fact.
