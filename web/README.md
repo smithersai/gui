@@ -9,7 +9,7 @@ pnpm -r run build
 pnpm -r run test
 ```
 
-The terminal client in `apps/sh` builds to `dist/`. Its normal commands fetch and verify the host-owned hub client, protocol schemas and waitlist contract from the pinned SDK. The release-backed terminal and repository navigation specs and their mounted-fork fixture come from the same SDK. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`. For browser tests, install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout, and run `pnpm --filter @smthrs/sh-browser e2e` to launch the host’s temporary server.
+The terminal client in `apps/sh` builds to `dist/`. Its normal commands fetch and verify the host-owned hub client, protocol schemas and waitlist contract from the pinned SDK. The release-backed terminal, pairing and repository navigation specs and their mounted-fork fixture come from the same SDK. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`. For browser tests, install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout, and run `pnpm --filter @smthrs/sh-browser e2e` to launch the host’s temporary server.
 
 
 The debugger in `apps/debugger` builds to `dist/ui/`. Its host serves those assets and handles script execution and the command API. The styleguide and CSS packages live under `packages/smithers/ui/`.
@@ -25,7 +25,7 @@ pnpm workbench test-host       # real terminal router, client, and Worker contra
 pnpm workbench verify          # one install for the four commands above
 ```
 
-`pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/35ddcb889832/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
+`pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/f505a2a75688/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
 
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).
 
