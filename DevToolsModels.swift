@@ -376,7 +376,14 @@ struct RunStateView: Codable, Equatable, Sendable {
             return Date(timeIntervalSince1970: Double(ms) / 1000)
         }
         guard let iso8601, !iso8601.isEmpty else { return nil }
-        return ISO8601DateFormatter().date(from: iso8601)
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = fractional.date(from: iso8601) {
+            return parsed
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: iso8601)
     }
 }
 

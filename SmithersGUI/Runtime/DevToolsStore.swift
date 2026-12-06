@@ -594,22 +594,24 @@ class DevToolsStore: ObservableObject {
 
     private func startStream(runId: String, afterSeq: Int?) {
         streamTask?.cancel()
-        streamTask = Task { [weak self] in
-            guard let self, let provider = self.streamProvider else { return }
+        guard let provider = self.streamProvider else {
+            streamTask = nil
+            return
+        }
 
-            let stream = provider.streamDevTools(runId: runId, afterSeq: afterSeq)
+        connectionState = .connecting
+        let stream = provider.streamDevTools(runId: runId, afterSeq: afterSeq)
+
+        streamTask = Task { [weak self] in
+            guard let self else { return }
 
             do {
-                await MainActor.run { self.connectionState = .connecting }
-
                 for try await event in stream {
                     guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        if case .connecting = self.connectionState {
-                            self.connectionState = .streaming
-                        }
-                        self.applyEvent(event)
+                    if case .connecting = self.connectionState {
+                        self.connectionState = .streaming
                     }
+                    self.applyEvent(event)
                 }
 
                 guard !Task.isCancelled else { return }

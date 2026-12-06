@@ -144,6 +144,7 @@ struct MacOSContentShell<DetailContent: View, PaletteOverlay: View, QuickLaunchO
             .overlay(alignment: .topLeading) {
                 hiddenShortcutButtons()
             }
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("app.root")
             .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
                 onDropMarkdown(providers)

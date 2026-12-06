@@ -124,6 +124,7 @@ class SessionStore: ObservableObject, TerminalWorkspaceChangeDelegate {
         )
         runTabs.removeAll { $0.runId == runId }
         runTabs.insert(tab, at: 0)
+        LiveRunSessionRegistry.shared.pinRunTab(runId: runId)
         scheduleSave()
         return runId
     }
@@ -132,6 +133,7 @@ class SessionStore: ObservableObject, TerminalWorkspaceChangeDelegate {
         runTabs.removeAll { $0.runId == runId }
         sessions[runId] = nil
         workspaceWindowIds[WorkspaceID(runId)] = nil
+        LiveRunSessionRegistry.shared.unpinRunTab(runId: runId)
         scheduleSave()
     }
 
@@ -1003,6 +1005,7 @@ class SessionStore: ObservableObject, TerminalWorkspaceChangeDelegate {
 
         for tab in runTabs {
             registerWorkspace(tab.workspaceID)
+            LiveRunSessionRegistry.shared.pinRunTab(runId: tab.runId)
             sessions[tab.runId] = Smithers.Session(
                 app: app,
                 kind: .runInspect,

@@ -113,6 +113,7 @@ struct CommandPaletteView: View {
             applyTabCompletion()
             return .handled
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("commandPalette.root")
     }
 

@@ -474,8 +474,10 @@ fn mergedStreamingContent(
 
 fn collapsedRetransmittedContinuation(allocator: std.mem.Allocator, existing: []const u8, continuation: []const u8) !?[]u8 {
     if (continuation.len == 0) return try allocator.dupe(u8, existing);
+    const minimum = minimumReliableOverlapLength(existing, continuation);
+    if (minimum == 0) return null;
     const overlap = suffixPrefixOverlap(existing, continuation);
-    if (overlap < minimumReliableOverlapLength(existing, continuation)) return null;
+    if (overlap < minimum) return null;
     return try concat(allocator, existing, continuation[overlap..]);
 }
 
@@ -813,6 +815,17 @@ test "models merges chat stream overlap" {
     const merged = try mergedStreamingContent(allocator, "Hello wor", "world", null, null);
     defer allocator.free(merged);
     try std.testing.expectEqualStrings("Hello world", merged);
+}
+
+test "models preserves repeated letters across short prefix continuation" {
+    const allocator = std.testing.allocator;
+    const merged = try mergedStreamingContent(allocator, "Hel", "Hello", null, null);
+    defer allocator.free(merged);
+    try std.testing.expectEqualStrings("Hello", merged);
+
+    const been = try mergedStreamingContent(allocator, "be", "been", null, null);
+    defer allocator.free(been);
+    try std.testing.expectEqualStrings("been", been);
 }
 
 test "models extracts nested SSE run id" {
