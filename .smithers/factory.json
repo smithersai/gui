@@ -1,4 +1,5 @@
 {
+  "apiVersion": 1,
   "summary": "SmithersGUI: native macOS and iOS client for Smithers, with incremental Zig and Swift checks, C ABI review, and ticket verification.",
   "flows": [
     {
@@ -189,6 +190,98 @@
         "tokens": 64000,
         "milliseconds": 600000
       }
+    },
+    {
+      "id": "gardening",
+      "description": "Daily SmithersGUI gardening: verify prompt, repo hygiene, factory-check, workflow tests, smthrs ci, and web checks.",
+      "summary": "Daily repository gardening: verify prompt, repo hygiene, factory-check, workflow tests, smthrs ci, and web checks.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "deps-rebuild",
+      "description": "Check zmux and Smithers SDK drift, run smthrs ci //..., and verify the web client build and tests.",
+      "summary": "Check zmux and Smithers SDK drift, run smthrs ci //..., and verify the web client build and tests.",
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/deps-rebuild.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
     }
   ],
   "on": [],
@@ -207,6 +300,38 @@
     ],
     "maintainers": [
       "roninjin10"
+    ]
+  },
+  "contributes": {
+    "triggers": [
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "title": "Daily repository gardening",
+        "cron": "25 8 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "deps-rebuild",
+        "title": "Daily zmux and Smithers SDK drift check",
+        "cron": "15 4 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "deps-rebuild",
+        "title": "Run zmux and Smithers SDK drift check"
+      }
     ]
   }
 }

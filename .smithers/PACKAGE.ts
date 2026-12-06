@@ -25,7 +25,10 @@ const factorySources = S.Filegroup({
     S.file("FACTORY.ts"),
     S.file("factory.json"),
     S.file("home.json"),
-    S.glob("flows/**")
+    S.glob("flows/**"),
+    S.file("workflows/gardening.ts"),
+    S.file("workflows/deps-rebuild.ts"),
+    S.glob("prompts/**")
   ]
 })
 

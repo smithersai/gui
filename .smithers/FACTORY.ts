@@ -39,9 +39,59 @@ export const prTriage = S.Flow({
   summary: "Assess pull request readiness from its diff and CI evidence without executing untrusted PR code."
 })
 
+export const gardening = S.Flow({
+  flow: "gardening",
+  featured: true,
+  summary: "Daily repository gardening: verify prompt, repo hygiene, factory-check, workflow tests, smthrs ci, and web checks."
+})
+
+export const depsRebuild = S.Flow({
+  flow: "deps-rebuild",
+  featured: false,
+  summary: "Check zmux and Smithers SDK drift, run smthrs ci //..., and verify the web client build and tests."
+})
+
 export const factory = S.Factory({
   summary: "SmithersGUI: native macOS and iOS client for Smithers, with incremental Zig and Swift checks, C ABI review, and ticket verification.",
-  flows: [review, issueRepro, issuePoc, ticketVerify, prTriage],
+  flows: [review, issueRepro, issuePoc, ticketVerify, prTriage, gardening, depsRebuild],
+  triggers: {
+    "gardening-cron": {
+      _tag: "TriggerBinding",
+      flow: "gardening",
+      on: {
+        _tag: "Cron",
+        cron: "25 8 * * *",
+        timezone: "America/Los_Angeles",
+        overlap: "skip",
+        catchUp: "none"
+      },
+      title: "Daily repository gardening"
+    },
+    "gardening-manual": {
+      _tag: "TriggerBinding",
+      flow: "gardening",
+      on: { _tag: "Manual" },
+      title: "Run daily repository gardening"
+    },
+    "deps-rebuild-cron": {
+      _tag: "TriggerBinding",
+      flow: "deps-rebuild",
+      on: {
+        _tag: "Cron",
+        cron: "15 4 * * *",
+        timezone: "America/Los_Angeles",
+        overlap: "skip",
+        catchUp: "none"
+      },
+      title: "Daily zmux and Smithers SDK drift check"
+    },
+    "deps-rebuild-manual": {
+      _tag: "TriggerBinding",
+      flow: "deps-rebuild",
+      on: { _tag: "Manual" },
+      title: "Run zmux and Smithers SDK drift check"
+    }
+  },
   on: {},
   github: S.Github.Policy({
     mirror: "pull",
