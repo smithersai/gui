@@ -222,6 +222,55 @@ pub fn build(b: *std.Build) void {
         const run_session_daemon_tests = b.addRunArtifact(session_daemon_tests);
         break :blk run_session_daemon_tests;
     }).step);
+
+    // ------------------------------------------------------------------
+    // JSON-RPC protocol & model aggregation benchmarks (`zig build bench`)
+    // and adversarial UTF-8/JSON/ANSI fuzzer (`zig build fuzz`).
+    // ------------------------------------------------------------------
+    const session_protocol_mod = b.createModule(.{
+        .root_source_file = b.path("src/session/protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const model_aggregations_mod = b.createModule(.{
+        .root_source_file = b.path("src/models/aggregations.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const bench_exe = b.addExecutable(.{
+        .name = "libsmithers-protocol-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/bench_protocol.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "session_protocol", .module = session_protocol_mod },
+                .{ .name = "model_aggregations", .module = model_aggregations_mod },
+            },
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    if (b.args) |args| run_bench.addArgs(args);
+    const bench_step = b.step("bench", "Run JSON-RPC protocol and aggregation microbenchmarks (pass -- --smoke for CI mode)");
+    bench_step.dependOn(&run_bench.step);
+
+    const fuzz_exe = b.addExecutable(.{
+        .name = "libsmithers-protocol-fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzz_protocol_aggregations.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "session_protocol", .module = session_protocol_mod },
+                .{ .name = "model_aggregations", .module = model_aggregations_mod },
+            },
+        }),
+    });
+    const run_fuzz = b.addRunArtifact(fuzz_exe);
+    if (b.args) |args| run_fuzz.addArgs(args);
+    const fuzz_step = b.step("fuzz", "Run adversarial JSON-RPC protocol and ANSI/UTF-8 aggregation fuzzer");
+    fuzz_step.dependOn(&run_fuzz.step);
 }
 
 fn configureSQLite(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {

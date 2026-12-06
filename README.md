@@ -177,7 +177,16 @@ For incremental CI checks across `libsmithers`, `.smithers` hygiene/workflows, a
 ```bash
 smthrs ci //...              # libsmithers build/test/fmt + repo hygiene + factory & workflow tests
 smthrs test //Shared:test    # hermetic Shared SwiftPM package tests (macOS)
+(cd libsmithers && zig build bench -Doptimize=ReleaseFast)  # JSON-RPC & aggregation benchmarks (-- --smoke for CI)
+(cd libsmithers && zig build fuzz)                          # Adversarial JSON-RPC & ANSI/UTF-8 aggregation fuzzer
+lake --dir formal build                                     # Lean 4 formal proofs (0 sorry, 0 custom axioms)
 ```
+
+### Verification pillars
+
+- **Formal verification ([`formal/GuiFormal.lean`](formal/GuiFormal.lean)):** Lean 4.32.0 machine-checked proofs (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) covering `LiveRunSessionRegistry` pin/unpin idempotence and `releaseIfUnpinned` stream preservation, pairing credential expiry/single-use replay rejection and per-user isolation, and `SmithersStore` pessimistic write-echo convergence and monotonic shape delta ordering.
+- **Zig protocol & aggregation fuzzing (`cd libsmithers && zig build fuzz`):** Seeded adversarial fuzzer in [`libsmithers/test/fuzz_protocol_aggregations.zig`](libsmithers/test/fuzz_protocol_aggregations.zig) exercising `src/session/protocol.zig` and all 11 methods of `src/models/aggregations.zig` across arbitrary UTF-8, invalid bytes, ANSI escape sequences, and cross-run SSE isolation checks under `GeneralPurposeAllocator` leak detection.
+- **Zig protocol & aggregation benchmarks (`cd libsmithers && zig build bench -Doptimize=ReleaseFast`):** Reproducible warmup + latency percentile (p50/p95/p99 ns/op, ops/sec) benchmark suite in [`libsmithers/test/bench_protocol.zig`](libsmithers/test/bench_protocol.zig) covering JSON-RPC request parsing, frame encoding, score aggregation, ANSI chat-block deduplication, and SSE run-ID filtering.
 
 ### iOS Device Preview Backend
 
