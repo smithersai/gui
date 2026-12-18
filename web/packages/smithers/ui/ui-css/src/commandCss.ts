@@ -36,14 +36,20 @@ export const segmentedControlCss = `
 export const commandPaletteCss = `
 .sui-command-palette { position:fixed; top:12vh; left:50%; transform:translateX(-50%); z-index:50; display:flex; flex-direction:column; width:calc(100vw - 32px); max-width:640px; max-height:76vh; overflow:hidden; border:1px solid ${t.borderStrong}; border-radius:var(--r-3, 12px); background:${t.card}; color:${t.foreground}; box-shadow:${t.shadow3}; }
 .sui-command-palette-input { flex:none; width:100%; height:46px; margin:0; padding:0 16px; border:0; border-bottom:1px solid ${t.border}; border-radius:0; background:transparent; color:${t.foreground}; font:inherit; font-size:var(--fs-4, 15px); outline:none; }
+.sui-command-palette-input:focus-visible { box-shadow:inset 0 -2px ${t.ringBorder}; }
 .sui-command-palette-input::placeholder { color:${t.placeholder}; }
-.sui-command-palette-list { min-height:0; max-height:420px; overflow:auto; padding:6px; }
+.sui-command-palette-list { min-height:0; max-height:420px; overflow:auto; overscroll-behavior:contain; scroll-padding-block:6px; padding:6px; }
 .sui-command-palette-list:empty { display:none; }
 .sui-command-palette-option { display:flex; align-items:center; gap:10px; min-width:0; padding:6px 10px; border-radius:${t.radiusControl}; color:${t.foreground}; cursor:pointer; }
 .sui-command-palette-option:hover { background:${t.hoverSubtle}; }
 .sui-command-palette-option[aria-selected='true'] { background:${t.primarySoft}; }
 .sui-command-palette-badge { flex:none; display:inline-flex; }
 .sui-command-palette-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.sui-command-palette-detail { flex:none; margin-left:auto; color:${t.textFaint}; font-family:${t.fontMono}; font-size:${t.fontSizeCompact}; }
-.sui-command-palette-footer { flex:none; display:flex; align-items:center; gap:14px; padding:8px 14px; border-top:1px solid ${t.border}; color:${t.textFaint}; font-size:var(--fs-1, 11px); }
+.sui-command-palette-detail { flex:none; max-width:45%; overflow-wrap:anywhere; margin-left:auto; color:${t.textFaint}; font-family:${t.fontMono}; font-size:${t.fontSizeCompact}; }
+.sui-command-palette-footer { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; padding:8px 14px; border-top:1px solid ${t.border}; color:${t.textFaint}; font-size:var(--fs-1, 11px); }
+@media (max-width:480px), (max-height:480px) {
+  .sui-command-palette { top:5dvh; max-height:90dvh; }
+  .sui-command-palette-input { font-size:16px; }
+  .sui-command-palette-option { min-height:40px; }
+}
 `;

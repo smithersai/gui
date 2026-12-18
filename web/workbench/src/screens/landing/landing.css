@@ -10,6 +10,7 @@
 /* The top row: Docs, Source and sign-in at the right. */
 .landing-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 1.25rem;
@@ -18,7 +19,8 @@
 
 /* The hero: wordmark, tagline and the start action as one centered group. */
 .landing-hero {
-  flex: 1;
+  flex: 1 0 auto;
+  padding-block: clamp(2rem, 6vh, 5rem);
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -48,7 +50,7 @@
 
 .landing-paths {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
   gap: 1rem;
   width: min(100%, 56rem);
   margin-top: 2.5rem;
@@ -63,6 +65,8 @@
 
 .landing-path-head {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;

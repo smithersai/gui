@@ -509,3 +509,28 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+:focus-visible {
+  outline: 3px solid var(--teal);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-line {
+    animation: none;
+  }
+
+  .primary-button,
+  .outline-button,
+  .danger-button,
+  .run-pill {
+    transition: none;
+  }
+
+  .primary-button:hover,
+  .outline-button:hover,
+  .danger-button:hover,
+  .run-pill:hover {
+    transform: none;
+  }
+}

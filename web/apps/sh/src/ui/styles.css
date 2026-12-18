@@ -76,6 +76,7 @@ body,
 
 .landing-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 1.25rem;
@@ -95,7 +96,8 @@ body,
 }
 
 .landing-hero {
-  flex: 1;
+  flex: 1 0 auto;
+  padding-block: clamp(2rem, 6vh, 5rem);
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -168,7 +170,7 @@ body,
 
 .landing-paths {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
   gap: 1rem;
   width: min(100%, 56rem);
   margin-top: 2.5rem;
@@ -187,6 +189,8 @@ body,
 
 .landing-path-head {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
@@ -241,6 +245,7 @@ body,
   display: flex;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   background: var(--bg);
   overflow: hidden;
   font-size: 13px;
@@ -390,6 +395,7 @@ body,
 }
 
 .sh-input {
+  min-width: 0;
   width: 100%;
   padding: 5px 7px;
   border-radius: 5px;
@@ -510,4 +516,56 @@ body,
   font-size: 10px;
   word-break: break-all;
   color: var(--blue);
+}
+
+.landing :focus-visible {
+  outline: 2px solid var(--landing-brand);
+  outline-offset: 4px;
+}
+
+.sh-shell :focus-visible,
+.sh-auth-gate :focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-btn {
+    transition: none;
+  }
+}
+
+@media (max-width: 36rem) {
+  .sh-shell {
+    flex-direction: column;
+  }
+
+  .sh-sidebar,
+  .sh-sidebar.collapsed {
+    width: 100%;
+    min-width: 0;
+    max-height: 35dvh;
+    flex-shrink: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sh-sidebar.collapsed {
+    align-items: flex-start;
+  }
+
+  .sh-terminal-area {
+    min-height: 0;
+    height: auto;
+  }
+
+  .sh-btn,
+  .sh-input,
+  .sh-item {
+    min-height: 36px;
+  }
+
+  .sh-input {
+    font-size: 16px;
+  }
 }

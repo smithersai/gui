@@ -37,8 +37,8 @@ button.row:hover { background: var(--hover); }
 @keyframes pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } .skeleton div { animation: none !important; } }
 
-.bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border-solid); background: var(--surface); min-height: 24px; }
-.crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border-solid); background: var(--surface); min-height: 24px; }
+.crumbs { display: flex; flex-wrap: wrap; overflow-wrap: anywhere; align-items: center; gap: 4px; min-width: 0; }
 .crumb { padding: 2px 6px; border-radius: var(--r-1); font: 12px var(--font-mono); color: var(--text-muted); }
 .crumb:hover { background: var(--hover); }
 .crumb.is-selected { color: var(--text); font-weight: 600; }
@@ -51,7 +51,7 @@ button.row:hover { background: var(--hover); }
 .pill.is-cancelled { background: var(--warning-soft); color: var(--warning); }
 .action { padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-1); font-size: 11px; white-space: nowrap; }
 .action:hover:not(:disabled) { background: var(--hover); }
-.banner { display: flex; gap: 8px; padding: 6px 10px; font: 11px var(--font-mono); }
+.banner { display: flex; overflow-wrap: anywhere; gap: 8px; padding: 6px 10px; font: 11px var(--font-mono); }
 .banner.is-failed { background: var(--danger-soft); color: var(--danger); border-bottom: 1px solid var(--danger-border); }
 
 .code { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; background: var(--code-bg); color: var(--code-text); font: 12px/1.55 var(--font-mono); }
@@ -74,7 +74,7 @@ button.row:hover { background: var(--hover); }
 .line.is-handler { box-shadow: inset 3px 0 0 var(--border-strong); background: var(--hover); color: var(--code-text); }
 
 .inspector { display: flex; flex-direction: column; min-height: 0; margin-top: 6px; border-top: 1px solid var(--border-solid); }
-.tabs { display: flex; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--border-solid); }
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--border-solid); }
 .tab { padding: 3px 8px; font-size: 11px; color: var(--text-muted); border-bottom: 2px solid transparent; }
 .tab.is-selected { color: var(--text); border-bottom-color: var(--brand); }
 .fields { padding: 6px 10px; display: flex; flex-direction: column; gap: 8px; }
@@ -93,3 +93,16 @@ button.row:hover { background: var(--hover); }
 .skeleton div { height: 10px; border-radius: var(--r-1); background: var(--surface-2); animation: pulse 1.2s ease-in-out infinite; }
 .skeleton div:nth-child(2) { width: 70%; }
 .skeleton div:nth-child(3) { width: 40%; }
+
+@media (max-width: 960px) {
+  .debugger { grid-template-columns: 180px minmax(0, 1fr); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); }
+  .side { grid-row: 1 / -1; }
+  .detail { border-left: 0; border-top: 1px solid var(--border-solid); }
+}
+@media (max-width: 600px) {
+  .debugger { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(112px, 24dvh) minmax(260px, 1fr) minmax(180px, 32dvh); }
+  .side { grid-row: auto; border-right: 0; border-bottom: 1px solid var(--border-solid); }
+  .row, .tab, .action { min-height: 36px; }
+  .event { grid-template-columns: 58px minmax(0, 1fr); }
+  .event .text { grid-column: 1 / -1; }
+}
