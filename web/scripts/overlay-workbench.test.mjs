@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { overlayWorkbench, styleguideForSdk } from './overlay-workbench.mjs'
+import { overlayWorkbench } from './overlay-workbench.mjs'
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'gui-ownership-'))
@@ -32,17 +32,4 @@ test('rejects an overlapping GUI source', async t => {
 test('refuses a missing SDK contract', async t => {
   const options = await fixture(t)
   await assert.rejects(overlayWorkbench({ ...options, hostOwned: ['src/missing.ts'] }), /Pinned SDK lacks a host-owned file/)
-})
-
-test('uses SDK tooling only in the materialized styleguide', () => {
-  const gui = {
-    name: '@smthrs/ui-styleguide', exports: { '.': './src/index.ts' },
-    devDependencies: { '@shikijs/themes': '4.6.1', playwright: '1.66.1' },
-  }
-  const sdk = { name: gui.name, devDependencies: { playwright: '1.62.1', '@shikijs/themes': '4.4.3' } }
-  const copy = styleguideForSdk(gui, sdk)
-  assert.deepEqual(copy, { ...gui, devDependencies: sdk.devDependencies })
-  assert.equal(gui.devDependencies.playwright, '1.66.1')
-  assert.throws(() => styleguideForSdk(gui, { ...sdk, devDependencies: {} }), /tool list/)
-  assert.throws(() => styleguideForSdk({ ...gui, name: 'different' }, sdk), /tool list/)
 })

@@ -1,14 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, watch } from 'node:fs'
-import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildOf } from '../workbench/dev/build.ts'
 import { sdkRevision as revision, sdkSha256 as digest } from '../workbench/dev/sdk.ts'
 import hostOwned from '../workbench/host-owned.json' with { type: 'json' }
-import { overlayWorkbench, styleguideForSdk } from './overlay-workbench.mjs'
+import { overlayWorkbench } from './overlay-workbench.mjs'
 import { packUi } from './pack-ui.mjs'
 
 // The published SDK omits the state machine and RPC types used by this client.
@@ -113,16 +113,10 @@ try {
   const owned = ['src', 'dev', 'public', 'plugins', 'tests', 'e2e', 'index.html', 'vite.config.ts', 'tsconfig.json',
     'vitest.config.ts', 'vitest.fuzz.config.ts', 'playwright.config.ts', 'playwright.progress.config.ts', 'package.json', 'docs/design/timeline/timeline.html']
   await overlayWorkbench({ app, gui: workbench, scratch, owned, hostOwned, filter: sourceOnly })
-  // The standalone web workspace runs the generator and browser tests. The
-  // workbench consumes their output using the SDK's frozen tool versions.
-  const styleguide = join(ui, 'ui-styleguide', 'package.json')
-  const sdkStyle = JSON.parse(await readFile(styleguide, 'utf8'))
   for (const name of await readdir(ui)) {
     if (name !== 'views') await rm(join(ui, name), { recursive: true, force: true })
   }
   await cp(sourceUI, ui, { recursive: true, filter: sourceOnly })
-  const guiStyle = JSON.parse(await readFile(styleguide, 'utf8'))
-  await writeFile(styleguide, JSON.stringify(styleguideForSdk(guiStyle, sdkStyle), null, 2) + '\n')
   for (const dir of [ui, ...['repo-view', 'terminal-frame', 'ui-css', 'ui-styleguide'].map(name => join(ui, name))]) {
     await rename(join(dir, 'SourceTargets.ts'), join(dir, 'PACKAGE.ts'))
   }
