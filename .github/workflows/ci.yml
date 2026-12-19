@@ -61,11 +61,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "26"
+          node-version: "26.15.1"
       - name: Install Bun (pinned)
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.3.12"
+          bun-version: 1.4.5
       - name: Install Zig (pinned)
         uses: mlugg/setup-zig@v2
         with:

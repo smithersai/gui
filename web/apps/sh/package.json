@@ -3,18 +3,18 @@
   "description": "The browser client for the Smithers terminal service.",
   "dependencies": {
     "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@e0ea92fc40",
-    "effect": "4.1.6"
+    "effect": "4.2.1"
   },
   "private": true,
   "type": "module",
   "version": "0.1.0",
   "devDependencies": {
     "@playwright/test": "1.62.1",
-    "@types/node": "26.4.1",
-    "happy-dom": "20.13.2",
-    "typescript": "^5.9.3",
-    "vite": "8.3.4",
-    "vitest": "5.0.0"
+    "@types/node": "26.6.12",
+    "happy-dom": "21.0.4",
+    "typescript": "^7.1.2",
+    "vite": "8.4.4",
+    "vitest": "5.1.2"
   },
   "scripts": {
     "dev": "node ../../scripts/terminal-contract.mjs && vite",
