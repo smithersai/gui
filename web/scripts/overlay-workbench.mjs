@@ -26,3 +26,16 @@ export async function overlayWorkbench({ app, gui, scratch, owned, hostOwned, fi
     }
   }
 }
+
+/** Keep GUI metadata and exports. Only the SDK copy uses its locked dev tools. */
+export function styleguideForSdk(gui, sdk) {
+  const tools = ['@shikijs/themes', 'playwright']
+  const expected = tools.join(',')
+  for (const manifest of [gui, sdk]) {
+    if (manifest.name !== '@smthrs/ui-styleguide' ||
+        Object.keys(manifest.devDependencies ?? {}).sort().join(',') !== expected) {
+      throw new Error('Review the styleguide tool list against the pinned Smithers SDK')
+    }
+  }
+  return { ...gui, devDependencies: { ...sdk.devDependencies } }
+}
