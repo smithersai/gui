@@ -107,6 +107,19 @@ fn readLineAlloc(allocator: std.mem.Allocator, fd: posix.fd_t, max_len: usize) !
     }
 }
 
+/// Next JSON-RPC response. The daemon also pushes notifications, which have no
+/// id, and `session_exited` can overtake the reply to `session.terminate`.
+fn readResponseAlloc(allocator: std.mem.Allocator, fd: posix.fd_t, max_len: usize) ![]u8 {
+    while (true) {
+        const line = try readLineAlloc(allocator, fd, max_len);
+        errdefer allocator.free(line);
+        var message = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer message.deinit();
+        if (message.value != .object or message.value.object.contains("id")) return line;
+        allocator.free(line);
+    }
+}
+
 fn waitForSocket(path: []const u8, timeout_ms: i64) !void {
     const deadline = std.time.milliTimestamp() + timeout_ms;
     while (std.time.milliTimestamp() < deadline) {
@@ -337,7 +350,7 @@ test "native session daemon end-to-end: ping, create, send, capture, terminate, 
         defer allocator.free(req);
         try writeAll(client, req);
 
-        const line = try readLineAlloc(allocator, client, 64 * 1024);
+        const line = try readResponseAlloc(allocator, client, 64 * 1024);
         defer allocator.free(line);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
         defer parsed.deinit();
@@ -350,7 +363,7 @@ test "native session daemon end-to-end: ping, create, send, capture, terminate, 
         defer posix.close(client);
 
         try writeAll(client, "{\"id\":6,\"method\":\"daemon.shutdown\",\"params\":{}}\n");
-        const line = try readLineAlloc(allocator, client, 64 * 1024);
+        const line = try readResponseAlloc(allocator, client, 64 * 1024);
         defer allocator.free(line);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
         defer parsed.deinit();
