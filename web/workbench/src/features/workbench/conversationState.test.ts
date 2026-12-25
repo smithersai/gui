@@ -3,6 +3,7 @@ import {
   COMPACT_VIEWPORT_PX,
   conversationStateKey,
   effectivePaneSize,
+  effectiveWorkbenchAction,
   restoreConversationSnapshot,
   saveConversationSnapshot,
   type ConversationPaneStore,
@@ -132,5 +133,11 @@ describe("workbench conversationState", () => {
     expect(effectivePaneSize("side", COMPACT_VIEWPORT_PX)).toBe("side")
     expect(effectivePaneSize("side", 1440)).toBe("side")
     expect(effectivePaneSize("side", 0)).toBe("side")
+  })
+
+  it("closes a full pane on compact viewports, where the side tier would render full again", () => {
+    expect(effectiveWorkbenchAction({ type: "restore" }, COMPACT_VIEWPORT_PX - 1)).toEqual({ type: "close" })
+    expect(effectiveWorkbenchAction({ type: "restore" }, COMPACT_VIEWPORT_PX)).toEqual({ type: "restore" })
+    expect(effectiveWorkbenchAction({ type: "maximize" }, 390)).toEqual({ type: "maximize" })
   })
 })

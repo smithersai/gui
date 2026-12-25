@@ -171,11 +171,37 @@ describe("WorkbenchShell presentation", () => {
     expect(html).toContain('data-audience="contributor"')
     expect(html).toContain("smithersai/ example fork")
     expect(html).toContain("Frame 5 of 12")
-    expect(html).toContain("repeat(auto-fit, minmax(min(100%, 300px), 1fr))")
+    expect(html).toContain('data-columns="split"')
     expect(html).toContain("Ship local-first shard sync")
     expect(html).toContain("Ran fast-check on 4 packages")
     expect(html).toContain('data-slot="workbench-chat-column"')
     expect(html).not.toContain("Maintainer")
+  })
+
+  test("gives a side pane the whole width when there is no chat or activity to show beside it", () => {
+    const layout = { pane: "plan", size: "side", frame: "live", audience: "contributor", diffScope: "turn" } as const
+    const alone = renderWorkbenchShell({ ...baseProps, activityBursts: [], layout })
+    expect(alone).toContain('data-size="side"')
+    expect(alone).toContain('data-columns="single"')
+    expect(alone).not.toContain('data-slot="workbench-chat-column"')
+
+    const beside = renderWorkbenchShell({ ...baseProps, activityBursts: [], chatColumn: "Conversation", layout })
+    expect(beside).toContain('data-columns="split"')
+    expect(beside).toContain("Conversation")
+  })
+
+  test("shows placeholders only while a plan with no known nodes loads", () => {
+    const layout = { ...defaultWorkbenchLayout("contributor") }
+    const loading = renderWorkbenchShell({ ...baseProps, planNodes: [], planLoading: true, layout })
+    expect(loading).toContain('aria-busy="true"')
+    expect(loading).not.toContain("No plan nodes yet.")
+
+    const refreshing = renderWorkbenchShell({ ...baseProps, planLoading: true, layout })
+    expect(refreshing).toContain("Ship local-first shard sync")
+    expect(refreshing).not.toContain('aria-busy="true"')
+
+    const empty = renderWorkbenchShell({ ...baseProps, planNodes: [], layout })
+    expect(empty).toContain("No plan nodes yet.")
   })
 
   test("maximizing a pane hides the chat column and renders full workbench", () => {
