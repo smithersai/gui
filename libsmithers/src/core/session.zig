@@ -56,11 +56,16 @@ const Subscription = struct {
     transport_sub_id: u64,
     shape: schema.Shape,
     shape_name_owned: []u8,
+    /// Set by a must-refetch until the replacement snapshot has landed.
+    refetching: bool = false,
 };
 
 const PtyAttachment = struct {
     public_handle: u64,
     transport_handle: u64,
+    /// Start of a UTF-8 sequence whose rest is still on the wire.
+    utf8_head: [3]u8 = undefined,
+    utf8_head_len: u8 = 0,
 };
 
 const PendingShapeEcho = struct {
@@ -124,8 +129,7 @@ fn coreCredsRefreshTrampoline(
     allocator: std.mem.Allocator,
 ) anyerror!transport.CredentialsRefresher.BearerSnapshot {
     const core: *Core = @ptrCast(@alignCast(ctx.?));
-    const creds = core.fetchCredentials() catch return error.AuthExpired;
-    return .{ .bearer = try allocator.dupe(u8, creds.bearer) };
+    return .{ .bearer = try core.copyBearer(allocator) };
 }
 
 pub const Session = struct {
@@ -298,37 +302,42 @@ pub const Session = struct {
         const cache_sub = self.cache.registerSubscription(shape_name, params_json) catch return CoreError.CacheError;
         errdefer self.cache.unregisterSubscription(cache_sub) catch {};
 
-        const t_sub = self.transport_impl.subscribe(shape_name, params_json) catch return CoreError.TransportError;
+        const name_owned = try self.allocator.dupe(u8, shape_name);
+        errdefer self.allocator.free(name_owned);
 
+        // `tick` resolves deltas under this lock, so none can be handled
+        // before the subscription it belongs to is registered.
         self.mutex.lock();
         defer self.mutex.unlock();
+        try self.subscriptions.ensureUnusedCapacity(self.allocator, 1);
+        const t_sub = self.transport_impl.subscribe(shape_name, params_json) catch return CoreError.TransportError;
         const public = self.next_public_sub;
         self.next_public_sub += 1;
-        try self.subscriptions.append(self.allocator, .{
+        self.subscriptions.appendAssumeCapacity(.{
             .public_id = public,
             .cache_sub_id = cache_sub,
             .transport_sub_id = t_sub,
             .shape = shape,
-            .shape_name_owned = try self.allocator.dupe(u8, shape_name),
+            .shape_name_owned = name_owned,
         });
         return public;
     }
 
     pub fn unsubscribe(self: *Session, public_id: u64) !void {
+        const sub = self.takeSubscription(public_id) orelse return CoreError.InvalidArgument;
+        self.allocator.free(sub.shape_name_owned);
+        // The transport joins its worker here, so the session lock is not held.
+        _ = self.transport_impl.unsubscribe(sub.transport_sub_id) catch {};
+        _ = self.cache.unregisterSubscription(sub.cache_sub_id) catch {};
+    }
+
+    fn takeSubscription(self: *Session, public_id: u64) ?Subscription {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var i: usize = 0;
-        while (i < self.subscriptions.items.len) : (i += 1) {
-            if (self.subscriptions.items[i].public_id == public_id) {
-                const sub = self.subscriptions.items[i];
-                _ = self.subscriptions.swapRemove(i);
-                self.allocator.free(sub.shape_name_owned);
-                _ = self.transport_impl.unsubscribe(sub.transport_sub_id) catch {};
-                _ = self.cache.unregisterSubscription(sub.cache_sub_id) catch {};
-                return;
-            }
+        for (self.subscriptions.items, 0..) |sub, i| {
+            if (sub.public_id == public_id) return self.subscriptions.swapRemove(i);
         }
-        return CoreError.InvalidArgument;
+        return null;
     }
 
     pub fn setPinned(self: *Session, public_id: u64, pinned: bool) !void {
@@ -514,9 +523,13 @@ pub const Session = struct {
             switch (d) {
                 .row_upsert => |v| {
                     const shape = schema.Shape.parse(v.shape) orelse continue;
-                    const sub_id = self.cacheSubForShape(shape) orelse continue;
+                    const sub_id = self.cacheSubFor(v.sub, shape) orelse continue;
                     if (shape.hasLiveAdapter()) {
-                        self.cache.upsertRow(shape, sub_id, v.pk, v.row_json) catch continue;
+                        const applied = if (v.partial)
+                            self.cache.mergeRow(shape, sub_id, v.pk, v.row_json)
+                        else
+                            self.cache.upsertRow(shape, sub_id, v.pk, v.row_json);
+                        applied catch continue;
                     }
                     // Emit a SHAPE_DELTA event with a compact JSON payload.
                     self.emitDeltaEvent(v.shape, v.pk, "upsert", self.takePendingFutureForDelta(shape, v.pk));
@@ -530,11 +543,19 @@ pub const Session = struct {
                 },
                 .up_to_date => |v| {
                     const shape = schema.Shape.parse(v.shape) orelse continue;
-                    const sub_id = self.cacheSubForShape(shape) orelse continue;
+                    const sub_id = self.cacheSubFor(v.sub, shape) orelse continue;
                     self.cache.updateCursor(sub_id, v.handle, v.offset) catch {};
+                    // The refetched snapshot may hold no rows at all, and
+                    // then nothing else tells the host that rows are gone.
+                    if (self.setRefetching(sub_id, false)) self.emitDeltaEvent(v.shape, "", "refetch", null);
                 },
-                .must_refetch => |_| {
-                    // TODO(0120-followup): implement local wipe + resubscribe.
+                .must_refetch => |v| {
+                    // The transport restarts from a fresh snapshot, which
+                    // cannot name the rows that disappeared meanwhile.
+                    const shape = schema.Shape.parse(v.shape) orelse continue;
+                    const sub_id = self.cacheSubFor(v.sub, shape) orelse continue;
+                    self.cache.deleteRowsForSubscription(shape, sub_id) catch continue;
+                    _ = self.setRefetching(sub_id, true);
                 },
                 .auth_expired => {
                     self.emitSimpleEvent(.auth_expired, null);
@@ -551,12 +572,13 @@ pub const Session = struct {
                     self.emitSimpleEvent(.write_ack, z.ptr);
                 },
                 .pty_data => |v| {
-                    // Translate transport handle to public handle.
-                    const public = self.publicForTransportPty(v.handle) orelse continue;
+                    const out = self.takePtyText(v.handle, v.bytes) orelse continue;
+                    defer self.allocator.free(out.storage);
+                    if (out.text.len == 0) continue;
                     var buf: std.ArrayList(u8) = .empty;
                     defer buf.deinit(self.allocator);
-                    buf.print(self.allocator, "{{\"handle\":{d},\"bytes\":", .{public}) catch continue;
-                    appendJsonString(&buf, self.allocator, v.bytes) catch continue;
+                    buf.print(self.allocator, "{{\"handle\":{d},\"bytes\":", .{out.public}) catch continue;
+                    appendJsonString(&buf, self.allocator, out.text) catch continue;
                     buf.append(self.allocator, '}') catch continue;
                     const z = self.allocator.dupeZ(u8, buf.items) catch continue;
                     defer self.allocator.free(z);
@@ -592,11 +614,52 @@ pub const Session = struct {
         }
     }
 
-    fn cacheSubForShape(self: *Session, shape: schema.Shape) ?i64 {
+    /// Cache row id of transport subscription `transport_sub`, or of the
+    /// first subscription to `shape` when the transport did not name one.
+    fn cacheSubFor(self: *Session, transport_sub: u64, shape: schema.Shape) ?i64 {
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.subscriptions.items) |sub| {
-            if (sub.shape == shape) return sub.cache_sub_id;
+            if (sub.shape != shape) continue;
+            if (transport_sub == 0 or sub.transport_sub_id == transport_sub) return sub.cache_sub_id;
+        }
+        return null;
+    }
+
+    /// Record whether a subscription is refetching; returns the old value.
+    fn setRefetching(self: *Session, cache_sub_id: i64, refetching: bool) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.subscriptions.items) |*sub| {
+            if (sub.cache_sub_id != cache_sub_id) continue;
+            defer sub.refetching = refetching;
+            return sub.refetching;
+        }
+        return false;
+    }
+
+    const PtyText = struct {
+        public: u64,
+        /// Slice of `storage`, which the caller frees.
+        text: []const u8,
+        storage: []u8,
+    };
+
+    /// PTY bytes reach the host inside a JSON string, so each event must hold
+    /// whole UTF-8 sequences. One that a frame boundary cuts is kept back and
+    /// joined with the next frame. Null if the PTY is no longer attached.
+    fn takePtyText(self: *Session, th: u64, bytes: []const u8) ?PtyText {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.pty_attachments.items) |*att| {
+            if (att.transport_handle != th) continue;
+            const head = att.utf8_head[0..att.utf8_head_len];
+            const storage = std.mem.concat(self.allocator, u8, &.{ head, bytes }) catch return null;
+            const split = storage.len - unfinishedUtf8Len(storage);
+            const rest = storage[split..];
+            @memcpy(att.utf8_head[0..rest.len], rest);
+            att.utf8_head_len = @intCast(rest.len);
+            return .{ .public = att.public_handle, .text = storage[0..split], .storage = storage };
         }
         return null;
     }
@@ -638,6 +701,19 @@ pub const Session = struct {
         f(userdata, tag, payload);
     }
 };
+
+/// Length of the UTF-8 sequence that starts at the end of `bytes` and needs
+/// more bytes to be complete. 0 if there is none.
+fn unfinishedUtf8Len(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= 3 and back <= bytes.len) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b & 0xC0 == 0x80) continue; // Continuation byte: keep looking for the first one.
+        const need = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (need > back) back else 0;
+    }
+    return 0;
+}
 
 fn expectedShapeForAction(action: []const u8) ?schema.Shape {
     if (std.mem.eql(u8, action, "workflow_run.cancel") or

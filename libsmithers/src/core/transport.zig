@@ -31,11 +31,15 @@ const Allocator = std.mem.Allocator;
 /// Control messages the transport delivers back to the session. The
 /// session translates these into public events (SHAPE_DELTA, WRITE_ACK,
 /// PTY_DATA, AUTH_EXPIRED, ...).
+///
+/// `sub` is the transport subscription a shape delta belongs to. 0 leaves it
+/// to the session, which picks its first subscription to that shape.
 pub const Delta = union(enum) {
-    row_upsert: struct { shape: []const u8, pk: []const u8, row_json: []const u8 },
-    row_delete: struct { shape: []const u8, pk: []const u8 },
-    up_to_date: struct { shape: []const u8, handle: []const u8, offset: []const u8 },
-    must_refetch: struct { shape: []const u8 },
+    /// `partial` rows hold only the primary key and the changed columns.
+    row_upsert: struct { shape: []const u8, pk: []const u8, row_json: []const u8, sub: u64 = 0, partial: bool = false },
+    row_delete: struct { shape: []const u8, pk: []const u8, sub: u64 = 0 },
+    up_to_date: struct { shape: []const u8, handle: []const u8, offset: []const u8, sub: u64 = 0 },
+    must_refetch: struct { shape: []const u8, sub: u64 = 0 },
     auth_expired,
     write_ack: struct { future: u64, ok: bool, status: u16, body: []const u8 },
     pty_data: struct { handle: u64, bytes: []const u8 },
@@ -99,18 +103,23 @@ pub fn dupDelta(a: Allocator, d: Delta) !Delta {
             .shape = try a.dupe(u8, v.shape),
             .pk = try a.dupe(u8, v.pk),
             .row_json = try a.dupe(u8, v.row_json),
+            .sub = v.sub,
+            .partial = v.partial,
         } },
         .row_delete => |v| Delta{ .row_delete = .{
             .shape = try a.dupe(u8, v.shape),
             .pk = try a.dupe(u8, v.pk),
+            .sub = v.sub,
         } },
         .up_to_date => |v| Delta{ .up_to_date = .{
             .shape = try a.dupe(u8, v.shape),
             .handle = try a.dupe(u8, v.handle),
             .offset = try a.dupe(u8, v.offset),
+            .sub = v.sub,
         } },
         .must_refetch => |v| Delta{ .must_refetch = .{
             .shape = try a.dupe(u8, v.shape),
+            .sub = v.sub,
         } },
         .auth_expired => Delta.auth_expired,
         .write_ack => |v| Delta{ .write_ack = .{
@@ -475,11 +484,51 @@ const SubscriptionWorker = struct {
     parent: *RealTransport,
     sub_id: u64,
     shape_owned: []u8,
-    params_owned: []u8,
+    /// Percent-encoded `where` clause; empty when the caller gave none.
+    where_owned: []u8,
     shape_key_owned: []u8,
     thread: ?std.Thread = null,
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    interrupt: electric.http.Interrupt = .{},
+
+    /// Ask the worker to exit, ending its poll if one is in flight.
+    fn requestStop(self: *SubscriptionWorker) void {
+        self.cancel.store(true, .release);
+        self.interrupt.trip();
+    }
+
+    /// Wait before the next poll, in steps so that a stop is noticed.
+    fn backOff(self: *SubscriptionWorker, total_ms: u64) void {
+        const step_ms = 50;
+        var waited: u64 = 0;
+        while (waited < total_ms and !self.cancel.load(.acquire)) : (waited += step_ms) {
+            std.Thread.sleep(step_ms * std.time.ns_per_ms);
+        }
+    }
 };
+
+/// Turn subscribe params, `{"where": "<sql>"}`, into the percent-encoded
+/// value of Electric's `where` query parameter. Empty when there is none.
+fn encodeWhere(allocator: Allocator, params_json: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (params_json.len > 0) {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, params_json, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidArgument;
+        if (parsed.value.object.get("where")) |where| {
+            if (where != .string) return error.InvalidArgument;
+            for (where.string) |b| switch (b) {
+                'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => try out.append(allocator, b),
+                else => try out.print(allocator, "%{X:0>2}", .{b}),
+            };
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 const PtyWorker = struct {
     parent: *RealTransport,
@@ -591,8 +640,8 @@ pub const RealTransport = struct {
 
         const shape_owned = try self.allocator.dupe(u8, shape);
         errdefer self.allocator.free(shape_owned);
-        const params_owned = try self.allocator.dupe(u8, params_json);
-        errdefer self.allocator.free(params_owned);
+        const where_owned = try encodeWhere(self.allocator, params_json);
+        errdefer self.allocator.free(where_owned);
         const shape_key = try std.fmt.allocPrint(self.allocator, "{s}:{x}", .{ shape, std.hash.Wyhash.hash(0, params_json) });
         errdefer self.allocator.free(shape_key);
 
@@ -602,7 +651,7 @@ pub const RealTransport = struct {
             .parent = self,
             .sub_id = sub_id,
             .shape_owned = shape_owned,
-            .params_owned = params_owned,
+            .where_owned = where_owned,
             .shape_key_owned = shape_key,
         };
 
@@ -630,14 +679,14 @@ pub const RealTransport = struct {
         self.mutex.unlock();
 
         const worker = worker_opt orelse return;
-        worker.cancel.store(true, .release);
+        worker.requestStop();
         if (worker.thread) |t| t.join();
         self.destroySubWorker(worker);
     }
 
     fn destroySubWorker(self: *RealTransport, worker: *SubscriptionWorker) void {
         self.allocator.free(worker.shape_owned);
-        self.allocator.free(worker.params_owned);
+        self.allocator.free(worker.where_owned);
         self.allocator.free(worker.shape_key_owned);
         self.allocator.destroy(worker);
     }
@@ -784,9 +833,13 @@ pub const RealTransport = struct {
 
         const worker = worker_opt orelse return;
         worker.cancel.store(true, .release);
-        // Send a close frame so the reader thread exits cleanly.
+        // Tell the server, then stop the socket: the reader thread must not
+        // depend on an unreachable peer to answer the close frame.
         worker.write_mutex.lock();
-        if (worker.client) |*c| c.close(1000, "detach") catch {};
+        if (worker.client) |*c| {
+            c.close(1000, "detach") catch {};
+            c.shutdown();
+        }
         worker.write_mutex.unlock();
         if (worker.thread) |t| t.join();
         if (worker.client) |*c| c.deinit();
@@ -822,11 +875,14 @@ pub const RealTransport = struct {
         for (writes) |t| t.join();
         self.allocator.free(writes);
 
-        for (subs) |w| w.cancel.store(true, .release);
+        for (subs) |w| w.requestStop();
         for (ptys) |w| {
             w.cancel.store(true, .release);
             w.write_mutex.lock();
-            if (w.client) |*c| c.close(1000, "shutdown") catch {};
+            if (w.client) |*c| {
+                c.close(1000, "shutdown") catch {};
+                c.shutdown();
+            }
             w.write_mutex.unlock();
         }
         for (subs) |w| {
@@ -862,6 +918,11 @@ pub const RealTransport = struct {
 // Worker thread bodies.
 // -----------------------------------------------------------------------
 
+/// Delay between polls after a failed request.
+const error_retry_ms = 500;
+/// Delay between polls while the server keeps rejecting the bearer.
+const rejected_retry_ms = 5000;
+
 fn subscriptionThread(worker: *SubscriptionWorker) void {
     const self = worker.parent;
 
@@ -882,9 +943,10 @@ fn subscriptionThread(worker: *SubscriptionWorker) void {
             .host = self.cfg.shape_host,
             .port = self.cfg.shape_port,
             .table = worker.shape_owned,
-            .where = worker.params_owned,
+            .where = worker.where_owned,
             .bearer = bearer,
             .shape_key = worker.shape_key_owned,
+            .interrupt = &worker.interrupt,
         },
         .{
             .ctx = @ptrCast(self),
@@ -893,7 +955,7 @@ fn subscriptionThread(worker: *SubscriptionWorker) void {
             .delete_fn = cursor_store_vt.delete_fn,
         },
         .{
-            .ctx = @ptrCast(self),
+            .ctx = @ptrCast(worker),
             .on_upsert = sink_vt.on_upsert,
             .on_delete = sink_vt.on_delete,
             .on_up_to_date = sink_vt.on_up_to_date,
@@ -905,11 +967,11 @@ fn subscriptionThread(worker: *SubscriptionWorker) void {
     };
     defer ec.deinit();
 
-    // Long-poll loop. First iteration is non-live (snapshot fetch);
-    // thereafter live=true with server-side 20s timeout.
-    var live = false;
+    // Long-poll loop. Snapshot fetches are non-live; once the cursor has
+    // moved, live=true with server-side 20s timeout.
+    var rejections: u32 = 0;
     while (!worker.cancel.load(.acquire)) {
-        _ = ec.pollOnce(live) catch |e| switch (e) {
+        _ = ec.pollOnce(!ec.needsSnapshot()) catch |e| switch (e) {
             electric.Error.Unauthorized => {
                 // Token refresh: fetch once; retry this iteration.
                 const snap = self.creds.fetch_fn(self.creds.ctx, self.allocator) catch {
@@ -919,20 +981,21 @@ fn subscriptionThread(worker: *SubscriptionWorker) void {
                 self.allocator.free(bearer);
                 bearer = snap.bearer;
                 ec.setBearer(bearer);
+                // The re-fetched token was rejected too, so only the host
+                // can recover. Tell it once and keep polling slowly, which
+                // picks up a token it installs later.
+                rejections +|= 1;
+                if (rejections == 2) self.enqueueDelta(.auth_expired);
+                if (rejections >= 2) worker.backOff(rejected_retry_ms);
                 continue;
             },
             electric.Error.AlreadyClosed => return,
             else => {
-                // Any other error: back off in ~50ms ticks so cancel
-                // interrupts within at most one tick.
-                var waited: u32 = 0;
-                while (waited < 10 and !worker.cancel.load(.acquire)) : (waited += 1) {
-                    std.Thread.sleep(50 * std.time.ns_per_ms);
-                }
+                worker.backOff(error_retry_ms);
                 continue;
             },
         };
-        live = true;
+        rejections = 0;
     }
 }
 
@@ -1096,7 +1159,7 @@ fn cursorDelete(ctx: ?*anyopaque, shape_key: []const u8) anyerror!void {
 }
 
 fn electricSink() struct {
-    on_upsert: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8) anyerror!void,
+    on_upsert: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8, partial: bool) anyerror!void,
     on_delete: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8) anyerror!void,
     on_up_to_date: *const fn (ctx: ?*anyopaque, shape: []const u8, handle: []const u8, offset: []const u8) anyerror!void,
     on_must_refetch: *const fn (ctx: ?*anyopaque, shape: []const u8) anyerror!void,
@@ -1109,36 +1172,45 @@ fn electricSink() struct {
     };
 }
 
-fn sinkUpsert(ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8) anyerror!void {
-    const self: *RealTransport = @ptrCast(@alignCast(ctx.?));
+fn sinkUpsert(ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8, partial: bool) anyerror!void {
+    const worker: *SubscriptionWorker = @ptrCast(@alignCast(ctx.?));
+    const self = worker.parent;
     self.enqueueDelta(.{ .row_upsert = .{
         .shape = try self.allocator.dupe(u8, shape),
         .pk = try self.allocator.dupe(u8, pk),
         .row_json = try self.allocator.dupe(u8, row_json),
+        .sub = worker.sub_id,
+        .partial = partial,
     } });
 }
 
 fn sinkDelete(ctx: ?*anyopaque, shape: []const u8, pk: []const u8) anyerror!void {
-    const self: *RealTransport = @ptrCast(@alignCast(ctx.?));
+    const worker: *SubscriptionWorker = @ptrCast(@alignCast(ctx.?));
+    const self = worker.parent;
     self.enqueueDelta(.{ .row_delete = .{
         .shape = try self.allocator.dupe(u8, shape),
         .pk = try self.allocator.dupe(u8, pk),
+        .sub = worker.sub_id,
     } });
 }
 
 fn sinkUpToDate(ctx: ?*anyopaque, shape: []const u8, handle: []const u8, offset: []const u8) anyerror!void {
-    const self: *RealTransport = @ptrCast(@alignCast(ctx.?));
+    const worker: *SubscriptionWorker = @ptrCast(@alignCast(ctx.?));
+    const self = worker.parent;
     self.enqueueDelta(.{ .up_to_date = .{
         .shape = try self.allocator.dupe(u8, shape),
         .handle = try self.allocator.dupe(u8, handle),
         .offset = try self.allocator.dupe(u8, offset),
+        .sub = worker.sub_id,
     } });
 }
 
 fn sinkMustRefetch(ctx: ?*anyopaque, shape: []const u8) anyerror!void {
-    const self: *RealTransport = @ptrCast(@alignCast(ctx.?));
+    const worker: *SubscriptionWorker = @ptrCast(@alignCast(ctx.?));
+    const self = worker.parent;
     self.enqueueDelta(.{ .must_refetch = .{
         .shape = try self.allocator.dupe(u8, shape),
+        .sub = worker.sub_id,
     } });
 }
 

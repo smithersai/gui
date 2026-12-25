@@ -84,6 +84,9 @@ pub const Core = struct {
     allocator: std.mem.Allocator,
     credentials_cb: CredentialsFn,
     credentials_userdata: ?*anyopaque,
+    /// Held while the credentials callback runs. Every transport worker asks
+    /// for its own token, and hosts reuse one buffer for the borrowed string.
+    credentials_mutex: std.Thread.Mutex = .{},
     mutex: std.Thread.Mutex = .{},
     sessions: std.ArrayList(*Session) = .empty,
     /// Dependency-injection hook for tests: when non-null, new sessions use
@@ -134,6 +137,22 @@ pub const Core = struct {
     /// Invoke the credentials callback. Returns Error.AuthExpired if the
     /// platform returned false.
     pub fn fetchCredentials(self: *Core) Error!Credentials {
+        self.credentials_mutex.lock();
+        defer self.credentials_mutex.unlock();
+        return self.callCredentials();
+    }
+
+    /// Fetch credentials and return a copy of the bearer. The copy is made
+    /// before another thread can re-enter the callback and invalidate the
+    /// borrowed string. Caller owns the result.
+    pub fn copyBearer(self: *Core, allocator: std.mem.Allocator) Error![]u8 {
+        self.credentials_mutex.lock();
+        defer self.credentials_mutex.unlock();
+        const creds = try self.callCredentials();
+        return allocator.dupe(u8, creds.bearer);
+    }
+
+    fn callCredentials(self: *Core) Error!Credentials {
         var out: Credentials = .{ .bearer = "" };
         const ok = self.credentials_cb(self.credentials_userdata, &out);
         if (!ok) return Error.AuthExpired;

@@ -207,6 +207,68 @@ pub const Cache = struct {
         if (sqlite3_step(stmt) != SQLITE_DONE) return Error.Sqlite;
     }
 
+    /// Apply a row that holds only the primary key and the changed columns
+    /// on top of the cached one. Without a cached row it is stored as is.
+    pub fn mergeRow(
+        self: *Cache,
+        shape: schema.Shape,
+        sub_id: i64,
+        pk: []const u8,
+        changes_json: []const u8,
+    ) Error!void {
+        const cached = try self.rowJson(shape, pk) orelse
+            return self.upsertRow(shape, sub_id, pk, changes_json);
+        defer self.allocator.free(cached);
+        const merged = mergeObjects(self.allocator, cached, changes_json) catch |e| switch (e) {
+            error.OutOfMemory => return Error.OutOfMemory,
+            // Not two JSON objects, so there is nothing to merge.
+            else => return self.upsertRow(shape, sub_id, pk, changes_json),
+        };
+        defer self.allocator.free(merged);
+        return self.upsertRow(shape, sub_id, pk, merged);
+    }
+
+    fn rowJson(self: *Cache, shape: schema.Shape, pk: []const u8) Error!?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sql = try std.fmt.allocPrintSentinel(
+            self.allocator,
+            "SELECT row_json FROM {s} WHERE pk=?1;",
+            .{shape.tableName()},
+            0,
+        );
+        defer self.allocator.free(sql);
+        var stmt: ?*sqlite3_stmt = null;
+        if (sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null) != SQLITE_OK) return Error.Sqlite;
+        defer _ = sqlite3_finalize(stmt);
+        _ = sqlite3_bind_text(stmt, 1, pk.ptr, @intCast(pk.len), SQLITE_STATIC);
+        switch (sqlite3_step(stmt)) {
+            SQLITE_DONE => return null,
+            SQLITE_ROW => {},
+            else => return Error.Sqlite,
+        }
+        const text = sqlite3_column_text(stmt, 0) orelse return null;
+        const n: usize = @intCast(sqlite3_column_bytes(stmt, 0));
+        return try self.allocator.dupe(u8, text[0..n]);
+    }
+
+    pub fn deleteRowsForSubscription(self: *Cache, shape: schema.Shape, sub_id: i64) Error!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sql = try std.fmt.allocPrintSentinel(
+            self.allocator,
+            "DELETE FROM {s} WHERE subscription_id=?1;",
+            .{shape.tableName()},
+            0,
+        );
+        defer self.allocator.free(sql);
+        var stmt: ?*sqlite3_stmt = null;
+        if (sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null) != SQLITE_OK) return Error.Sqlite;
+        defer _ = sqlite3_finalize(stmt);
+        _ = sqlite3_bind_int64(stmt, 1, sub_id);
+        if (sqlite3_step(stmt) != SQLITE_DONE) return Error.Sqlite;
+    }
+
     pub fn deleteRow(self: *Cache, shape: schema.Shape, pk: []const u8) Error!void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -238,6 +300,8 @@ pub const Cache = struct {
         defer sql_buf.deinit(self.allocator);
         sql_buf.print(self.allocator, "SELECT row_json FROM {s} ORDER BY applied_unix_ms ASC", .{shape.tableName()}) catch return Error.OutOfMemory;
         if (limit > 0) sql_buf.print(self.allocator, " LIMIT {d}", .{limit}) catch return Error.OutOfMemory;
+        // SQLite only accepts OFFSET after a LIMIT; -1 means unbounded.
+        if (limit <= 0 and offset > 0) sql_buf.appendSlice(self.allocator, " LIMIT -1") catch return Error.OutOfMemory;
         if (offset > 0) sql_buf.print(self.allocator, " OFFSET {d}", .{offset}) catch return Error.OutOfMemory;
         sql_buf.append(self.allocator, ';') catch return Error.OutOfMemory;
 
@@ -281,6 +345,24 @@ pub const Cache = struct {
         );
     }
 };
+
+/// Copy every member of `changes_json` over `base_json`. Both must be JSON
+/// objects. Caller owns the result.
+fn mergeObjects(allocator: std.mem.Allocator, base_json: []const u8, changes_json: []const u8) ![]u8 {
+    var base = try std.json.parseFromSlice(std.json.Value, allocator, base_json, .{});
+    defer base.deinit();
+    var changes = try std.json.parseFromSlice(std.json.Value, allocator, changes_json, .{});
+    defer changes.deinit();
+    if (base.value != .object or changes.value != .object) return error.NotAnObject;
+
+    var it = changes.value.object.iterator();
+    while (it.next()) |entry| try base.value.object.put(entry.key_ptr.*, entry.value_ptr.*);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try std.json.Stringify.value(base.value, .{}, &out.writer);
+    return out.toOwnedSlice();
+}
 
 // -----------------------------------------------------------------------
 // Tests

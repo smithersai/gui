@@ -173,6 +173,18 @@ pub fn build(b: *std.Build) void {
     configureSQLite(b, core_integration_tests.root_module, target);
     const run_core_integration_tests = b.addRunArtifact(core_integration_tests);
 
+    // RealTransport against an in-process HTTP / WebSocket peer.
+    const core_transport_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/core/local_transport.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "libsmithers", .module = root_mod }},
+        }),
+    });
+    configureSQLite(b, core_transport_tests.root_module, target);
+    const run_core_transport_tests = b.addRunArtifact(core_transport_tests);
+
     const test_step = b.step("test", "Run libsmithers e2e tests");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_unit_tests.step);
@@ -181,6 +193,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_devtools_tests.step);
     test_step.dependOn(&run_core_ffi_tests.step);
     test_step.dependOn(&run_core_integration_tests.step);
+    test_step.dependOn(&run_core_transport_tests.step);
     test_step.dependOn(&(blk: {
         const integration_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("test/integration/all.zig"),

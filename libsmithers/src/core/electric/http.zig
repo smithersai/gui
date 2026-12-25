@@ -43,6 +43,45 @@ pub const Request = struct {
     path_and_query: []const u8,
     bearer: ?[]const u8 = null,
     handle: ?[]const u8 = null,
+    /// Lets another thread abort this request; see `Interrupt`.
+    interrupt: ?*Interrupt = null,
+};
+
+/// Aborts a blocking `fetch` from another thread. A live shape poll stays
+/// silent until the server has something to say, so the owner of the polling
+/// thread needs a way to end it without waiting for the server.
+pub const Interrupt = struct {
+    mutex: std.Thread.Mutex = .{},
+    stream: ?std.net.Stream = null,
+    tripped: bool = false,
+
+    /// End the request in flight, and fail every later one at once.
+    pub fn trip(self: *Interrupt) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.tripped = true;
+        // Shutdown, not close: the polling thread still owns the descriptor.
+        if (self.stream) |s| std.posix.shutdown(s.handle, .both) catch {};
+    }
+
+    fn isTripped(self: *Interrupt) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.tripped;
+    }
+
+    fn arm(self: *Interrupt, stream: std.net.Stream) error{Interrupted}!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.tripped) return error.Interrupted;
+        self.stream = stream;
+    }
+
+    fn disarm(self: *Interrupt) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.stream = null;
+    }
 };
 
 pub const WriteMethod = enum {
@@ -70,12 +109,58 @@ pub fn renderRequest(allocator: std.mem.Allocator, r: Request) ![]u8 {
     return buf.toOwnedSlice(allocator);
 }
 
+/// How often a pending connect checks whether it was interrupted.
+const connect_poll_ms = 50;
+
+fn connectInterruptible(allocator: std.mem.Allocator, req: Request, interrupt: *Interrupt) !std.net.Stream {
+    const list = try std.net.getAddressList(allocator, req.host, req.port);
+    defer list.deinit();
+    for (list.addrs) |addr| {
+        return connectAddress(addr, interrupt) catch |e| switch (e) {
+            error.Interrupted => return e,
+            else => continue,
+        };
+    }
+    return error.ConnectionRefused;
+}
+
+fn connectAddress(addr: std.net.Address, interrupt: *Interrupt) !std.net.Stream {
+    const posix = std.posix;
+    const fd = try posix.socket(
+        addr.any.family,
+        posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
+        posix.IPPROTO.TCP,
+    );
+    errdefer posix.close(fd);
+    posix.connect(fd, &addr.any, addr.getOsSockLen()) catch |e| switch (e) {
+        error.WouldBlock => {
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+            while (true) {
+                if (interrupt.isTripped()) return error.Interrupted;
+                if (try posix.poll(&fds, connect_poll_ms) > 0) break;
+            }
+            try posix.getsockoptError(fd);
+        },
+        else => return e,
+    };
+    // The request itself uses blocking reads and writes.
+    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+    const nonblock: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
+    _ = try posix.fcntl(fd, posix.F.SETFL, flags & ~nonblock);
+    return .{ .handle = fd };
+}
+
 pub fn fetch(allocator: std.mem.Allocator, req: Request) Err!Response {
     const rendered = renderRequest(allocator, req) catch return Err.OutOfMemory;
     defer allocator.free(rendered);
 
-    var stream = std.net.tcpConnectToHost(allocator, req.host, req.port) catch return Err.IoError;
+    var stream = if (req.interrupt) |interrupt|
+        connectInterruptible(allocator, req, interrupt) catch return Err.IoError
+    else
+        std.net.tcpConnectToHost(allocator, req.host, req.port) catch return Err.IoError;
     defer stream.close();
+    if (req.interrupt) |interrupt| interrupt.arm(stream) catch return Err.IoError;
+    defer if (req.interrupt) |interrupt| interrupt.disarm();
 
     _ = stream.writeAll(rendered) catch return Err.IoError;
 

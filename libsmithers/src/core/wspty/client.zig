@@ -57,6 +57,9 @@ pub const Client = struct {
     max_message_size: usize,
     /// Random source for mask keys.
     prng: std.Random.DefaultPrng,
+    /// Serializes outgoing frames: the reader thread answers pings while the
+    /// host writes input.
+    tx_mutex: std.Thread.Mutex = .{},
 
     pub fn connect(allocator: std.mem.Allocator, opts: ConnectOptions) Err!Client {
         const addr_list = net.getAddressList(allocator, opts.host, opts.port) catch return Err.IoError;
@@ -162,7 +165,16 @@ pub const Client = struct {
         try self.writeFrame(.close, payload[0..n], true);
     }
 
+    /// Stop both directions of the socket so a reader blocked in `readEvent`
+    /// returns without waiting for the peer. The descriptor stays open until
+    /// `deinit`.
+    pub fn shutdown(self: *Client) void {
+        std.posix.shutdown(self.stream.handle, .both) catch {};
+    }
+
     fn writeFrame(self: *Client, opcode: frame.Opcode, payload: []const u8, fin: bool) Err!void {
+        self.tx_mutex.lock();
+        defer self.tx_mutex.unlock();
         var mask_key: [4]u8 = undefined;
         self.prng.random().bytes(&mask_key);
 

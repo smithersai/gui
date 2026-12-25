@@ -7,8 +7,8 @@
 //!     queue (which `session.zig`'s `tick()` drains). Cursor persistence
 //!     is wired through the bounded SQLite cache in `cache.zig` via the
 //!     `CursorStore` hook — no PoC-local sqlite tables.
-//!   * A `cancel` flag + mutex lets a worker thread interrupt an
-//!     in-flight long-poll when the session unsubscribes or destroys.
+//!   * `Config.interrupt` lets the session end an in-flight long-poll when
+//!     it unsubscribes or is destroyed.
 //!   * Token refresh is delegated to the caller: on 401 we return
 //!     `Error.Unauthorized` and the worker asks `core.fetchCredentials()`
 //!     before retrying once.
@@ -26,13 +26,16 @@ pub const Config = struct {
     port: u16,
     /// Shape table name, e.g. "agent_sessions".
     table: []const u8,
-    /// Electric `where` clause (URL-encoded by the caller).
+    /// Electric `where` clause, percent-encoded by the caller. Empty means
+    /// the request carries no `where` parameter.
     where: []const u8,
     /// Current bearer token. The worker re-fetches this from
     /// `core.fetchCredentials()` on each pollOnce via `refreshBearer`.
     bearer: []const u8,
     /// Stable persistence key, typically `"<table>:<hash>"` of where.
     shape_key: []const u8,
+    /// Aborts the request in flight when the owner stops polling.
+    interrupt: ?*http.Interrupt = null,
 };
 
 pub const Stats = struct {
@@ -60,7 +63,9 @@ pub const CursorStore = struct {
 /// the session's pending queue as `transport.Delta`s.
 pub const Sink = struct {
     ctx: ?*anyopaque,
-    on_upsert: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8) anyerror!void,
+    /// `partial` marks an Electric `update`: by default (`replica=default`)
+    /// it carries only the primary key and the columns that changed.
+    on_upsert: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8, row_json: []const u8, partial: bool) anyerror!void,
     on_delete: *const fn (ctx: ?*anyopaque, shape: []const u8, pk: []const u8) anyerror!void,
     on_up_to_date: *const fn (ctx: ?*anyopaque, shape: []const u8, handle: []const u8, offset: []const u8) anyerror!void,
     on_must_refetch: *const fn (ctx: ?*anyopaque, shape: []const u8) anyerror!void,
@@ -116,10 +121,19 @@ pub const Client = struct {
         self.cfg.bearer = bearer;
     }
 
+    /// True while the cursor is at the start of the shape: before the first
+    /// snapshot, and again after a must-refetch. Electric rejects
+    /// `live=true` in this state.
+    pub fn needsSnapshot(self: *const Client) bool {
+        return std.mem.eql(u8, self.offset, "-1");
+    }
+
     fn buildPath(self: *Client, live: bool) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
-        try buf.print(self.allocator, "/v1/shape?table={s}&where={s}&offset={s}", .{ self.cfg.table, self.cfg.where, self.offset });
+        try buf.print(self.allocator, "/v1/shape?table={s}", .{self.cfg.table});
+        if (self.cfg.where.len > 0) try buf.print(self.allocator, "&where={s}", .{self.cfg.where});
+        try buf.print(self.allocator, "&offset={s}", .{self.offset});
         if (self.handle) |h| try buf.print(self.allocator, "&handle={s}", .{h});
         if (live) try buf.appendSlice(self.allocator, "&live=true");
         return buf.toOwnedSlice(self.allocator);
@@ -140,6 +154,7 @@ pub const Client = struct {
             .path_and_query = path,
             .bearer = self.cfg.bearer,
             .handle = self.handle,
+            .interrupt = self.cfg.interrupt,
         });
         defer resp.deinit();
 
@@ -150,6 +165,13 @@ pub const Client = struct {
             200, 204 => {},
             401 => return Err.Unauthorized,
             403 => return Err.Forbidden,
+            // Electric answers 409 once the shape behind our handle is gone.
+            // The same handle can never succeed again, so start over.
+            409 => {
+                if (self.needsSnapshot()) return Err.BadStatus;
+                try self.startOver();
+                return 0;
+            },
             else => return Err.BadStatus,
         }
 
@@ -174,7 +196,7 @@ pub const Client = struct {
                 switch (m.op) {
                     .insert, .update => {
                         const pk = pkFromKey(m.key);
-                        self.sink.on_upsert(self.sink.ctx, self.cfg.table, pk, m.value_json) catch return Err.IoError;
+                        self.sink.on_upsert(self.sink.ctx, self.cfg.table, pk, m.value_json, m.op == .update) catch return Err.IoError;
                         applied += 1;
                         if (self.stats.up_to_date_seen == 0) {
                             self.stats.snapshot_rows += 1;
@@ -194,9 +216,7 @@ pub const Client = struct {
                         self.sink.on_up_to_date(self.sink.ctx, self.cfg.table, self.handle orelse "", new_offset) catch return Err.IoError;
                     },
                     .must_refetch => {
-                        self.stats.must_refetch_seen += 1;
-                        self.sink.on_must_refetch(self.sink.ctx, self.cfg.table) catch return Err.IoError;
-                        self.resetForRefetch() catch return Err.IoError;
+                        try self.startOver();
                         return applied;
                     },
                 }
@@ -228,6 +248,12 @@ pub const Client = struct {
         self.offset = new;
     }
 
+    fn startOver(self: *Client) Err!void {
+        self.stats.must_refetch_seen += 1;
+        self.sink.on_must_refetch(self.sink.ctx, self.cfg.table) catch return Err.IoError;
+        self.resetForRefetch() catch return Err.IoError;
+    }
+
     fn resetForRefetch(self: *Client) !void {
         if (self.handle) |old| {
             self.allocator.free(old);
@@ -240,9 +266,16 @@ pub const Client = struct {
 };
 
 /// Strip Electric's `"schema"."table"/` prefix from a PK so we emit the
-/// bare row id that `cache.zig` expects. Defensive against Electric
-/// sending already-stripped keys.
+/// bare row id that `cache.zig` expects. Electric wraps every PK section in
+/// quotes (`"public"."t"/"42"`). Defensive against bare sections and against
+/// already-stripped keys.
 fn pkFromKey(key: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, key, "\"")) {
+        if (std.mem.lastIndexOf(u8, key, "/\"")) |sep| {
+            const start = sep + 2;
+            if (start < key.len) return key[start .. key.len - 1];
+        }
+    }
     const slash = std.mem.lastIndexOfScalar(u8, key, '/') orelse return key;
     return key[slash + 1 ..];
 }
@@ -285,5 +318,7 @@ test "offsetRegressed: unparseable tolerated" {
 
 test "pkFromKey: strips schema.table prefix" {
     try testing.expectEqualStrings("42", pkFromKey("\"public\".\"t\"/42"));
+    try testing.expectEqualStrings("42", pkFromKey("\"public\".\"t\"/\"42\""));
+    try testing.expectEqualStrings("", pkFromKey("\"public\".\"t\"/\"\""));
     try testing.expectEqualStrings("abc", pkFromKey("abc"));
 }
