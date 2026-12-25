@@ -1,0 +1,17 @@
+{
+  "name": "port-4440-contrast-budget",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --no-warnings --test tests/*.test.ts",
+    "sweep": "node --no-warnings verify/sweep.ts",
+    "readers": "node --no-warnings verify/readers.ts",
+    "vision": "node --no-warnings verify/vision.ts",
+    "bench": "node --no-warnings bench/recalc.ts"
+  },
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "culori": "4.0.2",
+    "playwright": "1.62.1"
+  }
+}

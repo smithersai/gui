@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>One session, three frames</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 16px; background: #0b0e14; color: #d6dae0 }
+  main { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
+  h2 { font-size: 15px; margin: 0 }
+  p { margin: 0 0 8px; min-height: 4.5em }
+  iframe { width: 100%; height: 70vh; border: 1px solid #333a45 }
+</style>
+<h1>One session, three frames</h1>
+<p>Each plays the same recorded session. Scroll up to look for line <code>#000000</code>, press Ctrl+F in the second or third and search for <code>E4000</code>, or make the window narrow.</p>
+<main>
+  <section><h2>Today</h2><p>The committed runtime, sent what tmux sends a watcher.</p><iframe title="Today" src="/index.html?runtime=today&stream=watcher.bin"></iframe></section>
+  <section><h2>xterm.js, improved</h2><p>Sent the pane's own output. Deep scrollback, tmux's widths, the session's size, search.</p><iframe title="xterm.js, improved" src="/index.html?runtime=xterm-plus&stream=pane.bin"></iframe></section>
+  <section><h2>Ledger</h2><p>Sent the pane's own output. History is text at this window's width.</p><iframe title="Ledger" src="/index.html?runtime=ledger&stream=pane.bin"></iframe></section>
+</main>
