@@ -424,22 +424,11 @@ struct RunsView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        let active = filteredRuns.filter { $0.status == .running || $0.status == .waitingApproval }
-                        let completed = filteredRuns.filter { $0.status == .finished }
-                        let failed = filteredRuns.filter { $0.status == .failed }
-                        let cancelled = filteredRuns.filter { $0.status == .cancelled }
-
-                        if !active.isEmpty {
-                            runSection("ACTIVE", runs: active)
-                        }
-                        if !completed.isEmpty {
-                            runSection("COMPLETED", runs: completed)
-                        }
-                        if !failed.isEmpty {
-                            runSection("FAILED", runs: failed)
-                        }
-                        if !cancelled.isEmpty {
-                            runSection("CANCELLED", runs: cancelled)
+                        ForEach(RunListSection.allCases, id: \.self) { section in
+                            let sectionRuns = filteredRuns.filter { $0.status.listSection == section }
+                            if !sectionRuns.isEmpty {
+                                runSection(section.rawValue, runs: sectionRuns)
+                            }
                         }
                     }
                     .padding(20)

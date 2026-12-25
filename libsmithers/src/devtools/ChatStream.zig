@@ -23,7 +23,9 @@ pub fn start(
     errdefer allocator.destroy(ctx);
     ctx.* = .{
         .allocator = allocator,
-        .stream = stream.retain(),
+        // Borrowed: EventStream.release() joins this thread before freeing the
+        // stream. A retained reference here would keep it from ever stopping.
+        .stream = stream,
         .run_id = try allocator.dupe(u8, run_id),
         .db_path = try allocator.dupe(u8, db_path),
         .poll_ms = resolvePollMs(),
@@ -31,7 +33,6 @@ pub fn start(
     errdefer {
         allocator.free(ctx.run_id);
         allocator.free(ctx.db_path);
-        ctx.stream.release();
     }
 
     const thread = try std.Thread.spawn(.{}, loop, .{ctx});
@@ -42,7 +43,6 @@ pub fn start(
 fn cleanup(raw: *anyopaque) void {
     const ctx: *Ctx = @ptrCast(@alignCast(raw));
     logx.event(log, "chat_stream_close", "run_id={s}", .{ctx.run_id});
-    ctx.stream.release();
     ctx.allocator.free(ctx.run_id);
     ctx.allocator.free(ctx.db_path);
     ctx.allocator.destroy(ctx);
@@ -117,4 +117,13 @@ fn sleepSlices(ctx: *Ctx) void {
         if (ctx.stream.stopRequested()) return;
         std.Thread.sleep(slice * std.time.ns_per_ms);
     }
+}
+
+test "freeing a chat stream stops its producer" {
+    // The testing allocator reports the producer context and stream as leaked
+    // if release() does not join the polling thread and run cleanup.
+    const stream = try EventStream.create(std.testing.allocator);
+    errdefer stream.destroy();
+    try start(std.testing.allocator, stream, "run-1", "/nonexistent/smithers.db");
+    stream.destroy();
 }

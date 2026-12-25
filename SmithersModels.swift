@@ -29,6 +29,27 @@ enum RunStatus: String, Codable, CaseIterable {
         case .unknown: return "UNKNOWN"
         }
     }
+
+    /// The runs list section that shows this status. The switch is exhaustive
+    /// so a new status cannot be left out of the list.
+    var listSection: RunListSection {
+        switch self {
+        case .running, .waitingApproval, .waitingEvent, .waitingTimer: return .active
+        case .finished: return .completed
+        case .failed: return .failed
+        case .cancelled: return .cancelled
+        case .stale, .orphaned, .unknown: return .other
+        }
+    }
+}
+
+/// Sections of the runs list, in display order.
+enum RunListSection: String, CaseIterable {
+    case active = "ACTIVE"
+    case completed = "COMPLETED"
+    case failed = "FAILED"
+    case cancelled = "CANCELLED"
+    case other = "OTHER"
 }
 
 struct RunSummary: Identifiable, Codable {
