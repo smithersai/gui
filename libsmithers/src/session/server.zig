@@ -26,6 +26,8 @@ const ClientConnection = struct {
     ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     attached_sessions: std.ArrayList(*NativeSession) = .empty,
+    /// Rest of a notification that the client had no room for.
+    unsent: std.ArrayList(u8) = .empty,
 
     fn create(allocator: Allocator, fd: posix.fd_t) !*ClientConnection {
         const connection = try allocator.create(ClientConnection);
@@ -45,8 +47,10 @@ const ClientConnection = struct {
         const prev = self.ref_count.fetchSub(1, .seq_cst);
         if (prev == 1) {
             var attached = self.takeAttachedSessions();
-            defer attached.deinit(self.allocator);
             for (attached.items) |session| session.release();
+            attached.deinit(self.allocator);
+            self.unsent.deinit(self.allocator);
+            posix.close(self.fd);
             self.allocator.destroy(self);
         }
     }
@@ -55,9 +59,11 @@ const ClientConnection = struct {
         return self.closed.load(.seq_cst);
     }
 
+    /// Disconnect the client. Other threads may still be using the descriptor,
+    /// so it stays open until the last reference is released.
     fn close(self: *ClientConnection) void {
         if (!self.closed.swap(true, .seq_cst)) {
-            posix.close(self.fd);
+            posix.shutdown(self.fd, .both) catch {};
         }
     }
 
@@ -66,10 +72,33 @@ const ClientConnection = struct {
         defer self.write_mutex.unlock();
 
         if (self.isClosed()) return error.ConnectionClosed;
-        writeAll(self.fd, bytes) catch |err| {
-            self.close();
-            return err;
-        };
+        errdefer self.close();
+        try self.sendUnsent(0);
+        try writeAll(self.fd, bytes);
+    }
+
+    /// Send a notification without waiting for the client, which may have
+    /// stopped reading. Keeps one that doesn't fit and drops those after it.
+    fn notify(self: *ClientConnection, bytes: []const u8) !void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        if (self.isClosed()) return error.ConnectionClosed;
+        errdefer self.close();
+        try self.sendUnsent(posix.MSG.DONTWAIT);
+        if (self.unsent.items.len > 0) return;
+        try self.unsent.appendSlice(self.allocator, bytes);
+        try self.sendUnsent(posix.MSG.DONTWAIT);
+    }
+
+    fn sendUnsent(self: *ClientConnection, flags: u32) !void {
+        var sent: usize = 0;
+        defer self.unsent.replaceRangeAssumeCapacity(0, sent, &.{});
+        while (sent < self.unsent.items.len) {
+            sent += posix.send(self.fd, self.unsent.items[sent..], flags) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => return err,
+            };
+        }
     }
 
     fn sendJsonWithFd(self: *ClientConnection, fd: posix.fd_t, payload: []const u8) !void {
@@ -77,10 +106,9 @@ const ClientConnection = struct {
         defer self.write_mutex.unlock();
 
         if (self.isClosed()) return error.ConnectionClosed;
-        fd_passing.sendJsonWithFd(self.fd, fd, payload) catch |err| {
-            self.close();
-            return err;
-        };
+        errdefer self.close();
+        try self.sendUnsent(0);
+        try fd_passing.sendJsonWithFd(self.fd, fd, payload);
     }
 
     fn trackAttachedSession(self: *ClientConnection, session: *NativeSession) !void {
@@ -709,7 +737,7 @@ pub const Server = struct {
 
         for (snapshot) |connection| {
             defer connection.release();
-            connection.write(payload) catch {
+            connection.notify(payload) catch {
                 self.unregisterConnection(connection);
             };
         }
@@ -916,4 +944,35 @@ test "spliceReplayField inserts field before closing brace" {
         "{\"id\":\"sess-1\",\"state\":\"detached\",\"replayBase64\":\"QUJD\"}",
         spliced,
     );
+}
+
+test "notifications do not wait for a client that stopped reading" {
+    const allocator = std.testing.allocator;
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    defer posix.close(sockets[1]);
+
+    const connection = try ClientConnection.create(allocator, sockets[0]);
+    defer connection.release();
+
+    // More than any default socket buffer holds.
+    const notification = "n" ** 999 ++ "\n";
+    for (0..4096) |_| try connection.notify(notification);
+
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(conn: *ClientConnection) void {
+            conn.write("response\n") catch {};
+            conn.close();
+        }
+    }.run, .{connection});
+    defer writer.join();
+
+    // Whatever was delivered is made of whole messages, then the response.
+    var count: usize = 0;
+    while (try readLine(allocator, sockets[1], 4096)) |line| : (count += 1) {
+        defer allocator.free(line);
+        if (std.mem.eql(u8, line, "response\n")) break;
+        try std.testing.expectEqualStrings(notification, line);
+    } else return error.MissingResponse;
+    try std.testing.expect(count > 0 and count < 4096);
 }
