@@ -390,8 +390,18 @@ public actor SessionController {
         defer { Darwin.close(fd) }
 
         try writeAll(fd: fd, bytes: request)
-        let line = try readLine(fd: fd, maxLen: 8 * 1024 * 1024)
+        // The daemon pushes notifications on every connection, so one can come
+        // before the response. Unlike a response, it names a method.
+        var line: Data
+        repeat {
+            line = try readLine(fd: fd, maxLen: 8 * 1024 * 1024)
+        } while Self.isNotification(line)
         return try decodeResult(line)
+    }
+
+    private static func isNotification(_ line: Data) -> Bool {
+        let root = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+        return root?["method"] != nil
     }
 
     private func encodeRequest(id: Int, method: String, params: [String: SessionRPCValue]) -> Data {

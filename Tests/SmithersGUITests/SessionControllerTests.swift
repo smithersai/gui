@@ -366,6 +366,20 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(list[1].rows, 30)
     }
 
+    func testCallSkipsNotificationsThatPrecedeTheResponse() async throws {
+        let daemon = try FakeDaemon { _ in
+            FakeDaemonResponse(jsonLine: Data(#"""
+            {"jsonrpc":"2.0","method":"session_exited","params":{"session_id":"sess-9","pid":9}}
+            {"id":1,"result":{"version":"0.1.0","pid":123,"sessions":0}}
+            """#.utf8))
+        }
+        daemon.start()
+
+        let result = try await SessionController(socketPathOverride: daemon.socketPath).ping()
+        XCTAssertEqual(result.version, "0.1.0")
+        await fulfillment(of: [daemon.requestReceived], timeout: 2.0)
+    }
+
     func testErrorResponseThrowsRpcError() async throws {
         let daemon = try FakeDaemon { _ in
             FakeDaemonResponse(
