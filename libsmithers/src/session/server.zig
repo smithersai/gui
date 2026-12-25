@@ -30,6 +30,9 @@ const ClientConnection = struct {
     unsent: std.ArrayList(u8) = .empty,
 
     fn create(allocator: Allocator, fd: posix.fd_t) !*ClientConnection {
+        // A peer can ask for a large replay and then stop reading it. A
+        // blocking response would hold write_mutex and stall broadcasts.
+        try setSendTimeout(fd, 5000);
         const connection = try allocator.create(ClientConnection);
         connection.* = .{
             .allocator = allocator,
@@ -806,6 +809,13 @@ fn readLine(allocator: Allocator, fd: posix.fd_t, max_len: usize) !?[]u8 {
     }
 }
 
+fn setSendTimeout(fd: posix.fd_t, ms: u32) !void {
+    var timeout = std.mem.zeroes(posix.timeval);
+    timeout.sec = @intCast(ms / 1000);
+    timeout.usec = @intCast((ms % 1000) * 1000);
+    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+}
+
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
@@ -975,4 +985,21 @@ test "notifications do not wait for a client that stopped reading" {
         try std.testing.expectEqualStrings(notification, line);
     } else return error.MissingResponse;
     try std.testing.expect(count > 0 and count < 4096);
+}
+
+test "a client that stops reading a response is disconnected" {
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    defer posix.close(sockets[1]);
+    const connection = try ClientConnection.create(std.testing.allocator, sockets[0]);
+    defer connection.release();
+    try setSendTimeout(sockets[0], 100);
+    const size: c_int = 4096;
+    try posix.setsockopt(sockets[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&size));
+    const large = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(large);
+    @memset(large, 'x');
+    try std.testing.expectError(error.WouldBlock, connection.write(large));
+    try std.testing.expect(connection.isClosed());
+    try std.testing.expectError(error.ConnectionClosed, connection.notify("later\n"));
 }
