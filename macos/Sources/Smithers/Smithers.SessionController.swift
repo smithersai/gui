@@ -169,15 +169,13 @@ public actor SessionController {
 
         try writeAll(fd: fd, bytes: request)
         let (payload, ptyFd) = try recvJSONWithFd(fd: fd, maxPayload: 1024 * 1024)
-        guard let ptyFd = ptyFd else {
-            throw SessionControllerError.attachMissingFd
-        }
-
         do {
+            // An error response has no fd, so decode first to report its message.
             let info: SessionInfo = try decodeResult(payload)
+            guard let ptyFd else { throw SessionControllerError.attachMissingFd }
             return (info: info, ptyFd: ptyFd)
         } catch {
-            Darwin.close(ptyFd)
+            if let ptyFd { Darwin.close(ptyFd) }
             throw error
         }
     }
@@ -514,12 +512,41 @@ public actor SessionController {
         throw SessionControllerError.decodingFailed("response too large")
     }
 
+    // Read the response line along with the fd sent by the daemon. A long line
+    // takes several recvmsg calls, and the fd comes with its first bytes.
+    private func recvJSONWithFd(fd: Int32, maxPayload: Int) throws -> (Data, Int32?) {
+        var line = Data()
+        var receivedFd: Int32?
+        do {
+            while line.count <= maxPayload {
+                let (chunk, chunkFd) = try recvChunkWithFd(fd: fd)
+                if let chunkFd {
+                    if receivedFd == nil { receivedFd = chunkFd } else { Darwin.close(chunkFd) }
+                }
+                var rest = chunk[...]
+                while let newline = rest.firstIndex(of: 0x0A) {
+                    line.append(rest[..<newline])
+                    guard line.count <= maxPayload else { throw SessionControllerError.decodingFailed("response too large") }
+                    if !Self.isNotification(line) { return (line, receivedFd) }
+                    line.removeAll(keepingCapacity: true)
+                    rest = rest[(newline + 1)...]
+                }
+                line.append(rest)
+            }
+            throw SessionControllerError.decodingFailed("response too large")
+        } catch {
+            if let receivedFd { Darwin.close(receivedFd) }
+            throw error
+        }
+    }
+
     // recvmsg with ancillary data to pick up a single SCM_RIGHTS fd.
     // Layout mirrors libsmithers/src/session/fd_passing.zig sender:
     //   cmsghdr { cmsg_len: socklen_t, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS }
     //   followed by one Int32 fd, with CMSG_ALIGN padding.
     // On Darwin SOL_SOCKET == 0xFFFF, SCM_RIGHTS == 0x01, and cmsg_len uses socklen_t.
-    private func recvJSONWithFd(fd: Int32, maxPayload: Int) throws -> (Data, Int32?) {
+    private func recvChunkWithFd(fd: Int32) throws -> (Data, Int32?) {
+        let maxPayload = 64 * 1024
         let payloadBuf = UnsafeMutableRawPointer.allocate(byteCount: maxPayload, alignment: 8)
         defer { payloadBuf.deallocate() }
 
@@ -551,14 +578,7 @@ public actor SessionController {
             }
             if n == 0 { throw SessionControllerError.daemonUnavailable }
 
-            // Trim payload to first newline (line-delimited JSON).
             let data = Data(bytes: payloadBuf, count: n)
-            let line: Data
-            if let nl = data.firstIndex(of: 0x0A) {
-                line = data.prefix(upTo: nl)
-            } else {
-                line = data
-            }
 
             var extractedFd: Int32? = nil
             let cmsgLen = Int(msg.msg_controllen)
@@ -575,7 +595,7 @@ public actor SessionController {
                 }
             }
 
-            return (Data(line), extractedFd)
+            return (data, extractedFd)
         }
     }
 
