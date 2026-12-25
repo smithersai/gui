@@ -1,0 +1,36 @@
+--- a/libsmithers/cli/session-connect.zig
++++ b/libsmithers/cli/session-connect.zig
+@@ -70,8 +70,16 @@
+     defer allocator.free(attach_req);
+     try writeAll(socket_fd, attach_req);
+ 
+-    const received = try fd_passing.recvFd(allocator, socket_fd, attach_payload_max);
++    var received = try fd_passing.recvFd(allocator, socket_fd, attach_payload_max);
+     defer received.deinit(allocator);
++    while (!std.mem.endsWith(u8, received.payload, "\n") and received.payload.len < attach_payload_max) {
++        var more: [buffer_size]u8 = undefined;
++        const n = try posix.read(socket_fd, &more);
++        if (n == 0) break;
++        const joined = try std.mem.concat(allocator, u8, &.{ received.payload, more[0..n] });
++        allocator.free(received.payload);
++        received.payload = joined;
++    }
+     const pty_fd = received.fd;
+     errdefer posix.close(pty_fd);
+ 
+--- a/libsmithers/src/session/server.zig
++++ b/libsmithers/src/session/server.zig
+@@ -44,10 +44,11 @@
+     fn release(self: *ClientConnection) void {
+         const prev = self.ref_count.fetchSub(1, .seq_cst);
+         if (prev == 1) {
++            const allocator = self.allocator;
+             var attached = self.takeAttachedSessions();
+-            defer attached.deinit(self.allocator);
+             for (attached.items) |session| session.release();
+-            self.allocator.destroy(self);
++            attached.deinit(allocator);
++            allocator.destroy(self);
+         }
+     }
+ 

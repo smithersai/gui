@@ -1,0 +1,61 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.381
+Smithers GUI is a native Mac app for coding agents and their workflows.
+
+2
+00:00:05.461 --> 00:00:10.477
+One window holds workflow runs, agent sessions, terminals and tickets.
+
+3
+00:00:11.457 --> 00:00:15.441
+The first 17 days, in April 2026, brought 620 commits.
+
+4
+00:00:15.521 --> 00:00:20.085
+Then main went quiet, with one commit from May through October.
+
+5
+00:00:20.165 --> 00:00:24.085
+Work resumed in late November, with 28 commits since.
+
+6
+00:00:25.065 --> 00:00:30.403
+The largest part is now the web client, moved in from Smithers in November.
+
+7
+00:00:30.483 --> 00:00:35.564
+The README calls the app early and unstable until about mid-March 2027.
+
+8
+00:00:36.544 --> 00:00:41.625
+The workflow engine behind it kept shipping: 92 npm versions by August.
+
+9
+00:00:41.705 --> 00:00:46.721
+It continues under a new name, smthrs, now at a 1.0 release candidate.
+
+10
+00:00:47.701 --> 00:00:51.814
+How many people use it? We found no dated public figure.
+
+11
+00:00:51.894 --> 00:00:56.781
+Commits and releases show activity. They say nothing about adoption.
+
+12
+00:00:57.761 --> 00:01:02.067
+tmux already keeps terminals alive, and the app can use it.
+
+13
+00:01:02.147 --> 00:01:07.808
+cmux is the closest neighbour: a Mac terminal for agents, also built on Ghostty.
+
+14
+00:01:07.888 --> 00:01:13.485
+Vibe Kanban is shutting down. Smithers GUI puts workflow runs beside terminals.
+
+15
+00:01:14.465 --> 00:01:20.126
+Next, watch the March target, the engine's 1.0 release and a first usage figure.
