@@ -1,0 +1,36 @@
+/* The rows. `lens.ts` keeps ROW_HEIGHT equal to the line height here. */
+.lens {
+  --lens-symbol: color-mix(in srgb, currentColor 18%, transparent);
+  --lens-cursor: color-mix(in srgb, currentColor 88%, transparent);
+  --lens-cursor-text: Canvas;
+  --lens-error: #c62828;
+  --lens-warning: #9a6700;
+  --lens-info: #0969da;
+  display: block;
+  min-width: 0;
+  padding-block: 8px;
+  font: 13px/20px ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  tab-size: 2;
+}
+/* Contained whether skipped or not, so a frame never walks the rows of a chunk off screen. */
+.lens-chunk { contain: layout paint style; content-visibility: auto; }
+/* Not positioned: that would give every line of the file a paint layer. */
+.lens-row {
+  min-height: 20px;
+  color: var(--lens-ink, inherit);
+  padding-inline: calc((var(--lens-digits) + 3) * 1ch) 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* The number is drawn, not text: find, copy and speech see only the file. */
+.lens-row[data-line]::before {
+  display: inline-block;
+  inline-size: calc(var(--lens-digits) * 1ch);
+  margin-inline: calc((var(--lens-digits) + 2) * -1ch) 2ch;
+  color: color-mix(in srgb, currentColor 62%, transparent);
+  content: attr(data-line);
+  content: attr(data-line) / "";
+  text-align: end;
+}
+.lens-row[aria-current] { background: color-mix(in srgb, #ffd54a 30%, transparent); }
+.lens:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }

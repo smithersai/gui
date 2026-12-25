@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>PORT-4437</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #ccc; }
+  #bar[hidden] { display: none; }
+  #view { flex: 1; min-height: 0; overflow: auto; }
+</style>
+</head>
+<body>
+<form id="bar">
+  <select name="file" aria-label="File"></select>
+  <button name="view" value="current">Current</button>
+  <button name="view" value="windowed">Current, windowed</button>
+  <button name="view" value="lens">Lens</button>
+  <output></output>
+</form>
+<div id="view"></div>
+<script type="module" src="./main.tsx"></script>
+</body>
+</html>
