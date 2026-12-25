@@ -11,15 +11,6 @@ const Cmsghdr = extern struct {
     cmsg_type: c_int,
 };
 
-pub const ReceivedFd = struct {
-    fd: posix.fd_t,
-    payload: []u8,
-
-    pub fn deinit(self: ReceivedFd, allocator: std.mem.Allocator) void {
-        allocator.free(self.payload);
-    }
-};
-
 pub fn sendJsonWithFd(socket_fd: posix.fd_t, fd: posix.fd_t, json_payload: []const u8) !void {
     try sendFd(socket_fd, fd, json_payload);
 }
@@ -53,61 +44,105 @@ pub fn sendFd(socket_fd: posix.fd_t, fd: posix.fd_t, payload: []const u8) !void 
         .controllen = @intCast(control.len),
         .flags = 0,
     };
-    _ = try posix.sendmsg(socket_fd, &msg, 0);
+    // The descriptor goes with the first byte. An interrupted send can stop
+    // short, so write whatever is left as ordinary data.
+    var sent = try posix.sendmsg(socket_fd, &msg, 0);
+    while (sent < payload.len) sent += try posix.write(socket_fd, payload[sent..]);
 }
 
-pub fn recvFd(allocator: std.mem.Allocator, socket_fd: posix.fd_t, max_payload: usize) !ReceivedFd {
-    const payload = try allocator.alloc(u8, max_payload);
-    errdefer allocator.free(payload);
+/// Reads newline-terminated messages from a stream socket, along with a
+/// descriptor sent with any of them. One recvmsg can return part of a message
+/// or several messages.
+pub const MessageReader = struct {
+    allocator: std.mem.Allocator,
+    socket_fd: posix.fd_t,
+    max_message: usize,
+    buffer: std.ArrayList(u8) = .empty,
+    /// Length of the message returned by the last `next`, with its newline.
+    consumed: usize = 0,
+    /// First descriptor received. `deinit` closes it.
+    fd: ?posix.fd_t = null,
 
-    var iov = [_]posix.iovec{.{
-        .base = payload.ptr,
-        .len = payload.len,
-    }};
+    const chunk_size = 64 * 1024;
 
-    var control: [cmsgSpace(@sizeOf(posix.fd_t))]u8 align(@alignOf(Cmsghdr)) = undefined;
-    @memset(&control, 0);
+    pub fn init(allocator: std.mem.Allocator, socket_fd: posix.fd_t, max_message: usize) MessageReader {
+        return .{ .allocator = allocator, .socket_fd = socket_fd, .max_message = max_message };
+    }
 
-    var msg: posix.msghdr = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = @intCast(iov.len),
-        .control = &control,
-        .controllen = @intCast(control.len),
-        .flags = 0,
-    };
+    pub fn deinit(self: *MessageReader) void {
+        if (self.fd) |fd| posix.close(fd);
+        self.buffer.deinit(self.allocator);
+    }
 
-    const read_len = while (true) {
-        const rc = posix.system.recvmsg(socket_fd, &msg, 0);
-        switch (posix.errno(rc)) {
-            .SUCCESS => break @as(usize, @intCast(rc)),
-            .INTR => continue,
-            .AGAIN => return error.WouldBlock,
-            .BADF => unreachable,
-            .FAULT => unreachable,
-            .INVAL => unreachable,
-            .NOTSOCK => return error.FileDescriptorNotASocket,
-            else => |err| return posix.unexpectedErrno(err),
+    /// The next message without its newline. The slice is valid until the
+    /// following call.
+    pub fn next(self: *MessageReader) ![]const u8 {
+        self.buffer.replaceRangeAssumeCapacity(0, self.consumed, &.{});
+        self.consumed = 0;
+
+        var scanned: usize = 0;
+        while (true) {
+            if (std.mem.indexOfScalarPos(u8, self.buffer.items, scanned, '\n')) |end| {
+                if (end > self.max_message) return error.MessageTooLong;
+                self.consumed = end + 1;
+                return self.buffer.items[0..end];
+            }
+            scanned = self.buffer.items.len;
+            if (scanned > self.max_message) return error.MessageTooLong;
+            try self.receive();
         }
-    };
+    }
 
-    const header: *const Cmsghdr = @ptrCast(@alignCast(&control[0]));
+    fn receive(self: *MessageReader) !void {
+        try self.buffer.ensureUnusedCapacity(self.allocator, chunk_size);
+        const chunk = self.buffer.unusedCapacitySlice()[0..chunk_size];
+        var iov = [_]posix.iovec{.{ .base = chunk.ptr, .len = chunk.len }};
+
+        var control: [cmsgSpace(@sizeOf(posix.fd_t))]u8 align(@alignOf(Cmsghdr)) = undefined;
+        @memset(&control, 0);
+
+        var msg: posix.msghdr = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = @intCast(iov.len),
+            .control = &control,
+            .controllen = @intCast(control.len),
+            .flags = 0,
+        };
+
+        const read_len = while (true) {
+            const rc = posix.system.recvmsg(self.socket_fd, &msg, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS => break @as(usize, @intCast(rc)),
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .BADF => unreachable,
+                .FAULT => unreachable,
+                .INVAL => unreachable,
+                .NOTSOCK => return error.FileDescriptorNotASocket,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        };
+
+        if (receivedFd(&control)) |fd| {
+            if (self.fd == null) self.fd = fd else posix.close(fd);
+        }
+        if (read_len == 0) return error.EndOfStream;
+        self.buffer.items.len += read_len;
+    }
+};
+
+fn receivedFd(control: *align(@alignOf(Cmsghdr)) const [cmsgSpace(@sizeOf(posix.fd_t))]u8) ?posix.fd_t {
+    const header: *const Cmsghdr = @ptrCast(control);
     if (@as(usize, @intCast(header.cmsg_len)) < cmsgLen(@sizeOf(posix.fd_t)) or
         header.cmsg_level != solSocket() or
-        header.cmsg_type != scmRights())
-    {
-        return error.MissingFileDescriptor;
-    }
+        header.cmsg_type != scmRights()) return null;
 
     const data_offset = cmsgAlign(@sizeOf(Cmsghdr));
     const fd_ptr: *const posix.fd_t = @ptrCast(@alignCast(&control[data_offset]));
-    const exact_payload = try allocator.dupe(u8, payload[0..read_len]);
-    allocator.free(payload);
-    return .{
-        .fd = fd_ptr.*,
-        .payload = exact_payload,
-    };
+    return fd_ptr.*;
 }
 
 fn cmsgAlign(len: usize) usize {
@@ -148,13 +183,45 @@ test "SCM_RIGHTS sends and receives a file descriptor" {
     defer file.close();
 
     try sendFd(sockets[0], file.handle, "{\"ok\":true}\n");
-    const received = try recvFd(std.testing.allocator, sockets[1], 128);
-    defer received.deinit(std.testing.allocator);
-    defer posix.close(received.fd);
+    var reader: MessageReader = .init(std.testing.allocator, sockets[1], 128);
+    defer reader.deinit();
 
-    try std.testing.expectEqualStrings("{\"ok\":true}\n", received.payload);
+    try std.testing.expectEqualStrings("{\"ok\":true}", try reader.next());
 
     var byte: [1]u8 = undefined;
-    const n = try posix.read(received.fd, &byte);
+    const n = try posix.read(reader.fd.?, &byte);
     try std.testing.expect(n > 0);
+}
+
+test "MessageReader reassembles split messages and rejects long ones" {
+    if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    defer posix.close(sockets[1]);
+
+    const large = try std.testing.allocator.alloc(u8, 400_000);
+    defer std.testing.allocator.free(large);
+    @memset(large, 'x');
+    large[large.len - 1] = '\n';
+
+    const sender = try std.Thread.spawn(.{}, struct {
+        fn run(fd: posix.fd_t, payload: []const u8) void {
+            defer posix.close(fd);
+            _ = posix.write(fd, "first\n") catch return;
+            sendFd(fd, fd, payload) catch return;
+            _ = posix.write(fd, "second\nunterminated") catch return;
+        }
+    }.run, .{ sockets[0], large });
+    defer sender.join();
+
+    var reader: MessageReader = .init(std.testing.allocator, sockets[1], large.len - 1);
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("first", try reader.next());
+    try std.testing.expectEqualStrings(large[0 .. large.len - 1], try reader.next());
+    try std.testing.expect(reader.fd != null);
+    try std.testing.expectEqualStrings("second", try reader.next());
+
+    reader.max_message = 4;
+    try std.testing.expectError(error.MessageTooLong, reader.next());
 }
