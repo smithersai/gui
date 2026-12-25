@@ -135,7 +135,7 @@ public final class SmithersRuntime {
                                 smithers_error_free(err)
                                 throw SmithersRuntimeError(code: err.code, message: msg)
                             }
-                            return RuntimeSession(raw: raw!)
+                            return RuntimeSession(raw: raw!, runtime: self)
                         }
                     }
                 }
@@ -148,17 +148,20 @@ public final class SmithersRuntime {
     }
 }
 
-/// A single engine connection. Owns the transport + bounded cache in Zig.
+/// One attached terminal. Keeps its `RuntimeSession` alive until `detach`,
+/// because the core frees every PTY together with the session that owns it.
 public final class RuntimePTY {
     public private(set) var handle: UInt64?
 
     #if canImport(CSmithersKit)
     fileprivate var raw: UnsafeMutableRawPointer?
+    private var session: RuntimeSession?
     #endif
 
     #if canImport(CSmithersKit)
-    fileprivate init(raw: UnsafeMutableRawPointer) {
+    fileprivate init(raw: UnsafeMutableRawPointer, session: RuntimeSession) {
         self.raw = raw
+        self.session = session
         self.handle = smithers_core_pty_public_handle(raw)
     }
     #endif
@@ -207,19 +210,25 @@ public final class RuntimePTY {
         guard let raw else { return }
         smithers_core_detach_pty(raw)
         self.raw = nil
+        self.session = nil
         #endif
     }
 }
 
+/// A single engine connection. Owns the transport + bounded cache in Zig.
+/// Keeps its `SmithersRuntime` alive: freeing the core destroys every session
+/// it opened, so the core must not go away before `smithers_core_disconnect`.
 public final class RuntimeSession {
     #if canImport(CSmithersKit)
     fileprivate let raw: UnsafeMutableRawPointer
     fileprivate let eventBox: EventBox
+    private let runtime: SmithersRuntime
     #endif
 
     #if canImport(CSmithersKit)
-    fileprivate init(raw: UnsafeMutableRawPointer) {
+    fileprivate init(raw: UnsafeMutableRawPointer, runtime: SmithersRuntime) {
         self.raw = raw
+        self.runtime = runtime
         self.eventBox = EventBox()
     }
     #endif
@@ -353,7 +362,7 @@ public final class RuntimeSession {
                 smithers_error_free(err)
                 throw SmithersRuntimeError(code: err.code, message: msg)
             }
-            return RuntimePTY(raw: handle!)
+            return RuntimePTY(raw: handle!, session: self)
         }
         #else
         _ = sessionID

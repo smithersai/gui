@@ -17,6 +17,8 @@ import SmithersRuntime
 /// Dependency-inject abstractions for the SmithersAuth types — kept as
 /// protocols here so `SmithersStore` target doesn't import SmithersAuth
 /// directly (that module lives in a sibling package directory).
+///
+/// The runtime calls both methods from its own worker threads.
 public protocol StoreTokenSource: AnyObject {
     func currentAccessTokenOrNil() -> String?
     func expiresAt() -> Date?
@@ -45,20 +47,26 @@ public final class SmithersSessionLifecycle {
         tokenSource: StoreTokenSource,
         engineConfig: EngineConfig
     ) throws -> SmithersSessionLifecycle {
-        let provider: CredentialsProvider = { [weak tokenSource] in
-            guard let token = tokenSource?.currentAccessTokenOrNil(), !token.isEmpty else {
+        let runtime = try SmithersRuntime(credentials: credentialsProvider(for: tokenSource))
+        let session = try runtime.connect(engineConfig)
+        let store = SmithersStore(session: session)
+        return SmithersSessionLifecycle(runtime: runtime, session: session, store: store)
+    }
+
+    /// The provider keeps `tokenSource` alive for as long as the runtime can ask
+    /// for credentials. Hosts pass a short-lived adapter that nothing else
+    /// retains, and a released source would read as an expired session.
+    static func credentialsProvider(for tokenSource: StoreTokenSource) -> CredentialsProvider {
+        return {
+            guard let token = tokenSource.currentAccessTokenOrNil(), !token.isEmpty else {
                 return nil // emits AUTH_EXPIRED downstream
             }
             return SmithersCredentials(
                 bearer: token,
-                expiresAt: tokenSource?.expiresAt(),
+                expiresAt: tokenSource.expiresAt(),
                 refreshToken: nil
             )
         }
-        let runtime = try SmithersRuntime(credentials: provider)
-        let session = try runtime.connect(engineConfig)
-        let store = SmithersStore(session: session)
-        return SmithersSessionLifecycle(runtime: runtime, session: session, store: store)
     }
 
     /// Call from `TokenManager.signOut()` via a `SessionWipeHandler` shim.

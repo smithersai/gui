@@ -469,7 +469,7 @@ final class RemoteModeController: ObservableObject {
         startSlowBootTimer(start: start)
 
         do {
-            let tokenSource = AuthTokenSourceShim(auth: authModel)
+            let tokenSource = AuthTokenSourceShim(tokens: authModel.tokens)
             let config = EngineConfig(
                 engineID: "default",
                 baseURL: serverBaseURL.absoluteString,
@@ -727,16 +727,16 @@ final class RemoteModeController: ObservableObject {
 
 /// Bridges `SmithersAuth.TokenManager` to the opaque `StoreTokenSource`
 /// protocol `SmithersStore` expects. Keeps `SmithersStore` free of any
-/// direct SmithersAuth import.
+/// direct SmithersAuth import. The runtime asks for credentials from its
+/// worker threads, so this holds the lock-protected `TokenManager` and never
+/// touches the main-actor `AuthViewModel`.
 private final class AuthTokenSourceShim: StoreTokenSource {
-    private let auth: AuthViewModel
+    private let tokens: TokenManager
 
-    init(auth: AuthViewModel) { self.auth = auth }
+    init(tokens: TokenManager) { self.tokens = tokens }
 
     func currentAccessTokenOrNil() -> String? {
-        return MainActor.assumeIsolated {
-            try? auth.tokens.currentAccessToken()
-        }
+        try? tokens.currentAccessToken()
     }
 
     func expiresAt() -> Date? {

@@ -23,6 +23,20 @@ import Combine
 import SmithersRuntime
 #endif
 
+/// A write that did not take effect: the server rejected it, or the request
+/// never completed (`status` is 0).
+public struct StoreWriteError: Error, Equatable, LocalizedError {
+    public let status: Int
+    public let body: String
+
+    public var errorDescription: String? {
+        let summary = status == 0
+            ? "The change could not be sent"
+            : "The server rejected the change (HTTP \(status))"
+        return body.isEmpty ? "\(summary)." : "\(summary): \(body)"
+    }
+}
+
 /// Surface the UI layer talks to. Concrete implementations:
 ///   - `SmithersStore` (production, wraps `RuntimeSession`)
 ///   - `InMemorySmithersStore` (tests)
@@ -39,6 +53,9 @@ public protocol SmithersStoreProtocol: AnyObject {
     /// The returned payload is the `writeAck` body (if any); stores
     /// re-read from cache on the echo event — callers generally do not
     /// need to inspect the ack payload.
+    ///
+    /// Throws `StoreWriteError` when the write failed, and `CancellationError`
+    /// when sign-out abandons it.
     func dispatch(_ request: ActionRequest, echoTable: String?) async throws -> String?
 
     /// Wipe the local cache and drop all subscriptions. Called from
@@ -206,9 +223,19 @@ public final class SmithersStore: SmithersStoreProtocol, @unchecked Sendable {
             return
         }
 
+        guard ok else {
+            pendingEchoes.removeValue(forKey: fid)
+            dispatchLock.unlock()
+            pending.continuation.resume(throwing: StoreWriteError(
+                status: (obj["status"] as? NSNumber)?.intValue ?? 0,
+                body: obj["body"] as? String ?? ""
+            ))
+            return
+        }
+
         pending.ackPayload = payload
         pending.didAck = true
-        if pending.table == nil || !ok || pending.didSeeShapeEcho {
+        if pending.table == nil || pending.didSeeShapeEcho {
             pendingEchoes.removeValue(forKey: fid)
             dispatchLock.unlock()
             pending.continuation.resume(returning: payload)
@@ -222,20 +249,22 @@ public final class SmithersStore: SmithersStoreProtocol, @unchecked Sendable {
     // MARK: - Pessimistic write
 
     public func dispatch(_ request: ActionRequest, echoTable: String?) async throws -> String? {
-        let fid = try session.write(action: request.kind.rawValue, payloadJSON: request.payloadJSON)
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
-            dispatchLock.lock()
-            pendingEchoes[fid] = PendingEcho(table: echoTable, continuation: cont)
-            dispatchLock.unlock()
-        }
+        try await dispatch(action: request.kind.rawValue, payloadJSON: request.payloadJSON, echoTable: echoTable)
     }
 
     public func dispatch(action: String, payloadJSON: String, echoTable: String?) async throws -> String? {
-        let fid = try session.write(action: action, payloadJSON: payloadJSON)
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
+            // The ack can arrive before `write` returns its future. Holding the
+            // lock until the future is registered makes the ack wait for it.
             dispatchLock.lock()
-            pendingEchoes[fid] = PendingEcho(table: echoTable, continuation: cont)
-            dispatchLock.unlock()
+            do {
+                let fid = try session.write(action: action, payloadJSON: payloadJSON)
+                pendingEchoes[fid] = PendingEcho(table: echoTable, continuation: cont)
+                dispatchLock.unlock()
+            } catch {
+                dispatchLock.unlock()
+                cont.resume(throwing: error)
+            }
         }
     }
 
@@ -250,6 +279,13 @@ public final class SmithersStore: SmithersStoreProtocol, @unchecked Sendable {
         workspaces.clear()
         agentSessions.clear()
         devtoolsSnapshots.clear()
+
+        // No ack or echo is coming any more: release the callers still waiting.
+        dispatchLock.lock()
+        let abandoned = pendingEchoes.values.map(\.continuation)
+        pendingEchoes.removeAll()
+        dispatchLock.unlock()
+        abandoned.forEach { $0.resume(throwing: CancellationError()) }
     }
 }
 
