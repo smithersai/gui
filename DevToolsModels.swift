@@ -890,7 +890,10 @@ struct NodeDiffPatch: Codable, Equatable, Identifiable, Sendable {
 
     var isBinary: Bool {
         if binaryContent != nil { return true }
-        return diff.contains("GIT binary patch") || diff.contains("Binary files ")
+        // Git writes these at the start of a line; file content has a prefix.
+        return diff.split(whereSeparator: \.isNewline).contains {
+            $0 == "GIT binary patch" || $0.hasPrefix("Binary files ")
+        }
     }
 
     var binarySizeBytes: Int? {

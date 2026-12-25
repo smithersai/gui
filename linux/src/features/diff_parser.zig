@@ -233,6 +233,13 @@ pub fn parse(alloc: std.mem.Allocator, diff: []const u8, options: Options) !Resu
         line_number += 1;
         const line = std.mem.trimRight(u8, raw_line, "\r");
 
+        // While the hunk header still promises lines for a side, "--- x" is a
+        // deleted "-- x" and "+++ x" an added "++ x", not file headers.
+        const old_open = if (current_meta) |meta| old_line - meta.old_start < meta.old_count else false;
+        const new_open = if (current_meta) |meta| new_line - meta.new_start < meta.new_count else false;
+        const is_deletion = std.mem.startsWith(u8, line, "-") and (old_open or !std.mem.startsWith(u8, line, "---"));
+        const is_addition = std.mem.startsWith(u8, line, "+") and (new_open or !std.mem.startsWith(u8, line, "+++"));
+
         if (std.mem.startsWith(u8, line, "diff --git ") or
             std.mem.startsWith(u8, line, "index ") or
             std.mem.startsWith(u8, line, "similarity index "))
@@ -268,7 +275,7 @@ pub fn parse(alloc: std.mem.Allocator, diff: []const u8, options: Options) !Resu
             continue;
         }
 
-        if (std.mem.startsWith(u8, line, "--- ")) {
+        if (!is_deletion and std.mem.startsWith(u8, line, "--- ")) {
             const parsed = parsePathHeader(line, "--- ");
             if (std.mem.eql(u8, parsed, "/dev/null")) {
                 result.file.status = .added;
@@ -278,7 +285,7 @@ pub fn parse(alloc: std.mem.Allocator, diff: []const u8, options: Options) !Resu
             }
             continue;
         }
-        if (std.mem.startsWith(u8, line, "+++ ")) {
+        if (!is_addition and std.mem.startsWith(u8, line, "+++ ")) {
             const parsed = parsePathHeader(line, "+++ ");
             if (std.mem.eql(u8, parsed, "/dev/null")) {
                 result.file.status = .deleted;
@@ -319,7 +326,7 @@ pub fn parse(alloc: std.mem.Allocator, diff: []const u8, options: Options) !Resu
 
         if (current_meta == null) continue;
 
-        if (std.mem.startsWith(u8, line, "+") and !std.mem.startsWith(u8, line, "+++")) {
+        if (is_addition) {
             try current_lines.append(alloc, .{
                 .kind = .addition,
                 .text = try alloc.dupe(u8, line[1..]),
@@ -330,7 +337,7 @@ pub fn parse(alloc: std.mem.Allocator, diff: []const u8, options: Options) !Resu
             continue;
         }
 
-        if (std.mem.startsWith(u8, line, "-") and !std.mem.startsWith(u8, line, "---")) {
+        if (is_deletion) {
             try current_lines.append(alloc, .{
                 .kind = .deletion,
                 .text = try alloc.dupe(u8, line[1..]),
@@ -556,4 +563,27 @@ test "malformed header can warn instead of fail" {
     defer parsed.deinit(std.testing.allocator);
     try std.testing.expect(parsed.file.partial_parse);
     try std.testing.expectEqual(@as(usize, 1), parsed.warnings.items[0].line);
+}
+
+test "hunk lines that look like file headers stay in the hunk" {
+    var parsed = try parse(std.testing.allocator,
+        \\--- a/schema.sql
+        \\+++ b/schema.sql
+        \\@@ -1,3 +1,2 @@
+        \\--- drop the old table
+        \\---
+        \\+++ counter
+        \\ SELECT 1;
+    , .{ .path = "schema.sql" });
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("schema.sql", parsed.file.path);
+    try std.testing.expectEqualStrings("schema.sql", parsed.file.old_path.?);
+
+    const lines = parsed.file.hunks.items[0].lines.items;
+    try std.testing.expectEqual(@as(usize, 4), lines.len);
+    try std.testing.expectEqualStrings("-- drop the old table", lines[0].text);
+    try std.testing.expectEqualStrings("--", lines[1].text);
+    try std.testing.expectEqualStrings("++ counter", lines[2].text);
+    try std.testing.expectEqual(@as(?usize, 3), lines[3].old_line_number);
+    try std.testing.expectEqual(@as(?usize, 2), lines[3].new_line_number);
 }

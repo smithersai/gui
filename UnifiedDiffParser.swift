@@ -156,6 +156,13 @@ enum UnifiedDiffParser {
         for (zeroIndex, line) in lines.enumerated() {
             let lineNumber = zeroIndex + 1
 
+            // While the hunk header still promises lines for a side, "--- x" is a
+            // deleted "-- x" and "+++ x" an added "++ x", not file headers.
+            let oldOpen = currentHunkMeta.map { oldLine - $0.oldStart < $0.oldCount } ?? false
+            let newOpen = currentHunkMeta.map { newLine - $0.newStart < $0.newCount } ?? false
+            let isDeletion = line.hasPrefix("-") && (oldOpen || !line.hasPrefix("---"))
+            let isAddition = line.hasPrefix("+") && (newOpen || !line.hasPrefix("+++"))
+
             if line.hasPrefix("diff --git ") || line.hasPrefix("index ") || line.hasPrefix("similarity index ") {
                 continue
             }
@@ -186,7 +193,7 @@ enum UnifiedDiffParser {
                 continue
             }
 
-            if line.hasPrefix("--- ") {
+            if !isDeletion, line.hasPrefix("--- ") {
                 let parsed = parsePathHeader(line, prefix: "--- ")
                 if parsed == "/dev/null" {
                     status = .added
@@ -196,7 +203,7 @@ enum UnifiedDiffParser {
                 }
                 continue
             }
-            if line.hasPrefix("+++ ") {
+            if !isAddition, line.hasPrefix("+++ ") {
                 let parsed = parsePathHeader(line, prefix: "+++ ")
                 if parsed == "/dev/null" {
                     status = .deleted
@@ -240,7 +247,7 @@ enum UnifiedDiffParser {
                 continue
             }
 
-            if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            if isAddition {
                 currentHunkLines.append(UnifiedDiffLine(
                     kind: .addition,
                     text: String(line.dropFirst()),
@@ -254,7 +261,7 @@ enum UnifiedDiffParser {
                 continue
             }
 
-            if line.hasPrefix("-") && !line.hasPrefix("---") {
+            if isDeletion {
                 currentHunkLines.append(UnifiedDiffLine(
                     kind: .deletion,
                     text: String(line.dropFirst()),

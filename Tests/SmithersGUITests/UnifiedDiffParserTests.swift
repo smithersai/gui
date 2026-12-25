@@ -178,4 +178,35 @@ final class UnifiedDiffParserTests: XCTestCase {
             XCTAssertEqual(line, 1)
         }
     }
+
+    func testHunkLinesThatLookLikeFileHeadersStayInTheHunk() throws {
+        let diff = """
+        --- a/schema.sql
+        +++ b/schema.sql
+        @@ -1,3 +1,2 @@
+        --- drop the old table
+        ---
+        +++ counter
+         SELECT 1;
+        """
+
+        let parsed = try UnifiedDiffParser.parse(diff: diff, path: "schema.sql")
+
+        XCTAssertEqual(parsed.file.path, "schema.sql")
+        XCTAssertEqual(parsed.file.oldPath, "schema.sql")
+        let lines = try XCTUnwrap(parsed.file.hunks.first).lines
+        XCTAssertEqual(lines.map(\.kind), [.deletion, .deletion, .addition, .context])
+        XCTAssertEqual(lines.map(\.text), ["-- drop the old table", "--", "++ counter", "SELECT 1;"])
+        XCTAssertEqual(lines.last?.oldLineNumber, 3)
+        XCTAssertEqual(lines.last?.newLineNumber, 2)
+    }
+
+    func testTextMentioningBinaryMarkersIsNotBinary() throws {
+        let diff = """
+        @@ -1 +1 @@
+        -echo "Binary files differ"
+        +echo "GIT binary patch"
+        """
+        XCTAssertFalse(try UnifiedDiffParser.parse(diff: diff).file.isBinary)
+    }
 }
