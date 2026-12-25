@@ -267,6 +267,7 @@ const items = exports.filter((item) => item.name.includes(query)).map((item) => 
 
 ```ts
 function parseUnifiedFile(diffText: string, overrides?: ParseUnifiedFileOverrides): DiffFile
+function hideWhitespaceChanges(file: DiffFile): WhitespaceHidden
 function parseHunks(diffText: string): { lines: DiffLine[]; add: number; del: number; partial: boolean }
 function groupHunks(file: DiffFile): Hunk[]
 function paginateHunks(file: DiffFile, visibleCount: number): { hunks: Hunk[]; hidden: number }
@@ -287,7 +288,7 @@ const LARGE_BYTE_LIMIT: 1000000
 const PAGINATE_THRESHOLD: 2000
 const PAGINATE_VISIBLE: 1000
 
-type Diff, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, Hunk, ParseUnifiedFileOverrides
+type Diff, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, Hunk, ParseUnifiedFileOverrides, WhitespaceHidden
 ```
 
 `DiffHunks` (`DiffHunksProps`) is the renderer over that model, with no
@@ -303,6 +304,15 @@ of the text, by the next header, or by a row that is not hunk content. It also
 reports `partial` when the text mentions hunks but none parse. `parseUnifiedFile`
 carries the flag onto `DiffFile.partial`, and `DiffHunks` renders a
 `sui-diff-partial` warning above the hunks for such a file.
+
+`hideWhitespaceChanges` answers `{ file, whitespaceOnly }`: the parsed file as
+`git diff -w` reads it, worked out from the patch alone. A removed and an added
+line that differ only in spaces, tabs or a carriage return become one unchanged
+line in the new text, hunks are cut back to three lines around what still
+changed, and `add` and `del` count what is left. Added and removed blank lines
+stay changes, and so do Unicode spaces. `whitespaceOnly` is true when nothing is
+left, and never for a `partial` file. A hunk that would still hold more than
+2000 changed lines is shown as it came.
 
 `detectBinary` reads the `GIT binary patch` and `Binary files ` markers off
 patch metadata rows only: an unnumbered context line that is not a hunk header.

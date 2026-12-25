@@ -46,14 +46,14 @@ export function PlaygroundFrame({ preset, onInvoke = runPlaygroundDryRun }: Play
     <div
       data-slot="workbench-playground"
       data-preset={preset.id}
-      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
+      className="workbench-stack"
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-          <strong style={{ fontSize: "13px" }}>{preset.title}</strong>
-          <span style={{ fontSize: "12px", opacity: 0.8 }}>{preset.summary}</span>
+      <div className="workbench-playground-header">
+        <div className="workbench-playground-about">
+          <strong>{preset.title}</strong>
+          <span>{preset.summary}</span>
         </div>
-        <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+        <div className="workbench-cluster">
           <Badge variant="outline">Isolated sandbox</Badge>
           {preset.allowedFlows.map((flow) => (
             <Badge key={flow} variant="secondary">
@@ -69,13 +69,7 @@ export function PlaygroundFrame({ preset, onInvoke = runPlaygroundDryRun }: Play
         sandbox={PLAYGROUND_IFRAME_SANDBOX}
         referrerPolicy="no-referrer"
         srcDoc={buildPlaygroundSrcDoc(preset)}
-        style={{
-          width: "100%",
-          minHeight: "320px",
-          border: "1px solid var(--border, #2b313a)",
-          borderRadius: "8px",
-          background: "#0e1116",
-        }}
+        className="workbench-playground-frame"
       />
     </div>
   )

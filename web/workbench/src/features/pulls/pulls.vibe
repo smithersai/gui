@@ -1,7 +1,7 @@
 import { runners } from "../../boundary.vibe"
 import { IssuesStore } from "../issues/store.vibe"
 import type { FlowDispatch } from "../../flows/dispatch.vibe"
-import { closeFiles, loadFiles, merge, open, retry, review, warm } from "./actions.vibe"
+import { closeFiles, hideWhitespace, loadFiles, merge, open, retry, review, warm } from "./actions.vibe"
 import { PullsClient } from "./api.vibe"
 import type { PullTab } from "./contract"
 import { PullsStore, type RepoPulls } from "./store.vibe"
@@ -34,6 +34,8 @@ export interface PullsActions {
   readonly warm: (owner: string, name: string, number?: number) => Promise<void>
   readonly closeFiles: (owner: string, name: string, number: number) => void
   readonly retry: () => void
+  /** Leaves whitespace changes out of the file diffs, on a pull request and a branch's Compare alike. */
+  readonly hideWhitespace: (hidden: boolean) => void
   readonly loadFiles: (owner: string, name: string, base: string, head: string) => void
   /** Merge, bound to the head and base the page shows: whether it was sent. */
   readonly merge: (headSha: string, baseSha: string, number: number) => boolean
@@ -66,6 +68,7 @@ export class Pulls extends Context.Service<Pulls, { readonly queries: PullsQueri
           warm: (owner, name, number) => promise(warm(owner, name, number)),
           closeFiles: (owner, name, number) => run(closeFiles(owner, name, number)),
           retry: () => run(retry),
+          hideWhitespace: (hidden) => run(hideWhitespace(hidden)),
           loadFiles: (owner, name, base, head) => run(loadFiles(owner, name, base, head)),
           merge: (headSha, baseSha, number) => run(merge(headSha, baseSha, number)),
           review: (headSha, number) => run(review(headSha, number)),

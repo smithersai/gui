@@ -34,7 +34,7 @@ describe("Branch Compare", () => {
       truncated,
       commitsTruncated,
     }])
-    const html = renderToStaticMarkup(createElement(BranchCompareContent, { view }))
+    const html = renderToStaticMarkup(createElement(BranchCompareContent, { view, hideWhitespace: false, onHideWhitespace: () => {} }))
     expect(html).toContain("Add greeting")
     expect(html).toContain("greeting.txt")
     if (truncated || commitsTruncated) {
@@ -54,7 +54,7 @@ describe("Branch Compare", () => {
     [{ kind: "empty", title: "No changes" } as const, "No changes"],
     [{ kind: "failed", title: "Couldn't load" } as const, "Couldn&#x27;t load"],
   ])("renders a %s comparison without an incomplete receipt", (view, title) => {
-    const html = renderToStaticMarkup(createElement(BranchCompareContent, { view }))
+    const html = renderToStaticMarkup(createElement(BranchCompareContent, { view, hideWhitespace: false, onHideWhitespace: () => {} }))
     if (view.kind === "loading") expect(html).toBe('<section class="branch-compare" aria-label="Compare"></section>')
     else expect(html).toContain(title)
     expect(html).not.toContain("Incomplete comparison")

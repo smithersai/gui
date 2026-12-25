@@ -96,6 +96,15 @@ export const closeFiles = (owner: string, name: string, number: number) =>
     })
   }.pipe(Effect.orDie)
 
+/** Leaves whitespace changes out of the file diffs, or shows them: kept while this tab moves between comparisons. */
+export const hideWhitespace = (hidden: boolean) =>
+  effect {
+    const store = try PullsStore
+    try store.view.update(VIEW, (row) => {
+      row.hideWhitespace = hidden
+    })
+  }.pipe(Effect.orDie)
+
 /** Reads the files `base` and `head` differ by into this tab, once: a comparison of two SHAs never changes. */
 export const loadFiles = (owner: string, name: string, base: string, head: string) =>
   effect {

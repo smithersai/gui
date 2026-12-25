@@ -1,13 +1,22 @@
-import { Card, DiffHunks, parseUnifiedFile } from "@smthrs/ui"
-import type { KeyboardEvent } from "react"
+import { Button, Card, DiffHunks, hideWhitespaceChanges, parseUnifiedFile } from "@smthrs/ui"
+import { type KeyboardEvent, useMemo } from "react"
 import { changedFileAnchorId, reviewShortcutAction, stepChangedFile } from "../reviewNav"
 import type { ChangedFile } from "../schema"
 import { fileStatusOf, unifiedOf } from "../view"
 import "./changes.css"
 
 // Each file two commits differ by, a card each: its name in a header that stays while its diff scrolls, then the
-// diff. Supports keyboard j/k file traversal across changed files without stealing editor focus.
-export function ChangedFiles({ files }: { readonly files: ReadonlyArray<ChangedFile> }) {
+// diff. Supports keyboard j/k file traversal across changed files without stealing editor focus. Hide whitespace leaves
+// out the lines that changed only in whitespace; a file with no other change says so, and never looks unchanged.
+export function ChangedFiles({ files, hideWhitespace, onHideWhitespace }: {
+  readonly files: ReadonlyArray<ChangedFile>
+  readonly hideWhitespace: boolean
+  readonly onHideWhitespace: (hidden: boolean) => void
+}) {
+  const diffs = useMemo(() => files.map((file) => {
+    const diff = parseUnifiedFile(unifiedOf(file), { path: file.filename, status: fileStatusOf(file.status) })
+    return { filename: file.filename, ...(hideWhitespace ? hideWhitespaceChanges(diff) : { file: diff, whitespaceOnly: false }) }
+  }), [files, hideWhitespace])
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target instanceof HTMLElement ? event.target : null
     const action = reviewShortcutAction({
@@ -36,16 +45,27 @@ export function ChangedFiles({ files }: { readonly files: ReadonlyArray<ChangedF
 
   return (
     <div className="changed-files" aria-label="Changed files" onKeyDown={handleKeyDown}>
-      {files.map((file) => (
+      {files.length === 0 ? null : (
+        <Button
+          className="changed-files-whitespace"
+          variant={hideWhitespace ? "secondary" : "ghost"}
+          size="sm"
+          aria-pressed={hideWhitespace}
+          onClick={() => onHideWhitespace(!hideWhitespace)}
+        >
+          Hide whitespace
+        </Button>
+      )}
+      {diffs.map(({ filename, file, whitespaceOnly }) => (
         <Card
-          key={file.filename}
-          id={changedFileAnchorId(file.filename)}
-          data-filename={file.filename}
+          key={filename}
+          id={changedFileAnchorId(filename)}
+          data-filename={filename}
           tabIndex={0}
           className="changed-file"
         >
-          <h3 className="changed-file-name">{file.filename}</h3>
-          <DiffHunks file={parseUnifiedFile(unifiedOf(file), { path: file.filename, status: fileStatusOf(file.status) })} />
+          <h3 className="changed-file-name">{filename}</h3>
+          {whitespaceOnly ? <p className="changed-file-whitespace">Whitespace changes only</p> : <DiffHunks file={file} />}
         </Card>
       ))}
     </div>

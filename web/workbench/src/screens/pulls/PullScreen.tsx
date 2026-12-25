@@ -171,7 +171,7 @@ export function PullScreen({ tab }: { readonly tab: PullTab }) {
                 )
                 : compared.status === "failed"
                 ? <Card><CardContent><EmptyState title="Couldn't load files" /></CardContent></Card>
-                : <ChangedFiles files={compared.files} />}
+                : <ChangedFiles files={compared.files} hideWhitespace={view?.hideWhitespace === true} onHideWhitespace={actions.hideWhitespace} />}
             </section>
           )}
       </PageBody>
