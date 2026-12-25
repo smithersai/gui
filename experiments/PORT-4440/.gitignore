@@ -1,0 +1,3 @@
+node_modules/
+verify/gecko/target/
+verify/gecko/Cargo.lock
