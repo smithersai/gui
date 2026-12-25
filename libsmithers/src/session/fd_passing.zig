@@ -11,11 +11,15 @@ const Cmsghdr = extern struct {
     cmsg_type: c_int,
 };
 
-pub fn sendJsonWithFd(socket_fd: posix.fd_t, fd: posix.fd_t, json_payload: []const u8) !void {
-    try sendFd(socket_fd, fd, json_payload);
+pub fn sendFd(socket_fd: posix.fd_t, fd: posix.fd_t, payload: []const u8) !void {
+    var sent = try sendFdStart(socket_fd, fd, payload);
+    while (sent < payload.len) sent += try posix.write(socket_fd, payload[sent..]);
 }
 
-pub fn sendFd(socket_fd: posix.fd_t, fd: posix.fd_t, payload: []const u8) !void {
+/// Send a descriptor with the start of `payload` and return the length sent.
+/// The descriptor goes with the first byte. An interrupted or nonblocking send
+/// can stop short, so write whatever is left as ordinary data.
+pub fn sendFdStart(socket_fd: posix.fd_t, fd: posix.fd_t, payload: []const u8) !usize {
     var iov = [_]posix.iovec_const{.{
         .base = payload.ptr,
         .len = payload.len,
@@ -44,10 +48,7 @@ pub fn sendFd(socket_fd: posix.fd_t, fd: posix.fd_t, payload: []const u8) !void 
         .controllen = @intCast(control.len),
         .flags = 0,
     };
-    // The descriptor goes with the first byte. An interrupted send can stop
-    // short, so write whatever is left as ordinary data.
-    var sent = try posix.sendmsg(socket_fd, &msg, 0);
-    while (sent < payload.len) sent += try posix.write(socket_fd, payload[sent..]);
+    return posix.sendmsg(socket_fd, &msg, 0);
 }
 
 /// Reads newline-terminated messages from a stream socket, along with a

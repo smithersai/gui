@@ -28,11 +28,14 @@ const ClientConnection = struct {
     attached_sessions: std.ArrayList(*NativeSession) = .empty,
     /// Rest of a notification that the client had no room for.
     unsent: std.ArrayList(u8) = .empty,
+    /// How long a response waits for a client that stopped reading. It holds
+    /// write_mutex in the meantime, which stalls broadcasts.
+    send_timeout_ms: i32 = 5000,
 
     fn create(allocator: Allocator, fd: posix.fd_t) !*ClientConnection {
-        // A peer can ask for a large replay and then stop reading it. A
-        // blocking response would hold write_mutex and stall broadcasts.
-        try setSendTimeout(fd, 5000);
+        // SO_SNDTIMEO and MSG_DONTWAIT won't do. Darwin rejects socket options
+        // once the peer has disconnected, and its sends wait for room anyway.
+        try setNonblocking(fd);
         const connection = try allocator.create(ClientConnection);
         connection.* = .{
             .allocator = allocator,
@@ -76,8 +79,8 @@ const ClientConnection = struct {
 
         if (self.isClosed()) return error.ConnectionClosed;
         errdefer self.close();
-        try self.sendUnsent(0);
-        try writeAll(self.fd, bytes);
+        try self.finishUnsent();
+        try self.sendAll(bytes);
     }
 
     /// Send a notification without waiting for the client, which may have
@@ -87,21 +90,45 @@ const ClientConnection = struct {
         defer self.write_mutex.unlock();
         if (self.isClosed()) return error.ConnectionClosed;
         errdefer self.close();
-        try self.sendUnsent(posix.MSG.DONTWAIT);
+        try self.flushUnsent();
         if (self.unsent.items.len > 0) return;
         try self.unsent.appendSlice(self.allocator, bytes);
-        try self.sendUnsent(posix.MSG.DONTWAIT);
+        try self.flushUnsent();
     }
 
-    fn sendUnsent(self: *ClientConnection, flags: u32) !void {
+    /// Send as much of the unfinished notification as there is room for.
+    fn flushUnsent(self: *ClientConnection) !void {
         var sent: usize = 0;
         defer self.unsent.replaceRangeAssumeCapacity(0, sent, &.{});
         while (sent < self.unsent.items.len) {
-            sent += posix.send(self.fd, self.unsent.items[sent..], flags) catch |err| switch (err) {
+            sent += posix.write(self.fd, self.unsent.items[sent..]) catch |err| switch (err) {
                 error.WouldBlock => return,
                 else => return err,
             };
         }
+    }
+
+    fn finishUnsent(self: *ClientConnection) !void {
+        try self.sendAll(self.unsent.items);
+        self.unsent.clearRetainingCapacity();
+    }
+
+    fn sendAll(self: *ClientConnection, bytes: []const u8) !void {
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            sent += posix.write(self.fd, bytes[sent..]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    try self.waitWritable();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn waitWritable(self: *ClientConnection) !void {
+        var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.OUT, .revents = 0 }};
+        if (try posix.poll(&fds, self.send_timeout_ms) == 0) return error.WouldBlock;
     }
 
     fn sendJsonWithFd(self: *ClientConnection, fd: posix.fd_t, payload: []const u8) !void {
@@ -110,8 +137,17 @@ const ClientConnection = struct {
 
         if (self.isClosed()) return error.ConnectionClosed;
         errdefer self.close();
-        try self.sendUnsent(0);
-        try fd_passing.sendJsonWithFd(self.fd, fd, payload);
+        try self.finishUnsent();
+        const sent = while (true) {
+            break fd_passing.sendFdStart(self.fd, fd, payload) catch |err| switch (err) {
+                error.WouldBlock => {
+                    try self.waitWritable();
+                    continue;
+                },
+                else => return err,
+            };
+        };
+        try self.sendAll(payload[sent..]);
     }
 
     fn trackAttachedSession(self: *ClientConnection, session: *NativeSession) !void {
@@ -792,7 +828,15 @@ fn readLine(allocator: Allocator, fd: posix.fd_t, max_len: usize) !?[]u8 {
 
     var byte: [1]u8 = undefined;
     while (true) {
-        const n = try posix.read(fd, &byte);
+        const n = posix.read(fd, &byte) catch |err| switch (err) {
+            error.WouldBlock => {
+                // Shutting down the socket wakes this too.
+                var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+                _ = try posix.poll(&fds, -1);
+                continue;
+            },
+            else => return err,
+        };
         if (n == 0) {
             if (out.items.len == 0) {
                 out.deinit(allocator);
@@ -809,18 +853,9 @@ fn readLine(allocator: Allocator, fd: posix.fd_t, max_len: usize) !?[]u8 {
     }
 }
 
-fn setSendTimeout(fd: posix.fd_t, ms: u32) !void {
-    var timeout = std.mem.zeroes(posix.timeval);
-    timeout.sec = @intCast(ms / 1000);
-    timeout.usec = @intCast((ms % 1000) * 1000);
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
-}
-
-fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        offset += try posix.write(fd, bytes[offset..]);
-    }
+fn setNonblocking(fd: posix.fd_t) !void {
+    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+    _ = try posix.fcntl(fd, posix.F.SETFL, flags | (1 << @bitOffsetOf(posix.O, "NONBLOCK")));
 }
 
 fn sessionIdParam(params: ?Value) ?[]const u8 {
@@ -993,7 +1028,7 @@ test "a client that stops reading a response is disconnected" {
     defer posix.close(sockets[1]);
     const connection = try ClientConnection.create(std.testing.allocator, sockets[0]);
     defer connection.release();
-    try setSendTimeout(sockets[0], 100);
+    connection.send_timeout_ms = 100;
     const size: c_int = 4096;
     try posix.setsockopt(sockets[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&size));
     const large = try std.testing.allocator.alloc(u8, 1024 * 1024);
@@ -1002,4 +1037,74 @@ test "a client that stops reading a response is disconnected" {
     try std.testing.expectError(error.WouldBlock, connection.write(large));
     try std.testing.expect(connection.isClosed());
     try std.testing.expectError(error.ConnectionClosed, connection.notify("later\n"));
+}
+
+test "a request from a client that already disconnected is still read" {
+    const allocator = std.testing.allocator;
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    _ = try posix.write(sockets[1], "request\n");
+    posix.close(sockets[1]);
+
+    // Darwin rejects socket options at this point.
+    const connection = try ClientConnection.create(allocator, sockets[0]);
+    defer connection.release();
+    const line = (try readLine(allocator, connection.fd, 64)).?;
+    defer allocator.free(line);
+    try std.testing.expectEqualStrings("request\n", line);
+    try std.testing.expectError(error.BrokenPipe, connection.write("response\n"));
+    try std.testing.expect(connection.isClosed());
+}
+
+test "closing a connection wakes its reader" {
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    defer posix.close(sockets[1]);
+    const connection = try ClientConnection.create(std.testing.allocator, sockets[0]);
+    defer connection.release();
+
+    var saw_end = false;
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(conn: *ClientConnection, result: *bool) void {
+            result.* = (readLine(std.testing.allocator, conn.fd, 64) catch return) == null;
+        }
+    }.run, .{ connection, &saw_end });
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+    connection.close();
+    reader.join();
+    try std.testing.expect(saw_end);
+}
+
+test "a descriptor response waits for room and stays whole" {
+    const allocator = std.testing.allocator;
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    defer posix.close(sockets[1]);
+    const connection = try ClientConnection.create(allocator, sockets[0]);
+    defer connection.release();
+
+    // Leave no room for the response to start.
+    while (connection.unsent.items.len == 0) try connection.notify("n" ** 999 ++ "\n");
+
+    const response = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(response);
+    @memset(response, 'r');
+    response[response.len - 1] = '\n';
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(conn: *ClientConnection, payload: []const u8) void {
+            conn.sendJsonWithFd(conn.fd, payload) catch {};
+            conn.close();
+        }
+    }.run, .{ connection, response });
+    defer writer.join();
+
+    var reader: fd_passing.MessageReader = .init(allocator, sockets[1], response.len);
+    defer reader.deinit();
+    const message = while (true) {
+        const message = try reader.next();
+        if (message[0] != 'n') break message;
+        try std.testing.expectEqualStrings("n" ** 999, message);
+    };
+    try std.testing.expectEqualStrings(response[0 .. response.len - 1], message);
+    try std.testing.expect(reader.fd != null);
 }
