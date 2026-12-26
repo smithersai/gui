@@ -163,33 +163,28 @@ pub const NativeSession = struct {
     };
 
     pub fn attachFd(self: *NativeSession, allocator: std.mem.Allocator) !AttachResult {
-        self.mutex.lock();
-        switch (self.state_value) {
-            .creating, .detached => {
-                // Snapshot scrollback under the same lock that guards state
-                // so we don't race with the reader thread appending to it.
-                const scrollback = try self.scrollback.snapshot(allocator);
-                errdefer allocator.free(scrollback);
-                self.state_value = .running;
-                self.mutex.unlock();
-
-                // Wait for reader thread to pause and stop reading from the fd
-                // This prevents the race where reader consumes data meant for client
-                var waits: usize = 0;
-                while (!self.reader_paused.load(.seq_cst) and waits < 50) : (waits += 1) {
-                    std.Thread.sleep(10 * std.time.ns_per_ms);
-                }
-                return .{ .fd = self.handle.master_fd, .scrollback = scrollback };
-            },
-            .running => {
-                self.mutex.unlock();
-                return error.AlreadyAttached;
-            },
-            .terminated => {
-                self.mutex.unlock();
-                return error.SessionTerminated;
-            },
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (self.state_value) {
+                .creating, .detached => self.state_value = .running,
+                .running => return error.AlreadyAttached,
+                .terminated => return error.SessionTerminated,
+            }
         }
+        errdefer self.detach() catch {};
+
+        // Wait for reader thread to pause and stop reading from the fd
+        // This prevents the race where reader consumes data meant for client
+        var waits: usize = 0;
+        while (!self.reader_paused.load(.seq_cst) and waits < 50) : (waits += 1) {
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+
+        // Only now does the scrollback hold everything the reader consumed.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{ .fd = self.handle.master_fd, .scrollback = try self.scrollback.snapshot(allocator) };
     }
 
     pub fn detach(self: *NativeSession) !void {
@@ -420,4 +415,32 @@ test "native session key names map to terminal sequences" {
     try std.testing.expectEqualStrings("\x1b[A", keySequence("ArrowUp").?);
     try std.testing.expectEqualStrings("\r", keySequence("Enter").?);
     try std.testing.expect(keySequence("Unknown") == null);
+}
+
+test "attach replay continues into live output without a gap" {
+    const allocator = std.testing.allocator;
+    for (0..10) |_| {
+        const native = try NativeSession.create(allocator, .{ .id = "s1", .command = "seq 1 100000000" });
+        defer native.destroy();
+        std.Thread.sleep(50 * std.time.ns_per_ms);
+
+        const attached = try native.attachFd(allocator);
+        defer allocator.free(attached.scrollback);
+        var live: [4096]u8 = undefined;
+        const n = try std.posix.read(attached.fd, &live);
+        const output = try std.mem.concat(allocator, u8, &.{ attached.scrollback, live[0..n] });
+        defer allocator.free(output);
+
+        // The first and last lines can be cut short.
+        var lines = std.mem.tokenizeAny(u8, output, "\r\n");
+        _ = lines.next();
+        var previous: ?u64 = null;
+        while (lines.next()) |line| {
+            if (lines.peek() == null) break;
+            const number = try std.fmt.parseInt(u64, line, 10);
+            if (previous) |value| try std.testing.expectEqual(value + 1, number);
+            previous = number;
+        }
+        try std.testing.expect(previous != null);
+    }
 }

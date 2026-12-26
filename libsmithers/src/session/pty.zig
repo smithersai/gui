@@ -86,6 +86,9 @@ pub const Pty = struct {
         else
             @ptrCast(std.c.environ);
 
+        // A shell started later must not hold this terminal open.
+        _ = try posix.fcntl(master_fd, posix.F.SETFD, posix.FD_CLOEXEC);
+
         const pid = try posix.fork();
         if (pid == 0) {
             childExec(master_fd, slave_fd, cwd_z, shell_z.ptr, argv, envp);
@@ -281,4 +284,29 @@ test "spawn with bare shell (no command) exits cleanly" {
         std.Thread.sleep(10 * std.time.ns_per_ms);
     }
     try std.testing.expect(reaped);
+}
+
+test "closing a PTY hangs up its shell while another one is open" {
+    if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const options: SpawnOptions = .{ .shell = "/bin/sh", .command = "exec sleep 30", .rows = 24, .cols = 80 };
+    var first = try Pty.spawn(std.testing.allocator, options);
+    var second = try Pty.spawn(std.testing.allocator, options);
+    // Let both shells start before hanging up.
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    first.close();
+
+    var waited: u32 = 0;
+    while (waited < 100 and first.reapExited() == null) : (waited += 1) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    const hung_up = first.reapExited() != null;
+
+    for ([_]*Pty{ &first, &second }) |pty| {
+        while (pty.reapExited() == null) {
+            pty.kill();
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+    }
+    second.close();
+    try std.testing.expect(hung_up);
 }

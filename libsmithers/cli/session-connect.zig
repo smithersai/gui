@@ -70,16 +70,18 @@ pub fn main() !void {
     defer allocator.free(attach_req);
     try writeAll(socket_fd, attach_req);
 
-    const received = try fd_passing.recvFd(allocator, socket_fd, attach_payload_max);
-    defer received.deinit(allocator);
-    const pty_fd = received.fd;
-    errdefer posix.close(pty_fd);
+    var reader: fd_passing.MessageReader = .init(allocator, socket_fd, attach_payload_max);
+    defer reader.deinit();
+    const response = try readAttachResponse(allocator, &reader);
+    defer response.deinit();
 
-    if (findJsonField(received.payload, "\"error\"")) |_| {
-        try stderrWrite(received.payload);
-        posix.close(pty_fd);
+    if (response.value.@"error") |rpc_error| {
+        try stderrWrite("session-connect: ");
+        try stderrWrite(rpc_error.message);
+        try stderrWrite("\n");
         std.process.exit(1);
     }
+    const pty_fd = reader.fd orelse return error.MissingFileDescriptor;
 
     const stdin_fd: posix.fd_t = 0;
     const stdout_fd: posix.fd_t = 1;
@@ -97,7 +99,7 @@ pub fn main() !void {
     // Replay any prior scrollback the daemon captured while we were
     // detached. This is what makes reattach feel tmux-like: the previously
     // rendered Claude Code / shell output is redrawn instead of disappearing.
-    replayScrollbackFromAttach(allocator, received.payload, stdout_fd) catch {};
+    if (response.value.result) |result| replayScrollback(allocator, result.replayBase64, stdout_fd) catch {};
 
     // Send an initial resize from our terminal's current size, if known.
     sendResize(allocator, path, sid, stdout_fd) catch {};
@@ -110,8 +112,6 @@ pub fn main() !void {
         ew.interface.flush() catch {};
         std.process.exit(1);
     };
-
-    posix.close(pty_fd);
 }
 
 fn runLoop(
@@ -123,7 +123,7 @@ fn runLoop(
     socket_path: []const u8,
     session_id: []const u8,
 ) !void {
-    _ = socket_fd;
+    var daemon_fd = socket_fd;
     var buf: [buffer_size]u8 = undefined;
 
     while (true) {
@@ -134,9 +134,18 @@ fn runLoop(
         var fds = [_]posix.pollfd{
             .{ .fd = stdin_fd, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = pty_fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = daemon_fd, .events = posix.POLL.IN, .revents = 0 },
         };
         const ready = try posix.poll(&fds, 1000);
         if (ready == 0) continue;
+
+        // The daemon pushes notifications on this connection. Discard them so
+        // they don't fill the socket. The PTY outlives the daemon, so keep
+        // going if it closes; poll ignores a negative descriptor.
+        if (fds[2].revents != 0) {
+            const n = posix.read(daemon_fd, &buf) catch 0;
+            if (n == 0) daemon_fd = -1;
+        }
 
         if ((fds[1].revents & posix.POLL.IN) != 0) {
             const n = posix.read(pty_fd, &buf) catch |err| switch (err) {
@@ -357,26 +366,35 @@ fn writeAllFd(fd: posix.fd_t, bytes: []const u8) !void {
     return writeAll(fd, bytes);
 }
 
-fn findJsonField(haystack: []const u8, needle: []const u8) ?usize {
-    return std.mem.indexOf(u8, haystack, needle);
+const AttachResponse = struct {
+    method: ?[]const u8 = null,
+    @"error": ?struct { message: []const u8 } = null,
+    result: ?struct { replayBase64: []const u8 = "" } = null,
+};
+
+/// The daemon pushes notifications on every connection, so one can come before
+/// the response. Unlike a response, it names a method.
+fn readAttachResponse(
+    allocator: std.mem.Allocator,
+    reader: *fd_passing.MessageReader,
+) !std.json.Parsed(AttachResponse) {
+    while (true) {
+        const response = try std.json.parseFromSlice(AttachResponse, allocator, try reader.next(), .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+        if (response.value.method == null) return response;
+        response.deinit();
+    }
 }
 
-/// Pull the `replayBase64` field out of the attach response JSON, decode
-/// it, and write the raw bytes to `out_fd` so the terminal redraws the
-/// prior session state.
-fn replayScrollbackFromAttach(
+/// Decode the attach response's `replayBase64` and write the raw bytes to
+/// `out_fd` so the terminal redraws the prior session state.
+fn replayScrollback(
     allocator: std.mem.Allocator,
-    payload: []const u8,
+    encoded: []const u8,
     out_fd: posix.fd_t,
 ) !void {
-    const marker = "\"replayBase64\":\"";
-    const start = std.mem.indexOf(u8, payload, marker) orelse return;
-    const value_start = start + marker.len;
-    if (value_start >= payload.len) return;
-    const value_end = std.mem.indexOfScalarPos(u8, payload, value_start, '"') orelse return;
-    const encoded = payload[value_start..value_end];
-    if (encoded.len == 0) return;
-
     const decoder = std.base64.standard.Decoder;
     const decoded_len = decoder.calcSizeForSlice(encoded) catch return;
     if (decoded_len == 0) return;
@@ -414,4 +432,91 @@ fn printUsage() !void {
 test "tiocgwinsz encodes the platform ioctl" {
     const req = tiocgwinsz();
     try std.testing.expect(req != 0);
+}
+
+fn testSocketPair() ![2]std.c.fd_t {
+    var sockets: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets) != 0) return error.SkipZigTest;
+    return sockets;
+}
+
+test "attach response keeps a large replay that follows a notification" {
+    const allocator = std.testing.allocator;
+    const sockets = try testSocketPair();
+    defer posix.close(sockets[1]);
+
+    const replay = try allocator.alloc(u8, 349_528);
+    defer allocator.free(replay);
+    @memset(replay, 'A');
+    const line = try std.fmt.allocPrint(
+        allocator,
+        "{{\"id\":1,\"result\":{{\"id\":\"s1\",\"title\":\"error\",\"replayBase64\":\"{s}\"}}}}\n",
+        .{replay},
+    );
+    defer allocator.free(line);
+
+    const sender = try std.Thread.spawn(.{}, struct {
+        fn run(fd: posix.fd_t, payload: []const u8) void {
+            defer posix.close(fd);
+            writeAll(fd, "{\"method\":\"session_exited\",\"params\":{\"sessionId\":\"s0\"}}\n") catch return;
+            fd_passing.sendFd(fd, fd, payload) catch return;
+        }
+    }.run, .{ sockets[0], line });
+    defer sender.join();
+
+    var reader: fd_passing.MessageReader = .init(allocator, sockets[1], attach_payload_max);
+    defer reader.deinit();
+    const response = try readAttachResponse(allocator, &reader);
+    defer response.deinit();
+    try std.testing.expect(reader.fd != null);
+    // A session may be titled "error".
+    try std.testing.expect(response.value.@"error" == null);
+    try std.testing.expectEqualStrings(replay, response.value.result.?.replayBase64);
+}
+
+test "attach error is reported without a descriptor" {
+    const allocator = std.testing.allocator;
+    const sockets = try testSocketPair();
+    defer for (sockets) |fd| posix.close(fd);
+    try writeAll(sockets[0], "{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"session not found\"}}\n");
+
+    var reader: fd_passing.MessageReader = .init(allocator, sockets[1], attach_payload_max);
+    defer reader.deinit();
+    const response = try readAttachResponse(allocator, &reader);
+    defer response.deinit();
+    try std.testing.expectEqualStrings("session not found", response.value.@"error".?.message);
+}
+
+test "runLoop drains daemon notifications and survives the daemon closing" {
+    const sockets = try testSocketPair();
+    defer posix.close(sockets[1]);
+    // Fail instead of hanging when nothing reads the other end.
+    const timeout: posix.timeval = .{ .sec = 2, .usec = 0 };
+    try posix.setsockopt(sockets[0], posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+    const stdin = try posix.pipe();
+    defer for (stdin) |fd| posix.close(fd);
+    const stdout = try posix.pipe();
+    defer for (stdout) |fd| posix.close(fd);
+    const pty = try posix.pipe();
+    defer posix.close(pty[0]);
+
+    const loop = try std.Thread.spawn(.{}, struct {
+        fn run(in: posix.fd_t, out: posix.fd_t, pty_fd: posix.fd_t, socket_fd: posix.fd_t) void {
+            runLoop(in, out, pty_fd, socket_fd, std.testing.allocator, "", "") catch {};
+        }
+    }.run, .{ stdin[0], stdout[1], pty[0], sockets[1] });
+    defer loop.join();
+    defer posix.close(pty[1]);
+
+    {
+        defer posix.close(sockets[0]);
+        const chunk = [_]u8{'n'} ** 4096;
+        for (0..256) |_| {
+            if (try posix.write(sockets[0], &chunk) != chunk.len) return error.NotDrained;
+        }
+    }
+    try writeAll(pty[1], "still attached");
+    var buf: [32]u8 = undefined;
+    const n = try posix.read(stdout[0], &buf);
+    try std.testing.expectEqualStrings("still attached", buf[0..n]);
 }
