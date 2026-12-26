@@ -15,8 +15,8 @@ const std = @import("std");
 ///
 /// Shape tables mirror plue column names. `row_json` is the denormalised
 /// value Electric gave us — we decode on demand rather than shredding.
-/// `pk` is the shape's primary key (string id). `subscription_id` ties a
-/// row to the subscription that wrote it, for pinning + eviction.
+/// `pk` is the shape's primary key (string id). `subscription_id` names one
+/// current member. For agent_sessions the membership table tracks every filter.
 pub const ddl =
     \\CREATE TABLE IF NOT EXISTS core_subscriptions (
     \\  id INTEGER PRIMARY KEY,
@@ -35,6 +35,32 @@ pub const ddl =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_agent_sessions_sub
     \\  ON agent_sessions(subscription_id);
+    \\
+    \\-- Keep one canonical payload, with a separate membership for each filter.
+    \\-- Seed older path-backed caches from their single recorded owner.
+    \\CREATE TABLE IF NOT EXISTS agent_session_members (
+    \\  pk TEXT NOT NULL,
+    \\  subscription_id INTEGER NOT NULL,
+    \\  PRIMARY KEY (pk, subscription_id)
+    \\) WITHOUT ROWID;
+    \\CREATE INDEX IF NOT EXISTS idx_agent_session_members_sub
+    \\  ON agent_session_members(subscription_id);
+    \\INSERT OR IGNORE INTO agent_session_members SELECT pk, subscription_id FROM agent_sessions;
+    \\CREATE TRIGGER IF NOT EXISTS session_first_member AFTER INSERT ON agent_sessions BEGIN
+    \\  INSERT INTO agent_session_members VALUES(NEW.pk, NEW.subscription_id);
+    \\END;
+    \\CREATE TRIGGER IF NOT EXISTS session_add_member AFTER UPDATE OF subscription_id ON agent_sessions BEGIN
+    \\  INSERT INTO agent_session_members VALUES(NEW.pk, NEW.subscription_id) ON CONFLICT DO NOTHING;
+    \\END;
+    \\CREATE TRIGGER IF NOT EXISTS session_drop_member AFTER DELETE ON agent_session_members BEGIN
+    \\  DELETE FROM agent_sessions WHERE pk=OLD.pk
+    \\    AND NOT EXISTS (SELECT 1 FROM agent_session_members WHERE pk=OLD.pk);
+    \\  UPDATE agent_sessions SET subscription_id=(SELECT min(subscription_id) FROM agent_session_members WHERE pk=OLD.pk)
+    \\    WHERE pk=OLD.pk AND subscription_id=OLD.subscription_id;
+    \\END;
+    \\CREATE TRIGGER IF NOT EXISTS session_clear_members AFTER DELETE ON agent_sessions BEGIN
+    \\  DELETE FROM agent_session_members WHERE pk=OLD.pk;
+    \\END;
     \\
     \\-- TODO(0120-followup): mirror additional shapes from 0115-0118.
     \\CREATE TABLE IF NOT EXISTS agent_messages (

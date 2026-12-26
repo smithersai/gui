@@ -536,8 +536,19 @@ pub const Session = struct {
                 },
                 .row_delete => |v| {
                     const shape = schema.Shape.parse(v.shape) orelse continue;
-                    if (shape.hasLiveAdapter()) {
-                        self.cache.deleteRow(shape, v.pk) catch continue;
+                    const sub_id = self.cacheSubFor(v.sub, shape) orelse continue;
+                    if (shape == .agent_sessions) {
+                        switch (self.cache.removeSessionMember(sub_id, v.pk) catch continue) {
+                            .absent => continue,
+                            .retained => {
+                                // A write may be waiting for this echo. Its row
+                                // is still visible to the union of all filters.
+                                if (self.takePendingFutureForDelta(shape, v.pk)) |future|
+                                    self.emitDeltaEvent(v.shape, v.pk, "upsert", future);
+                                continue;
+                            },
+                            .removed => {},
+                        }
                     }
                     self.emitDeltaEvent(v.shape, v.pk, "delete", self.takePendingFutureForDelta(shape, v.pk));
                 },
@@ -1124,4 +1135,96 @@ test "Session: subscribe rejects unknown shape" {
     core.testing_use_fake_transport = true;
     const s = try core.connect(.{ .engine_id = "e1", .base_url = "http://x" });
     try testing.expectError(CoreError.UnknownShape, s.subscribe("not_a_shape", "{}"));
+}
+
+test "Session: a delete for one filter does not erase a row still visible in another" {
+    const core = try Core.create(testing.allocator, credsOk, null);
+    defer core.destroy();
+    core.testing_use_fake_transport = true;
+    const s = try core.connect(.{ .engine_id = "e1", .base_url = "http://localhost" });
+    const ft: *transport.FakeTransport = @ptrCast(@alignCast(s.transport_impl.ctx.?));
+    const first = try s.subscribe("agent_sessions", "{}");
+    _ = try s.subscribe("agent_sessions", "{\"where\":\"active\"}");
+    const a = s.subscriptions.items[0].transport_sub_id;
+    const b = s.subscriptions.items[1].transport_sub_id;
+    for ([_]u64{ a, b }) |sub| {
+        try ft.enqueue(.{ .row_upsert = .{
+            .shape = try testing.allocator.dupe(u8, "agent_sessions"),
+            .pk = try testing.allocator.dupe(u8, "shared"),
+            .sub = sub,
+            .row_json = try testing.allocator.dupe(u8, "{\"id\":\"shared\"}"),
+        } });
+    }
+    try s.tick();
+    var log = EventLog{ .allocator = testing.allocator };
+    defer log.deinit();
+    s.registerCallback(recordEvent, @ptrCast(&log));
+    for ([_]u64{ a, a, b }, 0..) |sub, index| {
+        try ft.enqueue(.{ .row_delete = .{
+            .shape = try testing.allocator.dupe(u8, "agent_sessions"),
+            .pk = try testing.allocator.dupe(u8, "shared"),
+            .sub = sub,
+        } });
+        try s.tick();
+        const rows = try s.queryCache("agent_sessions", 0, 0);
+        defer testing.allocator.free(rows);
+        try testing.expectEqualStrings(if (index == 2) "[]" else "[{\"id\":\"shared\"}]", rows);
+        try testing.expectEqual(@as(usize, if (index == 2) 1 else 0), log.events.items.len);
+        if (index == 0) try s.unsubscribe(first);
+    }
+}
+
+test "Session: a retained row resolves the matching write without a false delete" {
+    const core = try Core.create(testing.allocator, credsOk, null);
+    defer core.destroy();
+    core.testing_use_fake_transport = true;
+    const s = try core.connect(.{ .engine_id = "e1", .base_url = "http://localhost" });
+    const ft: *transport.FakeTransport = @ptrCast(@alignCast(s.transport_impl.ctx.?));
+    _ = try s.subscribe("agent_sessions", "{}");
+    _ = try s.subscribe("agent_sessions", "{\"where\":\"active\"}");
+    for (s.subscriptions.items) |sub| try s.cache.upsertRow(.agent_sessions, sub.cache_sub_id, "shared", "{}");
+    var log = EventLog{ .allocator = testing.allocator };
+    defer log.deinit();
+    s.registerCallback(recordEvent, @ptrCast(&log));
+    const future = try s.write("agent_session.delete", "{\"session_id\":\"shared\"}");
+    try ft.enqueue(.{ .row_delete = .{
+        .shape = try testing.allocator.dupe(u8, "agent_sessions"),
+        .pk = try testing.allocator.dupe(u8, "shared"),
+        .sub = s.subscriptions.items[1].transport_sub_id,
+    } });
+    try s.tick();
+    try testing.expectEqual(@as(usize, 1), log.events.items.len);
+    const payload = log.events.items[0].payload.?;
+    const echo = try std.fmt.allocPrint(testing.allocator, "\"future_id\":{d}", .{future});
+    defer testing.allocator.free(echo);
+    try testing.expect(std.mem.indexOf(u8, payload, echo) != null);
+    try testing.expect(std.mem.indexOf(u8, payload, "\"op\":\"upsert\"") != null);
+    const rows = try s.queryCache("agent_sessions", 0, 0);
+    defer testing.allocator.free(rows);
+    try testing.expectEqualStrings("[{}]", rows);
+}
+
+test "Session: a delayed delete cannot use a new subscription with the same cache id" {
+    const core = try Core.create(testing.allocator, credsOk, null);
+    defer core.destroy();
+    core.testing_use_fake_transport = true;
+    const s = try core.connect(.{ .engine_id = "e1", .base_url = "http://localhost" });
+    const ft: *transport.FakeTransport = @ptrCast(@alignCast(s.transport_impl.ctx.?));
+    const old = try s.subscribe("agent_sessions", "{}");
+    const before = s.subscriptions.items[0];
+    try s.unsubscribe(old);
+    _ = try s.subscribe("agent_sessions", "{}");
+    const after = s.subscriptions.items[0];
+    try testing.expectEqual(before.cache_sub_id, after.cache_sub_id);
+    try testing.expect(before.transport_sub_id != after.transport_sub_id);
+    try s.cache.upsertRow(.agent_sessions, after.cache_sub_id, "key", "{}");
+    try ft.enqueue(.{ .row_delete = .{
+        .shape = try testing.allocator.dupe(u8, "agent_sessions"),
+        .pk = try testing.allocator.dupe(u8, "key"),
+        .sub = before.transport_sub_id,
+    } });
+    try s.tick();
+    const rows = try s.queryCache("agent_sessions", 0, 0);
+    defer testing.allocator.free(rows);
+    try testing.expectEqualStrings("[{}]", rows);
 }
