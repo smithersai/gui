@@ -158,7 +158,8 @@ const FakeServer = struct {
 // -----------------------------------------------------------------------
 
 fn snapshotResponse(handle: []const u8, offset: []const u8, body: []const u8) ![]u8 {
-    return try std.fmt.allocPrint(testing.allocator,
+    return try std.fmt.allocPrint(
+        testing.allocator,
         "HTTP/1.1 200 OK\r\n" ++
             "Content-Type: application/json\r\n" ++
             "Content-Length: {d}\r\n" ++
@@ -185,7 +186,8 @@ fn chunkedResponse(handle: []const u8, offset: []const u8, body: []const u8) ![]
     }
     try chunks.appendSlice(testing.allocator, "0\r\n\r\n");
 
-    return try std.fmt.allocPrint(testing.allocator,
+    return try std.fmt.allocPrint(
+        testing.allocator,
         "HTTP/1.1 200 OK\r\n" ++
             "Transfer-Encoding: chunked\r\n" ++
             "electric-handle: {s}\r\n" ++
@@ -198,7 +200,8 @@ fn chunkedResponse(handle: []const u8, offset: []const u8, body: []const u8) ![]
 }
 
 fn errorResponse(status: u16, phrase: []const u8, body: []const u8) ![]u8 {
-    return try std.fmt.allocPrint(testing.allocator,
+    return try std.fmt.allocPrint(
+        testing.allocator,
         "HTTP/1.1 {d} {s}\r\n" ++
             "Content-Length: {d}\r\n" ++
             "Connection: close\r\n" ++
@@ -555,7 +558,7 @@ test "reconnect: after disconnect, next poll resumes at persisted offset" {
     try testing.expectEqual(@as(usize, 2), try p.countItems());
 }
 
-test "where clause: default config includes repository_id filter" {
+test "snapshot: encode the repository filter as one query value" {
     var server = try FakeServer.spawn(testing.allocator);
     defer server.deinit();
     const snap = try snapshotResponse("h-w", "0_0", "[{\"headers\":{\"control\":\"up-to-date\"}}]");
@@ -569,10 +572,40 @@ test "where clause: default config includes repository_id filter" {
     _ = try c.pollOnce(false);
 
     try testing.expect(server.requestCount() == 1);
-    const req = server.requests.items[0];
-    try testing.expect(std.mem.indexOf(u8, req, "table=poc_items") != null);
-    try testing.expect(std.mem.indexOf(u8, req, "repository_id") != null);
-    try testing.expect(std.mem.indexOf(u8, req, "offset=-1") != null);
+    try testing.expectEqualStrings(
+        "GET /v1/shape?table=poc_items&where=repository_id%20IN%20%28%271%27%29&offset=-1 HTTP/1.1",
+        server.requests.items[0],
+    );
+}
+
+test "live poll: escape raw shape and cursor values without changing the cursor" {
+    var server = try FakeServer.spawn(testing.allocator);
+    defer server.deinit();
+    const handle = "h&+/?#%";
+    const offset = "o+%20&";
+    const snap = try snapshotResponse(handle, offset, "[]");
+    defer testing.allocator.free(snap);
+    try server.enqueueResponse(snap);
+
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.saveCursor("encoded", handle, offset);
+    var cfg = defaultConfig(server, "encoded");
+    cfg.table = "team.items~a-b_1&";
+    cfg.where = "repository_id IN ('1') AND label='A+B%20#é'";
+    var c = try Client.init(testing.allocator, cfg, p);
+    defer c.deinit();
+    _ = try c.pollOnce(true);
+
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+    try testing.expectEqualStrings(
+        "GET /v1/shape?table=team.items~a-b_1%26" ++
+            "&where=repository_id%20IN%20%28%271%27%29%20AND%20label%3D%27A%2BB%2520%23%C3%A9%27" ++
+            "&offset=o%2B%2520%26&handle=h%26%2B%2F%3F%23%25&live=true HTTP/1.1",
+        server.requests.items[0],
+    );
+    try testing.expectEqualStrings(handle, c.handle.?);
+    try testing.expectEqualStrings(offset, c.offset);
 }
 
 test "catchUp: loops until first up-to-date is observed" {

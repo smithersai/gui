@@ -1,8 +1,66 @@
 # zig-electric-client — PoC Electric shape client in Zig
 
-Ticket 0093. Proves that libsmithers-core (Zig) can subscribe to plue's
-ElectricSQL shape proxy, apply rows to a bounded local SQLite, and
-survive disconnect/reconnect without gaps or duplicates.
+This reference client subscribes to a shape through Plue's ElectricSQL
+proxy and saves rows and the resume cursor in SQLite. Ticket 0093 covers
+this proof of concept. The [production client](../../libsmithers/src/core/electric/mod.zig)
+has a separate API and storage model.
+
+## Run the local tests
+
+Use Zig 0.15.x (minimum 0.15.1) with the SQLite 3 development library
+available to the linker. The package has no Zig dependencies. From
+`poc/zig-electric-client`, run the following command.
+
+```sh
+zig build unit --summary all
+```
+
+The library tests and loopback HTTP tests should pass without a token
+or a running Electric stack. The loopback server records the request
+line for both initial and resumed subscriptions.
+
+## Subscribe to a shape
+
+The [build file](./build.zig) exposes the `electric` module. In a Zig
+consumer, import it as shown below and link libc and SQLite 3. This
+example expects a local proxy and a development token with read access
+to repository 1.
+
+```zig
+const std = @import("std");
+const electric = @import("electric");
+
+pub fn syncItems(allocator: std.mem.Allocator, port: u16, token: []const u8) !usize {
+    const store = try electric.Persistence.openInMemory(allocator);
+    defer store.close();
+
+    var client = try electric.Client.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = port,
+        .table = "poc_items",
+        .where = "repository_id IN ('1')",
+        .bearer = token,
+        .shape_key = "poc_items:repo-1",
+    }, store);
+    defer client.deinit();
+
+    try client.catchUp();
+    return store.countItems();
+}
+```
+
+`syncItems` returns the number of rows stored after the snapshot completes.
+Pass raw `table` and `where` strings. The client encodes each query value
+once, so the proxy receives the original filter, including spaces and quotes.
+A literal `%20` in a value becomes `%2520` on the wire.
+
+For continued updates, call `client.pollOnce(true)` before closing the
+client. To resume after a restart, use `Persistence.openPath` with the
+same database file and `shape_key`. Keys separate cursors, but all rows
+share one `poc_items` table. Use a separate database per shape to isolate
+its rows. Keep configuration strings alive until `client.deinit()`.
+Calling `unsubscribe()` deletes the cursor and closes the subscription
+while retaining the rows.
 
 ## Layout
 
@@ -20,48 +78,38 @@ test/
 build.zig / build.zig.zon
 ```
 
-The library deliberately depends on `libsqlite3` via `linkSystemLibrary`
-rather than re-using `libsmithers/src/persistence/sqlite.zig`. The
-existing wrapper is tied to libsmithers' schema; this PoC mirrors the
-same `extern fn` signatures in a focused `persistence.zig` so the FFI
-surface is auditable in one file.
+The production SQLite wrapper depends on the libsmithers schema. This
+client links the system SQLite library directly and keeps its SQLite
+declarations in [persistence.zig](./src/persistence.zig).
 
-## Running the tests
+## Test against a local stack
 
-### Tier 1 — fake server (no external deps)
+Start a development stack with Plue's proxy, Postgres and Electric.
+Use a seeded `poc_items` table. Set these environment variables in your
+test shell before enabling the live checks.
 
-```
-zig build unit --summary all
-```
+| Variable | Value |
+| --- | --- |
+| `POC_ELECTRIC_TOKEN` | Development bearer token for the local proxy |
+| `POC_ELECTRIC_REPO_ID` | Readable repository with at least one seeded row |
+| `POC_ELECTRIC_BAD_REPO_ID` | Repository the token cannot read |
+| `POC_ELECTRIC_SHAPE_HOST` | Proxy host, default `127.0.0.1` |
+| `POC_ELECTRIC_SHAPE_PORT` | Proxy port, default `3001` |
 
-~15 tests. They spawn an in-process `std.net.Server` on a throwaway
-port and queue hand-crafted Electric responses, asserting protocol
-correctness. All use `testing.allocator`; any leak fails the run.
-
-### Tier 2 — real stack (gated)
-
-```
-cd /Users/williamcory/plue/poc/electric-go-consumer   # once it lands
-docker compose up -d --build
-export POC_ELECTRIC_STACK=1
-export POC_ELECTRIC_SHAPE_HOST=127.0.0.1
-export POC_ELECTRIC_SHAPE_PORT=3001
-export POC_ELECTRIC_TOKEN=jjhub_deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
-export POC_ELECTRIC_REPO_ID=1
-export POC_ELECTRIC_BAD_REPO_ID=99999
-zig build integration --summary all
+```sh
+POC_ELECTRIC_STACK=1 zig build integration --summary all
 ```
 
-When `POC_ELECTRIC_STACK` is unset the integration tests still compile
-and run but degrade to `testing.expect(true)`, following the
-"no t.Skip" convention from tickets 0094 / 0096.
+The suite checks initial subscription, authentication errors, reconnect
+and unsubscribe. If a valid subscription returns `Unauthorized`, check the
+token. For `Forbidden`, check the filter and repository permissions.
+Without `POC_ELECTRIC_STACK=1`, `zig build integration` compiles and runs
+only the gate paths. `zig build test` combines both test tiers.
 
 ## Known limits (v1)
 
-- **HTTP only, no TLS.** plue's dev API is on port 4000 plaintext and
-  the auth proxy sits on 3001 plaintext. Production deployment will
-  put TLS in front; add `std.crypto.tls` once we know the deployment
-  surface.
+- **HTTP only, no TLS.** Use a trusted local test stack with a development
+  token.
 - **One shape per client.** Real libsmithers-core will multiplex many
   shapes; that's a scheduler concern, not protocol.
 - **No retry/backoff.** The caller decides how to react to `IoError`,
@@ -84,9 +132,8 @@ and run but degrade to `testing.expect(true)`, following the
   that only branch on `operation` miss them silently.
 - **`electric-handle` arrives as an HTTP response header**, not in the
   JSON body. Missing the header on the first response is a hard fail.
-- **`must-refetch` wipes everything.** Cursor, stored rows, the lot.
-  The PoC clears the cursor but leaves row data to the caller since
-  libsmithers' eventual schema is richer than our `poc_items`.
+- **`must-refetch` resets the cursor.** The next request starts at
+  `offset=-1`. The caller is responsible for clearing stale rows.
 - **`connection: close` is the norm** for non-live requests. Electric
   streams via long-poll, not SSE in the shape API; the reverse-proxy
   FlushInterval of -1 in plue is there for a different endpoint.

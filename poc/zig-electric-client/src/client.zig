@@ -35,7 +35,9 @@ const Err = @import("errors.zig").Error;
 pub const Config = struct {
     host: []const u8,
     port: u16,
+    /// Raw table name.
     table: []const u8,
+    /// Raw SQL filter. The client percent-encodes query values for HTTP.
     where: []const u8,
     /// Bearer token for plue's auth proxy (jjhub_xxx / jjhub_oat_xxx).
     bearer: []const u8,
@@ -97,11 +99,20 @@ pub const Client = struct {
         self.allocator.free(self.offset);
     }
 
+    // Escape each value separately so delimiters like '&' and '+' remain data.
+    fn queryValue(raw: []const u8) std.fmt.Alt(std.Uri.Component, std.Uri.Component.formatEscaped) {
+        return std.fmt.alt(std.Uri.Component{ .raw = raw }, .formatEscaped);
+    }
+
     fn buildPath(self: *Client, live: bool) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
-        try buf.print(self.allocator, "/v1/shape?table={s}&where={s}&offset={s}", .{ self.cfg.table, self.cfg.where, self.offset });
-        if (self.handle) |h| try buf.print(self.allocator, "&handle={s}", .{h});
+        try buf.print(self.allocator, "/v1/shape?table={f}&where={f}&offset={f}", .{
+            queryValue(self.cfg.table),
+            queryValue(self.cfg.where),
+            queryValue(self.offset),
+        });
+        if (self.handle) |h| try buf.print(self.allocator, "&handle={f}", .{queryValue(h)});
         if (live) try buf.appendSlice(self.allocator, "&live=true");
         return buf.toOwnedSlice(self.allocator);
     }
