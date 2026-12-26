@@ -100,6 +100,10 @@ int64_t          sqpoc_get_text(sqpoc_handle_t *h, int64_t id, char *buf, int32_
 const char      *sqpoc_last_error(sqpoc_handle_t *h);
 ```
 
+Close each successfully opened handle exactly once. `sqpoc_close` frees the
+handle and its error buffer. Clear the caller's pointer after closing it.
+Passing a null pointer is safe. See the [C header](include/sqlite_poc.h).
+
 Swift calls ONLY these functions — never `sqlite3_*` directly — so the
 test cannot be accidentally satisfied by some Objective-C SQLite wrapper.
 

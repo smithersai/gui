@@ -10,7 +10,7 @@ lives at `../ios-harness/`.
 
 ## Zig version
 
-Pinned: **0.15.2**. Matches `/Users/williamcory/gui/.zigversion` at the repo root.
+Pinned: **0.15.2**. Matches `../../.zigversion` at the repo root.
 
 ## Build
 
@@ -56,11 +56,13 @@ typedef void (*ffi_callback_t)(uint64_t counter, void *user_data);
   under `sub_mutex`, then dispatches each `(value, subscriber)` pair. Each
   dispatch re-checks the live-state under `sub_mutex` so a concurrent
   unsubscribe cannot race with an in-flight callback.
-- **Unsubscribe:** safe from any thread. Blocks on `inflight_cond` only
-  while the loop is actively calling the exact handle being removed.
-- **Close:** sets `stop`, broadcasts, joins the loop, drains any remaining
-  queued events (callbacks still fire — this is what "no drops" means),
-  frees all state. Safe to call with live subscribers.
+- **Unsubscribe:** a callback can unsubscribe itself. The current invocation
+  finishes normally and later ticks skip the handle, even in the same batch.
+  A caller on another thread waits for that callback to return.
+- **Close:** stop producers and close from outside the callback thread. The
+  loop delivers pending ticks to live subscribers before exiting. Close joins
+  the loop and frees the session. The self-unsubscribe test checks that a
+  second subscriber still receives all three queued ticks.
 
 ### Who marshals to the main thread?
 
@@ -94,7 +96,8 @@ dupes, moves, or frees `user_data`. The host is responsible for:
 
 - Keeping the pointed-to object alive for the lifetime of the
   subscription (between `ffi_subscribe` and `ffi_unsubscribe`/close).
-- Freeing the object at unsubscribe, or whenever the host decides.
+- Keeping the object alive until the current callback returns if it
+  unsubscribes itself. Other threads can release it after unsubscribe returns.
 - Safe cross-thread access: the callback runs on Zig's loop thread, so
   whatever `user_data` points at must tolerate a read from that thread.
 

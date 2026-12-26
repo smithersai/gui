@@ -8,7 +8,7 @@
 //
 // Ownership:
 //   - `sqpoc_open` returns an opaque handle. Caller owns it and MUST call
-//     `sqpoc_close` exactly once. Double-close is a no-op.
+//     `sqpoc_close` exactly once. Close frees the handle. Passing NULL is a no-op.
 //   - `sqpoc_last_error` returns a pointer owned by the handle; valid until
 //     the next call on that handle.
 //   - Inserted rows are parameterised via `sqpoc_insert_row(id, text)`.

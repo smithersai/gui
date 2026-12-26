@@ -12,9 +12,10 @@
 //   - `user_data` is owned by the host. The Zig core never copies or frees it.
 //     It is passed to the callback unmodified on every invocation.
 //   - Subscribe/unsubscribe are safe to call from any thread. Unsubscribe
-//     blocks briefly if a callback is currently in flight for that handle.
+//     waits for that handle's callback only when called from another thread.
 //   - `ffi_close_session` is safe to call with live subscribers; they are
-//     force-removed. It is undefined behavior to call any `ffi_*` function
+//     removed after the loop drains pending ticks. Close from outside the
+//     callback thread. It is undefined behavior to call any `ffi_*` function
 //     with a session pointer after `ffi_close_session` returns.
 
 #ifndef FFI_POC_H
@@ -53,7 +54,8 @@ ffi_sub_t ffi_subscribe(ffi_session_t s, ffi_callback_t cb, void *user_data);
 
 // Unregister a subscriber. After this returns, the callback will NOT be
 // invoked again for this handle. If a callback for this handle is currently
-// running on the loop thread, the call blocks until it returns.
+// running, other threads wait for it to finish. A callback can unsubscribe
+// itself. Keep its user_data alive until the callback finishes.
 void ffi_unsubscribe(ffi_session_t s, ffi_sub_t handle);
 
 #ifdef __cplusplus

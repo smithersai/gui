@@ -10,11 +10,10 @@
 //!   - Subscribers live in an `ArrayList(Subscriber)` protected by `sub_mutex`.
 //!     The loop takes a snapshot of (callback, user_data, id) under the mutex,
 //!     releases, then dispatches — so callbacks never run with `sub_mutex` held.
-//!   - Unsubscribe sets a "dead" flag on the subscription. The loop re-checks
-//!     that flag per-callback and skips dead entries. Unsubscribe waits on
-//!     `inflight_cond` while the target handle is being dispatched.
-//!   - Close signals `stop` + `queue_cond`, joins the loop thread, fires any
-//!     queued events (to preserve "no drops" semantics), then frees state.
+//!   - Unsubscribe removes the handle from the live set. Other threads wait
+//!     for its callback to finish, but the callback cannot wait on itself.
+//!   - Close signals stop. The loop delivers queued events before exiting,
+//!     then close joins the thread and frees state.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,7 +25,6 @@ const Subscriber = struct {
     id: u64,
     cb: Callback,
     user_data: ?*anyopaque,
-    dead: bool,
 };
 
 pub const Session = struct {
@@ -39,6 +37,7 @@ pub const Session = struct {
 
     subs: std.ArrayList(Subscriber) = .empty,
     sub_mutex: Thread.Mutex = .{},
+    loop_id: ?Thread.Id = null,
     inflight_id: u64 = 0,
     inflight_cond: Thread.Condition = .{},
     next_sub_id: u64 = 1,
@@ -60,19 +59,6 @@ pub const Session = struct {
         self.queue_cond.broadcast();
         self.queue_mutex.unlock();
         self.thread.join();
-
-        // Drain any remaining queued events so tests asserting "no drops" hold.
-        // At this point no one else is touching state.
-        if (self.queue.items.len > 0) {
-            const pending = self.queue.items;
-            const snapshot = self.snapshotSubs() catch &.{};
-            defer if (snapshot.len != 0) self.allocator.free(snapshot);
-            for (pending) |value| {
-                for (snapshot) |sub| {
-                    if (!sub.dead) sub.cb(value, sub.user_data);
-                }
-            }
-        }
 
         self.queue.deinit(self.allocator);
         self.subs.deinit(self.allocator);
@@ -104,27 +90,25 @@ pub const Session = struct {
             .id = id,
             .cb = cb,
             .user_data = user_data,
-            .dead = false,
         });
         return id;
     }
 
     pub fn unsubscribe(self: *Session, handle: u64) void {
+        if (handle == 0) return;
         self.sub_mutex.lock();
-        // Wait for any in-flight dispatch of this handle to finish.
-        while (self.inflight_id == handle) {
-            self.inflight_cond.wait(&self.sub_mutex);
-        }
-        // Mark dead; actual removal can happen lazily or here. Remove now to
-        // keep the list small.
-        var i: usize = 0;
-        while (i < self.subs.items.len) : (i += 1) {
-            if (self.subs.items[i].id == handle) {
+        defer self.sub_mutex.unlock();
+        // Remove before waiting so a queued tick cannot start another delivery.
+        for (self.subs.items, 0..) |sub, i| {
+            if (sub.id == handle) {
                 _ = self.subs.swapRemove(i);
                 break;
             }
         }
-        self.sub_mutex.unlock();
+        if (self.loop_id == Thread.getCurrentId()) return;
+        while (self.inflight_id == handle) {
+            self.inflight_cond.wait(&self.sub_mutex);
+        }
     }
 
     fn snapshotSubs(self: *Session) ![]Subscriber {
@@ -134,20 +118,26 @@ pub const Session = struct {
     }
 
     fn loop(self: *Session) void {
+        self.sub_mutex.lock();
+        self.loop_id = Thread.getCurrentId();
+        self.sub_mutex.unlock();
+
         while (true) {
             self.queue_mutex.lock();
             while (!self.stop and self.queue.items.len == 0) {
                 self.queue_cond.wait(&self.queue_mutex);
             }
-            if (self.stop) {
+            // Drain the final batch on the same thread, with the same live
+            // handle checks as every other batch.
+            const finishing = self.stop;
+            if (finishing and self.queue.items.len == 0) {
                 self.queue_mutex.unlock();
                 return;
             }
             // Drain into a local buffer, release the mutex before dispatching.
             const drained = self.queue.toOwnedSlice(self.allocator) catch {
-                // If allocation fails, fall back to copying into a fixed buffer.
-                // Should not happen in PoC.
                 self.queue_mutex.unlock();
+                if (finishing) return;
                 continue;
             };
             self.queue_mutex.unlock();
@@ -161,11 +151,11 @@ pub const Session = struct {
 
             for (drained) |value| {
                 for (snapshot) |sub| {
-                    // Re-check dead state so unsubscribe during dispatch works.
+                    // Re-check membership so unsubscribe during dispatch works.
                     self.sub_mutex.lock();
                     var is_live = false;
                     for (self.subs.items) |s| {
-                        if (s.id == sub.id and !s.dead) {
+                        if (s.id == sub.id) {
                             is_live = true;
                             break;
                         }
@@ -185,6 +175,7 @@ pub const Session = struct {
                     self.sub_mutex.unlock();
                 }
             }
+            if (finishing) return;
         }
     }
 };
@@ -314,4 +305,79 @@ test "unsubscribe stops callbacks" {
         break :blk ctx.values.items.len;
     };
     try testing.expectEqual(before, after);
+}
+
+test "a callback can unsubscribe itself while a peer receives all queued ticks" {
+    const SelfRemoving = struct {
+        session: *Session,
+        handle: u64 = 0,
+        calls: usize = 0,
+        done: Thread.ResetEvent = .{},
+
+        fn receive(_: u64, data: ?*anyopaque) callconv(.c) void {
+            const ctx: *@This() = @ptrCast(@alignCast(data.?));
+            ctx.calls += 1;
+            ffi_unsubscribe(ctx.session, ctx.handle);
+            ctx.done.set();
+        }
+    };
+    const alloc = testing.allocator;
+    var peer = TestCtx{ .allocator = alloc };
+    defer peer.values.deinit(alloc);
+    const s = try Session.create(alloc);
+    var ctx = SelfRemoving{ .session = s };
+    ctx.handle = try s.subscribe(&SelfRemoving.receive, &ctx);
+    _ = try s.subscribe(&testCb, &peer);
+
+    _ = s.tick();
+    // Joining a deadlocked callback would hang the test process.
+    ctx.done.timedWait(3 * std.time.ns_per_s) catch @panic("self-unsubscribe blocked");
+    _ = s.tick();
+    _ = s.tick();
+    s.destroy();
+
+    try testing.expectEqual(@as(usize, 1), ctx.calls);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, peer.values.items);
+}
+
+test "a different thread must wait for the active callback to return" {
+    const Blocking = struct {
+        started: Thread.ResetEvent = .{},
+        release: Thread.ResetEvent = .{},
+        unsubscribed: Thread.ResetEvent = .{},
+
+        fn receive(_: u64, data: ?*anyopaque) callconv(.c) void {
+            const ctx: *@This() = @ptrCast(@alignCast(data.?));
+            ctx.started.set();
+            ctx.release.timedWait(5 * std.time.ns_per_s) catch @panic("callback was not released");
+        }
+
+        fn remove(ctx: *@This(), s: *Session, h: u64) void {
+            s.unsubscribe(h);
+            ctx.unsubscribed.set();
+        }
+    };
+    var ctx: Blocking = .{};
+    const s = try Session.create(testing.allocator);
+    defer s.destroy();
+    const h = try s.subscribe(&Blocking.receive, &ctx);
+    _ = s.tick();
+    try ctx.started.timedWait(3 * std.time.ns_per_s);
+    const worker = try Thread.spawn(.{}, Blocking.remove, .{ &ctx, s, h });
+    defer worker.join();
+    defer ctx.release.set();
+
+    // Wait until the remover has taken the handle out of the live set.
+    const deadline = std.time.nanoTimestamp() + 3 * std.time.ns_per_s;
+    while (true) {
+        s.sub_mutex.lock();
+        const removed = s.subs.items.len == 0;
+        s.sub_mutex.unlock();
+        if (removed) break;
+        if (std.time.nanoTimestamp() > deadline) return error.Timeout;
+        Thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expect(!ctx.unsubscribed.isSet());
+    ctx.release.set();
+    try ctx.unsubscribed.timedWait(3 * std.time.ns_per_s);
 }
