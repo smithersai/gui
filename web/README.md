@@ -1,16 +1,21 @@
 # Smithers web clients
 
-Use Node 26.4 or later, pnpm 11.25.0, and Bun 1.4 or later. Run these commands from this directory. For the workbench verification, also install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`.
+Run these commands from `web/` with Node 26.4 or later and Bun 1.4 or later. The workspace pins pnpm 12.30.1 in [package.json](package.json). Browser CI uses Node 26.15.1 and Bun 1.4.5. It starts with pnpm 11.25.0, which switches to the pinned version inside `web/`.
+
+Install Chromium before running the tests. Both the styleguide's keyboard focus tests and workbench verification use it. On a fresh Linux system, use `playwright install --with-deps chromium` in the command below to install the required system libraries too.
 
 ```sh
+pnpm --version  # expect 12.30.1
 pnpm install --frozen-lockfile
+pnpm --filter @smthrs/sh-browser exec playwright install chromium
 pnpm -r run check
 pnpm -r run build
 pnpm -r run test
 ```
 
-The terminal client in `apps/sh` builds to `dist/`. Its normal commands fetch and verify the host-owned hub client, protocol schemas and waitlist contract from the pinned SDK. The release-backed terminal, pairing and repository navigation specs and their mounted-fork fixture come from the same SDK. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`. For browser tests, install Chromium with `pnpm --filter @smthrs/sh-browser exec playwright install chromium`, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout, and run `pnpm --filter @smthrs/sh-browser e2e` to launch the host’s temporary server.
+The terminal client in `apps/sh` builds to `dist/`. Its normal commands fetch and verify the host-owned hub client, protocol schemas and waitlist contract from the pinned SDK. The release-backed terminal, pairing and repository navigation specs and their mounted-fork fixture come from the same SDK. Smithers serves its same-origin HTTP and WebSocket routes. For development, run the service and set `SMITHERS_SH_API` to its origin when starting `pnpm --filter @smthrs/sh-browser dev`.
 
+To run the terminal browser tests separately, set `SMITHERS_SH_SERVER` to the absolute path of Smithers’ `apps/sh/src/server/LocalServer.ts` in an installed checkout. Run `pnpm --filter @smthrs/sh-browser e2e` to launch the host’s temporary server.
 
 The debugger in `apps/debugger` builds to `dist/ui/`. Its host serves those assets and handles script execution and the command API. The styleguide and CSS packages live under `packages/smithers/ui/`.
 
@@ -22,7 +27,7 @@ pnpm workbench check           # browser and component typechecks
 pnpm workbench lint            # frontend ESLint and Smithers ImportRules
 pnpm workbench test-components # Bun component suites, including editor, DOM and terminal behavior
 pnpm workbench test-host       # real terminal router, client, and Worker contracts
-pnpm workbench verify          # one install for the four commands above
+pnpm workbench verify          # check, test-components, test-host, build and pack-ui
 ```
 
 `pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/f505a2a75688/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
