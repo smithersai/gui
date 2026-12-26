@@ -422,12 +422,30 @@ test "attach replay continues into live output without a gap" {
     for (0..10) |_| {
         const native = try NativeSession.create(allocator, .{ .id = "s1", .command = "seq 1 100000000" });
         defer native.destroy();
-        std.Thread.sleep(50 * std.time.ns_per_ms);
+        // Exercise both sides of the handoff, even on a busy runner.
+        var timer = try std.time.Timer.start();
+        const timeout = 5 * std.time.ns_per_s;
+        while (true) {
+            native.mutex.lock();
+            const ready = native.scrollback.len >= 128;
+            native.mutex.unlock();
+            if (ready) break;
+            if (timer.read() >= timeout) return error.ReplayTimeout;
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
 
         const attached = try native.attachFd(allocator);
         defer allocator.free(attached.scrollback);
         var live: [4096]u8 = undefined;
-        const n = try std.posix.read(attached.fd, &live);
+        timer.reset();
+        var n: usize = 0;
+        while (std.mem.count(u8, live[0..n], "\n") < 3) {
+            if (timer.read() >= timeout) return error.LiveOutputTimeout;
+            if (!try native.handle.pollReadable(100)) continue;
+            const read = try std.posix.read(attached.fd, live[n..]);
+            if (read == 0) return error.IncompleteLiveOutput;
+            n += read;
+        }
         const output = try std.mem.concat(allocator, u8, &.{ attached.scrollback, live[0..n] });
         defer allocator.free(output);
 
