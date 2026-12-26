@@ -354,6 +354,8 @@ private final class FakeStoreRuntimeSession: StoreRuntimeSession, @unchecked Sen
     private var unsubscribeCallsStore: [UInt64] = []
     private var pinCallsStore: [UInt64] = []
     private var unpinCallsStore: [UInt64] = []
+    /// Runs before `write` returns the future to its caller.
+    var beforeWriteReturns: (() -> Void)?
 
     init(queuedFutures: [UInt64] = [], cacheJSON: [String: String] = [:]) {
         self.queuedFutures = queuedFutures
@@ -404,6 +406,7 @@ private final class FakeStoreRuntimeSession: StoreRuntimeSession, @unchecked Sen
     }
 
     func write(action: String, payloadJSON: String) throws -> UInt64 {
+        defer { beforeWriteReturns?() }
         lock.lock()
         defer { lock.unlock() }
         writeCalls.append((action: action, payloadJSON: payloadJSON))
@@ -538,8 +541,74 @@ private func assertSuccessPayload(
     }
 }
 
+private final class StubTokenSource: StoreTokenSource {
+    func currentAccessTokenOrNil() -> String? { "bearer-1" }
+    func expiresAt() -> Date? { nil }
+}
+
+final class SessionLifecycleCredentialsTests: XCTestCase {
+    func testProviderKeepsAnOtherwiseUnownedTokenSourceAlive() {
+        let provider = SmithersSessionLifecycle.credentialsProvider(for: StubTokenSource())
+        XCTAssertEqual(provider()?.bearer, "bearer-1")
+    }
+}
+
 @MainActor
 final class SmithersStoreRuntimeEventTests: XCTestCase {
+    func testAckDeliveredBeforeWriteReturnsStillResolvesTheDispatch() async {
+        let session = FakeStoreRuntimeSession(queuedFutures: [501])
+        let store = SmithersStore(session: session)
+        let ackPayload = #"{"future_id":501,"ok":true,"status":200,"body":""}"#
+        session.beforeWriteReturns = { [unowned session] in
+            session.emit(.writeAck(ackPayload))
+            Thread.sleep(forTimeInterval: 0.05) // the store handles the ack meanwhile
+        }
+
+        let probe = spawnDispatch(
+            store: store,
+            request: workspaceSnapshotDeleteRequest(snapshotID: "snap-1"),
+            echoTable: nil
+        )
+
+        await waitUntil("an early write-ack must not be lost") {
+            await probe.snapshot() != nil
+        }
+        await assertSuccessPayload(probe, equals: ackPayload)
+    }
+
+    func testRejectedWriteThrows() async {
+        let error = await failure(ofWriteEndedBy: { session, _ in
+            session.emit(.writeAck(#"{"future_id":601,"ok":false,"status":409,"body":"already finished"}"#))
+        })
+        XCTAssertEqual(error as? StoreWriteError, StoreWriteError(status: 409, body: "already finished"))
+        XCTAssertEqual(
+            error?.localizedDescription,
+            "The server rejected the change (HTTP 409): already finished"
+        )
+    }
+
+    func testSignOutReleasesWritesStillWaitingForAnEcho() async {
+        let error = await failure(ofWriteEndedBy: { _, store in store.wipeForSignOut() })
+        XCTAssertTrue(error is CancellationError)
+    }
+
+    private func failure(
+        ofWriteEndedBy end: (FakeStoreRuntimeSession, SmithersStore) -> Void
+    ) async -> Error? {
+        let session = FakeStoreRuntimeSession(queuedFutures: [601])
+        let store = SmithersStore(session: session)
+        let probe = spawnDispatch(
+            store: store,
+            request: workflowRunRequest(kind: .workflowRunCancel, runID: "run-1"),
+            echoTable: StoreTable.workflowRuns
+        )
+        await waitUntil("dispatch was not issued") { session.writeCallCount() == 1 }
+        end(session, store)
+        await waitUntil("the caller is still suspended") { await probe.snapshot() != nil }
+        guard case .failure(let error) = await probe.snapshot() else { return nil }
+        return error
+    }
+
     func testShapeDeltaWithoutFutureReloadsStoreAndLeavesPendingWriteWaiting() async {
         let session = FakeStoreRuntimeSession(queuedFutures: [101])
         let store = SmithersStore(session: session)

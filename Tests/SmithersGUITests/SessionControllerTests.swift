@@ -141,6 +141,9 @@ final class SessionControllerTests: XCTestCase {
         }
 
         private func writeResponse(fd: Int32, response: FakeDaemonResponse) {
+            if let notification = response.notification {
+                _ = notification.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+            }
             var data = response.jsonLine
             if data.last != 0x0A {
                 data.append(0x0A)
@@ -211,6 +214,8 @@ final class SessionControllerTests: XCTestCase {
         /// If non-nil, the response is sent via sendmsg + SCM_RIGHTS with
         /// this extra file descriptor attached.
         var scmRightsFd: Int32?
+        /// Written on its own before the response.
+        var notification: Data?
     }
 
     // MARK: - Helpers
@@ -366,6 +371,20 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(list[1].rows, 30)
     }
 
+    func testCallSkipsNotificationsThatPrecedeTheResponse() async throws {
+        let daemon = try FakeDaemon { _ in
+            FakeDaemonResponse(jsonLine: Data(#"""
+            {"jsonrpc":"2.0","method":"session_exited","params":{"session_id":"sess-9","pid":9}}
+            {"id":1,"result":{"version":"0.1.0","pid":123,"sessions":0}}
+            """#.utf8))
+        }
+        daemon.start()
+
+        let result = try await SessionController(socketPathOverride: daemon.socketPath).ping()
+        XCTAssertEqual(result.version, "0.1.0")
+        await fulfillment(of: [daemon.requestReceived], timeout: 2.0)
+    }
+
     func testErrorResponseThrowsRpcError() async throws {
         let daemon = try FakeDaemon { _ in
             FakeDaemonResponse(
@@ -446,6 +465,57 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertGreaterThan(n, 0, "expected to read the sentinel from the received fd")
         let got = String(bytes: buf.prefix(max(n, 0)), encoding: .utf8) ?? ""
         XCTAssertEqual(got, sentinel)
+    }
+
+    func testAttachReadsWholeReplayAfterNotification() async throws {
+        var pipeFds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&pipeFds), 0, "pipe() failed")
+        let readEnd = pipeFds[0]
+        defer { pipeFds.forEach { Darwin.close($0) } }
+
+        // Larger than one recvmsg returns, like a full scrollback replay.
+        let replay = String(repeating: "A", count: 349_528)
+        let daemon = try FakeDaemon { request in
+            let isAttach = (try? JSONSerialization.jsonObject(with: request))
+                .flatMap { ($0 as? [String: Any])?["method"] as? String } == "session.attach"
+            guard isAttach else {
+                return FakeDaemonResponse(
+                    jsonLine: Data(#"{"id":1,"result":{"version":"0.1.0","pid":1,"sessions":0}}"#.utf8)
+                )
+            }
+            return FakeDaemonResponse(
+                jsonLine: Data(#"{"id":1,"result":{"id":"sess-1","state":"running","replayBase64":"\#(replay)"}}"#.utf8),
+                scmRightsFd: readEnd,
+                notification: Data("{\"method\":\"session_exited\",\"params\":{\"session_id\":\"sess-9\"}}\n".utf8)
+            )
+        }
+        daemon.start()
+
+        let controller = SessionController(socketPathOverride: daemon.socketPath)
+        let (info, ptyFd) = try await controller.attach(sessionId: PTYSessionID("sess-1"))
+        defer { Darwin.close(ptyFd) }
+
+        XCTAssertEqual(info.id, "sess-1")
+        XCTAssertNotEqual(ptyFd, readEnd)
+        XCTAssertNotEqual(fcntl(ptyFd, F_GETFD), -1, "expected an open fd from attach")
+    }
+
+    func testAttachReportsDaemonErrorSentWithoutFd() async throws {
+        let daemon = try FakeDaemon { request in
+            let isAttach = String(decoding: request, as: UTF8.self).contains("session.attach")
+            return FakeDaemonResponse(jsonLine: Data((isAttach
+                ? #"{"id":1,"error":{"code":-32000,"message":"session not found"}}"#
+                : #"{"id":1,"result":{"version":"0.1.0","pid":1,"sessions":0}}"#).utf8))
+        }
+        daemon.start()
+
+        let controller = SessionController(socketPathOverride: daemon.socketPath)
+        do {
+            _ = try await controller.attach(sessionId: PTYSessionID("missing"))
+            XCTFail("expected rpcError")
+        } catch let SessionControllerError.rpcError(_, message) {
+            XCTAssertEqual(message, "session not found")
+        }
     }
 
     func testCaptureReturnsScrollback() async throws {

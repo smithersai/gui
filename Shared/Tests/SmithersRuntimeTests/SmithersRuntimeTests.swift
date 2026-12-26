@@ -90,5 +90,19 @@ final class SmithersRuntimeTests: XCTestCase {
         wait(for: [exp], timeout: 0.05)
         XCTAssertEqual(count, 0)
     }
+
+    func testSessionKeepsItsRuntimeAlive() throws {
+        var rt: SmithersRuntime? = try SmithersRuntime { SmithersCredentials(bearer: "tb") }
+        weak var weakRuntime = rt
+        var s: RuntimeSession? = try rt?.connect(.init(engineID: "e1", baseURL: "http://localhost"))
+
+        // Freeing the core destroys its sessions, so it has to wait for them.
+        rt = nil
+        XCTAssertNotNil(weakRuntime)
+        XCTAssertEqual(try s?.cacheQuery(table: "agent_sessions"), "[]")
+
+        s = nil
+        XCTAssertNil(weakRuntime)
+    }
 }
 #endif
