@@ -24,6 +24,8 @@ const Model = Schema.Struct({
   runs: Schema.Array(Schemas.RunSummary),
   /** The run whose frame is shown: a root run, or a child stepped into. */
   frame: Schema.NullOr(Schema.String),
+  /** The sidebar selection stays on the root while a child frame loads. */
+  rootRunId: Schema.NullOr(Schema.String),
   view: Schema.NullOr(Schemas.RunView),
   viewError: Schema.NullOr(Schema.String),
   step: Schema.Number,
@@ -33,6 +35,7 @@ const Model = Schema.Struct({
   /** Reads in flight, so a tick never replaces one that is slower than the tick. */
   listing: Schema.Boolean,
   viewing: Schema.Boolean,
+  starting: Schema.Boolean,
   /** Whether `error` is a refused rerun, which a list refresh must not clear. */
   refused: Schema.Boolean
 })
@@ -144,6 +147,13 @@ const selectedStep = (model: Model): Step | undefined => model.view?.steps[model
 /** The line the source pane centers on: the selected step's call, else the flow's declaration. */
 const focusLine = (view: RunView, step: number): number | null => view.steps[step]?.line ?? view.source.line
 
+// Only a root frame carries the script input. A start is shared by the button and shortcut.
+const canRerun = (model: Model, view: RunView): boolean =>
+  !model.starting && view.stack.length > 0 && view.runId === view.rootRunId
+
+const openFrame = (frame: string, rootRunId: string | null = frame, cameFrom: string | null = null) =>
+  ({ frame, rootRunId, view: null, viewError: null, step: 0, cameFrom, viewing: true })
+
 const Def = Html.component({ name: "SmithersDebugger", model: Model, message: Message })
 
 const scroll = (view: RunView, step: number) => {
@@ -159,6 +169,7 @@ export const App = Def.make({
       scripts: [],
       runs: [],
       frame: null,
+      rootRunId: null,
       view: null,
       viewError: null,
       step: 0,
@@ -166,6 +177,7 @@ export const App = Def.make({
       pane: "step",
       listing: true,
       viewing: false,
+      starting: false,
       refused: false
     }).run(LoadLists.make()),
 
@@ -189,7 +201,7 @@ export const App = Def.make({
       const first = runs[0]
       // Open the newest run once, so the page is never an empty debugger beside a list of runs.
       return $.model.frame === null && first !== undefined
-        ? $.evolve({ loaded: true, error, scripts, runs, listing: false, frame: first.runId, viewing: true }).run(LoadView.make({ runId: first.runId }))
+        ? $.evolve({ loaded: true, error, scripts, runs, listing: false, ...openFrame(first.runId) }).run(LoadView.make({ runId: first.runId }))
         : next
     },
 
@@ -211,29 +223,30 @@ export const App = Def.make({
         : failed !== -1
         ? failed
         : 0
-      const next = $.evolve({ view, viewError: null, step, cameFrom: null, viewing: false })
+      const next = $.evolve({ view, rootRunId: view.rootRunId, viewError: null, step, cameFrom: null, viewing: false })
       return arrived ? next.run(...scroll(view, step)) : next
     },
 
     FailedView: ($, { message, runId }) => runId === $.model.frame ? $.evolve({ viewError: message, viewing: false }) : $.model,
 
     StartedRun: ($, { runId }) =>
-      $.evolve({ frame: runId, view: null, viewError: null, step: 0, cameFrom: null, error: null, refused: false, listing: true, viewing: true })
+      $.evolve({ ...openFrame(runId), error: null, refused: false, starting: false, listing: true })
         .run(LoadLists.make(), LoadView.make({ runId })),
 
-    FailedStart: ($, { message }) => $.evolve({ error: message, refused: true }),
+    FailedStart: ($, { message }) => $.evolve({ error: message, refused: true, starting: false }),
 
-    SelectedRun: ($, { runId }) =>
-      runId === $.model.frame
-        ? $.model
-        : $.evolve({ frame: runId, view: null, viewError: null, step: 0, cameFrom: null, viewing: true }).run(LoadView.make({ runId })),
+    SelectedRun: ($, { runId }) => {
+      if (runId === $.model.frame) return $.model
+      const inStack = $.model.view?.stack.some((frame) => frame.runId === runId)
+      return $.evolve(openFrame(runId, inStack ? $.model.rootRunId : runId)).run(LoadView.make({ runId }))
+    },
 
     SelectedScript: ($, { scriptId }) => {
       // A script opens on its newest run, which is where its source is shown.
       const newest = $.model.runs.find((run) => run.scriptId === scriptId)
       return newest === undefined || newest.runId === $.model.frame
         ? $.model
-        : $.evolve({ frame: newest.runId, view: null, viewError: null, step: 0, cameFrom: null, viewing: true }).run(LoadView.make({ runId: newest.runId }))
+        : $.evolve(openFrame(newest.runId)).run(LoadView.make({ runId: newest.runId }))
     },
 
     SelectedStep: ($, { index }) => {
@@ -254,18 +267,18 @@ export const App = Def.make({
     MovedRun: ($, { by }) => {
       const roots = $.model.runs
       if (roots.length === 0) return $.model
-      const current = roots.findIndex((run) => run.runId === ($.model.view?.rootRunId ?? $.model.frame))
+      const current = roots.findIndex((run) => run.runId === $.model.rootRunId)
       const target = roots[Math.min(Math.max((current === -1 ? 0 : current) + by, 0), roots.length - 1)]
       return target === undefined || target.runId === $.model.frame
         ? $.model
-        : $.evolve({ frame: target.runId, view: null, viewError: null, step: 0, cameFrom: null, viewing: true }).run(LoadView.make({ runId: target.runId }))
+        : $.evolve(openFrame(target.runId)).run(LoadView.make({ runId: target.runId }))
     },
 
     SteppedInto: ($) => {
       const child = selectedStep($.model)?.childRunId ?? null
       return child === null
         ? $.model
-        : $.evolve({ frame: child, view: null, viewError: null, step: 0, cameFrom: null, viewing: true }).run(LoadView.make({ runId: child }))
+        : $.evolve(openFrame(child, $.model.rootRunId)).run(LoadView.make({ runId: child }))
     },
 
     SteppedOut: ($) => {
@@ -273,17 +286,15 @@ export const App = Def.make({
       const caller = view?.stack.at(-2)
       return view === null || caller === undefined
         ? $.model
-        : $.evolve({ frame: caller.runId, view: null, viewError: null, step: 0, cameFrom: view.runId, viewing: true }).run(LoadView.make({ runId: caller.runId }))
+        : $.evolve(openFrame(caller.runId, view.rootRunId, view.runId)).run(LoadView.make({ runId: caller.runId }))
     },
 
     RequestedRerun: ($) => {
       const view = $.model.view
-      const root = view?.stack[0]
-      if (view === null || root === undefined) return $.model
-      // The root frame's input is the script's payload; a child frame reruns its script, not itself.
-      return view.runId === view.rootRunId
-        ? $.run(StartRun.make({ scriptId: view.scriptId, revision: view.revision, input: view.input }))
-        : $.model
+      if (view === null || !canRerun($.model, view)) return $.model
+      return $.evolve({ starting: true }).run(StartRun.make({
+        scriptId: view.scriptId, revision: view.revision, input: view.input
+      }))
     },
 
     ScrolledToLine: ($) => $.model
@@ -317,7 +328,8 @@ export const App = Def.make({
   view: (h, model) => {
     const view = model.view
     const step = selectedStep(model)
-    const rootId = view?.rootRunId ?? model.frame
+    // The latest runs are a bounded page, while each script's count covers its history.
+    const listed = new Set(model.runs.map((run) => run.scriptId))
 
     const dot = (status: string) => h.span.class("dot", `is-${status}`).attr("role", "img").attr("aria-label", status).attr("title", status)
 
@@ -326,22 +338,27 @@ export const App = Def.make({
       model.scripts.length === 0
         ? h.p.class("empty").children(model.loaded ? "No scripts saved" : "")
         : h.ul.class("list").children(
-          model.scripts.map((script) =>
-            h.li.key(script.id).children(
+          model.scripts.map((script) => {
+            const available = listed.has(script.id)
+            const missing = script.runs > 0 && !available
+            return h.li.key(script.id).children(
               h.button
                 .class("row", "script", view?.scriptId === script.id && "is-open")
-                .attr("title", script.description ?? script.id)
-                .disabled(script.runs === 0)
+                .attr("title", missing
+                  ? "No run for this script appears in the current run list."
+                  : script.description ?? script.id)
+                .disabled(!available)
                 .on("click", Message.SelectedScript({ scriptId: script.id }))
                 .children(
                   h.span.class("name").children(script.id),
                   h.span.class("meta").children(`r${script.revision}`),
                   script.running > 0
                     ? h.span.class("badge", "is-running").attr("title", "running").children(String(script.running))
-                    : h.span.class("meta").attr("title", "runs").children(String(script.runs))
+                    : h.span.class("meta").attr("title", "runs").children(String(script.runs)),
+                  missing ? h.span.class("meta").children("No listed run") : null
                 )
             )
-          )
+          })
         ),
       h.h2("Runs"),
       model.runs.length === 0
@@ -350,8 +367,8 @@ export const App = Def.make({
           model.runs.map((run) =>
             h.li.key(run.runId).children(
               h.button
-                .class("row", "run", run.runId === rootId && "is-selected")
-                .attr("aria-current", run.runId === rootId ? "true" : undefined)
+                .class("row", "run", run.runId === model.rootRunId && "is-selected")
+                .attr("aria-current", run.runId === model.rootRunId ? "true" : undefined)
                 .on("click", Message.SelectedRun({ runId: run.runId }))
                 .children(
                   dot(run.status),
@@ -365,15 +382,22 @@ export const App = Def.make({
     )
 
     const source = (current: RunView) => {
-      const byLine = new Map<number, Step>()
-      for (const entry of current.steps) if (entry.line !== null && !byLine.has(entry.line)) byLine.set(entry.line, entry)
+      // A line can issue several calls. Highlight and select its first failure, or its first call.
+      const byLine = new Map<number, number>()
+      current.steps.forEach((entry, index) => {
+        if (entry.line === null) return
+        const previous = byLine.get(entry.line)
+        if (previous === undefined || (entry.status === "failed" && current.steps[previous]?.status !== "failed")) {
+          byLine.set(entry.line, index)
+        }
+      })
       const lines = current.source.text.replace(/\n$/, "").split("\n")
       return h.div.class("code").attr("role", "list").attr("aria-label", `Source of ${current.scriptId} revision ${current.revision}`).children(
         lines.map((text, index) => {
           const number = index + 1
-          const called = byLine.get(number)
+          const stepIndex = byLine.get(number) ?? -1
+          const called = current.steps[stepIndex]
           const inFlow = current.source.line !== null && current.source.endLine !== null && number >= current.source.line && number <= current.source.endLine
-          const stepIndex = called === undefined ? -1 : current.steps.indexOf(called)
           const row = h.div
             .key(String(number))
             .ref(Line.at(String(number)))
@@ -522,11 +546,13 @@ export const App = Def.make({
             .children("↓ Into"),
           h.button
             .class("action")
-            .disabled(view.runId !== view.rootRunId)
+            .disabled(!canRerun(model, view))
             .attr("title", "Run again with the same input (r)")
             .on("click", Message.RequestedRerun())
             .children("↻ Rerun")
         ),
+        model.viewError === null ? null : h.div.class("banner", "is-failed").attr("role", "alert")
+          .children("Refresh failed. ", model.viewError),
         view.failure === null ? null : h.div.class("banner", "is-failed").attr("role", "alert").children(
           h.strong(view.failure.step ?? view.failure.code),
           h.span(view.failure.message)

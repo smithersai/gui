@@ -167,6 +167,7 @@ describe("App", () => {
     Effect.gen(function*() {
       const s = yield* Story.make(App, {})
       arrive(s.resolve(LoadLists, lists), root)
+      s.send(Message.RequestedRerun()).keepPending(StartRun)
       s.send(Message.RequestedRerun()).expectExact(StartRun)
       assert.deepStrictEqual(s.pending[0]!.command.args, { scriptId: "demo", revision: 2, input: "{\"target\":\"a\"}" })
       s.resolve(StartRun, Message.FailedStart({ message: "revision_busy: wait" }))
@@ -215,5 +216,99 @@ describe("App", () => {
       s.fireDocument("keydown", { key: "Escape" }).expectExact(LoadView)
       arrive(s, root)
       s.expect(HtmlLocator.role("button", { name: "↑ Out" })).toBeDisabled()
+    }))
+
+  it.effect("disables the rerun button until a start succeeds or fails", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      const rerun = HtmlLocator.role("button", { name: "↻ Rerun" })
+      arrive(s.resolve(LoadLists, lists), root)
+      s.click(rerun).keepPending(StartRun)
+        .expect(rerun).toBeDisabled()
+        .fireDocument("keydown", { key: "r" }).expectExact(StartRun)
+        .resolve(StartRun, Message.FailedStart({ message: "Busy" }))
+        .expect(rerun).toBeDisabled(false)
+        .fireDocument("keydown", { key: "r" }).expectExact(StartRun)
+        .resolve(StartRun, Message.StartedRun({ runId: "demo-2" }))
+        .resolve(LoadLists, lists)
+      arrive(s, { ...root, runId: "demo-2", rootRunId: "demo-2", stack: [{ ...root.stack[0]!, runId: "demo-2" }] })
+      s.expect(rerun).toBeDisabled(false).expectNone()
+    }))
+
+  it.effect("leaves Ctrl+R and Cmd+R to the browser", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      arrive(s.resolve(LoadLists, lists), root)
+      s.fireDocument("keydown", { key: "r", ctrl: true }).expectIgnored()
+        .fireDocument("keydown", { key: "r", meta: true }).expectIgnored()
+        .expectNone()
+    }))
+
+  it.effect("warns alongside a stale view until its next successful refresh", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      arrive(s.resolve(LoadLists, lists), { ...root, status: "running" })
+      s.subscription("tick", Message.Ticked())
+        .resolve(LoadLists, lists)
+        .resolve(LoadView, Message.FailedView({ runId: root.runId, message: "Unavailable" }))
+        .expect(HtmlLocator.role("alert")).toHaveText(/Refresh failed.*Unavailable/)
+        .expect(Locator.text("  body: () => Build.child({})")).toExist()
+        .subscription("tick", Message.Ticked())
+        .resolve(LoadLists, lists)
+        .expect(HtmlLocator.role("alert")).toExist()
+        .resolve(LoadView, Message.LoadedView({ view: root }))
+        .expect(HtmlLocator.role("alert")).toBeAbsent()
+        .expectNone()
+    }))
+
+  it.effect("explains when a script has runs outside the current list", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      const missing = Message.LoadedLists({
+        scripts: [...lists.scripts, { ...lists.scripts[0]!, id: "older", description: "Older script" }],
+        runs: lists.runs
+      })
+      arrive(s.resolve(LoadLists, missing), root)
+      s.expect(HtmlLocator.role("button", { name: /older/ })).toBeDisabled()
+        .expect(Locator.text("No listed run")).toExist()
+        .subscription("tick", Message.Ticked())
+        .resolve(LoadLists, Message.LoadedLists({
+          scripts: missing.scripts,
+          runs: [...lists.runs, { ...lists.runs[0]!, scriptId: "older", runId: "older-1" }]
+        }))
+        .expect(Locator.text("No listed run")).toBeAbsent()
+        .click(Locator.attr("title", "Older script"))
+        .expectExact(LoadView.make({ runId: "older-1" }))
+        .resolve(LoadView, Message.FailedView({ runId: "older-1", message: "Unavailable" }))
+    }))
+
+  it.effect("keeps the selected root while stepping into a child and moving to the next run", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      const runs = Array.from({ length: 7 }, (_, i) => ({ ...lists.runs[0]!, runId: "demo-" + (i + 1) }))
+      arrive(s.resolve(LoadLists, Message.LoadedLists({ scripts: lists.scripts, runs })), root)
+      for (const run of runs.slice(1, 6)) {
+        s.fireDocument("keydown", { key: "]" }).expectExact(LoadView.make({ runId: run.runId }))
+        arrive(s, { ...root, runId: run.runId, rootRunId: run.runId, stack: [{ ...root.stack[0]!, runId: run.runId }] })
+      }
+      s.fireDocument("keydown", { key: "i" }).keepPending(LoadView)
+        .fireDocument("keydown", { key: "]" })
+        .expectExact(LoadView.make({ runId: "demo-7" }))
+        .resolve(LoadView, Message.FailedView({ runId: "demo-7", message: "Unavailable" }))
+    }))
+
+  it.effect("marks a shared line as failed and selects its failed step when clicked", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      const first = root.steps[0]!
+      const failed = { ...first, nodeId: "second", tag: "Second call", status: "failed" }
+      arrive(s.resolve(LoadLists, lists), { ...root, status: "failed", steps: [first, failed] })
+      const lines = s.all(Locator.inside(Locator.attr("aria-label", "Source of demo revision 2"), Locator.attr("role", "listitem")))
+      assert.include(lines[4]?.attrs?.class, "is-failed")
+      s.fireDocument("keydown", { key: "k" })
+        .resolve(HtmlCommand.ScrollIntoView, { found: true })
+        .click(Locator.text("  body: () => Build.child({})"))
+        .resolve(HtmlCommand.ScrollIntoView, { found: true })
+        .expect(Locator.inside(Locator.attr("aria-current", "step"), Locator.text("Second call"))).toExist()
     }))
 })
