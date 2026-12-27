@@ -71,6 +71,20 @@ test "client call golden mock responses round-trip unchanged for common methods"
     }
 }
 
+test "client call listRuns returns an empty mockResult array unchanged on a fresh client" {
+    const app = h.embedded.smithers_app_new(null).?;
+    defer h.embedded.smithers_app_free(app);
+    const client = h.embedded.smithers_client_new(app).?;
+    defer h.embedded.smithers_client_free(client);
+
+    var err: h.structs.Error = undefined;
+    const result = h.embedded.smithers_client_call(client, "listRuns", "{\"mockResult\":[]}", &err);
+    defer h.embedded.smithers_string_free(result);
+    defer h.embedded.smithers_error_free(err);
+    try h.expectSuccess(err);
+    try std.testing.expectEqualStrings("[]", h.stringSlice(result));
+}
+
 test "client call supports raw result_json fixture without method-specific defaults" {
     const expected = "{\"ok\":true,\"nested\":{\"empty\":[],\"unknown\":\"forward-compatible\"}}";
     const args_plain = try std.fmt.allocPrint(std.testing.allocator, "{{\"result_json\":{f}}}", .{std.json.fmt(expected, .{})});

@@ -41,6 +41,45 @@ describe("the font block", () => {
   });
 });
 
+describe("the emitted declarations", () => {
+  test("are identical across repeated calls for every shipped variant", () => {
+    for (const [key, theme] of Object.entries(themeRegistry)) {
+      for (const variant of [theme.light, theme.dark]) {
+        for (const fonts of [false, true]) {
+          const label = `${key} ${variant.colorScheme} fonts=${fonts}`;
+          const first = serializeThemeVariant(variant, { fonts });
+          expect(serializeThemeVariant(variant, { fonts }), label).toBe(first);
+          expect(serializeThemeVariant({ ...variant }, { fonts }), `${label} copy`).toBe(first);
+        }
+      }
+    }
+  });
+
+  test("are identical when the default dark variant is serialized twice with fonts", () => {
+    const { dark } = themeRegistry[DEFAULT_THEME_KEY];
+    const first = serializeThemeVariant(dark, { fonts: true });
+    const second = serializeThemeVariant(dark, { fonts: true });
+    expect(second).toBe(first);
+  });
+
+  test("keep --shadow-rgb before the shadow tokens that reference it", () => {
+    for (const [key, theme] of Object.entries(themeRegistry)) {
+      for (const variant of [theme.light, theme.dark]) {
+        const shadowProperties = serializeThemeVariant(variant)
+          .split("; ")
+          .map((declaration) => declaration.slice(0, declaration.indexOf(":")))
+          .filter((property) => property.startsWith("--shadow-"));
+        expect(shadowProperties, `${key} ${variant.colorScheme}`).toEqual([
+          "--shadow-rgb",
+          "--shadow-1",
+          "--shadow-2",
+          "--shadow-3",
+        ]);
+      }
+    }
+  });
+});
+
 describe("the input contract", () => {
   test("rejects a value that would end the declaration or the rule", () => {
     for (const hostile of ["red;color:blue", "red}", "red{", "red</style><script>alert(1)</script><style>x"]) {

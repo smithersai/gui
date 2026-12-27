@@ -13,6 +13,12 @@ test "default accelerators cover all actions" {
     }
 }
 
+test "actions are ordered by their enum index" {
+    for (shortcuts.actions, 0..) |action, position| {
+        try std.testing.expectEqual(position, action.index());
+    }
+}
+
 test "default accelerator format parses under GTK" {
     const alloc = std.testing.allocator;
     for (shortcuts.actions) |action| {
@@ -44,6 +50,17 @@ test "load and save shortcut overrides round trip" {
     defer loaded.deinit();
     try std.testing.expectEqualStrings("<Primary><Shift>x", loaded.accel(.new_tab));
     try std.testing.expectEqualStrings("<Primary><Alt>b", loaded.accel(.toggle_sidebar));
+}
+
+test "a second override replaces the key and modifiers" {
+    const alloc = std.testing.allocator;
+    var bindings = shortcuts.Bindings{ .allocator = alloc };
+    defer bindings.deinit();
+
+    try bindings.setOverride(alloc, .new_tab, .{ .key = "x", .command = true, .shift = true });
+    try bindings.setOverride(alloc, .new_tab, .{ .key = "z", .option = true });
+
+    try std.testing.expectEqualStrings("<Alt>z", bindings.accel(.new_tab));
 }
 
 test "overriding one action does not affect defaults for others" {
