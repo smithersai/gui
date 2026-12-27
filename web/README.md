@@ -19,9 +19,10 @@ To run the terminal browser tests separately, set `SMITHERS_SH_SERVER` to the ab
 
 The debugger in `apps/debugger` builds to `dist/ui/`. Its host serves those assets and handles script execution and the command API. The styleguide and CSS packages live under `packages/smithers/ui/`.
 
-The workbench in `workbench/` owns the browser shell, routes, plugins, PWA, and browser tests. The component library, repository viewer, and terminal frame live in `packages/smithers/ui/`. Their build uses the Smithers SDK’s pinned pnpm lock, compiler patches, original private package roots and service fixtures. The build verifies the source archive against its SHA-256 before installing dependencies into a temporary directory. Set `SMITHERS_SDK_ARCHIVE` to reuse a downloaded archive offline.
+The workbench in `workbench/` owns the browser shell, routes, plugins, PWA, and browser tests. The component library, repository viewer, and terminal frame live in `packages/smithers/ui/`. Their build uses the Smithers SDK’s pinned pnpm lock, compiler patches, original private package roots and service fixtures. The build verifies the source archive against its SHA-256 before installing dependencies into a temporary directory. Set `SMITHERS_SDK_ARCHIVE` to reuse a downloaded archive offline. Workbench resolves relative paths from `web/` and forwards the absolute path to the terminal tests. For commands run directly in `apps/sh`, use an absolute path. A damaged temporary cache is downloaded again. A supplied archive with the wrong checksum is rejected without changing it.
 
 ```sh
+node --test scripts/overlay-workbench.test.mjs  # offline script and ownership tests
 pnpm workbench build           # writes workbench/dist, including the service worker and version.json
 pnpm workbench check           # browser and component typechecks
 pnpm workbench lint            # frontend ESLint and Smithers ImportRules

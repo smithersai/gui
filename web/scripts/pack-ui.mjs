@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -7,7 +6,7 @@ import { gunzipSync } from 'node:zlib'
 import { gzipSync } from 'fflate'
 
 /** Emit npm-compatible tarballs for the original private package names. */
-export async function packUi({ web, ui, scratch }) {
+export async function packUi({ web, ui, scratch, run }) {
   const { build } = createRequire(join(ui, 'package.json'))('esbuild')
   const out = join(web, 'library-assets')
   await mkdir(out, { recursive: true })
@@ -62,7 +61,7 @@ export async function packUi({ web, ui, scratch }) {
     }
     await writeFile(join(dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
     for (const target of [join(out, file), join(scratch, file)]) {
-      execFileSync('pnpm', ['pack', '--out', target], { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] })
+      await run('pnpm', ['pack', '--out', target], dir, process.env, ['ignore', 'ignore', 'inherit'])
       // pnpm emits the same tar on macOS and Linux, while native gzip varies
       // by host. Pin both the compressor and its timestamp for release locks.
       const archive = gunzipSync(await readFile(target))
@@ -83,8 +82,8 @@ export async function packUi({ web, ui, scratch }) {
   }))
   await writeFile(join(consumer, 'pnpm-workspace.yaml'), `packages: [.]\nallowBuilds: {esbuild: false}\n`)
   await cp(join(web, 'scripts/library-consumer-smoke.mjs'), join(consumer, 'smoke.mjs'))
-  execFileSync('pnpm', ['install', '--no-frozen-lockfile', '--ignore-scripts'], { cwd: consumer, stdio: 'inherit' })
-  execFileSync('node', ['smoke.mjs'], { cwd: consumer, stdio: 'inherit' })
-  execFileSync('bun', ['run', 'smoke.mjs'], { cwd: consumer, stdio: 'inherit' })
+  await run('pnpm', ['install', '--no-frozen-lockfile', '--ignore-scripts'], consumer)
+  await run('node', ['smoke.mjs'], consumer)
+  await run('bun', ['run', 'smoke.mjs'], consumer)
   await writeFile(join(out, 'smthrs-ui-libraries.sha256'), checksums.sort().join('\n') + '\n')
 }
