@@ -30,11 +30,11 @@ The full site is at https://ui-styleguide.smithers.sh. Its sources live in
 - [`docs/README.md`](./docs/README.md) is the landing page.
 - [`docs/api.md`](./docs/api.md) covers every runtime export and type, with the
   input contracts and the failure modes each one throws on.
-- [`docs/theming.md`](./docs/theming.md) covers the `data-palette` and
-  `data-theme` axes, why source order decides the cascade, and the specificity
-  an override has to beat.
+- [`docs/theming.md`](./docs/theming.md) explains how Paper follows the system
+  preference and how `data-theme` selects light or dark mode.
+- [Override a token](./docs/guides/override-a-token.md) covers selector specificity.
 - [`docs/concepts/contrast-budget.md`](./docs/concepts/contrast-budget.md)
-  covers the WCAG AA table the tests enforce and the recorded upstream gaps.
+  describes the foreground and background pairs the contrast suite checks.
 
 ## Layout
 
@@ -67,7 +67,7 @@ so there is no separate coverage command.
 export goes undocumented, so a new export is a documentation change too.
 
 The cascade suite also tabs through the actual exported CSS in Chromium, in
-light and dark modes. Install the browser before running the suite:
+light, dark and forced-colors modes. Install Chromium before running the suite.
 
 ```sh
 pnpm exec playwright install chromium
@@ -79,23 +79,19 @@ These four are the suite's own contracts, and each one has a specific fix.
 
 ### `the generated theme registry` fails after you edit a theme
 
-`src/themes/paper.ts` are byte-for-byte generator output.
-`tests/generatedThemes.test.ts` runs the generator in `--check` mode and
-compares. Change `scripts/generate-theme-registry.ts` and regenerate:
+`tests/generatedThemes.test.ts` compares `src/themes/paper.ts` with the
+generator output. Edit `scripts/paperTokens.ts` for shared color changes.
+Regenerate from this package directory.
 
 ```sh
-node --experimental-strip-types packages/smithers/ui/ui-styleguide/scripts/generate-theme-registry.ts
+node --experimental-strip-types scripts/generate-theme-registry.ts
 ```
-
-Editing a generated theme file directly is not a change, it is a pending
-revert.
 
 ### A `meets AA` test fails after you add a rule
 
-Your rule paints a pair that misses 4.5:1 in at least one of the 16 variants.
-The test name is `palette/mode/label`, so it says which. Correct the rule or
-the generator's token seed and regenerate. Every audited UI pair must meet AA;
-the table has no UI contrast exemptions.
+A text pair falls below 4.5:1 in Paper light, Paper dark or both. The test
+name identifies the mode and pair. Correct the rule or update the token in
+`scripts/paperTokens.ts` and regenerate the theme.
 
 Any new rule that puts a foreground on a background adds its pair to
 `PAINTED_PAIRS`. A background expression that appears in a rule but not in that

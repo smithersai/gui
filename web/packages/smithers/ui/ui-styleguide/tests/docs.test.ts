@@ -119,6 +119,17 @@ describe("docs/api.md", () => {
   });
 });
 
+test("the maintainer guides point to the current Paper generator and contrast audit", () => {
+  const readme = read("README.md");
+  expect(readme).not.toContain("16 variants");
+  const script = /^node --experimental-strip-types (scripts\/\S+)$/m.exec(readme)?.[1];
+  expect(script).toBe("scripts/generate-theme-registry.ts");
+  expect(read(script!)).toContain("paperTokens.ts");
+  const sourceGuide = read("src/README.md");
+  expect(sourceGuide).not.toContain("fucory");
+  expect(sourceGuide).toContain("../docs/concepts/contrast-budget.md");
+});
+
 test("README palette examples name registered palettes", () => {
   const examples = [...read("README.md").matchAll(/themeCss\(\{ palettes: (\[[^\]]+\])/g)];
   expect(examples.length).toBeGreaterThan(0);

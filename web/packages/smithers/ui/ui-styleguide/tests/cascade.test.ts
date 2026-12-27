@@ -30,9 +30,13 @@ function componentRules(css: string): Rule[] {
 
 type Element = { classes: readonly string[]; states: readonly string[] };
 
+// Our hover guard uses :where() with one nested pseudo-class. Its argument
+// participates in matching but contributes no specificity.
+const whereSelector = /:where\(((?:[^()]|\([^()]*\))*)\)/g;
+
 /** True when every simple part of one compound selector applies to `element`. */
 function matches(compound: string, element: Element): boolean {
-  const parts = compound.trim().match(/\.[\w-]+|:not\([^)]*\)|::?[\w-]+|\[[^\]]*\]|^\*$|^[a-z]+/g);
+  const parts = compound.trim().replace(whereSelector, "$1").match(/\.[\w-]+|:not\([^)]*\)|::?[\w-]+|\[[^\]]*\]|^\*$|^[a-z]+/g);
   if (parts === null || compound.includes(" ") || compound.includes(",")) return false;
   return parts.every((part) => {
     if (part.startsWith(".")) return element.classes.includes(part.slice(1));
@@ -48,7 +52,7 @@ function matches(compound: string, element: Element): boolean {
 
 /** CSS specificity of one compound selector as (classes+attributes+pseudo-classes, elements). */
 function specificity(compound: string): number {
-  const parts = compound.trim().match(/\.[\w-]+|:not\([^)]*\)|::?[\w-]+|\[[^\]]*\]/g) ?? [];
+  const parts = compound.trim().replace(whereSelector, "").match(/\.[\w-]+|:not\([^)]*\)|::?[\w-]+|\[[^\]]*\]/g) ?? [];
   return parts.reduce((total, part) => {
     if (part.startsWith(":not(")) return total + specificity(part.slice(5, -1));
     if (part.startsWith("::")) return total;
@@ -149,11 +153,21 @@ describe("the resolved fill on a tinted button", () => {
       .toBe(false);
   });
 
+  test("disabled buttons keep their resting paint on hover", () => {
+    for (const classes of [["button"], ["secondary"], ["button", "primary"], ["primary"], ["button", "danger"], ["danger"]]) {
+      for (const property of ["background", "border-color", "box-shadow"]) {
+        expect(resolve(property, { classes, states: ["hover", "disabled"] }), classes.join(".") + " " + property)
+          .toBe(resolve(property, { classes, states: ["disabled"] }));
+      }
+    }
+  });
+
   test("the resolver is load bearing: it sees the generic rules that also match", () => {
     // Guards the test itself. If `matches` stopped matching `.button:hover`
     // against `.button.primary`, every assertion above would pass vacuously.
     expect(matches(".button:hover", { classes: ["button", "primary"], states: ["hover"] })).toBe(true);
     expect(matches(".primary:active:not(:disabled)", { classes: ["button", "primary"], states: ["active"] })).toBe(true);
+    expect(specificity(".button:hover:where(:not(:disabled))")).toBe(2);
     expect(specificity(".button:active:not(:disabled)")).toBe(3);
     expect(specificity(".button.primary,.primary".split(",")[0]!)).toBe(2);
   });
@@ -166,7 +180,7 @@ for (const mode of ["light", "dark"] as const) {
   test(`keyboard focus survives component states in ${mode} mode`, async () => {
     const browser = await chromium.launch({ headless: true });
     try {
-      const page = await browser.newPage({ colorScheme: mode, reducedMotion: "reduce" });
+      const page = await browser.newPage({ colorScheme: mode, reducedMotion: "reduce", offline: true });
       const controls = [
         { name: "selected-row", markup: '<button class="run-row active">Selected</button>', stripe: true },
         { name: "selected-row-alias", markup: '<button class="run-row is-active">Selected</button>', stripe: true },
@@ -238,3 +252,33 @@ for (const mode of ["light", "dark"] as const) {
     }
   }, 60_000);
 }
+
+test("keyboard focus remains visible when forced colors suppress shadows", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ forcedColors: "active", reducedMotion: "reduce", offline: true });
+    await page.setContent([
+      "<!doctype html><style>", workflowUiStyles, "</style>",
+      '<button class="button">Action</button><input type="text" aria-label="Text">',
+      '<textarea class="prompt" aria-label="Prompt"></textarea><select aria-label="Pick"><option>One</option></select>',
+    ].join(""));
+    for (const selector of ["button", "input", "textarea", "select"]) {
+      await page.keyboard.press("Tab");
+      const focus = await page.locator(selector).evaluate((element) => {
+        const style = getComputedStyle(element);
+        return {
+          visible: element.matches(":focus-visible"),
+          outline: style.outlineStyle,
+          width: style.outlineWidth,
+          color: style.outlineColor,
+        };
+      });
+      expect(focus.visible, selector).toBe(true);
+      expect(focus.outline, selector).toBe("solid");
+      expect(focus.width, selector).toBe("2px");
+      expect(focus.color, selector).not.toBe("rgba(0, 0, 0, 0)");
+    }
+  } finally {
+    await browser.close();
+  }
+}, 60_000);

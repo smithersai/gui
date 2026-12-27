@@ -21,7 +21,7 @@ export is missing from it, so nothing below can fall behind the code.
 | `workflowUiLayoutCss`  | `string`                                      | The `.workflow-*` shell and dashboard grid classes.                        |
 | `workflowUiStyles`     | `string`                                      | The theme and layout sheets joined with a newline, for one-tag embedding. |
 | `standaloneThemeCss()` | `() => string`                                | A complete theme for HTML rendered outside a Smithers UI shell.           |
-| `themeCss(options?)`   | `(options?: PaletteThemeCssOptions) => string` | The token rules alone, optionally for a subset of palettes. Paper light/dark. |
+| `themeCss(options?)`   | `(options?: PaletteThemeCssOptions) => string` | The Paper light and dark token rules. Validates requested palette keys. |
 | `reducedMotionCss`     | `string`                                      | The document-wide reduced-motion guard, already composed into both sheets above. |
 
 The sheet includes only Paper light/dark. See [Paper stylesheet](./guides/pin-a-palette.md).
@@ -88,9 +88,8 @@ Turns one theme variant into the joined declaration string a rule body needs:
 a fixed order.
 
 - `options.fonts` defaults to `false`. Setting it adds the theme-invariant font
-  block. Exactly one rule in a stylesheet should set it, because palette rules
-  are `:root[data-palette='<key>']` at specificity (0,2,0) and restating fonts
-  there out-ranks a consumer's own bare `:root` overrides.
+  block. Set it once on the base `:root` rule. Repeating it in the more specific
+  dark rules would override a consumer's bare `:root` font declarations.
 - Input is trusted but checked. Every token is read as an own data property, so
   a getter or a proxy cannot return one value to the check and another to the
   output, and each must be a non-empty string of at most 160 characters that

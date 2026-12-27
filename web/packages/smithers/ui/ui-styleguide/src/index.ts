@@ -69,7 +69,8 @@ export const workflowUiPrimitiveCss = [
   // fill, no border, no focus ring, and no disabled dimming while the identical
   // `.primary` markup had all four.
   ".button,.primary,.secondary,.danger { min-height:var(--ctl-h); display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0 var(--sp-3); border:1px solid var(--line); border-radius:var(--r-1); background:var(--panel); color:var(--text); text-decoration:none; cursor:pointer; white-space:nowrap; box-shadow:var(--shadow-1); transition:background-color .12s ease, border-color .12s ease, color .12s ease; }",
-  ".button:hover,.primary:hover,.secondary:hover { background:var(--hover); }",
+  // Keep host hover overrides at the same specificity by putting the disabled guard in :where().
+  ".button:hover:where(:not(:disabled)),.primary:hover:where(:not(:disabled)),.secondary:hover:where(:not(:disabled)) { background:var(--hover); }",
   ".button:active:not(:disabled),.primary:active:not(:disabled),.secondary:active:not(:disabled) { background:color-mix(in srgb, var(--text) 6%, var(--hover)); }",
   ".button:disabled,.primary:disabled,.secondary:disabled,.danger:disabled { cursor:not-allowed; opacity:.45; }",
   ".button.primary,.primary { border-color:var(--brand-border); background:var(--brand-soft); color:var(--brand); font-weight:650; }",
@@ -84,10 +85,10 @@ export const workflowUiPrimitiveCss = [
   // (0,2,0)/(0,3,0), so without an explicit fill here the neutral hover and
   // active fills would win over the (0,2,0) base rule and paint brand text on
   // an unaudited neutral surface. `tests/index.test.ts` pins the resolution.
-  ".button.primary:hover,.primary:hover { background:var(--brand-soft); border-color:var(--brand-border-strong); box-shadow:var(--shadow-2); }",
+  ".button.primary:hover:where(:not(:disabled)),.primary:hover:where(:not(:disabled)) { background:var(--brand-soft); border-color:var(--brand-border-strong); box-shadow:var(--shadow-2); }",
   ".button.primary:active:not(:disabled),.primary:active:not(:disabled) { background:var(--brand-soft); border-color:var(--brand-border-strong); box-shadow:inset 0 1px 2px rgb(var(--shadow-rgb) / 0.20); }",
   ".button.danger,.danger { border-color:var(--danger-border); color:var(--danger); }",
-  ".button.danger:hover,.danger:hover { background:var(--danger-soft); }",
+  ".button.danger:hover:where(:not(:disabled)),.danger:hover:where(:not(:disabled)) { background:var(--danger-soft); }",
   ".button.danger:active:not(:disabled),.danger:active:not(:disabled) { background:var(--danger-soft); border-color:var(--danger-border-strong); box-shadow:inset 0 1px 2px rgb(var(--shadow-rgb) / 0.20); }",
   ".input,.textarea,.prompt,textarea.prompt,input[type='text'],input[type='search'],input[type='number'],select { min-width:0; border:1px solid var(--line); border-radius:var(--r-1); background:var(--panel); color:var(--text); outline:none; }",
   ".input,.prompt,input[type='text'],input[type='search'],input[type='number'],select { min-height:var(--ctl-h); padding:0 10px; }",
@@ -130,7 +131,8 @@ export const workflowUiPrimitiveCss = [
   "* { scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--text-muted) 35%,transparent) transparent; }",
   // Focus follows component borders and shadows so equal-specificity state
   // rules and input border shorthands cannot erase the keyboard indicator.
-  ".button:focus-visible,.primary:focus-visible,.secondary:focus-visible,.danger:focus-visible,.icon-button:focus-visible,.tab:focus-visible,.run-row:focus-visible,.doc-link:focus-visible,.segmented:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:none; border-color:var(--ring-border); box-shadow:0 0 0 3px var(--ring); }",
+  // Forced colors suppress shadows but repaint transparent outlines in a system color.
+  ".button:focus-visible,.primary:focus-visible,.secondary:focus-visible,.danger:focus-visible,.icon-button:focus-visible,.tab:focus-visible,.run-row:focus-visible,.doc-link:focus-visible,.segmented:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:2px solid transparent; border-color:var(--ring-border); box-shadow:0 0 0 3px var(--ring); }",
   // Higher-specificity hover and press states retain both the solid border
   // and the ring, composed with their elevation or selected-row stripe.
   ".button.primary:hover:focus-visible,.primary:hover:focus-visible { border-color:var(--ring-border); box-shadow:0 0 0 3px var(--ring), var(--shadow-2); }",

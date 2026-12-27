@@ -11,40 +11,28 @@ is winning the cascade.
 
 ## The specificity you have to beat
 
-The emitted sheet declares tokens in six selector shapes. Their specificities:
+Paper declares tokens with three selectors.
 
 | Selector                                              | Specificity | When it applies                          |
 | ----------------------------------------------------- | ----------- | ---------------------------------------- |
 | `:root`                                                | (0,1,0)     | Always. Carries the default palette light. |
 | `:root:not([data-theme='light'])`                      | (0,2,0)     | Inside the dark media query.              |
 | `:root[data-theme='dark']`                             | (0,2,0)     | Explicit dark stamp.                      |
-| `:root[data-palette='<key>']`                          | (0,2,0)     | A selected palette, light.                |
-| `:root[data-palette='<key>']:not([data-theme='light'])` | (0,3,0)     | A selected palette, dark media query.     |
-| `:root[data-palette='<key>'][data-theme='dark']`       | (0,3,0)     | A selected palette, explicit dark.        |
 
-**(0,3,0) is the ceiling.** An override that reaches (0,3,0) and sits after the
-sheet in source order wins in every one of the 16 combinations.
+A later `:root` declaration wins in light mode. In dark mode the matching
+Paper selector has specificity (0,2,0) and beats that declaration.
 
-This is why a bare `:root { --brand: #ff3366 }` is the classic failure. It is
-(0,1,0). It appears to work, because in the default palette in light mode the
-only competing rule is also (0,1,0) and yours is later. Then a user picks a
-palette, or the sun goes down, and the brand color reverts with no error
-anywhere.
+## Override both modes
 
-## Recipe: out-specify the sheet
-
-The general answer, correct for every palette and every mode:
+Repeat `:root` to match the specificity of the dark rules. Place this override
+after the theme so it wins in both modes.
 
 ```css
-:root:root:root {
+:root:root {
   --brand: #ff3366;
   --r-2: 4px;
 }
 ```
-
-Every `:root` matches the same element, so the rule still applies everywhere,
-and three of them put it at (0,3,0): tied with the sheet's most specific rules
-and later than all of them. Emit it after the house sheet:
 
 ```tsx
 import { SmithersUiStyles } from "@smthrs/ui"
@@ -56,7 +44,6 @@ import { SmithersUiStyles } from "@smthrs/ui"
 
 ## Recipe: re-declare per axis
 
-A host that never stamps `data-palette` can name the shapes it actually uses.
 This bridges a host application's brand onto the house names, abbreviated here
 to six declarations:
 
@@ -85,8 +72,7 @@ cannot drift from the brand.
 
 Place the bridge after the house sheet. The dark media rule reaches (0,2,0)
 even when `data-theme` is absent, so the bridge covers the default palette in
-both modes. Custom token sets remain available through `serializeThemeVariant`; audit your
-own foreground/background pairs.
+both modes. Audit your own foreground and background pairs when using custom tokens.
 
 ## Override the seed, not the derivation
 
@@ -115,8 +101,8 @@ Two consequences worth knowing:
 
 ## Recipe: register a whole palette
 
-To add a palette rather than patch one, build the rule from your own
-`ThemeVariantTokens` and give it an unused `data-palette` key:
+A host can add its own palette with `serializeThemeVariant`. In this example,
+`data-palette="house"` selects the host's custom rules. Paper itself ignores this attribute.
 
 ```ts
 import { serializeThemeVariant, themeRegistry, workflowUiStyles } from "@smthrs/ui-styleguide"

@@ -122,15 +122,11 @@ It also reads the pinned Night Owl syntax and ANSI inputs. See
 
 ## Failures with no error
 
-### My token override works until a palette is selected
+### My token override stops working in dark mode
 
-You wrote `:root { --brand: #ff3366 }`. That is specificity (0,1,0). It beats
-the sheet's base rule, which is also (0,1,0) and earlier, so it looks correct.
-It loses to `:root[data-palette='<key>']` at (0,2,0) and to
-`:root[data-palette='<key>'][data-theme='dark']` at (0,3,0).
-
-Use `:root:root:root { ... }`, placed after the sheet. See
-[Override a token](./guides/override-a-token.md).
+A bare `:root` declaration has specificity (0,1,0). The system and explicit
+dark selectors both have specificity (0,2,0). Place a `:root:root` override
+after the sheet to cover both modes. See [Override a token](./guides/override-a-token.md).
 
 ### My font override is ignored
 
@@ -142,30 +138,20 @@ package's test suite counts the occurrences to keep it that way.
 
 ### Nothing themes at all
 
-Check three things, in order:
+Check for a stylesheet containing `:root { color-scheme:light;`. In React,
+render `<SmithersUiStyles withTheme />` once near the root to include the theme
+with the component styles.
 
-1. The sheet is in the document. Look for a `<style>` element carrying
-   `:root { color-scheme:light;`.
-2. `data-palette` is on `<html>`, not on `<body>`. Every selector is rooted at
-   `:root`.
-3. The value is a registered key. An unregistered one is not an error; it
-   matches no rule, so the default palette stands. `findTheme(value)` returns
-   `undefined` for it.
+### Dark mode does not follow my system preference
+
+Look for `data-theme` on `<html>`. Remove it to follow the system, or set it to
+`light` or `dark` to choose a mode. Paper ignores legacy `data-palette` values.
+See [Theming](./theming.md).
 
 ### Colors change when the page loads a second stylesheet
 
-Two copies of the theme in one document is 70 KB of duplicate rules, and the
-later copy wins every tie with the earlier one. In React, render
-`<SmithersUiStyles/>` exactly once near the root; it cannot dedupe across
-separate React or server-rendered trees.
-
-### Dark mode reverts to the default palette
-
-This is what happens when palette rules are emitted before the default
-palette's dark rules. Both are (0,2,0), so source order alone decides.
-`themeCss` and `standaloneThemeCss()` get this right; if you are assembling
-rules by hand, emit the three default rules first and every palette's three
-after. See [Theming](./theming.md).
+The later copy wins every tie with the earlier one. Check whether the host
+already includes the theme before adding `withTheme`.
 
 ### Text is hard to read after a token override
 
