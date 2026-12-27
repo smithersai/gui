@@ -265,9 +265,11 @@ export function decodeGitPath(quoted: string): string {
 const QUOTED = String.raw`"((?:[^"\\]|\\.)*)"`;
 
 const GIT_HEADER_RE = new RegExp(String.raw`^diff --git (?:${QUOTED}|a/(.+?)) (?:${QUOTED}|b/(.+))$`, "m");
-const PLUS_HEADER_RE = new RegExp(String.raw`^\+\+\+ (?:${QUOTED}|(.+))$`, "m");
-const MINUS_HEADER_RE = new RegExp(String.raw`^--- (?:${QUOTED}|(.+))$`, "m");
-const RENAME_TO_RE = new RegExp(String.raw`^rename to (?:${QUOTED}|(.+))$`, "m");
+// A tab separates an optional timestamp from the path. Git quotes tabs inside names.
+const FILE_HEADER = String.raw`(?:${QUOTED}|([^\t\r\n]+))(?:\t.*)?$`;
+const PLUS_HEADER_RE = new RegExp(String.raw`^\+\+\+ ${FILE_HEADER}`, "m");
+const MINUS_HEADER_RE = new RegExp(String.raw`^--- ${FILE_HEADER}`, "m");
+const DESTINATION_RE = new RegExp(String.raw`^(?:rename|copy) to (?:${QUOTED}|(.+))$`, "m");
 const RENAME_FROM_RE = new RegExp(String.raw`^rename from (?:${QUOTED}|(.+))$`, "m");
 
 /** Decode the matched path, dropping `a/` or `b/` only when the header supplies it. */
@@ -380,27 +382,33 @@ export function parseHunks(diffText: string): {
 
 function statusFromDiffText(diffText: string): DiffFileStatus {
   if (/^rename from /m.test(diffText) || /^rename to /m.test(diffText)) return "renamed";
-  if (/^new file mode /m.test(diffText) || /^--- \/dev\/null$/m.test(diffText)) return "added";
-  if (/^deleted file mode /m.test(diffText) || /^\+\+\+ \/dev\/null$/m.test(diffText)) return "deleted";
+  if (/^new file mode /m.test(diffText) || /^--- \/dev\/null(?:\t|$)/m.test(diffText)) return "added";
+  if (/^deleted file mode /m.test(diffText) || /^\+\+\+ \/dev\/null(?:\t|$)/m.test(diffText)) return "deleted";
   return "modified";
 }
 
 function pathFromDiffText(diffText: string): string {
-  const git = GIT_HEADER_RE.exec(diffText);
-  if (git) {
-    const newPath = headerPath(git[3], git[4], git[3] !== undefined);
-    if (newPath) return newPath;
-  }
-  const rename = RENAME_TO_RE.exec(diffText);
-  const renamed = rename ? headerPath(rename[1], rename[2], false) : undefined;
-  if (renamed) return renamed;
+  // These explicit headers are unambiguous even when a directory ends in " b".
+  const destination = DESTINATION_RE.exec(diffText);
+  const target = destination ? headerPath(destination[1], destination[2], false) : undefined;
+  if (target) return target;
   const plus = PLUS_HEADER_RE.exec(diffText);
   const added = plus ? headerPath(plus[1], plus[2], true) : undefined;
   if (added && added !== "/dev/null") return added;
   const minus = MINUS_HEADER_RE.exec(diffText);
   const removed = minus ? headerPath(minus[1], minus[2], true) : undefined;
   if (removed && removed !== "/dev/null") return removed;
-  return "";
+
+  const git = GIT_HEADER_RE.exec(diffText);
+  if (!git) return "";
+  if (git[2] !== undefined && git[4] !== undefined) {
+    // A mode-only change repeats the same path. Check the middle separator
+    // before trusting a split at the first " b/" inside an unquoted path.
+    const pair = git[0].slice("diff --git a/".length);
+    const path = pair.slice(0, (pair.length - " b/".length) / 2);
+    if (pair === path + " b/" + path) return path;
+  }
+  return headerPath(git[3], git[4], git[3] !== undefined) ?? "";
 }
 
 function oldPathFrom(diffText: string): string | undefined {

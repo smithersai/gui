@@ -114,3 +114,23 @@ test("code text uses a mono font and the wordmark keeps its SVG aspect ratio", a
     expect(styles.height).toBeCloseTo(styles.width * styles.ratio, 0);
   } finally { await page.close(); }
 });
+
+test("a collaborator caret follows wrapping when the field narrows without a React render", async () => {
+  const page = await open();
+  try {
+    const { before, after, width, mirrorWidth } = await page.evaluate(async () => {
+      const parent = document.querySelector<HTMLElement>("#shared-field")!;
+      const field = parent.querySelector("textarea")!;
+      const mirror = parent.querySelector<HTMLElement>(".sui-collaborator-mirror")!;
+      const caret = parent.querySelector(".sui-collaborator-caret")!;
+      const before = caret.getBoundingClientRect().top;
+      parent.style.width = "130px";
+      // Let the browser deliver resize observations before measuring the next frame.
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      return { before, after: caret.getBoundingClientRect().top, width: field.offsetWidth, mirrorWidth: mirror.offsetWidth };
+    });
+    expect(width).toBe(130);
+    expect(mirrorWidth).toBe(width);
+    expect(after).toBeGreaterThan(before);
+  } finally { await page.close(); }
+});

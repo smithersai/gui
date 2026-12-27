@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { cloneElement, isValidElement, type ReactNode, useEffect, useRef, useState } from "react";
 import { Button, type ButtonProps } from "./button";
 
 export type CopyButtonProps = Omit<ButtonProps, "onClick" | "children" | "loading"> & {
@@ -55,6 +55,11 @@ export function CopyButton({
     setState(next);
     if (next === "copied") timer.current = setTimeout(() => setState("idle"), copiedDurationMs);
   };
+  // With asChild the child is the control, so replace only its label and keep focus.
+  let label = children;
+  if (state === "copied") {
+    label = props.asChild && isValidElement(children) ? cloneElement(children, undefined, copiedLabel) : copiedLabel;
+  }
   return (
     <Button
       data-slot="copy-button"
@@ -64,7 +69,7 @@ export function CopyButton({
       onClick={() => void copy()}
       {...props}
     >
-      {state === "copied" ? copiedLabel : children}
+      {label}
     </Button>
   );
 }

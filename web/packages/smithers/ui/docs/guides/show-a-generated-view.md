@@ -6,7 +6,7 @@ description: "Show UI an agent wrote: render it in the presentation realm with t
 An agent shows complex information as a view: a comparison table, a board, a
 form. A template view is this package's own React. A generated view is a TSX
 module a renderer agent wrote, which never runs in the page:
-[`@smthrs/views`](../../views/docs/README.md) renders it to HTML in a QuickJS
+[`@smthrs/views`](https://github.com/smithersai/smithers/blob/main/packages/smithers/ui/views/docs/README.md) renders it to HTML in a QuickJS
 realm, and `GeneratedView` shows that HTML in a sandboxed frame.
 
 ## Render it in the realm

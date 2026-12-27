@@ -178,6 +178,43 @@ describe("patch metadata stays outside hunk bodies", () => {
 });
 
 describe("path parsing", () => {
+  test("a directory ending in b does not split an unquoted git path", () => {
+    const path = "foo b/bar b/a.ts";
+    const header = "diff --git a/" + path + " b/" + path;
+    for (const metadata of [
+      ["--- a/" + path + "\t", "+++ b/" + path + "\t", "@@ -1 +1 @@", "-x", "+y"],
+      ["old mode 100644", "new mode 100755"],
+    ]) {
+      const parsed = parseUnifiedFile([header, ...metadata].join("\n"));
+      expect(parsed.path).toBe(path);
+      expect(parsed.oldPath).toBeUndefined();
+    }
+    for (const operation of ["rename", "copy"]) {
+      const parsed = parseUnifiedFile([
+        "diff --git a/foo b/old.ts b/new b/new.ts",
+        operation + " from foo b/old.ts",
+        operation + " to new b/new.ts",
+      ].join("\n"));
+      expect(parsed.path).toBe("new b/new.ts");
+      expect(parsed.oldPath).toBe(operation === "rename" ? "foo b/old.ts" : undefined);
+    }
+  });
+
+  test.each(["\n", "\r\n"])("unified timestamps stay out of paths and /dev/null markers (%j)", (eol) => {
+    const parse = (before: string, after: string) => parseUnifiedFile([
+      "--- " + before + "\t2026-01-01 00:00:00 +0000",
+      "+++ " + after + "\t2026-01-02 00:00:00 +0000",
+      "@@ -1 +1 @@", "-x", "+y", "",
+    ].join(eol));
+    const changed = parse("a/foo b/bar.ts", "b/foo b/bar.ts");
+    expect(changed.path).toBe("foo b/bar.ts");
+    expect(changed.oldPath).toBeUndefined();
+    const added = parse("/dev/null", '"b/spaced name\\tfile.ts"');
+    expect([added.path, added.status, added.oldPath]).toEqual(["spaced name\tfile.ts", "added", undefined]);
+    const removed = parse("a/b/file.ts", "/dev/null");
+    expect([removed.path, removed.status]).toEqual(["b/file.ts", "deleted"]);
+  });
+
   test("an unquoted path with spaces parses", () => {
     expect(parseUnifiedFile("diff --git a/my file.ts b/my file.ts\n@@ -1,1 +1,1 @@\n+x\n").path).toBe("my file.ts");
   });

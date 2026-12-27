@@ -117,6 +117,33 @@ describe("CollaboratorCarets", () => {
     expect(mirror()!.style.transform).toBe("translate(0px, -12px)");
   });
 
+  test("follows field resizes without a render and stops watching when the overlay goes away", async () => {
+    const Original = globalThis.ResizeObserver;
+    let observed: Element | undefined;
+    let resize: (() => void) | undefined;
+    globalThis.ResizeObserver = class extends Original {
+      constructor(callback: ResizeObserverCallback) {
+        super(callback);
+        resize = () => callback([], this);
+      }
+      override observe(target: Element) { observed = target; }
+      override disconnect() { observed = undefined; }
+    };
+    try {
+      await render(<Field value="hello world" collaborators={[BEN]} />);
+      const field = container!.querySelector("textarea")!;
+      expect(observed === field).toBe(true);
+      const width = Number.parseFloat(mirror()!.style.width);
+      Object.defineProperty(field, "clientWidth", { value: field.clientWidth + 90 });
+      resize!();
+      expect(Number.parseFloat(mirror()!.style.width)).toBe(width + 90);
+      await render(<Field value="hello world" collaborators={[]} />);
+      expect(observed).toBeUndefined();
+    } finally {
+      globalThis.ResizeObserver = Original;
+    }
+  });
+
   test("ships its sheet with the library's", () => {
     expect(smithersUiCss).toContain(collaboratorsCss.trim().split("\n")[0]!);
     for (let lane = 0; lane < 6; lane++) expect(collaboratorsCss).toContain(`[data-lane='${lane}']`);

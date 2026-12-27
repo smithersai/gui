@@ -81,7 +81,7 @@ Through 960px, file-close buttons, file-tree controls and item external links
 provide at least 32px tap targets.
 
 Heavy renderers stay behind `@smthrs/ui/adapters/*` subpaths so the base barrel
-tree-shakes clean: `terminal`, `chart`, `knowledge-graph`.
+tree-shakes clean: `terminal`, `chart`, `knowledge-graph`, `code-editor`.
 `tests/barrel-weight.test.ts` is the ratchet that keeps them out of
 `src/index.ts`. The repository views (`RepoView`, `CodeFileView`,
 `PierreDiffView`, `MarkdownEditor`) live in `@smthrs/repo-view`, and

@@ -178,7 +178,7 @@ sourced from a host cannot resolve through `Object.prototype`.
 | `RefPicker`                                                                                 | `RefPickerProps`, `RefPickerRef`, `RefPickerRefs` | A branch and tag picker for a repository view's revision: a button showing `current`, opening a filter over `refs` (`loading`, `ready` with `branches`, `tags` and `truncated`, or `failed` with a `message`) on two tabs counted by length. Each choice is an `<a href>` from `href(ref)` with its short SHA; `selected` is marked and `defaultBranch` badged `default`. A full 40-hex SHA typed in the filter is offered too. `onSelect(ref)` takes a plain click or Enter on the first match; a modified click stays the browser's. |
 | `RepoAbout` | `RepoAboutProps`, `RepoAboutRelease`, `RepoAboutContributor`, `RepoAboutLanguage` | A repository's about panel, as GitHub's sidebar: `description`, an `http(s)` `homepage` (anything else isn't drawn), `topics`, `stars`, `watchers`, `forks`, `license`, the latest `release` with `releases` counted, the first `contributors` with `contributorCount`, and `languages` as a bar and legend (`languageShares`; under 0.1% folds into Other). A part the host doesn't pass isn't drawn; `loading` runs the shared `LoadingBar`; `footer` sits under it. Links open in a new tab with no opener. `formatCount` writes counts as GitHub does (`14.1k`). |
 | `GeneratedChip` | `GeneratedChipProps`, `GeneratedChipLink` | A quiet Generated chip for a file a flow produced. Pressed, it opens the `flow`, its last `run` and its `sources`, each `{ label, href? }`: a real link where `href` is given, a plain click handed to `onNavigate`, a modified click left to the browser. With nothing to name it is a plain chip. |
-| `CopyButton`                                                                                | `CopyButtonProps`              | A `Button` that copies through the host's `onCopy`, which resolves once the text is on the clipboard and rejects when it isn't. Shows `copiedLabel` ("Copied") for `copiedDurationMs` (2,000), sets `data-copy-failed` on a rejection, and ignores clicks while a copy is in flight (`data-copying`). It never touches the clipboard itself. |
+| `CopyButton`                                                                                | `CopyButtonProps`              | A `Button` that copies through the host's `onCopy`, which resolves once the text is on the clipboard and rejects when it isn't. Shows `copiedLabel` ("Copied") for `copiedDurationMs` (2,000), sets `data-copy-failed` on a rejection, and ignores clicks while a copy is in flight (`data-copying`). With `asChild`, only the child’s contents change, so the control retains focus. It never touches the clipboard itself. |
 | `DirectoryListing`                                                                          | `DirectoryListingProps`, `DirectoryEntry`, `DirectoryTarget` | One directory's entries as links with folder and file icons, under a `..` row when `parent` is set. `href` builds each link, `onOpen` takes a plain click, and `empty` shows when there is nothing to list. |
 | `useDialogFocusTrap`                                                                        | `UseDialogFocusTrapOptions`    | `{ active, containerRef, initialFocusRef, onClose }`. Focus containment for a custom overlay. |
 | `Kbd`                                                                                       | `KbdProps`                     | A `<kbd>` key chip. See [Keys, choices and the command palette](#keys-choices-and-the-command-palette). |
@@ -310,7 +310,9 @@ Hunk body rows carry a line number, so a text diff whose own content reads
 `GIT binary patch` still renders its hunks instead of the binary placeholder.
 
 `parseUnifiedFile` reads paths, status, rename information and mode changes
-from the preamble before the first `@@` row. Added or deleted content such as
+from the preamble before the first `@@` row. It prefers explicit rename, copy
+and file headers, ignoring tab-separated timestamps in unified diffs.
+Added or deleted content such as
 `++ /dev/null` or `-- note` remains hunk content.
 
 ## Time
@@ -796,7 +798,7 @@ replaces the lazy `d3-force` import; a rejecting loader renders the hub list.
 
 Decision 0004's UI: views an agent writes, shown without running its code in
 the page. See [show a generated view](./guides/show-a-generated-view.md) and
-[`@smthrs/views`](../views/docs/api.md).
+[`@smthrs/views`](https://github.com/smithersai/smithers/blob/main/packages/smithers/ui/views/docs/api.md).
 
 ```ts
 function GeneratedView(props: GeneratedViewProps): JSX.Element
@@ -1117,7 +1119,8 @@ const collaboratorsCss: string
 ```
 
 Render `CollaboratorCarets` beside its field in a positioned parent. It draws
-other people's carets and selections; an empty list renders nothing.
+other people's carets and selections. The overlay follows scrolling and field
+resizes where `ResizeObserver` is available. An empty list renders nothing.
 `selectionOf` preserves selection direction. `useSharedSelection` restores a
 focused field's supplied selection after an outside edit; call its returned
 function for each locally typed value. `personLane` maps a stable id to one
@@ -1379,6 +1382,37 @@ The pure helpers the components use, for a terminal or a test:
 `RunTone` is `"default" | "muted" | "warning" | "destructive" | "success"`,
 the value selected by `RUN_WORD_TONES`. `DraftFile` is the immutable
 `{ path: string, text: string }` file in a flow draft.
+
+## Workbench
+
+Import these components and their types from `@smthrs/ui`.
+
+| Component | Props | Behavior |
+|---|---|---|
+| `PaneFrame` | `PaneFrameProps` | Wraps content at a `PaneSize` (`inline`, `side` or `full`). `PaneOrigin` identifies the source. |
+| `CauseChip`, `CauseTrail` | `CauseChipProps`, `CauseTrailProps` | Show the `CauseOrigin` of a `CauseReceiptData` record and let the host reveal a plan or run. |
+| `PlanTree` | `PlanTreeProps` | Renders `PlanTreeNodeItem` rows with `PlanTreeNodeStatus` and optional `PlanAssumption` entries. Selection and assumption toggles go to the host. |
+| `AttachAgentCard` | `AttachAgentCardProps` | Shows the prompt and available actions for an `AttachTransportMode` and `AttachConnectionState`. |
+| `WaitlistCard` | `WaitlistCardProps` | Collects a repository URL and optional workflow note. `WaitlistStatus` controls submission feedback. |
+| `ForkBadge` | `ForkBadgeProps` | Names the fork and its upstream repository, optionally linking upstream. |
+| `AudienceSwitch` | `AudienceSwitchProps` | Offers each `AudienceRole` at or below `maxRole` and reports the selected role. |
+| `FrameScrubber` | `FrameScrubberProps` | Reports step, seek and return-to-live actions for a controlled replay position. |
+| `StateMachineView` | `StateMachineViewProps` | Displays `StateTransitionItem` rows and the `ProofVerdict` for each transition and the revision. |
+| `WorkflowExecutionView` | `WorkflowExecutionViewProps` | Shows `WorkflowNodeItem` entries and reports the node selected for inspection or replay. |
+
+## Uphill scores
+
+`UphillGauge` (`UphillGaugeProps`) displays a labeled score from 0 to 100
+at an `UphillGaugeSize`. `uphillScoreBand` returns the `UphillScoreBand`,
+using `good` from 90, `warn` from 50, `poor` below 50, `none` for missing
+or non-finite values, and `failed` when the failure flag is set.
+
+`UphillScorecard` (`UphillScorecardProps`) takes a report (`UphillReportData`)
+with categories (`UphillCategoryData`), metrics (`UphillMetricData`) and
+items (`UphillItemData`). It can show opportunities (`UphillOpportunityData`),
+changes (`UphillChangeData`), reference scores (`UphillComparisonScoreData`)
+and commit history (`UphillHistoryPointData`). Both components call
+`useUphillCss` to inject `uphillCss` once under the `UPHILL_CSS_ATTR` marker.
 
 ## Repository home
 

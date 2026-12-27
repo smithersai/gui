@@ -33,6 +33,26 @@ const click = () => act(async () => void button().dispatchEvent(new MouseEvent("
 const settle = (ms = 0) => act(async () => void (await new Promise((resolve) => setTimeout(resolve, ms))));
 
 describe("CopyButton", () => {
+  test("asChild keeps the same focused control while its label changes", async () => {
+    let calls = 0;
+    await render(
+      <CopyButton asChild onCopy={() => void calls++} copiedDurationMs={40} copiedLabel={<span>Done</span>}>
+        <a href="#path" onClick={(event) => event.preventDefault()}>Copy path</a>
+      </CopyButton>,
+    );
+    const link = container!.querySelector("a")!;
+    link.focus();
+    await act(async () => link.click());
+    expect(calls).toBe(1);
+    expect(link.isConnected).toBe(true);
+    expect(link.textContent).toBe("Done");
+    expect(link.getAttribute("href")).toBe("#path");
+    expect(document.activeElement).toBe(link);
+    await settle(80);
+    expect(link.textContent).toBe("Copy path");
+    expect(document.activeElement).toBe(link);
+  });
+
   test("an earlier copied-label timer cannot unlock a pending copy", async () => {
     let calls = 0;
     let release = () => {};

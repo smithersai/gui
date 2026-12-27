@@ -107,6 +107,15 @@ describe("relative markdown links", () => {
   }
 });
 
+test("the README lists each public adapter", () => {
+  const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
+  const readme = readFileSync(join(packageRoot, "README.md"), "utf8");
+  const adapters = readme.split("## Families")[1]!.split("\n## ")[0]!;
+  for (const entry of Object.keys(manifest.exports)) {
+    if (entry.startsWith("./adapters/")) expect(adapters).toContain("`" + entry.slice("./adapters/".length) + "`");
+  }
+});
+
 describe("the unscoped smthrs specifier", () => {
   test("appears in no source or documentation file", () => {
     const offenders: Array<{ file: string; line: number; text: string; }> = [];

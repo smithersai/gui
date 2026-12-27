@@ -183,9 +183,15 @@ export function CollaboratorCarets({ field, value, collaborators }: Collaborator
   useLayoutEffect(layout);
   useEffect(() => {
     const element = field.current;
-    if (element === null) return;
+    if (element === null || mirror.current === null) return;
     element.addEventListener("scroll", layout);
-    return () => element.removeEventListener("scroll", layout);
+    // A container resize or the textarea's drag handle can rewrap text without a render.
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(layout);
+    resize?.observe(element);
+    return () => {
+      element.removeEventListener("scroll", layout);
+      resize?.disconnect();
+    };
   });
   if (collaborators.length === 0) return null;
   return (
