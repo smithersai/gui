@@ -431,6 +431,15 @@ describe("CodeFileView token model (happy-dom, main thread)", () => {
       );
       await highlighted();
       expect(scroller.scrollTop).toBe(90);
+      // Switching directly to another file at the same line must reveal it there too.
+      scroller.scrollTop = 0;
+      await rerender(
+        <div className="proto-scroller" style={{ overflowY: "auto" }}>
+          <CodeFileView name="src/other.ts" contents={contents} line={12} mode="dark" palette="paper" />
+        </div>,
+      );
+      await highlighted();
+      expect(scroller.scrollTop).toBe(130);
       // The document itself is never the scroller a card reaches for.
       expect(document.documentElement.scrollTop).toBe(0);
     } finally {

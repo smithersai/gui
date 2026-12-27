@@ -153,7 +153,7 @@ A language server's answers draw through the rest, with no state of their own:
 | `cursor` | Outlines the token at the keyboard cursor and scrolls it into view once per move. |
 | `hover` (`CodeHover`) | A card under its token: `signature` as code, `body`, then `problems` (`CodeProblem`) by severity. The code names it with `aria-describedby`. |
 | `onTokenSelect` | A plain click on a token that ended no text selection. |
-| `onCursorMove`, `onKeyDown` | Either one makes the code focusable. The arrow keys move the cursor through the symbols pierre drew (`moveCursor`: identifiers that aren't reserved words, `isSymbolText`); focus from the keyboard without a cursor lands it on the first symbol at or after `line`. Every other key, and an arrow with a modifier, goes to `onKeyDown`. |
+| `onCursorMove`, `onKeyDown` | Either one makes the code focusable. The arrow keys move the cursor through the symbols pierre drew (`moveCursor`: identifiers that aren't reserved words, `isSymbolText`); focus from the keyboard without a cursor lands it on the first symbol at or after `line`. Every other key, and an arrow with a modifier, goes to `onKeyDown`. Controls inside annotations handle their own keys. |
 
 `languageForFile` answers `null` when no grammar claims the name, which is the
 signal to keep your own plain text. Until the highlighter paints, the component
@@ -207,8 +207,9 @@ to one file, and `emptyLabel` covers an empty or unparseable patch.
 pass it repository content.
 
 `normalizeDiffPath` decodes git's quoted, octal-escaped path form and strips a
-leading `a/` or `b/`, which is why `selectedPath` compares equal across all four
-spellings of a name.
+leading `a/` or `b/`. `selectedPath` first looks for an exact repository path, then
+tries removing one git prefix. When a patch contains both `file.ts` and
+`a/file.ts`, selecting `a/file.ts` shows only the file in the `a` directory.
 
 Syntax token colors follow the resolved `mode` and `palette`, which default to
 the document's theme and palette. `diffsThemeForMode` selects
@@ -237,7 +238,8 @@ type MarkdownEditorErrorCode = "editor-load-failed" | "editor-create-failed"
 
 `MarkdownEditor` (`MarkdownEditorProps`) takes `value` as the initial document,
 not a controlled value, and reports edits through `onChange`. `resetKey` forces
-a re-seed when the host switches documents. `loadEditor`
+a re-seed when the host switches documents. `initialLine` reveals a 1-based
+source line on each reset, including in the textarea fallback. `loadEditor`
 (`MarkdownEditorModule`) is the injectable module loader, which is how a test or
 a host with its own build drives the rich path. `escapeTabOrder` defaults to
 true so Tab moves focus out rather than trapping a keyboard user. `fallback`
@@ -276,7 +278,9 @@ that changes from outside goes in without coming back out as an edit.
 - `CodeEditor` is CodeMirror. An outside `value` goes in as one change that
   CodeMirror maps the person's selection through. `onChange` also carries the
   selection after the edit, and `onSelectionChange` the selection when only it
-  moves. `collaborators` (`@smthrs/ui`'s `Collaborator`) draws everyone else's
+  moves. Selection offsets count both characters of a CRLF pair. Edits preserve
+  existing line endings and use the document's first line ending for new lines,
+  defaulting to LF. `collaborators` (`@smthrs/ui`'s `Collaborator`) draws everyone else's
   carets and selections in their colors, flagged with their names, with
   `@smthrs/ui`'s styles on the page. `readOnly` shows the text without editing.
 - `LiveMarkdownEditor` is `MarkdownEditor` over a shared document: an outside

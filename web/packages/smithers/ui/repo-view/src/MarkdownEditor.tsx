@@ -291,6 +291,12 @@ const releaseTab = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
   event.stopPropagation();
 };
 
+const scrollTextareaToLine = (textarea: HTMLTextAreaElement, line: number): void => {
+  const lineHeight = Number.parseFloat(getComputedStyle(textarea).lineHeight);
+  const rowHeight = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 21;
+  textarea.scrollTop = Math.max(0, (line - 1) * rowHeight);
+};
+
 /**
  * The ATX heading on one source line, or undefined. The opening sequence is
  * the only regex; the text and its closing `#`s are trimmed in linear code,
@@ -439,7 +445,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     readOnly,
     state: "loading",
   }));
-  if (!Object.is(attempt.key, resetKey) || attempt.readOnly !== readOnly) {
+  const changedDocument = !Object.is(attempt.key, resetKey);
+  if (changedDocument || attempt.readOnly !== readOnly) {
+    if (changedDocument) setFallbackValue(value);
     setAttempt({ key: resetKey, readOnly, state: "loading" });
   }
   const editorState = attempt.state;
@@ -484,9 +492,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const offset = lines.slice(0, line - 1).reduce((total, row) => total + row.length + 1, 0);
           textarea.focus();
           textarea.setSelectionRange(offset, offset);
-          const lineHeight = Number.parseFloat(getComputedStyle(textarea).lineHeight);
-          const rowHeight = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 21;
-          textarea.scrollTop = Math.max(0, (line - 1) * rowHeight);
+          scrollTextareaToLine(textarea, line);
           return true;
         }
         const host = hostRef.current;
@@ -509,9 +515,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
   // editor effect so the fresh markdown is visible when Crepe re-initializes).
   useEffect(() => {
     lastMarkdownRef.current = value;
-    setFallbackValue(value);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
+
+  // Reveal the initial line without stealing focus, including when the rich editor fails to load.
+  useEffect(() => {
+    const textarea = fallbackRef.current;
+    if (!textarea || initialLine === undefined || initialLine < 1 || initialLine > textarea.value.split("\n").length) return;
+    scrollTextareaToLine(textarea, initialLine);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetKey, useFallback, editorState]);
 
   useEffect(() => {
     if (useFallback) return;

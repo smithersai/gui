@@ -45,6 +45,46 @@ const carets = () =>
 const BEN: Collaborator = { id: "conn-ben", name: "ben", anchor: 2, head: 2 };
 
 describe("CodeEditor", () => {
+  test("keeps CRLF in the shared text and maps each person's selection through it", async () => {
+    const value = "a\r\nbc\r\nd";
+    const edits: Array<[string, { readonly base: string; readonly selection: FieldSelection }]> = [];
+    const selections: Array<FieldSelection> = [];
+    await render(
+      <CodeEditor
+        value={value}
+        collaborators={[{ ...BEN, anchor: 3, head: 5 }]}
+        onChange={(next, edit) => edits.push([next, edit])}
+        onSelectionChange={(selection) => selections.push(selection)}
+      />,
+    );
+    expect(view().state.doc.toString()).toBe("a\nbc\nd");
+    expect(container!.querySelector(".sui-collaborator-selection")!.textContent).toBe("bc");
+    await act(async () => view().dispatch({ selection: { anchor: 6, head: 2 } }));
+    expect(selections).toEqual([{ anchor: 8, head: 3 }]);
+    await act(async () => view().dispatch({ changes: { from: 4, insert: "!\n?" }, selection: { anchor: 7 } }));
+    await act(async () => view().dispatch({ changes: { from: 0, to: 2 }, selection: { anchor: 0 } }));
+    expect(edits).toEqual([
+      ["a\r\nbc!\r\n?\r\nd", { base: value, selection: { anchor: 9, head: 9 } }],
+      ["bc!\r\n?\r\nd", { base: "a\r\nbc!\r\n?\r\nd", selection: { anchor: 0, head: 0 } }],
+    ]);
+  });
+
+  test("maps outside changes in editor coordinates and preserves untouched mixed endings", async () => {
+    const edits: Array<[string, string]> = [];
+    const show = (value: string) => render(<CodeEditor value={value} onChange={(next, edit) => edits.push([next, edit.base])} />);
+    await show("a\r\nb");
+    expect(view().state.doc.lines).toBe(2);
+    await act(async () => view().dispatch({ selection: { anchor: 2 } }));
+    await show("a\nb");
+    await show("a\nb\nc");
+    await show("X\ra\r\nb\nc");
+    expect(edits).toEqual([]);
+    expect(view().state.doc.toString()).toBe("X\na\nb\nc");
+    expect(view().state.selection.main.head).toBe(4);
+    await act(async () => view().dispatch({ changes: [{ from: 0, insert: "!" }, { from: 4, to: 5, insert: "y\nz" }] }));
+    expect(edits).toEqual([["!X\ra\r\ny\rz\nc", "X\ra\r\nb\nc"]]);
+  });
+
   test("says what the person typed, with the text it was typed on and the selection after", async () => {
     const edits: Array<[string, { readonly base: string; readonly selection: FieldSelection }]> = [];
     const selections: Array<FieldSelection> = [];

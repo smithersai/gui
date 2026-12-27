@@ -161,6 +161,61 @@ describe("codeMarksCss", () => {
 });
 
 describe("CodeFileView with a language server", () => {
+  test("passive marks target highlighted tokens without enabling gestures", async () => {
+    // The dark worker warmed above always transforms tokens. Exercise the main-thread path.
+    const originalWorker = globalThis.Worker;
+    globalThis.Worker = undefined as unknown as typeof Worker;
+    try {
+      await mount(<CodeFileView name="src/a.ts" contents={CONTENTS} mode="light" marks={[{ line: 2, column: 7, kind: "error" }]} />);
+      await until(() => shadow()?.querySelector("[data-line] span[style]") != null, "the file was never highlighted");
+      expect(host().getAttribute("data-highlighter")).toBe("main-thread");
+      expect(token(2, "total")?.getAttribute("data-char")).toBe("6");
+      expect(host().hasAttribute("data-interactive")).toBe(false);
+    } finally {
+      globalThis.Worker = originalWorker;
+    }
+  }, 90_000);
+
+  test("reveals the same cursor in a new file, once per file", async () => {
+    const original = HTMLElement.prototype.scrollIntoView;
+    const scrolled: string[] = [];
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      if (this.hasAttribute("data-char")) scrolled.push(this.textContent ?? "");
+    };
+    try {
+      const view = (name: string) => (
+        <CodeFileView name={name} contents={CONTENTS} mode="dark" cursor={{ line: 2, column: 7 }} onCursorMove={() => {}} />
+      );
+      await mount(view("src/a.ts"));
+      await tokens();
+      await rerender(view("src/a.ts"));
+      await rerender(view("src/b.ts"));
+      await tokens();
+      expect(scrolled).toEqual(["total", "total"]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  }, 90_000);
+
+  test("leaves arrow keys in an annotation to its own editor", async () => {
+    const moves: CodeTokenPosition[] = [];
+    await mount(
+      <CodeFileView
+        name="src/a.ts"
+        contents={CONTENTS}
+        annotations={[{ line: 2, key: "note", node: <textarea /> }]}
+        onCursorMove={(at) => moves.push(at)}
+      />,
+    );
+    await tokens();
+    const event = new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true });
+    await act(async () => {
+      host().querySelector("textarea")!.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    expect(moves).toEqual([]);
+  }, 90_000);
+
   test("marks and the cursor land in pierre's shadow root and follow the props", async () => {
     await mount(
       <CodeFileView

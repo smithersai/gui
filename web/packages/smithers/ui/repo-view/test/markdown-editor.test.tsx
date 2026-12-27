@@ -169,6 +169,19 @@ describe("MarkdownEditor (fallback path)", () => {
 });
 
 describe("MarkdownEditor scrollToLine (fallback path)", () => {
+  test("reveals initialLine once per fallback document without taking focus", async () => {
+    await render(<MarkdownEditor fallback value={"a\nb\nc"} resetKey="a" initialLine={2} />);
+    const row = editor().scrollTop;
+    expect(row).toBeGreaterThan(0);
+    expect(document.activeElement).not.toBe(editor());
+    editor().scrollTop = 0;
+    await type(editor(), "new\nb\nc");
+    expect(editor().scrollTop).toBe(0);
+    await rerender(<MarkdownEditor fallback value={"x\ny\nz\nw"} resetKey="b" initialLine={4} />);
+    expect(editor().scrollTop).toBeCloseTo(3 * row);
+    expect(document.activeElement).not.toBe(editor());
+  });
+
   test("places the caret at the line's start, scrolls the textarea to it, and refuses a line past the end", async () => {
     let handle: MarkdownEditorHandle | null = null;
     await render(

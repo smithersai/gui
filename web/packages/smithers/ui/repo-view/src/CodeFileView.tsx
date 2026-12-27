@@ -323,7 +323,8 @@ export function CodeFileView({
    * sentinel below, whose ref callback runs on each anchor change after
    * pierre's layout effect has applied the new selection.
    */
-  const revealed = useRef<number | null>(null);
+  const anchor = line === undefined ? null : `${name}:${line}`;
+  const revealed = useRef<string | null>(null);
 
   /*
    * The marks and the cursor, as one sheet in pierre's shadow root. The
@@ -334,8 +335,9 @@ export function CodeFileView({
   const marksCss = useMemo(() => codeMarksCss(marks ?? [], cursor), [marks, cursor]);
   const scrolledTo = useRef<string | null>(null);
   const applyMarks = (container: Element | null | undefined): void => {
+    if (cursor === undefined) scrolledTo.current = null;
     if (!writeMarks(container, marksCss) || cursor === undefined) return;
-    const key = `${cursor.line}:${cursor.column}`;
+    const key = `${name}:${cursor.line}:${cursor.column}`;
     const token = container?.shadowRoot?.querySelector<HTMLElement>(tokenSelector(cursor.line, cursor.column));
     if (token == null || scrolledTo.current === key) return;
     scrolledTo.current = key;
@@ -356,7 +358,7 @@ export function CodeFileView({
       revealed.current = null;
       return;
     }
-    if (revealed.current !== line && revealLine(node, line)) revealed.current = line;
+    if (revealed.current !== anchor && revealLine(node, line)) revealed.current = anchor;
   });
 
   const revealFromSentinel = (sentinel: HTMLElement | null): void => {
@@ -366,7 +368,7 @@ export function CodeFileView({
       return;
     }
     const container = sentinel.parentElement?.querySelector<HTMLElement>("diffs-container");
-    if (container != null && revealed.current !== line && revealLine(container, line)) revealed.current = line;
+    if (container != null && revealed.current !== anchor && revealLine(container, line)) revealed.current = anchor;
   };
 
   /*
@@ -420,6 +422,8 @@ export function CodeFileView({
   const keyboard = onCursorMove !== undefined || onKeyDown !== undefined;
   const container = (frame: HTMLElement) => frame.querySelector("diffs-container");
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    // Focus inside an annotation belongs to that control, including its arrow keys.
+    if (event.target !== event.currentTarget) return;
     const plain = !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey;
     if (onCursorMove !== undefined && plain && CURSOR_KEYS.has(event.key)) {
       event.preventDefault();
@@ -440,11 +444,11 @@ export function CodeFileView({
   /*
    * Stable across renders: pierre compares options by key identity and a new
    * object per render would force a full re-render of the code on every
-   * React pass. Only the theme axis and the gesture handlers' presence
-   * rebuild it. `useTokenTransformer` is what makes pierre mark every token
+   * React pass. `useTokenTransformer` is what makes pierre mark every token
    * with its column (`data-char`) and keep whitespace out of tokens, which
-   * the token events need; it is on only when a gesture is bound.
+   * gestures, marks, the cursor and hover placement all need.
    */
+  const needsTokens = interactive || marksCss !== "" || hover !== undefined;
   const options = useMemo<FileOptions<AnnotationMeta, undefined>>(
     () => ({
       theme,
@@ -455,9 +459,10 @@ export function CodeFileView({
       overflow: "wrap",
       enableLineSelection: false,
       onPostRender,
-      ...(interactive ? { useTokenTransformer: true, onTokenEnter, onTokenLeave, onTokenClick } : {}),
+      ...(needsTokens ? { useTokenTransformer: true } : {}),
+      ...(interactive ? { onTokenEnter, onTokenLeave, onTokenClick } : {}),
     }),
-    [theme, resolvedMode, monochrome, onPostRender, interactive, onTokenEnter, onTokenLeave, onTokenClick],
+    [theme, resolvedMode, monochrome, onPostRender, needsTokens, interactive, onTokenEnter, onTokenLeave, onTokenClick],
   );
 
   const lineAnnotations = useMemo<LineAnnotation<AnnotationMeta>[] | undefined>(
@@ -499,8 +504,8 @@ export function CodeFileView({
           />
         </WorkerPoolContext.Provider>
       )}
-      <span key={line ?? "unanchored"} hidden ref={revealFromSentinel} data-slot="code-view-anchor" />
-      <span key={marksCss} hidden ref={marksFromSentinel} data-slot="code-view-marks-anchor" />
+      <span key={anchor ?? "unanchored"} hidden ref={revealFromSentinel} data-slot="code-view-anchor" />
+      <span key={`marks:${name}:${marksCss}`} hidden ref={marksFromSentinel} data-slot="code-view-marks-anchor" />
       {hover === undefined ? null : (
         <div
           key={`${hover.line}:${hover.column}`}

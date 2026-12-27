@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { Annotation, Compartment, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, type ChangeSet, Compartment, EditorState, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, EditorView, keymap, lineNumbers, WidgetType } from "@codemirror/view";
 import { type Collaborator, type FieldSelection, personLane } from "@smthrs/ui";
 import { useLayoutEffect, useRef } from "react";
@@ -92,10 +92,34 @@ const theme = EditorView.theme({
   ".cm-gutters": { backgroundColor: "transparent", borderRight: "1px solid var(--border, #e5e0d6)", color: "var(--text-faint, #8a8579)" },
 });
 
+/** CodeMirror counts each line break as one character. The host counts both halves of CRLF. */
+const editorText = (value: string): string => value.replace(/\r\n?/g, "\n");
+
+function sourceOffset(doc: Text, value: string, position: number): number {
+  // No scanning on cursor movement in files with uniform line endings.
+  if (doc.length === value.length) return position;
+  if (value.length - doc.length === doc.lines - 1) return position + doc.lineAt(position).number - 1;
+  let offset = position;
+  for (let i = value.indexOf("\r\n"); i >= 0 && i < offset; i = value.indexOf("\r\n", i + 2)) offset++;
+  return offset;
+}
+
+/** Apply only the changed ranges so even a file with mixed endings keeps its untouched bytes. */
+function applyEdits(doc: Text, base: string, changes: ChangeSet): string {
+  const lineBreak = base.match(/\r\n?|\n/)?.[0] ?? "\n";
+  let next = "";
+  let start = 0;
+  changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+    next += base.slice(start, sourceOffset(doc, base, from)) + inserted.sliceString(0, inserted.length, lineBreak);
+    start = sourceOffset(doc, base, to);
+  });
+  return next + base.slice(start);
+}
+
 /** The selection of `state`'s main range, as the host counts it. */
-const selectionIn = (state: EditorState): FieldSelection => ({
-  anchor: state.selection.main.anchor,
-  head: state.selection.main.head,
+const selectionIn = (state: EditorState, value: string): FieldSelection => ({
+  anchor: sourceOffset(state.doc, value, state.selection.main.anchor),
+  head: sourceOffset(state.doc, value, state.selection.main.head),
 });
 
 /** Edits a file's text in CodeMirror, together with `collaborators`. */
@@ -110,6 +134,7 @@ export function CodeEditor({
 }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
+  const source = useRef(value);
   const access = useRef(new Compartment());
   const latest = useRef({ onChange, onSelectionChange });
   latest.current = { onChange, onSelectionChange };
@@ -131,12 +156,14 @@ export function CodeEditor({
           EditorView.updateListener.of((update) => {
             const typed = update.docChanged && !update.transactions.some((transaction) => transaction.annotation(outside));
             if (typed) {
-              latest.current.onChange?.(update.state.doc.toString(), {
-                base: update.startState.doc.toString(),
-                selection: selectionIn(update.state),
+              const base = source.current;
+              source.current = applyEdits(update.startState.doc, base, update.changes);
+              latest.current.onChange?.(source.current, {
+                base,
+                selection: selectionIn(update.state, source.current),
               });
             } else if (update.selectionSet && !update.docChanged) {
-              latest.current.onSelectionChange?.(selectionIn(update.state));
+              latest.current.onSelectionChange?.(selectionIn(update.state, source.current));
             }
           }),
         ],
@@ -151,22 +178,28 @@ export function CodeEditor({
 
   useLayoutEffect(() => {
     const view = editor.current!;
+    source.current = value;
+    const next = editorText(value);
     const now = view.state.doc.toString();
-    if (now !== value) {
+    if (now !== next) {
       // One change between the common start and end, which CodeMirror maps the selection and scroll through.
       let from = 0;
-      const shortest = Math.min(now.length, value.length);
-      while (from < shortest && now[from] === value[from]) from++;
+      const shortest = Math.min(now.length, next.length);
+      while (from < shortest && now[from] === next[from]) from++;
       let end = 0;
-      while (end < shortest - from && now[now.length - 1 - end] === value[value.length - 1 - end]) end++;
+      while (end < shortest - from && now[now.length - 1 - end] === next[next.length - 1 - end]) end++;
       view.dispatch({
-        changes: { from, to: now.length - end, insert: value.slice(from, value.length - end) },
+        changes: { from, to: now.length - end, insert: next.slice(from, next.length - end) },
         annotations: [outside.of(true), Transaction.addToHistory.of(false)],
       });
     }
+    const offset = (index: number) => editorText(value.slice(0, Math.max(0, index))).length;
+    const people = next.length !== value.length
+      ? collaborators.map((person) => ({ ...person, anchor: offset(person.anchor), head: offset(person.head) }))
+      : collaborators;
     view.dispatch({
       effects: [
-        setCollaborators.of(collaborators),
+        setCollaborators.of(people),
         access.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
       ],
     });
