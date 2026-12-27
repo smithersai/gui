@@ -52,7 +52,7 @@ pub const builtins = [_]Command{
     .{ .id = "smithers.sql", .name = "sql", .title = "SQL Browser", .description = "Inspect Smithers tables and run read queries.", .category = .smithers, .aliases = &[_][]const u8{ "database", "tables" } },
     .{ .id = "smithers.landings", .name = "landings", .title = "Landings", .description = "Open landing activity.", .category = .smithers, .aliases = &[_][]const u8{"landing"} },
     .{ .id = "smithers.tickets", .name = "tickets", .title = "Tickets", .description = "Open local Smithers tickets.", .category = .smithers, .aliases = &[_][]const u8{"ticket"} },
-    .{ .id = "smithers.issues", .name = "issues", .title = "Issues", .description = "Open work items.", .category = .smithers, .aliases = &[_][]const u8{ "tickets", "work-items" } },
+    .{ .id = "smithers.issues", .name = "issues", .title = "Issues", .description = "Open work items.", .category = .smithers, .aliases = &[_][]const u8{ "issue", "work-items" } },
     .{ .id = "smithers.workspaces", .name = "workspaces", .title = "Workspaces", .description = "Open JJHub workspaces.", .category = .smithers, .aliases = &[_][]const u8{"workspace"} },
     .{ .id = "smithers.terminal", .name = "terminal", .title = "Terminal", .description = "Open the terminal pane.", .category = .smithers, .aliases = &[_][]const u8{"shell"} },
     .{ .id = "action.debug", .name = "debug", .title = "Developer Debug", .description = "Toggle the developer debug panel.", .category = .action, .aliases = &[_][]const u8{ "dev", "developer" } },
@@ -339,4 +339,17 @@ test "slash scoring exact beats prefix" {
     const exact = (try score(std.testing.allocator, builtins[3], "runs")).?;
     const prefix = (try score(std.testing.allocator, builtins[3], "ru")).?;
     try std.testing.expect(exact < prefix);
+}
+
+test "each built-in alias ranks its own command first" {
+    var results = std.ArrayList(Command).empty;
+    defer results.deinit(std.testing.allocator);
+    for (builtins) |cmd| {
+        for (cmd.aliases) |alias| {
+            results.clearRetainingCapacity();
+            try matches(std.testing.allocator, alias, &results);
+            try std.testing.expect(results.items.len > 0);
+            try std.testing.expectEqualStrings(cmd.id, results.items[0].id);
+        }
+    }
 }
