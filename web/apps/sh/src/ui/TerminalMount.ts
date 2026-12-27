@@ -71,6 +71,7 @@ export const makeFallbackSurface: TerminalSurfaceFactory = (container, options) 
 
   const keys: Readonly<Record<string, string>> = {
     Enter: "\r",
+    Escape: "\x1b",
     Tab: "\t",
     Backspace: TerminalKey.backspace,
     Delete: TerminalKey.delete,
@@ -86,15 +87,22 @@ export const makeFallbackSurface: TerminalSurfaceFactory = (container, options) 
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (readOnly || e.defaultPrevented || e.isComposing || e.metaKey || e.altKey) return
+    if (readOnly || e.defaultPrevented || e.isComposing || e.metaKey) return
+    const printable = Array.from(e.key).length === 1
+    const altGraph = e.getModifierState?.("AltGraph")
+    // Option and AltGr can type printable text. Leave other Alt shortcuts alone.
+    if (e.altKey && !altGraph && (e.ctrlKey || !/^Mac/.test(navigator.platform))) return
     let data: string | undefined
-    if (e.ctrlKey && e.key.length === 1 && e.key.toLowerCase() !== "v") {
+    if (printable && (!e.ctrlKey || altGraph)) {
+      data = e.key
+    } else if (e.altKey || altGraph) {
+      return
+    } else if (e.ctrlKey && e.key.length === 1 && e.key.toLowerCase() !== "v") {
       const code = e.key.toUpperCase().charCodeAt(0) - 64
-      if (code >= 1 && code <= 26) data = String.fromCharCode(code)
+      if (code >= 1 && code <= 27) data = String.fromCharCode(code) // Ctrl+[ sends Escape
     } else if (!e.ctrlKey && !e.shiftKey && Object.hasOwn(keys, e.key)) {
       data = keys[e.key]
     }
-    if (!e.ctrlKey && Array.from(e.key).length === 1) data = e.key
     if (data !== undefined) {
       e.preventDefault()
       input(data)
@@ -106,12 +114,39 @@ export const makeFallbackSurface: TerminalSurfaceFactory = (container, options) 
     const text = e.clipboardData?.getData("text/plain").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
     if (text) input(text)
   }
+  // Escape sequences can span writes. Keep only parser state, never the OSC payload.
+  let mode: "text" | "escape" | "csi" | "osc" | "oscEscape" = "text"
+  let parameters = "" // Only the exact CSI 2K (erase line) needs special handling.
+  let carriageReturn = false
   const applyChunk = (base: string, chunk: string): string => {
+    if (mode === "text" && !carriageReturn && !/[\r\x1b]/.test(chunk)) return (base + chunk).slice(-65536)
     let transcript = base
-    // Replay can contain several line redraws. Interpret each the same way as live output.
-    for (const [index, part] of chunk.split(/\r\x1b\[2K/).entries()) {
-      if (index > 0) transcript = transcript.slice(0, transcript.lastIndexOf("\n") + 1)
-      transcript += part.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r\n/g, "\n")
+    for (const char of chunk) {
+      if (mode === "osc" || mode === "oscEscape") {
+        if (char === "\x07" || (mode === "oscEscape" && char === "\\")) mode = "text"
+        else mode = char === "\x1b" ? "oscEscape" : "osc"
+      } else if (char === "\x1b") {
+        mode = "escape"
+      } else if (mode === "escape") {
+        mode = char === "[" ? "csi" : char === "]" ? "osc" : "text"
+        parameters = ""
+      } else if (mode === "csi") {
+        if (char >= " " && char <= "?") {
+          if (parameters.length < 2) parameters += char
+        } else {
+          if (char === "K" && parameters === "2") {
+            transcript = transcript.slice(0, transcript.lastIndexOf("\n") + 1)
+            carriageReturn = false
+          }
+          mode = "text"
+        }
+      } else if (char === "\r") {
+        carriageReturn = true
+      } else {
+        if (carriageReturn && char !== "\n") transcript = transcript.slice(0, transcript.lastIndexOf("\n") + 1)
+        carriageReturn = false
+        transcript += char
+      }
     }
     return transcript.slice(-65536)
   }
@@ -135,6 +170,8 @@ export const makeFallbackSurface: TerminalSurfaceFactory = (container, options) 
 
   return {
     replace: (chunk) => {
+      mode = "text"
+      carriageReturn = false
       pre.textContent = applyChunk("", chunk)
       pre.scrollTop = pre.scrollHeight
     },

@@ -48,8 +48,13 @@ const AppModel = Schema.Struct({
   terminalAttachment: Schema.Number,
   sidebarOpen: Schema.Boolean,
   changesetTitle: Schema.String,
+  // Navigation invalidates an in-flight fork even if its result has yet to arrive.
+  forkRouteVersion: Schema.NullOr(Schema.Number),
   creatingChangeset: Schema.Boolean,
-  createRequest: Schema.NullOr(Schema.Struct({ userId: Schema.String, requestId: Schema.String, sandboxId: Schema.String, title: Schema.String })),
+  createRequest: Schema.NullOr(Schema.Struct({
+    userId: Schema.String, requestId: Schema.String, sandboxId: Schema.String, title: Schema.String,
+    submittedDraft: Schema.optionalKey(Schema.String),
+  })),
   mergingChangesets: Schema.Array(Schema.String),
   stopRequests: Schema.Array(Schema.String),
   // Where to connect, never the credential: `PairingCredential` holds that outside the model.
@@ -78,6 +83,9 @@ export const AppMessage = UiSchema.TaggedEnum({
   RepositoryRequested: { routeVersion: Schema.Number, position: Schema.Number },
   RepositoryRequestFailed: { routeVersion: Schema.Number, checkAccount: Schema.optionalKey(Schema.Boolean) },
   ScopedRequestFailed: { routeVersion: Schema.Number, message: Schema.String },
+  ForkFailed: { routeVersion: Schema.Number, message: Schema.String },
+  CreateChangesetFailed: { routeVersion: Schema.Number, message: Schema.String },
+  MergeChangesetFailed: { routeVersion: Schema.Number, message: Schema.String, changesetId: Schema.String },
   ClickedRequestRepository: {},
   ClickedRetryAdmission: {},
   ClickedCheckRequestAccount: {},
@@ -295,7 +303,7 @@ export class ForkSandboxCmd extends Command.Service<ForkSandboxCmd>()("sh/ForkSa
         hub.forkSandbox({ sourceSandboxId }).pipe(
           Effect.match({
             onSuccess: ({ sandbox, quota }) => AppMessage.SandboxForked({ sandbox, quota, routeVersion }),
-            onFailure: (err) => AppMessage.ScopedRequestFailed({ routeVersion, message: err.message }),
+            onFailure: (err) => AppMessage.ForkFailed({ routeVersion, message: err.message }),
           }),
         )
     }),
@@ -340,7 +348,7 @@ export class CreateChangesetCmd extends Command.Service<CreateChangesetCmd>()(
         hub.createChangeset({ sandboxId, title, requestId, ...(parentChangesetId !== undefined ? { parentChangesetId } : {}) }).pipe(
           Effect.match({
             onSuccess: (changeset) => AppMessage.ChangesetCreated({ changeset, routeVersion }),
-            onFailure: (err) => AppMessage.ScopedRequestFailed({ routeVersion, message: err.message }),
+            onFailure: (err) => AppMessage.CreateChangesetFailed({ routeVersion, message: err.message }),
           }),
         )
     }),
@@ -362,7 +370,7 @@ export class MergeChangesetCmd extends Command.Service<MergeChangesetCmd>()(
           Effect.match({
             onSuccess: ({ changeset, mainSandbox }) =>
               AppMessage.ChangesetMerged({ changeset, mainSandbox, routeVersion }),
-            onFailure: (err) => AppMessage.ScopedRequestFailed({ routeVersion, message: err.message }),
+            onFailure: (err) => AppMessage.MergeChangesetFailed({ routeVersion, message: err.message, changesetId }),
           }),
         )
     }),
@@ -442,6 +450,9 @@ const activeSandboxOf = (model: AppModel): Sandbox | null => {
   return model.sandboxes.find((s) => s.id === model.activeSandboxId) ?? null
 }
 
+const canFork = (model: AppModel, active: Sandbox): boolean =>
+  model.forkRouteVersion !== model.routeVersion && sandboxIsRunnable(active) && !model.stopRequests.includes(active.id)
+
 const routeLabelOf = (route: AppRoute): string =>
   AppRoute.match(route, {
     Landing: () => "Smithers",
@@ -483,6 +494,7 @@ export const App = Html.component({
       canDrive: false,
       connected: false, terminalConnecting: true, terminalAttachment: 0,
       sidebarOpen: cached.sidebarOpen,
+      forkRouteVersion: null,
       changesetTitle: "",
       creatingChangeset: false, createRequest: null, mergingChangesets: [], stopRequests: [],
       pairing: null,
@@ -626,10 +638,16 @@ export const App = Html.component({
     RepositoryRequestFailed: ($, { routeVersion, checkAccount }) => routeVersion === $.model.routeVersion
       ? $.evolve({ requestStatus: checkAccount ? "account-error" : "error" }) : $.model,
     ScopedRequestFailed: ($, { routeVersion, message }) => routeVersion === $.model.routeVersion
-      ? $.evolve({ loading: false, error: message, creatingChangeset: false, mergingChangesets: [] }) : $.model,
+      ? $.evolve({ loading: false, error: message }) : $.model,
+    ForkFailed: ($, { routeVersion, message }) => routeVersion === $.model.routeVersion
+      ? $.evolve({ forkRouteVersion: null, error: message }) : $.model,
+    CreateChangesetFailed: ($, { routeVersion, message }) => routeVersion === $.model.routeVersion
+      ? $.evolve({ creatingChangeset: false, error: message }) : $.model,
+    MergeChangesetFailed: ($, { routeVersion, message, changesetId }) => routeVersion === $.model.routeVersion
+      ? $.evolve({ mergingChangesets: $.model.mergingChangesets.filter((id) => id !== changesetId), error: message }) : $.model,
     ClickedRetryWorkspace: ($) => $.model.authenticated &&
       (isScratchRoute($.model.route) || (isRepositoryRoute($.model.route) && $.model.admission === "approved" && $.model.sourceWorkspace))
-      ? $.evolve({ error: null }).run(OpenWorkspaceForRoute.make({
+      ? $.evolve({ error: null, terminalConnecting: true }).run(OpenWorkspaceForRoute.make({
           route: $.model.route, routeVersion: $.model.routeVersion,
         })) : $.model,
 
@@ -652,7 +670,7 @@ export const App = Html.component({
 
     SandboxForked: ($, { sandbox, quota, routeVersion }) => {
       if (routeVersion !== $.model.routeVersion) return $.model
-      return $.evolve({ quota, error: null }).run(Router.push(AppRoute, sandboxRoute(sandbox)).pipe(Command.asNoop))
+      return $.evolve({ quota, forkRouteVersion: null, error: null }).run(Router.push(AppRoute, sandboxRoute(sandbox)).pipe(Command.asNoop))
     },
 
     SandboxStopped: ($, { sandboxId, quota, routeVersion }) => {
@@ -663,7 +681,7 @@ export const App = Html.component({
         const fallback = nextSandboxes[0]
         const target = fallback ? sandboxRoute(fallback) : isRepositorySandboxRoute($.model.route)
           ? repositoryRoute($.model.route.params.org, $.model.route.params.repo) : AppRoute.App()
-        return $.evolve({ sandboxes: nextSandboxes, stopRequests, activeSandboxId: null, quota, connected: false, youAreDriver: false, canDrive: false })
+        return $.evolve({ sandboxes: nextSandboxes, stopRequests, activeSandboxId: null, quota, connected: false, terminalConnecting: true, youAreDriver: false, canDrive: false })
           .run(Router.replace(AppRoute, target).pipe(Command.asNoop))
       }
       const nextActive =
@@ -674,7 +692,7 @@ export const App = Html.component({
         sandboxes: nextSandboxes,
         stopRequests,
         activeSandboxId: nextActive,
-        ...($.model.activeSandboxId === nextActive ? {} : { connected: false, terminalConnecting: true, terminalAttachment: $.model.terminalAttachment + 1, youAreDriver: false, canDrive: false, driverCommand: null }),
+        ...($.model.activeSandboxId === nextActive ? {} : { connected: false, terminalConnecting: nextActive !== null, terminalAttachment: $.model.terminalAttachment + 1, youAreDriver: false, canDrive: false, driverCommand: null }),
         quota,
       })
     },
@@ -704,7 +722,9 @@ export const App = Html.component({
       if (changeset.storageSnapshot) settleChangesetRequest(changeset.authorId, changeset.sandboxId, changeset.title)
       return $.evolve({
         changesets: [...$.model.changesets.filter((entry) => entry.id !== changeset.id), changeset],
-        changesetTitle: "", creatingChangeset: false, createRequest: null, error: null,
+        // A capture retry did not submit the draft, and edits may have arrived in flight.
+        ...($.model.changesetTitle === $.model.createRequest?.submittedDraft ? { changesetTitle: "" } : {}),
+        creatingChangeset: false, createRequest: null, error: null,
       })
     },
 
@@ -746,7 +766,9 @@ export const App = Html.component({
 
     ClickedFork: ($) => {
       const active = activeSandboxOf($.model)
-      return active && sandboxIsRunnable(active) && !$.model.stopRequests.includes(active.id) ? $.run(ForkSandboxCmd.make({ sourceSandboxId: active.id, routeVersion: $.model.routeVersion })) : $.model
+      const { routeVersion } = $.model
+      if (!active || !canFork($.model, active)) return $.model
+      return $.evolve({ forkRouteVersion: routeVersion }).run(ForkSandboxCmd.make({ sourceSandboxId: active.id, routeVersion }))
     },
 
     ClickedStopSandbox: ($, { sandboxId }) => {
@@ -762,7 +784,8 @@ export const App = Html.component({
       if (!active || !sandboxIsRunnable(active) || active.isMain || !active.repo || !$.model.user || $.model.creatingChangeset) return $.model
       const title = $.model.changesetTitle.trim() || active.branch
       const request = pendingChangesetRequest($.model.user.id, active.id, title, $.model.createRequest)
-      return $.evolve({ creatingChangeset: true, createRequest: request }).run(CreateChangesetCmd.make({ ...request, routeVersion: $.model.routeVersion }))
+      return $.evolve({ creatingChangeset: true, createRequest: { ...request, submittedDraft: $.model.changesetTitle } })
+        .run(CreateChangesetCmd.make({ ...request, routeVersion: $.model.routeVersion }))
     },
 
     ClickedRetryChangesetCapture: ($, { changesetId }) => {
@@ -963,6 +986,7 @@ export const App = Html.component({
         h.button.class("sh-btn").on("click", AppMessage.ClickedRetryWorkspace()).children("Retry"),
       )
     }
+    const stopped = !active && !model.terminalConnecting
     const isMaintainer = model.user?.role === "maintainer"
     const isRepoView = active?.repo !== null && active?.repo !== undefined
     const driverLabel = model.connected ? active?.lease.driver?.label ?? null : null
@@ -1023,7 +1047,7 @@ export const App = Html.component({
                 h.span("Sandboxes"),
                 h.button
                   .class("sh-btn")
-                  .attr("disabled", !active || !sandboxIsRunnable(active) || model.stopRequests.includes(active.id) ? "" : undefined)
+                  .attr("disabled", !active || !canFork(model, active) ? "" : undefined)
                   .on("click", AppMessage.ClickedFork())
                   .children("Fork"),
               ),
@@ -1183,7 +1207,14 @@ export const App = Html.component({
                   (frame) => AppMessage.TerminalEvent({ ...frame, routeVersion: model.routeVersion }),
                 ),
               )
-          : h.div.class("sh-auth-gate").children(h.p.attr("role", "status").children(active?.status === "recovery-required" ? recoveryMessage(active) : active?.status === "stopping" ? "Stopping" : active?.status === "stopped" ? "Stopped" : "Starting sandbox...")),
+          : h.div.class("sh-auth-gate").children(
+              h.p.attr("role", "status").children(
+                active?.status === "recovery-required" ? recoveryMessage(active)
+                  : active?.status === "stopping" ? "Stopping"
+                  : stopped || active?.status === "stopped" ? "Stopped" : "Starting sandbox...",
+              ),
+              stopped ? h.button.class("sh-btn").on("click", AppMessage.ClickedRetryWorkspace()).children("Start sandbox") : null,
+            ),
       ),
     )
   },
