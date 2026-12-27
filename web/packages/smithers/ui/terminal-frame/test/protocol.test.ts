@@ -55,3 +55,20 @@ test("strips long mixed suffixes without removing balanced URL delimiters", () =
   const suffix = ".)]}".repeat(10_000);
   expect(linksIn("see " + url + suffix)).toEqual([{ start: 4, url }]);
 });
+
+test("uses UTF-16 offsets for multiple links after an emoji", () => {
+  const fixture = "(https://example.com/a)";
+  expect(linksIn("😀" + fixture + " " + fixture)).toEqual([
+    { start: 3, url: "https://example.com/a" },
+    { start: 27, url: "https://example.com/a" },
+  ]);
+});
+
+test("accepts terminal input at the limit and rejects one code unit over", () => {
+  const limit = "a".repeat(1_048_576);
+  expect(decodeFrameMessage(message("terminal/input", { data: limit }))).toEqual({
+    method: "terminal/input",
+    data: limit,
+  });
+  expect(decodeFrameMessage(message("terminal/input", { data: limit + "a" }))).toBeUndefined();
+});

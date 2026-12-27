@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 // The package's sheet: rendered once by a host, injected by the views otherwise, never twice, and held to
 // @smthrs/ui's theming contract (tokens only, no page-level token block, `sui-` classes).
+import { tokens } from "@smthrs/ui-css";
 import { afterEach, describe, expect, test } from "bun:test";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -54,6 +55,36 @@ describe("RepoViewStyles", () => {
     );
     expect([...sheets()].map((element) => element.textContent)).toEqual([repoViewCss]);
     expect(document.head.contains(sheets()[0]!)).toBe(true);
+  });
+});
+
+describe("keyboard focus styles", () => {
+  test.each([
+    ".sui-repo-readme-name:focus-visible",
+    ".sui-repo-segment:focus-visible",
+    ".sui-symbols-close:focus-visible",
+    ".sui-symbols-filter:focus-visible",
+  ])("%s provides a themed focus ring", (selector) => {
+    const rule = repoViewCss.split(`${selector} {`)[1]?.split("}")[0];
+    expect(rule).toBeDefined();
+    expect(rule).toContain("outline:none;");
+    expect(rule).toContain(`border-color:${tokens.ringBorder};`);
+    expect(rule).toContain(`box-shadow:0 0 0 3px ${tokens.ring};`);
+  });
+
+  test("a focusable code view has an inset keyboard focus ring", () => {
+    const rule = repoViewCss.split(".sui-code-view[tabindex]:focus-visible {")[1]?.split("}")[0];
+    expect(rule).toBeDefined();
+    expect(rule).toContain("outline:none;");
+    expect(rule).toContain(`box-shadow:inset 0 0 0 2px ${tokens.ringBorder};`);
+  });
+
+  test("symbol rows highlight keyboard focus with a themed background and inset ring", () => {
+    const rule = repoViewCss.split(".sui-symbols-row:focus-visible {")[1]?.split("}")[0];
+    expect(rule).toBeDefined();
+    expect(rule).toContain("outline:none;");
+    expect(rule).toContain(`background:${tokens.primarySoft};`);
+    expect(rule).toContain(`box-shadow:inset 3px 0 ${tokens.ringBorder};`);
   });
 });
 

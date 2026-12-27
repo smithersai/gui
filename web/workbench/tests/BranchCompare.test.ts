@@ -43,6 +43,13 @@ describe("Branch Compare", () => {
       expect(html).toContain("View on GitHub")
       expect(html).toContain(`href="https://github.com/acme/repo/compare/${publication.baseSha}...${publication.headSha}"`)
       expect(html).toContain('rel="noopener noreferrer"')
+      expect(html).toMatch(/<a\b[^>]*href="https:\/\/github\.com\/acme\/repo\/compare\/[^"]*"[^>]*target="_blank"/)
+      expect(html.split("Incomplete comparison")).toHaveLength(2)
+      const receiptAt = html.indexOf("Incomplete comparison")
+      const commitAt = html.indexOf("Add greeting")
+      const fileAt = html.indexOf("greeting.txt")
+      expect(receiptAt).toBeLessThan(commitAt)
+      expect(commitAt).toBeLessThan(fileAt)
     } else {
       expect(html).not.toContain("Incomplete comparison")
       expect(html).not.toContain("View on GitHub")
