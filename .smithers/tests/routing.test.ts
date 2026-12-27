@@ -89,6 +89,29 @@ describe("pickRoute", () => {
     // /api should NOT match /apiary/foo
     expect(pickRoute("/apiary/foo", ["/api"])).toBeNull();
   });
+
+  test("normalizes candidates before matching and returns the normalized form", () => {
+    expect(pickRoute("/api/users", ["/API/"])).toBe("/api");
+    expect(pickRoute("/api/v1/users", ["api//V1/index"])).toBe("/api/v1");
+  });
+
+  test("skips invalid candidates", () => {
+    expect(pickRoute("/foo/bar", ["/foo%ZZ", "/foo"])).toBe("/foo");
+    expect(pickRoute("/foo/bar", ["/foo", "/foo%ZZ"])).toBe("/foo");
+    expect(pickRoute("/foo", ["/foo%ZZ"])).toBeNull();
+    // An empty candidate is invalid, not an alias for the root route.
+    expect(pickRoute("/", [""])).toBeNull();
+  });
+
+  test("longest match wins regardless of candidate order", () => {
+    const reversed = [...routes].reverse();
+    const mixed = ["/api/v1", "/health", "/api/v1/users", "/", "/api"];
+    for (const candidates of [reversed, mixed]) {
+      expect(pickRoute("/api/v1/users/42", candidates)).toBe("/api/v1/users");
+      expect(pickRoute("/api/v1/projects", candidates)).toBe("/api/v1");
+      expect(pickRoute("/api/other", candidates)).toBe("/api");
+    }
+  });
 });
 
 describe("joinRoute", () => {
@@ -108,5 +131,16 @@ describe("joinRoute", () => {
 
   test("normalizes nested slashes", () => {
     expect(joinRoute("foo/", "/bar", "/baz/qux")).toBe("/foo/bar/baz/qux");
+  });
+
+  test("malformed percent-encoding in a segment returns null", () => {
+    expect(joinRoute("foo", "%ZZ")).toBeNull();
+    expect(joinRoute("foo%ZZ", "bar")).toBeNull();
+  });
+
+  test("encoded control characters in a segment return null", () => {
+    expect(joinRoute("foo", "bar%00baz")).toBeNull();
+    expect(joinRoute("foo%0A", "bar")).toBeNull();
+    expect(joinRoute("foo", "bar%7F")).toBeNull();
   });
 });

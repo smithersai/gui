@@ -52,6 +52,12 @@ test "bad-origin handshake response surfaces as distinct error" {
     try testing.expectError(ws.Error.HandshakeOriginRejected, err);
 }
 
+test "handshake response without a status line is malformed" {
+    const raw = "Upgrade: websocket\r\n\r\n";
+    const err = ws.handshake.parseResponse(raw);
+    try testing.expectError(ws.Error.HandshakeMalformed, err);
+}
+
 test "frame reassembly semantics: 3-fragment message by encoding and decoding headers" {
     // Simulate a server sending a text message in 3 fragments. We drive just
     // the decoder; the client reassembly logic is exercised in integration.

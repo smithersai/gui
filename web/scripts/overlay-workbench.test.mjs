@@ -37,6 +37,24 @@ test('refuses a missing SDK contract', async t => {
   await assert.rejects(overlayWorkbench({ ...options, hostOwned: ['src/missing.ts'] }), /Pinned SDK lacks a host-owned file/)
 })
 
+test('applies the copy filter to GUI sources', async t => {
+  const options = await fixture(t)
+  const excluded = join(options.gui, 'src/contract.ts')
+  await writeFile(excluded, 'second owner')
+  await overlayWorkbench({ ...options, filter: source => source !== excluded })
+  assert.deepEqual((await readdir(join(options.app, 'src'))).sort(), ['contract.ts', 'screen.ts'])
+  assert.equal(await readFile(join(options.app, 'src/contract.ts'), 'utf8'), 'host')
+  assert.equal(await readFile(join(options.app, 'src/screen.ts'), 'utf8'), 'gui')
+})
+test('rejects traversal segments in host-owned paths before copying', async t => {
+  for (const path of ['src/../outside.ts', 'plugins/../src/contract.ts', 'src/./contract.ts']) {
+    const options = await fixture(t)
+    await writeFile(join(options.scratch, 'outside.ts'), 'outside')
+    await assert.rejects(overlayWorkbench({ ...options, hostOwned: [path] }), { message: `Invalid host-owned path: ${path}` })
+    await assert.rejects(readFile(join(options.app, path)), { code: 'ENOENT' })
+  }
+})
+
 const timeout = 30_000
 const scratchDirs = async tmp => (await readdir(tmp)).filter(name => name.startsWith('smithers-gui-build-'))
 const stubPrelude = `#!/usr/bin/env node

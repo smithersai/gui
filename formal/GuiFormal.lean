@@ -116,6 +116,20 @@ theorem unpinRunTab_clears_pin_and_session (r : RegistryState) (runId : String)
   unfold RegistryState.unpinRunTab RegistryState.isPinned RegistryState.hasSession
   simp [hNe]
 
+/-- Unpinning a non-empty ID preserves every other session and pin in its original order. -/
+theorem unpinRunTab_preserves_other_entries (r : RegistryState) (runId : String)
+    (hNe : runId ≠ "") :
+    (r.unpinRunTab runId).sessions = r.sessions.filter (fun s => s != runId) ∧
+    (r.unpinRunTab runId).pinned = r.pinned.filter (fun p => p != runId) := by
+  simp [RegistryState.unpinRunTab, hNe]
+
+/-- Duplicate session and pin entries are all removed while unrelated sessions retain order. -/
+theorem unpinRunTab_duplicate_removal_regression :
+    (RegistryState.unpinRunTab
+      { sessions := ["a", "b", "a", "c"], pinned := ["a", "a"] } "a") =
+      { sessions := ["b", "c"], pinned := [] } := by
+  decide
+
 /-- Backgrounding a pinned tab (`releaseIfUnpinned`) NEVER tears down its active session. -/
 theorem releaseIfUnpinned_preserves_pinned (r : RegistryState) (runId : String)
     (hPinned : r.isPinned runId = true) :

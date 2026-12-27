@@ -9,6 +9,7 @@ import { Locator, Story } from "@effect/ui/testing"
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import type * as Schemas from "../src/catalog/Schemas.ts"
+import { Api, ApiError, layerHttp } from "../src/ui/Api.ts"
 import { App, LoadLists, LoadView, Message, StartRun } from "../src/ui/App.ts"
 
 type RunView = typeof Schemas.RunView.Type
@@ -79,6 +80,80 @@ const lists = Message.LoadedLists({
 /** A frame arriving: its view, then the scroll to its current line. */
 const arrive = <S extends { resolve: (...args: Array<any>) => S }>(s: S, view: RunView): S =>
   s.resolve(LoadView, Message.LoadedView({ view })).resolve(HtmlCommand.ScrollIntoView, { found: true })
+
+/** Runs an effect against the HTTP layer with a stand-in fetch, restoring the original afterwards. */
+const withFetch = <A, E>(stub: typeof globalThis.fetch, use: Effect.Effect<A, E, Api>): Effect.Effect<A, E> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const original = globalThis.fetch
+      globalThis.fetch = stub
+      return original
+    }),
+    () => use.pipe(Effect.provide(layerHttp)),
+    (original) =>
+      Effect.sync(() => {
+        globalThis.fetch = original
+      })
+  )
+
+describe("Api", () => {
+  const scripts = Effect.gen(function*() {
+    const api = yield* Api
+    return yield* api.scripts
+  })
+
+  const failures: ReadonlyArray<{ readonly name: string; readonly fetch: typeof globalThis.fetch; readonly message: string }> = [
+    {
+      name: "a rejected fetch",
+      fetch: () => Promise.reject(new Error("offline")),
+      message: "The debugger is not answering"
+    },
+    {
+      name: "a body that is not JSON",
+      fetch: async () => new Response("not json"),
+      message: "The debugger is not answering"
+    },
+    {
+      name: "an empty envelope",
+      fetch: async () => new Response("{}"),
+      message: "The command failed"
+    },
+    {
+      name: "a refusal without a message",
+      fetch: async () => new Response(JSON.stringify({ ok: false })),
+      message: "The command failed"
+    },
+    {
+      name: "data of the wrong shape",
+      fetch: async () => new Response(JSON.stringify({ ok: true, data: null })),
+      message: "script/list returned an unexpected shape"
+    }
+  ]
+
+  for (const failure of failures) {
+    it.effect(`reports ${failure.name} as an ApiError`, () =>
+      Effect.gen(function*() {
+        const error = yield* withFetch(failure.fetch, Effect.flip(scripts))
+        assert.instanceOf(error, ApiError)
+        assert.strictEqual(error.message, failure.message)
+      }))
+  }
+
+  it.effect("posts the run limit to the run list command", () =>
+    Effect.gen(function*() {
+      const requests: Array<{ url: string; method: string | undefined; body: unknown }> = []
+      const runs = Effect.gen(function*() {
+        const api = yield* Api
+        return yield* api.runs
+      })
+      // The reply is a refusal: only the request matters here.
+      yield* withFetch(async (input, init) => {
+        requests.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) })
+        return new Response(JSON.stringify({ ok: false }))
+      }, Effect.flip(runs))
+      assert.deepStrictEqual(requests, [{ url: "/run/list", method: "POST", body: { limit: 100 } }])
+    }))
+})
 
 describe("App", () => {
   it.effect("opens the newest run once the lists load, and reads a settled run only once", () =>

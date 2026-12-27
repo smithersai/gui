@@ -18,6 +18,22 @@ describe("framework-free root", () => {
     expect(cn()).toBe("");
     expect(cn([[], false, ""])).toBe("");
   });
+  test("uses dictionary value truthiness without recursing and omits falsy values", () => {
+    expect(cn({
+      falseString: "false",
+      zeroString: "0",
+      emptyArray: [],
+      emptyObject: {},
+      nan: NaN,
+      negativeZero: -0,
+      zeroBigInt: 0n,
+      emptyString: "",
+    })).toBe("falseString zeroString emptyArray emptyObject");
+  });
+  test("omits numeric edge cases and preserves repeated class names", () => {
+    expect(cn(NaN, -1, [NaN, -0, 1.5])).toBe("-1 1.5");
+    expect(cn("a", ["a"], { a: true })).toBe("a a a");
+  });
   test("preserves empty dictionary keys and whitespace at group boundaries", () => {
     expect(cn("a", { "": true }, ["", { "": true }], "b")).toBe("a b");
     expect(cn({ a: true, "": true, b: true }, "c")).toBe("a  b c");
