@@ -460,6 +460,14 @@ describe("CodeFileView token model (happy-dom, main thread)", () => {
     expect(contents.length).toBeGreaterThanOrEqual(16 * 1024);
     const manager = currentCodeViewPool().manager;
     if (manager === undefined) throw new Error(`the code view has no worker pool (state ${currentCodeViewPool().state})`);
+    // Unmounting a file removes its task, but the worker can still be
+    // finishing it. Let that response through before the gate can mistake
+    // it for the first large file and leave the real result held.
+    await until(() => {
+      const { activeTasks, queuedTasks, busyWorkers } = manager.getStats();
+      return activeTasks === 0 && queuedTasks === 0 && busyWorkers === 0;
+    }, "previous highlighting work did not drain");
+
     // Pierre's message listener calls this private method dynamically. Gate
     // only file results; initialization, theme changes and errors still flow.
     const boundary = manager as unknown as {
