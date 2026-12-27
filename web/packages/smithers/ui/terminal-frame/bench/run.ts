@@ -56,6 +56,13 @@ measure("@smthrs/terminal-frame", "linksIn (4 terminal lines)", () => {
   for (const line of terminalLines) linksIn(line)
 })
 
+for (const length of [1_024, 4_096, 16_384]) {
+  const line = "https://example.test/a_(b)" + ")".repeat(length)
+  measure("@smthrs/terminal-frame", `linksIn (${length} trailing parentheses)`, () => {
+    linksIn(line)
+  })
+}
+
 measure("@smthrs/terminal-frame", "decodeFrameMessage (4 messages)", () => {
   for (const msg of frameMessages) decodeFrameMessage(msg)
 })

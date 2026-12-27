@@ -49,3 +49,9 @@ test("links retain balanced URL parentheses and strip surrounding punctuation", 
     expect(linksIn(text)).toEqual([{ start: text.indexOf("https:"), url }]);
   }
 });
+
+test("strips long mixed suffixes without removing balanced URL delimiters", () => {
+  const url = "https://example.test/a_(b)/[c]/{d}";
+  const suffix = ".)]}".repeat(10_000);
+  expect(linksIn("see " + url + suffix)).toEqual([{ start: 4, url }]);
+});

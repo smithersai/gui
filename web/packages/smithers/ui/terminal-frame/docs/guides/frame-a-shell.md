@@ -37,10 +37,10 @@ export function ShellTerminal({ session, watching, openCommandPalette }: {
 ```
 
 Give the frame a height; it fills its container. `stream` runs again each time
-the frame scrolls back near the screen, so attach there and detach in its
-teardown. In a browser, `TerminalSocket` from `@smthrs/platform-browser` is the
-session: it reconnects, drops keystrokes typed while offline, and keeps only
-the latest size.
+the frame scrolls back near the screen or a DOM move replaces its window.
+Attach there and detach in its teardown. In a browser, `TerminalSocket` from
+`@smthrs/platform-browser` reconnects, drops keystrokes typed while offline
+and keeps only the latest size.
 
 `readOnly` shows someone else's shell: the frame takes no input and the page
 drops any that arrives. `Tab` and `Shift+Tab` leave a read-only terminal.
@@ -51,6 +51,7 @@ accessible output rows and announcements.
 ⌘K and Ctrl+K reach `onKey` and never the shell. Hover a link to see its
 full destination at the bottom of the frame. An OSC 8 link whose URL label
 names a different host needs a second click on that destination to open.
+Press `Escape` or focus the terminal to cancel.
 A confirmed link reaches `onLink`, or opens in a new tab with no opener
 by default.
 

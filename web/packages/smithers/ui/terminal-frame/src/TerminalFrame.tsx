@@ -80,7 +80,7 @@ const transferable = (data: Uint8Array | string): Uint8Array<ArrayBuffer> => {
  *
  * The frame is `<iframe sandbox="allow-scripts" srcdoc>` whose CSP admits only
  * the frame runtime, pinned by hash, and no network. The page answers one
- * `terminal/initialize`, from this frame with this mount's nonce, and talks to
+ * `terminal/initialize` per frame window with this mount's nonce, and talks to
  * the frame over the port it transfers: output in, input, size, ⌘K and links
  * out. A link opens only from a person's click. The frame mounts only while it
  * is near the screen.
@@ -122,7 +122,14 @@ export function TerminalFrame({
 
   useEffect(() => {
     if (!visible) return;
+    let connectedWindow: Window | undefined;
     let teardown: (() => void) | undefined;
+    const disconnect = () => {
+      port.current?.close();
+      port.current = undefined;
+      teardown?.();
+      teardown = undefined;
+    };
     const route = (raw: unknown) => {
       const message = decodeFrameMessage(raw);
       if (message === undefined) return;
@@ -135,13 +142,17 @@ export function TerminalFrame({
     };
     const onMessage = (event: MessageEvent) => {
       const source = event.source;
-      if (source === null || source !== frame.current?.contentWindow || port.current !== undefined) return;
+      if (source === null || source !== frame.current?.contentWindow || source === connectedWindow) return;
       if (!acceptsInitialize(event.data, nonce)) return;
+      // Reinserting an iframe during a DOM reorder creates a new window on the same element.
+      // Retire the previous stream before starting the replacement.
+      disconnect();
+      connectedWindow = source;
       const channel = new MessageChannel();
       const connected = channel.port1;
       port.current = connected;
       connected.onmessage = (message) => route(message.data);
-      (source as Window).postMessage({ jsonrpc: "2.0", id: initializeId, result: latest.current.options }, "*", [
+      source.postMessage({ jsonrpc: "2.0", id: initializeId, result: latest.current.options }, "*", [
         channel.port2,
       ]);
       teardown = latest.current.stream({
@@ -155,9 +166,7 @@ export function TerminalFrame({
     globalThis.addEventListener("message", onMessage);
     return () => {
       globalThis.removeEventListener("message", onMessage);
-      port.current?.close();
-      port.current = undefined;
-      teardown?.();
+      disconnect();
     };
   }, [visible, nonce]);
 

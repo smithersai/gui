@@ -172,6 +172,24 @@ describe("terminal-frame browser probes", () => {
       await page.close();
     }, 60_000);
 
+    test("reconnects, renders and accepts input after the mounted frame moves in the DOM", async () => {
+      const { page } = await open({ readOnly: false });
+      // What React does to a keyed frame it reorders: reinsert its node.
+      await page.evaluate(() => {
+        const mounted = document.querySelector("iframe")!.parentElement!;
+        mounted.parentElement!.append(mounted);
+      });
+      await logged(page, "window.log.connections === 2");
+      expect((await log(page)).teardowns).toBe(1);
+      const handle = await page.waitForSelector("iframe");
+      const moved = (await handle.contentFrame())!;
+      await until(() => moved.evaluate(() => document.querySelector(".xterm-rows")?.textContent?.includes("truecolor")));
+      await page.evaluate(() => window.focusTerminal());
+      await page.keyboard.type("after");
+      await logged(page, "window.log.inputs.join(\"\") === \"after\"");
+      await page.close();
+    }, 60_000);
+
     test("the last URL cell after wide text remains clickable", async () => {
       const url = "https://example.test/wide";
       const { frame, page } = await open({ readOnly: false, output: output + `你好 ${url}\r\n` });

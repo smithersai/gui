@@ -48,8 +48,9 @@ screen, with a new nonce and document each time. Changing `runtime` also
 creates a fresh nonce and reconnects the stream.
 
 The frame asks with `terminal/initialize` and its nonce. The page answers
-only its own frame's `contentWindow`, only with this mount's nonce and only
-once, and transfers a `MessagePort`; everything after uses the port.
+only its own frame's `contentWindow` with this mount's nonce. It transfers one
+`MessagePort` per window. Moving a mounted frame in the DOM can replace its
+window. The replacement connects with a new port.
 
 | Message | Direction | Params |
 | --- | --- | --- |
@@ -62,10 +63,10 @@ once, and transfers a `MessagePort`; everything after uses the port.
 | `terminal/key` | frame to page | a `TerminalFrameKey`, for ⌘K and Ctrl+K only |
 | `terminal/link` | frame to page | `{ url }`, an `http:` or `https:` URL of at most 2048 characters |
 
-`stream` runs each time the frame connects; its teardown runs when the frame
-unmounts, leaves the screen or changes `runtime`. `output` transfers a `Uint8Array` that spans
-its whole buffer, so the caller must not reuse it; anything else is copied,
-and a string is sent as UTF-8. `colors` is the terminal palette for `theme`
+`stream` runs each time the frame connects. Its teardown runs when the frame
+unmounts, leaves the screen, changes `runtime`, or reconnects after a DOM move.
+`output` transfers a `Uint8Array` that spans its whole buffer, so the caller must
+not reuse it. It copies other arrays and sends strings as UTF-8. `colors` is the terminal palette for `theme`
 from the document's `data-palette`.
 
 `readOnly` sets xterm's `disableStdin` and removes the frame's input listener,
@@ -83,7 +84,8 @@ text in a strip at the bottom of the frame. If an OSC 8 link's visible text
 is a web URL whose host differs from the destination's, clicking it focuses
 that strip without opening anything. Click the destination in the strip
 (or press `Enter` while it is focused) to confirm; the second click of a
-double-click confirms nothing. Ordinary links still open on the first click.
+double-click confirms nothing. Press `Escape` or return focus to the terminal to
+dismiss the confirmation. Ordinary links still open on the first click.
 
 A link is posted only for a person's click, and the page acts on it only
 while it has the person's activation: `onLink`, or by default
