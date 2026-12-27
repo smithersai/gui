@@ -2,10 +2,10 @@
 
 **Status:** skeleton. Locked for all three parallel streams.
 **Header:** [`libsmithers/include/smithers.h`](../libsmithers/include/smithers.h)
-**Pattern reference:** [`ghostty/include/ghostty.h`](../ghostty/include/ghostty.h),
-[`ghostty/src/apprt/embedded.zig`](../ghostty/src/apprt/embedded.zig),
-[`ghostty/src/apprt/gtk/App.zig`](../ghostty/src/apprt/gtk/App.zig),
-[`ghostty/macos/Sources/Ghostty/Ghostty.App.swift`](../ghostty/macos/Sources/Ghostty/Ghostty.App.swift).
+**Pattern reference:** [`ghostty/include/ghostty.h`](https://github.com/ghostty-org/ghostty/blob/158b97607c8404e5f8a0d0589b56b83462aacdce/include/ghostty.h),
+[`ghostty/src/apprt/embedded.zig`](https://github.com/ghostty-org/ghostty/blob/158b97607c8404e5f8a0d0589b56b83462aacdce/src/apprt/embedded.zig),
+[`ghostty/src/apprt/gtk/App.zig`](https://github.com/ghostty-org/ghostty/blob/158b97607c8404e5f8a0d0589b56b83462aacdce/src/apprt/gtk/App.zig),
+[`ghostty/macos/Sources/Ghostty/Ghostty.App.swift`](https://github.com/ghostty-org/ghostty/blob/158b97607c8404e5f8a0d0589b56b83462aacdce/macos/Sources/Ghostty/Ghostty.App.swift).
 
 ## Goal
 
