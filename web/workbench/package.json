@@ -6,7 +6,7 @@
   "scripts": {
     "build": "vite build",
     "check": "vibelang -p tsconfig.json --noEmit",
-    "test": "vitest run src plugins dev tests",
+    "test": "vitest run",
     "e2e": "playwright test",
     "dev": "vite"
   },

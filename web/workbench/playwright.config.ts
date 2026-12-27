@@ -3,6 +3,7 @@ import { defineConfig, type PlaywrightTestConfig } from "@playwright/test"
 // @smthrs/integrations reaches @smthrs/errors'). Playwright's own transform leaves them to VibeLang's loader (`build`
 // below): this process registers it here, and every worker inherits it through NODE_OPTIONS.
 import "vibelang/register"
+import { TAKES_TURNS } from "./e2e/local-turn"
 import { baseURL, onThisMachine, sessionFiles, target } from "./e2e/target"
 import { assertShipPrerequisites, shipAcceptance } from "./e2e/ship"
 
@@ -56,13 +57,6 @@ const deployment = (): PlaywrightTestConfig => {
   }
 }
 
-/** The specs that answer in the local shared conversation and waits for its turn there. */
-const TAKES_TURNS = [
-  "agent", "coedit", "factory", "files", "forms", "generated-view", "notifications", "pin-message",
-  "queue", "repo-in-chat", "run-credentials", "run-graph", "sandbox-tools", "status", "sync", "timeline", "timeline-look", "toast-overlap",
-  "todos",
-].map((name) => `**/${name}.spec.ts`)
-
 export default defineConfig({
   forbidOnly: shipAcceptance(process.env) || process.env.E2E_SHIP_COLLECT === "1",
   testDir: "e2e",
@@ -88,7 +82,7 @@ export default defineConfig({
       projects: [
         // The dev server's sandbox limits for its one person (e2e/local/sandbox-limits.setup.ts).
         { name: "local-setup", testMatch: /local\/[^/]+\.setup\.ts$/, use: { video: "off", trace: "off" } },
-        { name: "webkit", dependencies: ["local-setup"], use: { browserName: "webkit" }, workers: 1 },
+        { name: "webkit", dependencies: ["local-setup"], use: { browserName: "webkit", launchOptions: { args: [] } }, workers: 1 },
         { name: "local", dependencies: ["local-setup"], testIgnore: TAKES_TURNS },
         // Specs that use shared local conversation state run one at a time.
         { name: "local-turns", dependencies: ["local-setup"], testMatch: TAKES_TURNS, workers: 1 },

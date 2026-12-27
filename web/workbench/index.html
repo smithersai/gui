@@ -29,7 +29,7 @@
       #first-paint[hidden] { display: none; }
       #first-paint .first-paint-body { max-width: 72rem; margin: 0 auto; padding: 4.5rem 1.5rem; }
       /* Once the app has rendered anything to act on, the paint sits in its flow and covers nothing. */
-      #first-paint[data-placed] { position: static; inset: auto; z-index: auto; overflow: visible; background: none; }
+      html #first-paint[data-placed] { position: static; inset: auto; z-index: auto; overflow: visible; background: none; }
       #first-paint[data-placed] .first-paint-body { padding: 0.5rem 1rem; max-width: none; }
       #first-paint[data-placed] .first-paint-repo, #first-paint[data-placed] .first-paint-list-title { display: none; }
       #first-paint h1 { font-size: 1.5rem; line-height: 1.3; margin: 0.5rem 0; overflow-wrap: anywhere; }

@@ -117,7 +117,11 @@ export default defineConfig(({ command }) => ({
             urlPattern: ({ url, sameOrigin, request }: { readonly url: URL; readonly sameOrigin: boolean; readonly request: { readonly method: string } }) =>
               sameOrigin && request.method === "GET" && url.pathname.startsWith("/assets/"),
             handler: "CacheFirst",
-            options: { cacheName: "smithers-assets" },
+            // Each release adds new hashes. Workbox's cleanupOutdatedCaches only removes old precaches.
+            options: {
+              cacheName: "smithers-assets",
+              expiration: { maxEntries: 500, purgeOnQuotaError: true },
+            },
           },
           {
             // Never an embedded page: another origin's, which this worker never sees (src/pwa.ts).

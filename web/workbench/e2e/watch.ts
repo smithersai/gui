@@ -1,6 +1,7 @@
 import { browserModelRequests } from "./attach"
 import { Effect } from "effect"
-import { type Browser, type BrowserContext, expect, test as base, type Page, type Request, type TestInfo } from "@playwright/test"
+import { type Browser, type BrowserContext, expect, type Page, type Request, type TestInfo } from "@playwright/test"
+import { test as base } from "./local-turn"
 import { appendFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { recordConsole } from "./console"

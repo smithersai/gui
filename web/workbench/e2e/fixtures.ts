@@ -1,6 +1,7 @@
 import { persistent } from "./persistent"
 import { onlyBeaconFailures, WEB_ANALYTICS_ANNOTATION, WEB_ANALYTICS_BROKEN } from "./browser-analytics.ts"
-import { type APIRequestContext, test as base, expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { type APIRequestContext, expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { test as base } from "./local-turn"
 import { mkdir, readdir, writeFile } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { recordConsole } from "./console"

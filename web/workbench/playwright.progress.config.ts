@@ -13,7 +13,11 @@ export default defineConfig({
       name: `progress-${browserName}`,
       dependencies: setup.map((project) => project.name!),
       testMatch: /(?:background|issue|todo)-progress\.spec\.ts$/,
-      use: { ...target.use, browserName },
+      use: {
+        ...target.use,
+        browserName,
+        ...(browserName === "webkit" ? { launchOptions: { args: [] } } : {}),
+      },
     })),
   ],
 })
