@@ -6,6 +6,7 @@
 import { tokens as t } from "./tokens.ts";
 
 const focusRing = `outline:none; border-color:${t.ringBorder}; box-shadow:0 0 0 3px ${t.ring};`;
+const insetFocusRing = `outline:none; box-shadow:inset 0 0 0 1px ${t.ringBorder}, inset 0 0 0 3px ${t.ring};`;
 const interaction = "transition:background-color .12s ease, border-color .12s ease, color .12s ease;";
 
 export const profileCss = `
@@ -39,10 +40,10 @@ export const profileCss = `
 .sui-profile-org-avatar { display:block; width:100%; height:100%; object-fit:cover; }
 
 .sui-profile-main { min-width:0; display:grid; align-content:start; gap:20px; }
-.sui-profile-tabs { display:flex; align-items:center; gap:4px; min-width:0; overflow-x:auto; border-bottom:1px solid ${t.border}; }
-.sui-profile-tab { display:inline-flex; align-items:center; gap:6px; min-height:${t.controlHeight}; padding:8px 12px; border:none; border-bottom:2px solid transparent; margin-bottom:-1px; background:transparent; color:${t.mutedForeground}; font:inherit; font-size:13px; font-weight:500; text-decoration:none; cursor:pointer; white-space:nowrap; ${interaction} }
+.sui-profile-tabs { display:flex; align-items:stretch; gap:4px; min-width:0; overflow-x:auto; box-shadow:inset 0 -1px ${t.border}; }
+.sui-profile-tab { display:inline-flex; align-items:center; gap:6px; min-height:${t.controlHeight}; padding:8px 12px; border:none; border-bottom:2px solid transparent; background:transparent; color:${t.mutedForeground}; font:inherit; font-size:13px; font-weight:500; text-decoration:none; cursor:pointer; white-space:nowrap; ${interaction} }
 .sui-profile-tab:hover { color:${t.foreground}; }
-.sui-profile-tab:focus-visible { ${focusRing} border-radius:${t.radiusControl}; }
+.sui-profile-tab:focus-visible { ${insetFocusRing} border-radius:${t.radiusControl}; }
 .sui-profile-tab[aria-current='page'] { color:${t.foreground}; border-bottom-color:${t.primary}; font-weight:650; }
 .sui-profile-tab-count { padding:0 6px; border-radius:${t.radiusFull}; background:${t.muted}; color:${t.mutedForeground}; font-size:${t.fontSizeCompact}; font-weight:650; line-height:18px; font-variant-numeric:tabular-nums; }
 

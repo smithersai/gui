@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { reducedMotionCss, workflowUiThemeCss } from "@smthrs/ui-styleguide";
-import { agentOutputCss, avatarStackCss, canvasCss, collaboratorsCss, sandboxCss, uiCss as smithersUiCss } from "../src/index.ts";
-import { tokens } from "../src/index.ts";
+import {
+  agentOutputCss, avatarStackCss, buttonCss, canvasCss, collaboratorsCss,
+  profileCss, sandboxCss, tabsCss, tokens, uiCss as smithersUiCss,
+} from "../src/index.ts";
 
 /**
  * The theming contract. These invariants are what make every component
@@ -32,6 +34,40 @@ function stripVarFallbacks(css: string): string {
 }
 
 describe("css contract", () => {
+  test("large buttons keep their minimum height on narrow screens", () => {
+    const narrow = buttonCss.split("@media (max-width:960px)")[1]!;
+    expect(narrow).toContain(".sui-button {");
+    expect(narrow.indexOf(".sui-button-lg {")).toBeGreaterThan(narrow.indexOf(".sui-button {"));
+    expect(narrow).toContain(".sui-button-lg { min-height:max(38px, " + tokens.controlHeight + ");");
+  });
+
+  test("link buttons override the filled active state", () => {
+    const active = buttonCss.indexOf(".sui-button:active:not(:disabled)");
+    expect(active).toBeGreaterThanOrEqual(0);
+    expect(buttonCss.indexOf(".sui-button-link:active:not(:disabled) { background:transparent;")).toBeGreaterThan(active);
+  });
+
+  test("a button count pill overrides the zero-padding avatar reset", () => {
+    expect(avatarStackCss).toMatch(/button\.sui-avatar-more\s*\{[^}]*padding:0 6px;/);
+  });
+
+  test.each([
+    [".sui-tabs-list", tabsCss, ".sui-tabs-trigger", ".sui-tabs-trigger"],
+    [".sui-file-tabs", tabsCss, ".sui-file-tab", ".sui-file-tab > a"],
+    [".sui-profile-tabs", profileCss, ".sui-profile-tab", ".sui-profile-tab"],
+  ] as const)("scrolling tab indicators and keyboard focus stay inside the strip (%s)", (strip, css, tab, target) => {
+    const rule = (selector: string) => css.split(selector + " {")[1]!.split("}")[0]!;
+    expect(rule(strip)).toContain("overflow-x:auto");
+    expect(rule(strip)).toContain("align-items:stretch");
+    expect(rule(strip)).toContain("box-shadow:inset 0 -1px " + tokens.border);
+    expect(rule(tab)).toContain("border-bottom:2px solid transparent");
+    expect(rule(tab)).not.toContain("margin-bottom:-");
+    const focus = rule(target + ":focus-visible");
+    expect(focus).toContain("box-shadow:inset");
+    expect(focus).toContain(tokens.ringBorder);
+    expect(focus).toContain(tokens.ring);
+  });
+
   test("keyboard focus on a tab panel remains visible", () => {
     const rule = smithersUiCss.match(/\.sui-tabs-content:focus-visible\s*\{([^}]+)\}/)![1]!;
     expect(rule).toContain("box-shadow:0 0 0 3px");

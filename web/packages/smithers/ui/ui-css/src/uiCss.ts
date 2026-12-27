@@ -70,6 +70,7 @@ import { commandPaletteCss, kbdCss, segmentedControlCss } from "./commandCss.ts"
 const shadowCard = t.shadow2;
 const shadowOverlay = t.shadow3;
 const focusRing = `outline:none; border-color:${t.ringBorder}; box-shadow:0 0 0 3px ${t.ring};`;
+const insetFocusRing = `outline:none; box-shadow:inset 0 0 0 1px ${t.ringBorder}, inset 0 0 0 3px ${t.ring};`;
 /** The one house interaction speed for background/border/color feedback. */
 const interaction = "transition:background-color .12s ease, border-color .12s ease, color .12s ease;";
 
@@ -124,11 +125,13 @@ export const buttonCss = `
 .sui-button-destructive:active:not(:disabled) { background:color-mix(in srgb, ${t.destructive} 14%, ${t.card}); }
 .sui-button-link { min-height:auto; border:none; padding:0; background:transparent; color:${t.primary}; text-decoration:underline; text-underline-offset:3px; }
 .sui-button-link:hover { background:transparent; text-decoration-thickness:2px; }
+.sui-button-link:active:not(:disabled) { background:transparent; }
 .sui-button-sm { min-height:26px; padding:0 8px; font-size:12px; }
 .sui-button-lg { min-height:38px; padding:0 16px; }
 .sui-button-icon-size { min-height:${t.controlHeight}; width:32px; padding:0; }
 @media (max-width:960px) {
   .sui-button { min-width:32px; min-height:${t.controlHeight}; white-space:normal; }
+  .sui-button-lg { min-height:max(38px, ${t.controlHeight}); }
 }
 `;
 
@@ -361,20 +364,20 @@ export const tableCss = `
 
 export const tabsCss = `
 .sui-tabs { min-width:0; display:grid; align-content:start; gap:10px; }
-.sui-tabs-list { display:flex; align-items:center; gap:2px; min-width:0; overflow-x:auto; border-bottom:1px solid ${t.border}; }
-.sui-tabs-trigger { display:inline-flex; align-items:center; gap:6px; padding:8px 10px; border:none; border-bottom:2px solid transparent; margin-bottom:-1px; background:transparent; color:${t.mutedForeground}; font:inherit; font-size:${t.fontSizeCompact}; font-weight:650; cursor:pointer; white-space:nowrap; ${interaction} }
+.sui-tabs-list { display:flex; align-items:stretch; gap:2px; min-width:0; overflow-x:auto; box-shadow:inset 0 -1px ${t.border}; }
+.sui-tabs-trigger { display:inline-flex; align-items:center; gap:6px; padding:8px 10px; border:none; border-bottom:2px solid transparent; background:transparent; color:${t.mutedForeground}; font:inherit; font-size:${t.fontSizeCompact}; font-weight:650; cursor:pointer; white-space:nowrap; ${interaction} }
 .sui-tabs-trigger:hover { color:${t.foreground}; }
-.sui-tabs-trigger:focus-visible { ${focusRing} border-radius:${t.radiusControl}; }
+.sui-tabs-trigger:focus-visible { ${insetFocusRing} border-radius:${t.radiusControl}; }
 .sui-tabs-trigger[data-state='active'] { color:${t.foreground}; border-bottom-color:${t.primary}; }
 .sui-tabs-trigger:disabled { cursor:not-allowed; opacity:.45; }
 .sui-tab-count { font-family:${t.fontMono}; font-size:10px; color:${t.mutedForeground}; border:1px solid ${t.border}; border-radius:${t.radiusFull}; padding:0 6px; min-width:18px; text-align:center; }
 .sui-tabs-trigger[data-state='active'] .sui-tab-count { color:${t.primary}; border-color:color-mix(in srgb, ${t.primary} 33%, transparent); }
-.sui-file-tabs { display:flex; align-items:stretch; min-width:0; overflow-x:auto; border-bottom:1px solid ${t.border}; }
-.sui-file-tab { display:inline-flex; align-items:center; gap:2px; padding:0 4px 0 12px; margin-bottom:-1px; border-bottom:2px solid transparent; border-right:1px solid ${t.border}; color:${t.mutedForeground}; white-space:nowrap; ${interaction} }
-.sui-file-tab:hover { color:${t.foreground}; background:${t.surface2}; }
+.sui-file-tabs { display:flex; align-items:stretch; min-width:0; overflow-x:auto; box-shadow:inset 0 -1px ${t.border}; }
+.sui-file-tab { display:inline-flex; align-items:center; gap:2px; padding:0 4px 0 12px; border-bottom:2px solid transparent; border-right:1px solid ${t.border}; color:${t.mutedForeground}; white-space:nowrap; ${interaction} }
+.sui-file-tab:hover { color:${t.foreground}; background:${t.surface2}; background-clip:padding-box; }
 .sui-file-tab[data-active='true'] { color:${t.foreground}; border-bottom-color:${t.primary}; }
 .sui-file-tab > a { padding:8px 4px; color:inherit; font-family:${t.fontMono}; font-size:${t.fontSizeCompact}; text-decoration:none; }
-.sui-file-tab > a:focus-visible { ${focusRing} border-radius:${t.radiusControl}; }
+.sui-file-tab > a:focus-visible { ${insetFocusRing} border-radius:${t.radiusControl}; }
 .sui-file-tab > button { display:inline-grid; place-items:center; width:20px; height:20px; padding:0; border:none; border-radius:${t.radiusControl}; background:transparent; color:inherit; cursor:pointer; opacity:.6; }
 .sui-file-tab > button:hover { opacity:1; background:${t.border}; }
 @media (max-width:960px) {
