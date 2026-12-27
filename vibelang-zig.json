@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "forms": {
+    "category": {
+      "fields": {
+        "name": "id"
+      },
+      "key": "name",
+      "emit": "    $name,\n"
+    },
+    "label": {
+      "fields": {
+        "category": "ref:category",
+        "label": "str"
+      },
+      "key": "category",
+      "emit": "            .$category => $label,\n"
+    },
+    "rank": {
+      "fields": {
+        "category": "ref:category",
+        "rank": "u8"
+      },
+      "key": "category",
+      "emit": "            .$category => $rank,\n"
+    },
+    "command": {
+      "fields": {
+        "category": "ref:category",
+        "name": "word",
+        "alias": "str",
+        "title": "str",
+        "description": "str"
+      },
+      "key": "name",
+      "emit": "    .{ .id = \"$category.$name\", .name = \"$name\", .title = $title, .description = $description, .category = .$category, .aliases = &[_][]const u8{$alias} },\n"
+    }
+  },
+  "regions": [
+    {
+      "form": "category",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 5,
+      "lines": 4,
+      "source": "vibelang-zig/category.vzig"
+    },
+    {
+      "form": "label",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 12,
+      "lines": 4,
+      "source": "vibelang-zig/label.vzig"
+    },
+    {
+      "form": "rank",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 21,
+      "lines": 4,
+      "source": "vibelang-zig/rank.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 39,
+      "lines": 2,
+      "source": "vibelang-zig/overview.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 42,
+      "lines": 3,
+      "source": "vibelang-zig/workflows.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 48,
+      "lines": 4,
+      "source": "vibelang-zig/discovery.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 53,
+      "lines": 2,
+      "source": "vibelang-zig/tracking.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 56,
+      "lines": 2,
+      "source": "vibelang-zig/workspace.vzig"
+    },
+    {
+      "form": "command",
+      "file": "libsmithers/src/commands/slash.zig",
+      "start": 59,
+      "lines": 2,
+      "source": "vibelang-zig/actions.vzig"
+    }
+  ]
+}

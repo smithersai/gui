@@ -1,0 +1,2 @@
+command smithers dashboard "overview" "Dashboard" "Open the Smithers overview."
+command smithers agents "agent" "Agents" "Browse available Smithers/external agents."

@@ -1,0 +1,2 @@
+command action quit "exit" "Quit" "Quit the app."
+command action help "commands" "Help" "Show available slash commands."

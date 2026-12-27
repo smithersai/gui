@@ -1,0 +1,3 @@
+command smithers runs "run" "Runs" "Browse workflow runs."
+command smithers snapshots "timeline" "Snapshots" "Open timeline/snapshots browser."
+command smithers workflows "workflow" "Workflows" "Browse registered workflows."

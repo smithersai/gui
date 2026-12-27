@@ -1,0 +1,2 @@
+command smithers workspaces "workspace" "Workspaces" "Open JJHub workspaces."
+command smithers terminal "shell" "Terminal" "Open the terminal pane."

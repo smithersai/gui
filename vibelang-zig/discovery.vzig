@@ -1,0 +1,4 @@
+command smithers prompts "prompt" "Prompts" "Open the prompt editor and previewer."
+command smithers scores "score" "Scores" "Open the scores dashboard."
+command smithers memory "memories" "Memory" "Browse stored memory facts."
+command smithers search "find" "Search" "Search Smithers data."
