@@ -21,8 +21,9 @@ Swift, Web, and Zig core architecture:
    Pessimistic writes with an expected `echoTable` complete ONLY once BOTH
    `writeAck` and the matching-table `shapeDelta` have arrived (commuting
    regardless of arrival order), mismatched table deltas never unblock a
-   pending write, and shape delta application enforces strictly increasing
-   sequence numbers rejecting stale or reordered deltas.
+   pending write, and the abstract shape log accepts strictly increasing
+   sequence numbers from an empty log. The ordering proof concerns the
+   model, with no assumed correspondence to Swift event delivery.
 -/
 
 namespace GuiFormal
@@ -311,9 +312,13 @@ def ShapeLog.applyDelta (log : ShapeLog) (d : ShapeDelta) : ShapeLog :=
 def ShapeLog.applyMany (log : ShapeLog) (ds : List ShapeDelta) : ShapeLog :=
   ds.foldl ShapeLog.applyDelta log
 
-/-- Predicate asserting applied shape deltas are strictly increasing and bounded by `lastSeq`. -/
+/-- Upper bound on applied sequence numbers. This alone does not imply strict order. -/
 def ShapeLog.Ordered (log : ShapeLog) : Prop :=
   ∀ d ∈ log.applied, d.seq ≤ log.lastSeq
+
+/-- In addition to the upper bound, every earlier delta precedes every later one. -/
+def ShapeLog.StrictlyOrdered (log : ShapeLog) : Prop :=
+  log.Ordered ∧ log.applied.Pairwise (fun x y => x.seq < y.seq)
 
 /-- Stale or duplicate deltas (`d.seq ≤ log.lastSeq`) are rejected without mutating the log. -/
 theorem shapeLog_rejects_stale (log : ShapeLog) (d : ShapeDelta) (hStale : d.seq ≤ log.lastSeq) :
@@ -360,5 +365,31 @@ theorem shapeLog_applyMany_invariants (log : ShapeLog) (ds : List ShapeDelta)
       have hMono1 := shapeLog_lastSeq_mono log d
       obtain ⟨hOrdEnd, hMonoRest⟩ := ih (log.applyDelta d) hOrd1
       exact ⟨hOrdEnd, Nat.le_trans hMono1 hMonoRest⟩
+
+/-- Appending a new maximum preserves all earlier comparisons. -/
+theorem shapeLog_applyDelta_strict (log : ShapeLog) (d : ShapeDelta)
+    (h : log.StrictlyOrdered) : (log.applyDelta d).StrictlyOrdered := by
+  refine ⟨shapeLog_applyDelta_preserves_ordered log d h.1, ?_⟩
+  unfold ShapeLog.applyDelta
+  split
+  · rename_i hGt
+    apply List.pairwise_append.mpr
+    refine ⟨h.2, by simp, ?_⟩
+    intro x hx y hy
+    obtain rfl := List.mem_singleton.mp hy
+    exact Nat.lt_of_le_of_lt (h.1 x hx) hGt
+  · exact h.2
+
+/-- Arbitrary batches, including stale or repeated frames, preserve strict order. -/
+theorem shapeLog_applyMany_strict (log : ShapeLog) (ds : List ShapeDelta)
+    (h : log.StrictlyOrdered) : (log.applyMany ds).StrictlyOrdered := by
+  induction ds generalizing log with
+  | nil => exact h
+  | cons d rest ih => exact ih _ (shapeLog_applyDelta_strict log d h)
+
+/-- No ordering assumption is needed on the incoming trace. -/
+theorem shapeLog_from_empty_strict (ds : List ShapeDelta) :
+    (ShapeLog.empty.applyMany ds).StrictlyOrdered :=
+  shapeLog_applyMany_strict _ ds (by simp [ShapeLog.StrictlyOrdered, ShapeLog.Ordered, ShapeLog.empty])
 
 end GuiFormal
