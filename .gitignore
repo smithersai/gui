@@ -32,3 +32,12 @@ xcuserdata/
 .smithers/reports/
 .flows/
 formal/.lake/
+
+# Studio build output and temporary runtime files. Sources, lockfiles and tests
+# under studio/ stay tracked.
+/studio/target/
+/studio/web/dist/
+/studio/**/*.app/
+/studio/**/*.sock
+/studio/**/*.pid
+/studio/tmp/

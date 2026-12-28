@@ -81,6 +81,8 @@ let package = Package(
                 "macos/Tests",
                 "macos/scripts",
                 "vercel",
+                "site",
+                "studio",
                 "LICENSE",
                 "NOTICE",
                 "project.yml",
