@@ -150,6 +150,7 @@ impl<P: Port> Render for WorkingPage<P> {
         let model = live.model();
         let width = window.viewport_size().width;
         let narrow = width < px(600.);
+        let compact = narrow && window.viewport_size().height < px(560.);
         let rail = width >= px(1024.) && !model.tasks().is_empty();
         let mut page = row()
             .id("studio")
@@ -186,41 +187,48 @@ impl<P: Port> Render for WorkingPage<P> {
         if !model.is_live() {
             let status = match model.status() {
                 Status::Syncing => "Syncing · Read only",
+                Status::Stale(_) if narrow => "Out of date · Read only",
                 Status::Stale(_) => "Snapshot out of date · Read only",
+                _ if narrow => "Offline · Drafts editable",
                 _ => "Offline · Drafts remain editable",
             };
             pane = pane.child(
                 row()
                     .px(px(20.))
                     .bg(rgb(WASH))
-                    .justify_between()
-                    .child(note(status))
-                    .child(button(
-                        "connect",
-                        "Reconnect",
-                        true,
-                        cx.listener(|page, _, _, cx| {
-                            page.notice = page.port.borrow_mut().reconnect().err();
-                            cx.notify();
-                        }),
-                    )),
+                    .flex_none()
+                    .child(note(status).min_w_0().flex_1())
+                    .child(
+                        button(
+                            "connect",
+                            "Reconnect",
+                            true,
+                            cx.listener(|page, _, _, cx| {
+                                page.notice = page.port.borrow_mut().reconnect().err();
+                                cx.notify();
+                            }),
+                        )
+                        .flex_none(),
+                    ),
             );
         }
         if let Some(message) = &self.notice {
             pane = pane.child(
                 row()
                     .px(px(20.))
-                    .justify_between()
-                    .child(note(message).text_color(rgb(RED)))
-                    .child(button(
-                        "dismiss",
-                        "Dismiss",
-                        true,
-                        cx.listener(|page, _, _, cx| {
-                            page.notice = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(note(message).min_w_0().flex_1().text_color(rgb(RED)))
+                    .child(
+                        button(
+                            "dismiss",
+                            "Dismiss",
+                            true,
+                            cx.listener(|page, _, _, cx| {
+                                page.notice = None;
+                                cx.notify();
+                            }),
+                        )
+                        .flex_none(),
+                    ),
             );
         }
         let inset = if narrow { 20. } else { 40. };
@@ -247,7 +255,11 @@ impl<P: Port> Render for WorkingPage<P> {
                     ),
             );
         } else {
-            let top = (f32::from(window.viewport_size().height) * 0.28 - 72.).max(24.);
+            let top = if compact {
+                12.
+            } else {
+                (f32::from(window.viewport_size().height) * 0.28 - 72.).max(24.)
+            };
             pane = pane.child(
                 column()
                     .id("opening")
@@ -256,13 +268,13 @@ impl<P: Port> Render for WorkingPage<P> {
                     .items_center()
                     .px(px(inset))
                     .pt(px(top))
-                    .pb(px(40.))
+                    .pb(px(if compact { 12. } else { 40. }))
                     .child(
                         column()
                             .flex_none()
                             .w_full()
                             .max_w(px(912.))
-                            .gap(px(24.))
+                            .gap(px(if compact { 12. } else { 24. }))
                             .child(heading(if self.key.is_some() {
                                 "Unlisted work"
                             } else {
@@ -838,7 +850,7 @@ impl<P: Port> WorkingPage<P> {
         let draft = &self.here.draft;
         let blocked = self.blocked(model, cx);
         let mut body = column()
-            .gap(px(if task.is_some() { 8. } else { 16. }))
+            .gap(px(if task.is_some() || narrow { 8. } else { 16. }))
             .w_full()
             .flex_none();
         if draft.oversized() {
@@ -888,14 +900,23 @@ impl<P: Port> WorkingPage<P> {
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(note(format!("r{revision}   /   {label}")))
+                        .child(
+                            note(format!("r{revision}   /   {label}"))
+                                .min_w_0()
+                                .flex_1(),
+                        )
                         .when(changed, |s| {
-                            s.child(button(
-                                "restore",
-                                "Discard edits",
-                                true,
-                                cx.listener(move |p, _, w, cx| p.resolve(&expected, false, w, cx)),
-                            ))
+                            s.child(
+                                button(
+                                    "restore",
+                                    "Discard edits",
+                                    true,
+                                    cx.listener(move |p, _, w, cx| {
+                                        p.resolve(&expected, false, w, cx)
+                                    }),
+                                )
+                                .flex_none(),
+                            )
                         }),
                 );
             }
@@ -965,7 +986,8 @@ impl<P: Port> WorkingPage<P> {
             }
         }
         let mut mic_note = None;
-        let (label, enabled) = if let Some(r) = &self.recording {
+        let permission = mic == Microphone::NeedsPermission;
+        let (label, enabled, guidance) = if let Some(r) = &self.recording {
             let state = if r.stopping {
                 "Ending dictation"
             } else if r.listening {
@@ -978,22 +1000,82 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 format!("{state} · {}", r.partial)
             });
-            ("Stop listening", !r.stopping)
+            if r.stopping {
+                ("Ending…", false, "Waiting for the microphone to stop.")
+            } else {
+                let help = if r.held {
+                    "Release F8 or activate to finish dictation."
+                } else {
+                    "Activate to finish dictation and review the draft."
+                };
+                (
+                    if narrow { "Stop mic" } else { "Stop listening" },
+                    true,
+                    help,
+                )
+            }
         } else {
             match &mic {
-                Microphone::NeedsPermission => ("Turn on microphone", true),
+                Microphone::NeedsPermission => (
+                    if narrow {
+                        "Enable mic"
+                    } else {
+                        "Turn on microphone"
+                    },
+                    !self.editor.marked(cx),
+                    if self.editor.marked(cx) {
+                        "Finish editing this phrase before requesting access."
+                    } else {
+                        "Review on-device dictation before granting microphone access."
+                    },
+                ),
+                Microphone::Ready if self.here.transcript.is_some() => (
+                    "Dictate",
+                    false,
+                    "Insert or discard the previous transcript first.",
+                ),
+                Microphone::Ready if self.editor.marked(cx) => (
+                    "Dictate",
+                    false,
+                    "Finish editing this phrase before dictating.",
+                ),
+                Microphone::Ready
+                    if self.key.is_some() && task.is_none_or(|t| !draft.bound_to(t)) =>
+                {
+                    (
+                        "Dictate",
+                        false,
+                        "Review the current revision before dictating.",
+                    )
+                }
                 Microphone::Ready => (
                     if narrow {
                         "Dictate"
                     } else {
                         "Dictate   ·   Hold F8"
                     },
-                    self.here.transcript.is_none(),
+                    true,
+                    "Activate to start dictation or hold F8 to speak.",
                 ),
-                Microphone::Requesting => ("Waiting for access", false),
+                Microphone::Requesting => (
+                    if narrow {
+                        "Requesting…"
+                    } else {
+                        "Waiting for access"
+                    },
+                    false,
+                    "Waiting for microphone permission.",
+                ),
                 Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
-                    mic_note = Some(reason.clone());
-                    ("Mic off", false)
+                    let reason = if !reason.trim().is_empty() {
+                        reason.as_str()
+                    } else if matches!(mic, Microphone::Denied(_)) {
+                        "Microphone access was denied."
+                    } else {
+                        "Dictation is unavailable."
+                    };
+                    mic_note = Some(reason.to_owned());
+                    ("Mic off", false, reason)
                 }
             }
         };
@@ -1002,12 +1084,13 @@ impl<P: Port> WorkingPage<P> {
             if listening {
                 p.stop_recording();
                 cx.notify();
-            } else if mic == Microphone::NeedsPermission {
+            } else if permission {
                 p.show(Some(Sheet::Permission), w, cx);
             } else {
                 p.start_recording(false, w, cx);
             }
-        })).flex_row_reverse().aria_description("Activate to toggle dictation or hold F8 to speak")
+        })).flex_row_reverse().flex_none().aria_description(guidance.to_owned())
+            .when(!listening && enabled && !permission, |s| s.aria_keyshortcuts("F8"))
             .child(svg().size(px(19.)).text_color(rgb(if listening { RED } else if enabled { INK } else { DIM }))
                 .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="black" stroke-width="1.85" stroke-linecap="round" fill="none"><rect x="8.5" y="2" width="7" height="12" rx="3.5"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6"/></svg>"#))
             .when(listening, |s| s.text_color(rgb(RED)).border_color(rgb(RED)));
@@ -1038,46 +1121,61 @@ impl<P: Port> WorkingPage<P> {
         } else {
             submit.text_color(rgb(DIM))
         };
-        body = body.child(bar.child(div().flex_1()).child(microphone).child(submit));
-        if let Some(status) = mic_note {
-            body = body.child(note(status).when(listening, |s| s.text_color(rgb(RED))));
-        }
+        body = body.child(
+            bar.child(div().flex_1())
+                .child(microphone)
+                .child(submit.flex_none()),
+        );
+        let mut notices = Vec::new();
         if let Some((_, status)) = &self.here.storage {
             match status {
                 Storage::Failed(message) => {
-                    body = body
-                        .child(note(format!("Draft not saved · {message}")).text_color(rgb(RED)))
+                    notices.push(note(format!("Draft not saved · {message}")).text_color(rgb(RED)))
                 }
                 Storage::Saved
                     if !draft.text.is_empty() && task.is_none_or(|t| t.text != draft.text) =>
                 {
-                    body = body.child(note("Saved on this device"))
+                    notices.push(note("Saved on this device"))
                 }
                 _ => {}
             }
         }
+        if let Some(status) = mic_note {
+            notices.push(note(status).when(listening, |s| s.text_color(rgb(RED))));
+        }
         if let Some(message) = &self.here.message {
-            body = body.child(
+            notices.push(
                 row()
-                    .justify_between()
-                    .child(note(message).text_color(rgb(RED)))
-                    .child(button(
-                        "clear",
-                        "Dismiss",
-                        true,
-                        cx.listener(|p, _, _, cx| {
-                            p.here.message = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(note(message).flex_1().min_w_0().text_color(rgb(RED)))
+                    .child(
+                        button(
+                            "clear",
+                            "Dismiss",
+                            true,
+                            cx.listener(|p, _, _, cx| {
+                                p.here.message = None;
+                                cx.notify();
+                            }),
+                        )
+                        .flex_none(),
+                    ),
             );
         }
         if let Some(reason) = blocked {
-            if task.is_none_or(|t| draft.text != t.text) || self.busy() {
-                body = body.child(note(reason));
+            // The placeholder and connection banner already explain the empty
+            // and offline states. Keep every blocker on the action itself.
+            let needs_detail = self.busy()
+                || self.editor.marked(cx)
+                || draft.line.is_some()
+                || draft.text.len() > MAX_TEXT_BYTES
+                || (model.is_live()
+                    && !draft.text.trim().is_empty()
+                    && task.is_none_or(|t| draft.text != t.text));
+            if needs_detail && self.here.message.as_deref() != Some(reason) {
+                notices.push(note(reason));
             }
         } else if task.is_some() {
-            body = body.child(note(
+            notices.push(note(
                 "Replaces the full instruction and stops earlier runs.",
             ));
         }
@@ -1085,13 +1183,16 @@ impl<P: Port> WorkingPage<P> {
             && task.is_none()
             && let Some(repo) = model.repo(id)
         {
-            body = body.child(note(format!(
+            notices.push(note(format!(
                 "Isolated copy · Base {base} · {} local items excluded",
                 repo.excluded
             )));
         }
         if let Some(route) = draft.chosen(model) {
-            body = body.child(note(terms(route)));
+            notices.push(note(terms(route)));
+        }
+        if !notices.is_empty() {
+            body = body.child(column().gap(px(4.)).children(notices));
         }
         body
     }
