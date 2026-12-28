@@ -13,6 +13,10 @@ name = "studio_app"
 name = "smithers-studio"
 path = "src/main.rs"
 
+[[test]]
+name = "ink"
+harness = false
+
 # The browser surface has its own entry, so this crate is empty for wasm32.
 [target.'cfg(unix)'.dependencies]
 async-channel = "=2.5.0"
@@ -28,3 +32,5 @@ studio-wire = { path = "../wire" }
 
 [target.'cfg(unix)'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }

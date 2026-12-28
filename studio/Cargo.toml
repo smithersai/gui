@@ -9,7 +9,8 @@ publish = false
 
 [workspace.dependencies]
 gpui = { version = "=0.3.0", default-features = false }
-gpui_platform = { version = "=0.3.0", default-features = false }
+# Without `font-kit` the Mac app draws no text at all.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 

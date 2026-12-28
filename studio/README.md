@@ -131,7 +131,13 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo check --locked --workspace --target wasm32-unknown-unknown
 ```
 
-`bun run check` covers TypeScript types and host tests. The commands fail rather than change a lockfile.
+`bun run check` covers the types and tests of the host and the browser surface. `cargo test` includes one test that draws text and counts the dark pixels. The commands fail rather than change a lockfile.
+
+To see the native page without opening a window, let a small tool draw it. It uses the real page, fonts, renderer and host. The [first lines of its source](crates/app/examples/page.rs) list the commands.
+
+```sh
+printf 'pause 1000\npicture /tmp/page.png\nquit\n' | cargo run --locked -p studio-app --example page -- --home PATH
+```
 
 ### Verify the operation ledger
 
