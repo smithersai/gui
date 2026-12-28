@@ -1,0 +1,510 @@
+//! Drives the model with encoded frames and the row documented in `protocol/TASKS.md`.
+
+use serde_json::{Value, json};
+use studio_model::{
+    AUTO_BRANCH, Command, Fault, Label, MAX_CATALOG, MAX_TEXT_BYTES, Model, Phase, Rejection,
+    Status,
+};
+use studio_wire::{
+    AUDIO_CAPABILITY, Capability, CapabilityState, Change, Door, HostFrame, JsonObject, Proto, Row,
+    Subject, decode_host, encode_client, encode_host,
+};
+
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+const CANDIDATE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SUBJECT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+fn object(value: Value) -> JsonObject {
+    match value {
+        Value::Object(fields) => fields,
+        _ => panic!("a row is an object"),
+    }
+}
+
+fn documented() -> JsonObject {
+    let document = include_str!("../../../protocol/TASKS.md");
+    let (_, rest) = document.split_once("```row\n").expect("a row example");
+    let line = rest.lines().next().expect("a row");
+    object(serde_json::from_str(line).expect("JSON"))
+}
+
+fn row(table: &str, id: &str, rev: u64, fields: JsonObject) -> Row {
+    Row {
+        table: table.into(),
+        id: id.into(),
+        rev,
+        row: fields,
+    }
+}
+
+/// The documented task under another identity, with some fields replaced.
+fn task(id: &str, rev: u64, edits: Value) -> Row {
+    let mut fields = documented();
+    fields.extend(object(json!({ "id": id, "rev": rev })));
+    fields.extend(object(edits));
+    row("task", id, rev, fields)
+}
+
+fn route(id: &str, role: &str) -> Row {
+    let fields = json!({
+        "id": id, "name": "Opus", "provider": "anthropic", "model": "opus", "effort": "high",
+        "account": "Main", "payer": "Plan", "destination": "US", "role": role, "ready": true,
+        "reason": null
+    });
+    row("route", id, 1, object(fields))
+}
+
+fn repo() -> Row {
+    let fields = json!({
+        "id": "orchard", "name": "Orchard", "base": BASE, "branch": null, "excluded": 2,
+        "where": "This Mac", "ready": true, "reason": null
+    });
+    row("repo", "orchard", 1, object(fields))
+}
+
+fn put(row: Row) -> Change {
+    Change {
+        table: row.table,
+        id: row.id,
+        rev: row.rev,
+        row: Some(row.row),
+    }
+}
+
+fn gone(id: &str) -> Change {
+    Change {
+        table: "task".into(),
+        id: id.into(),
+        rev: 9,
+        row: None,
+    }
+}
+
+fn welcome(epoch: &str, door: Door) -> HostFrame {
+    HostFrame::Welcome {
+        proto: Proto,
+        epoch: epoch.into(),
+        door,
+        capabilities: vec![Capability {
+            id: AUDIO_CAPABILITY.into(),
+            state: CapabilityState::Proven,
+        }],
+    }
+}
+
+fn snapshot(cursor: &str, part: u64, parts: u64, rows: Vec<Row>) -> HostFrame {
+    HostFrame::Snapshot {
+        epoch: "e1".into(),
+        cursor: cursor.into(),
+        part,
+        parts,
+        rows,
+    }
+}
+
+fn delta(from: &str, to: &str, changes: Vec<Change>) -> HostFrame {
+    HostFrame::Delta {
+        epoch: "e1".into(),
+        from: from.into(),
+        to: to.into(),
+        changes,
+    }
+}
+
+/// Sends a frame through its wire encoding and returns the encoded reply.
+fn send(model: &mut Model, frame: HostFrame) -> Result<Option<String>, Fault> {
+    let text = encode_host(&frame).expect("a valid frame");
+    let reply = model.apply(decode_host(text).expect("a canonical frame"))?;
+    Ok(reply.map(|reply| encode_client(&reply).expect("a valid reply")))
+}
+
+fn acked(cursor: &str) -> Result<Option<String>, Fault> {
+    Ok(Some(format!(r#"{{"cursor":"{cursor}","t":"ack"}}"#)))
+}
+
+fn live(door: Door) -> Model {
+    let mut model = Model::default();
+    assert_eq!(send(&mut model, welcome("e1", door)), Ok(None));
+    let rows = vec![
+        task("t1", 5, json!({})),
+        task("t2", 1, json!({})),
+        repo(),
+        route("build", "build"),
+        route("judge", "review"),
+    ];
+    assert_eq!(send(&mut model, snapshot("c1", 0, 1, rows)), acked("c1"));
+    assert_eq!(model.status(), Status::Live);
+    model
+}
+
+fn ids(model: &Model) -> Vec<&str> {
+    model.tasks().iter().map(|task| task.id.as_str()).collect()
+}
+
+fn cursor(model: &Model) -> Option<&str> {
+    model.resume().map(|held| held.cursor.as_str())
+}
+
+fn bound(revision: u64) -> Subject {
+    Subject {
+        task: "t1".into(),
+        revision,
+    }
+}
+
+fn start<'a>(base: &'a str, route: &'a str, text: &'a str) -> Command<'a> {
+    Command::Start {
+        repo: "orchard",
+        base,
+        route,
+        text,
+    }
+}
+
+fn propose(candidate: &str) -> Command<'_> {
+    Command::Propose {
+        expect: bound(1),
+        candidate,
+    }
+}
+
+fn press<'a>(revision: u64, decision: &'a str, subject: &'a str) -> Command<'a> {
+    Command::Press {
+        expect: bound(revision),
+        decision,
+        subject,
+    }
+}
+
+fn sent(model: &Model, command: Command<'_>) -> Result<Value, Rejection> {
+    let frame = model.command("r1", command)?;
+    let text = encode_client(&frame).expect("a valid frame");
+    Ok(serde_json::from_str(&text).expect("JSON"))
+}
+
+#[test]
+fn the_documented_row_survives_typing() {
+    let model = live(Door::Person);
+    let task = model.task("t1").expect("the task");
+    let same = serde_json::to_value(task).expect("JSON");
+    assert_eq!(same, Value::Object(documented()));
+    assert_eq!(task.phase, Phase::Deciding);
+    assert_eq!(task.evidence.label, Label::Verified);
+    assert_eq!(task.binding(), bound(1));
+
+    let repo = model.repo("orchard").expect("the repository");
+    assert_eq!(
+        serde_json::to_value(repo).expect("JSON")["where"],
+        "This Mac"
+    );
+
+    let logged = format!("{task:?} {repo:?} {:?}", model.routes());
+    for private in ["slugs", "This Mac", "Main", "Plan"] {
+        assert!(!logged.contains(private));
+    }
+}
+
+#[test]
+fn a_partial_snapshot_keeps_the_earlier_rows() {
+    let mut model = live(Door::Person);
+    let first = || vec![task("t3", 1, json!({}))];
+    assert_eq!(send(&mut model, snapshot("c2", 0, 2, first())), Ok(None));
+    assert_eq!(model.status(), Status::Syncing);
+    assert_eq!(ids(&model), ["t1", "t2"]);
+    let stop = Command::Stop { expect: bound(1) };
+    assert_eq!(sent(&model, stop), Err(Rejection::NotLive));
+
+    let resync = HostFrame::Resync {
+        reason: "overflow".into(),
+    };
+    assert_eq!(send(&mut model, resync), Ok(None));
+    assert_eq!(model.status(), Status::Stale(Fault::Resync));
+    assert_eq!(send(&mut model, snapshot("c2", 1, 2, vec![])), Ok(None));
+    assert_eq!(ids(&model), ["t1", "t2"]);
+
+    // The next complete snapshot recovers. Listed tasks keep their order whatever it sends.
+    let last = vec![task("t2", 2, json!({})), task("t1", 6, json!({}))];
+    assert_eq!(send(&mut model, snapshot("c3", 0, 2, first())), Ok(None));
+    assert_eq!(send(&mut model, snapshot("c3", 1, 2, last)), acked("c3"));
+    assert_eq!(ids(&model), ["t1", "t2", "t3"]);
+    assert_eq!(model.task("t1").map(|task| task.rev), Some(6));
+    assert!(model.repos().is_empty());
+    assert!(model.is_live());
+}
+
+#[test]
+fn an_unreadable_snapshot_replaces_nothing() {
+    let mut incomplete = task("t3", 1, json!({}));
+    incomplete.row.remove("note");
+    let unreadable = [
+        incomplete,
+        task("t3", 1, json!({ "phase": "paused" })),
+        task("t3", 1, json!({ "rev": 2 })),
+        task("t3", 1, json!({ "id": "t4" })),
+        task("t3", 1, json!({ "extra": true })),
+        task("t3", 1, json!({ "updated": 2 })),
+        task("t3", 1, json!({ "branch": "../main" })),
+        // The first part already named this task.
+        task("t1", 5, json!({})),
+    ];
+    for row in unreadable {
+        let mut model = live(Door::Person);
+        let first = vec![task("t1", 5, json!({}))];
+        assert_eq!(send(&mut model, snapshot("c2", 0, 2, first)), Ok(None));
+        let reply = send(&mut model, snapshot("c2", 1, 2, vec![row]));
+        assert_eq!(reply, Err(Fault::Row("task")));
+        assert_eq!(model.status(), Status::Stale(Fault::Row("task")));
+        assert_eq!(ids(&model), ["t1", "t2"]);
+        assert_eq!(cursor(&model), Some("c1"));
+    }
+}
+
+#[test]
+fn snapshot_parts_must_fit_together() {
+    for misfit in [
+        snapshot("c3", 1, 3, vec![]),
+        snapshot("c2", 2, 3, vec![]),
+        snapshot("c2", 1, 2, vec![]),
+        delta("c1", "c2", vec![]),
+    ] {
+        let mut model = live(Door::Person);
+        assert_eq!(send(&mut model, snapshot("c2", 0, 3, vec![])), Ok(None));
+        assert_eq!(send(&mut model, misfit), Err(Fault::Gap));
+        // The rest of the broken snapshot is not reported again.
+        assert_eq!(send(&mut model, snapshot("c2", 1, 3, vec![])), Ok(None));
+        assert_eq!(model.status(), Status::Stale(Fault::Gap));
+        assert_eq!(ids(&model), ["t1", "t2"]);
+    }
+}
+
+#[test]
+fn a_delta_applies_completely_or_not_at_all() {
+    let mut model = live(Door::Person);
+    let changes = vec![
+        gone("t1"),
+        put(task("t2", 2, json!({ "note": "Reading the schema" }))),
+        put(task("t3", 1, json!({}))),
+        put(row("weather", "w1", 1, JsonObject::new())),
+    ];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    assert_eq!(ids(&model), ["t2", "t3"]);
+    assert!(model.task("t1").is_none());
+    assert_eq!(model.task("t2").map(|task| task.rev), Some(2));
+    assert_eq!(model.task("t3").map(|task| task.rev), Some(1));
+    assert_eq!(model.repos().len(), 1);
+
+    let changes = vec![
+        gone("t2"),
+        put(task("t3", 2, json!({}))),
+        put(route("build", "pilot")),
+    ];
+    let reply = send(&mut model, delta("c2", "c3", changes));
+    assert_eq!(reply, Err(Fault::Row("route")));
+    assert_eq!(ids(&model), ["t2", "t3"]);
+    assert_eq!(model.task("t3").map(|task| task.rev), Some(1));
+    assert_eq!(cursor(&model), Some("c2"));
+}
+
+#[test]
+fn a_gap_needs_a_complete_snapshot() {
+    let mut model = live(Door::Person);
+    let late = delta("c2", "c3", vec![gone("t1")]);
+    assert_eq!(send(&mut model, late), Err(Fault::Gap));
+    let fitting = delta("c1", "c2", vec![gone("t1")]);
+    assert_eq!(send(&mut model, fitting), Ok(None));
+    assert_eq!(model.status(), Status::Stale(Fault::Gap));
+    assert_eq!(ids(&model), ["t1", "t2"]);
+
+    assert_eq!(send(&mut model, snapshot("c3", 0, 1, vec![])), acked("c3"));
+    assert!(model.tasks().is_empty());
+    assert!(model.is_live());
+}
+
+#[test]
+fn a_connection_ends_without_losing_the_view() {
+    let mut model = live(Door::Person);
+    let audio = |model: &Model| model.capability(AUDIO_CAPABILITY);
+    assert_eq!(audio(&model), CapabilityState::Proven);
+    assert_eq!(model.capability("voice"), CapabilityState::Absent);
+
+    model.disconnect();
+    assert_eq!(model.status(), Status::Offline);
+    assert_eq!(audio(&model), CapabilityState::Absent);
+    assert_eq!(send(&mut model, snapshot("c2", 0, 1, vec![])), Ok(None));
+    assert_eq!(ids(&model), ["t1", "t2"]);
+    let stop = Command::Stop { expect: bound(1) };
+    assert_eq!(sent(&model, stop), Err(Rejection::NotLive));
+
+    // A host that still knows the cursor may continue from it.
+    assert_eq!(send(&mut model, welcome("e1", Door::Person)), Ok(None));
+    assert_eq!(model.status(), Status::Syncing);
+    let missed = delta("c1", "c2", vec![gone("t1")]);
+    assert_eq!(send(&mut model, missed), acked("c2"));
+    assert_eq!(ids(&model), ["t2"]);
+
+    // Rows from another epoch stay visible and cannot be continued.
+    model.disconnect();
+    assert_eq!(send(&mut model, welcome("e2", Door::Person)), Ok(None));
+    let foreign = delta("c2", "c3", vec![gone("t2")]);
+    assert_eq!(send(&mut model, foreign), Err(Fault::Epoch));
+    assert_eq!(ids(&model), ["t2"]);
+}
+
+#[test]
+fn commands_carry_what_was_selected() {
+    let model = live(Door::Person);
+    let text = "Make slugs unique within each tenant";
+    let payload = json!({
+        "base": BASE, "branch": AUTO_BRANCH, "repo": "orchard", "route": "build", "text": text
+    });
+    let frame = json!({ "payload": payload, "req": "r1", "t": "submit", "tag": "task.start" });
+    assert_eq!(sent(&model, start(BASE, "build", text)), Ok(frame));
+
+    let revise = Command::Revise {
+        expect: bound(1),
+        route: "build",
+        text,
+    };
+    let recheck = Command::Recheck {
+        expect: bound(1),
+        candidate: CANDIDATE,
+    };
+    let deny = Command::Deny {
+        expect: bound(1),
+        decision: "d1",
+    };
+    let branch = "smithers/slugs";
+    for (command, tag, payload, revision) in [
+        (
+            revise,
+            "task.revise",
+            json!({ "route": "build", "text": text }),
+            1,
+        ),
+        (
+            recheck,
+            "task.recheck",
+            json!({ "candidate": CANDIDATE }),
+            1,
+        ),
+        (
+            propose(CANDIDATE),
+            "task.propose",
+            json!({ "branch": branch, "candidate": CANDIDATE }),
+            1,
+        ),
+        (deny, "task.deny", json!({ "decision": "d1" }), 1),
+        // Stop works from an old screen.
+        (
+            Command::Stop { expect: bound(0) },
+            "task.stop",
+            json!({}),
+            0,
+        ),
+    ] {
+        let expect = json!({ "revision": revision, "task": "t1" });
+        let frame = json!({
+            "expect": expect, "payload": payload, "req": "r1", "t": "submit", "tag": tag
+        });
+        assert_eq!(sent(&model, command), Ok(frame));
+    }
+
+    let frame = json!({ "decision": "d1", "req": "r1", "subject": SUBJECT, "t": "press" });
+    assert_eq!(sent(&model, press(1, "d1", SUBJECT)), Ok(frame));
+}
+
+#[test]
+fn commands_are_rejected_with_a_reason() {
+    let mut model = live(Door::Person);
+    let long = "x".repeat(MAX_TEXT_BYTES + 1);
+    let unknown = Command::Stop {
+        expect: Subject {
+            task: "t9".into(),
+            revision: 1,
+        },
+    };
+    for (command, reason) in [
+        (start(SUBJECT, "build", "Go"), Rejection::Changed),
+        (start(BASE, "other", "Go"), Rejection::RouteUnavailable),
+        (start(BASE, "judge", "Go"), Rejection::RouteRole),
+        (start(BASE, "build", " \u{feff}\n"), Rejection::TextMissing),
+        (start(BASE, "build", &long), Rejection::TextTooLong),
+        (unknown, Rejection::TaskMissing),
+        (propose(SUBJECT), Rejection::Changed),
+        (press(2, "d1", SUBJECT), Rejection::Changed),
+        (press(1, "d2", SUBJECT), Rejection::DecisionClosed),
+        (press(1, "d1", CANDIDATE), Rejection::Changed),
+    ] {
+        assert_eq!(sent(&model, command), Err(reason));
+    }
+    assert!(sent(&model, start(BASE, "build", &long[1..])).is_ok());
+
+    let edits = json!({ "blocked": "proof_failed", "decision": null, "phase": "review" });
+    let changes = vec![put(task("t1", 6, edits))];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    let blocked = Rejection::Blocked("proof_failed".into());
+    assert_eq!(sent(&model, propose(CANDIDATE)), Err(blocked));
+    let closed = sent(&model, press(1, "d1", SUBJECT));
+    assert_eq!(closed, Err(Rejection::DecisionClosed));
+}
+
+#[test]
+fn a_delegated_connection_cannot_press() {
+    let model = live(Door::Frame);
+    let pressed = sent(&model, press(1, "d1", SUBJECT));
+    assert_eq!(pressed, Err(Rejection::PersonOnly));
+    assert!(sent(&model, start(BASE, "build", "Go")).is_ok());
+}
+
+#[test]
+fn a_table_cannot_grow_without_bound() {
+    let mut model = live(Door::Person);
+    let routes = |count: usize| -> Vec<Row> {
+        (0..count)
+            .map(|n| route(&format!("r{n}"), "build"))
+            .collect()
+    };
+    let reply = send(&mut model, snapshot("c2", 0, 1, routes(MAX_CATALOG + 1)));
+    assert_eq!(reply, Err(Fault::Limit));
+    assert_eq!(model.routes().len(), 2);
+
+    let reply = send(&mut model, snapshot("c2", 0, 1, routes(MAX_CATALOG)));
+    assert_eq!(reply, acked("c2"));
+    let update = vec![put(route("r0", "ui"))];
+    assert_eq!(send(&mut model, delta("c2", "c3", update)), acked("c3"));
+    let extra = vec![put(route("extra", "ui"))];
+    let reply = send(&mut model, delta("c3", "c4", extra));
+    assert_eq!(reply, Err(Fault::Limit));
+    assert_eq!(model.routes().len(), MAX_CATALOG);
+}
+
+#[test]
+fn a_large_view_changes_one_row_in_place() {
+    let mut model = Model::default();
+    assert_eq!(send(&mut model, welcome("e1", Door::Person)), Ok(None));
+    for part in 0..36 {
+        assert!(model.tasks().is_empty());
+        let rows = (part * 100..(part + 1) * 100)
+            .map(|n| task(&format!("t{n}"), 1, json!({})))
+            .collect();
+        let reply = send(&mut model, snapshot("c1", part, 36, rows));
+        assert_eq!(reply, if part < 35 { Ok(None) } else { acked("c1") });
+    }
+    assert_eq!(model.tasks().len(), 3600);
+
+    let rows = model.tasks().as_ptr();
+    let text = model.tasks()[7].text.as_ptr();
+    let changes = vec![put(task("t1800", 2, json!({})))];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    assert_eq!(model.tasks()[1800].rev, 2);
+    // The same allocations prove that no other row was copied or parsed again.
+    assert_eq!(model.tasks().as_ptr(), rows);
+    assert_eq!(model.tasks()[7].text.as_ptr(), text);
+
+    let changes = vec![gone("t0")];
+    assert_eq!(send(&mut model, delta("c2", "c3", changes)), acked("c3"));
+    for (at, task) in model.tasks().iter().enumerate() {
+        assert_eq!(task.id, format!("t{}", at + 1));
+        assert_eq!(model.task(&task.id), Some(task));
+    }
+}

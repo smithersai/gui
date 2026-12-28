@@ -76,6 +76,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "studio-wire",
+]
+
+[[package]]
 name = "studio-wire"
 version = "0.1.0"
 dependencies = [

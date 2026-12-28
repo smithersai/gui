@@ -1,0 +1,690 @@
+//! The client's view of a Studio host, kept as plain typed rows.
+//!
+//! [`Model::apply`] takes decoded host frames in the order they arrive. The rows always match one
+//! complete host cursor, so a broken update leaves the earlier rows readable and only changes the
+//! [`Status`]. [`Model::command`] builds frames from what a person selected. The host still decides
+//! every request, and nothing here predicts a result.
+//!
+//! ```
+//! use studio_model::{Command, Model, Rejection, Status};
+//! use studio_wire::{decode_host, encode_client};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut model = Model::default();
+//! for text in [
+//!     r#"{"capabilities":[],"door":"person","epoch":"e1","proto":1,"t":"welcome"}"#,
+//!     r#"{"cursor":"c1","epoch":"e1","part":0,"parts":1,"rows":[],"t":"snapshot"}"#,
+//! ] {
+//!     if let Some(ack) = model.apply(decode_host(text)?)? {
+//!         assert_eq!(encode_client(&ack)?, r#"{"cursor":"c1","t":"ack"}"#);
+//!     }
+//! }
+//! assert_eq!(model.status(), Status::Live);
+//!
+//! // A command that cannot be sent says why.
+//! let start = Command::Start {
+//!     repo: "orchard",
+//!     base: "0123456789abcdef0123456789abcdef01234567",
+//!     route: "opus",
+//!     text: "Make project slugs unique",
+//! };
+//! assert_eq!(model.command("r1", start), Err(Rejection::RepoUnavailable));
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod rows;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use serde_json::json;
+use studio_wire::{
+    Capability, CapabilityState, Change, ClientFrame, Door, HostFrame, JsonObject, Resume, Row,
+    Subject,
+};
+
+use rows::Record;
+pub use rows::{
+    Applied, Candidate, Decision, Evidence, Flow, Label, Phase, Plan, PlanRoute, Proof, ProofKind,
+    Repo, Requirement, Role, Route, Run, RunStatus, Task, Verdict,
+};
+
+/// The branch named when a task starts. The host replaces it once the task has an identity.
+pub const AUTO_BRANCH: &str = "smithers/auto";
+/// The largest task scope in UTF-8 bytes.
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// The most tasks held. Each task row is bounded as well, so this bounds memory.
+pub const MAX_TASKS: usize = 16 * 1024;
+/// The most repositories held, and the most routes.
+pub const MAX_CATALOG: usize = 1024;
+
+/// How far the rows can be trusted. They stay readable in every state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    /// There is no connection. Only a welcome changes this.
+    #[default]
+    Offline,
+    /// The host answered and its complete state has not arrived yet.
+    Syncing,
+    /// The rows match the newest cursor received. Every command needs this state.
+    Live,
+    /// An update was lost or unreadable. Only a complete snapshot ends this.
+    Stale(Fault),
+}
+
+/// Why an update was not installed. It holds no row content, so it is safe to log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The host announced a new snapshot.
+    Resync,
+    /// The frame does not continue what is held.
+    Gap,
+    /// The frame belongs to another epoch than the welcome.
+    Epoch,
+    /// A row of this table does not have its documented shape.
+    Row(&'static str),
+    /// A table would outgrow what this client holds.
+    Limit,
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resync => f.write_str("the host announced a new snapshot"),
+            Self::Gap => f.write_str("an update does not continue the current view"),
+            Self::Epoch => f.write_str("an update belongs to another epoch"),
+            Self::Row(table) => write!(f, "a {table} row could not be read"),
+            Self::Limit => f.write_str("the host sent more rows than this client holds"),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
+
+/// Why a command was not built. The display text can be shown to a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The view is not [`Status::Live`].
+    NotLive,
+    /// The connection is delegated, and only a person may confirm.
+    PersonOnly,
+    /// The task is not listed.
+    TaskMissing,
+    /// The revision, base, candidate or decision subject is no longer the selected one.
+    Changed,
+    /// The selected decision is not open.
+    DecisionClosed,
+    /// The host's code from [`Task::blocked`].
+    Blocked(String),
+    /// The repository is unknown or not ready. [`Repo::reason`] may explain it.
+    RepoUnavailable,
+    /// The route is unknown or not ready. [`Route::reason`] may explain it.
+    RouteUnavailable,
+    /// Only build and interface routes can carry out a task.
+    RouteRole,
+    /// The scope is blank.
+    TextMissing,
+    /// The scope exceeds [`MAX_TEXT_BYTES`].
+    TextTooLong,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotLive => "This view is not up to date, so nothing was sent.",
+            Self::PersonOnly => "Only a person can confirm this.",
+            Self::TaskMissing => "This task is no longer listed.",
+            Self::Changed => "This changed after it was opened. Review it again.",
+            Self::DecisionClosed => "This decision is no longer open.",
+            Self::Blocked(code) => return write!(f, "The host does not allow this yet ({code})."),
+            Self::RepoUnavailable => "This repository is not ready.",
+            Self::RouteUnavailable => "This model route is not ready.",
+            Self::RouteRole => "This model route cannot carry out a task.",
+            Self::TextMissing => "Describe what should change.",
+            Self::TextTooLong => "This request is longer than 16 KiB.",
+        })
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+/// What a person or a delegated connection asks for.
+///
+/// Take `expect` from [`Task::binding`] when the draft or review opens, along with the base,
+/// candidate and decision shown there. A later change then rejects the command instead of silently
+/// redirecting it. Stop is the exception and accepts an old revision, so a race with a correction
+/// cannot keep work alive.
+pub enum Command<'a> {
+    /// Starts a task on the base that was shown.
+    Start {
+        repo: &'a str,
+        base: &'a str,
+        route: &'a str,
+        text: &'a str,
+    },
+    /// Replaces the complete scope.
+    Revise {
+        expect: Subject,
+        route: &'a str,
+        text: &'a str,
+    },
+    Stop {
+        expect: Subject,
+    },
+    /// Repeats required checks and reviews that failed or have no verdict.
+    Recheck {
+        expect: Subject,
+        candidate: &'a str,
+    },
+    /// Opens the decision to create the branch that the task row names.
+    Propose {
+        expect: Subject,
+        candidate: &'a str,
+    },
+    Deny {
+        expect: Subject,
+        decision: &'a str,
+    },
+    /// Approves a decision. The caller must first confirm a fresh activation of the trusted
+    /// control, and must pass the decision and subject captured when that control opened.
+    Press {
+        expect: Subject,
+        decision: &'a str,
+        subject: &'a str,
+    },
+}
+
+/// Rows, connection facts and commands for one host.
+#[derive(Default)]
+pub struct Model {
+    link: Option<Link>,
+    status: Status,
+    /// The position that `view` matches exactly. Both always change together.
+    held: Option<Resume>,
+    view: View,
+    /// An incomplete snapshot. It is never present while the status is stale.
+    staged: Option<Staged>,
+}
+
+/// What the current welcome said.
+struct Link {
+    epoch: String,
+    door: Door,
+    capabilities: Vec<Capability>,
+}
+
+struct Staged {
+    at: Resume,
+    parts: u64,
+    next: u64,
+    batch: Batch,
+}
+
+impl Model {
+    /// Installs one host frame.
+    ///
+    /// `Ok(Some(frame))` is the acknowledgement of a completely installed cursor, ready to send.
+    /// `Err` means that this connection can no longer be followed. The earlier rows stay, and the
+    /// app should reconnect, since every connection starts with a complete snapshot. Each break is
+    /// reported once.
+    ///
+    /// Replies to requests are left to the caller. Frames that arrive after
+    /// [`disconnect`](Self::disconnect) are ignored until the next welcome.
+    pub fn apply(&mut self, frame: HostFrame) -> Result<Option<ClientFrame>, Fault> {
+        let installed = match frame {
+            HostFrame::Welcome {
+                epoch,
+                door,
+                capabilities,
+                ..
+            } => {
+                self.link = Some(Link {
+                    epoch,
+                    door,
+                    capabilities,
+                });
+                self.staged = None;
+                self.status = Status::Syncing;
+                return Ok(None);
+            }
+            _ if self.link.is_none() => return Ok(None),
+            // Only a new snapshot ends a stale view. The rest of a broken sequence is skipped.
+            HostFrame::Snapshot { part: 1.., .. } | HostFrame::Delta { .. }
+                if matches!(self.status, Status::Stale(_)) =>
+            {
+                return Ok(None);
+            }
+            HostFrame::Snapshot {
+                epoch,
+                cursor,
+                part,
+                parts,
+                rows,
+            } => self.stage(Resume { epoch, cursor }, part, parts, rows),
+            HostFrame::Delta {
+                epoch,
+                from,
+                to,
+                changes,
+            } => {
+                let from = Resume {
+                    epoch,
+                    cursor: from,
+                };
+                self.change(from, to, changes).map(|()| true)
+            }
+            HostFrame::Resync { .. } => {
+                self.staged = None;
+                self.status = Status::Stale(Fault::Resync);
+                return Ok(None);
+            }
+            HostFrame::Accepted { .. }
+            | HostFrame::Refused { .. }
+            | HostFrame::Rows { .. }
+            | HostFrame::BlobPart { .. } => return Ok(None),
+        };
+        match installed {
+            Ok(true) => {
+                self.status = Status::Live;
+                Ok(self.held.as_ref().map(|held| ClientFrame::Ack {
+                    cursor: held.cursor.clone(),
+                }))
+            }
+            Ok(false) => Ok(None),
+            Err(fault) => {
+                self.staged = None;
+                self.status = Status::Stale(fault);
+                Err(fault)
+            }
+        }
+    }
+
+    /// Call when the connection closes. The rows stay readable.
+    pub fn disconnect(&mut self) {
+        self.link = None;
+        self.staged = None;
+        self.status = Status::Offline;
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// Whether commands can be built. Anything else should look stale.
+    pub fn is_live(&self) -> bool {
+        self.status == Status::Live
+    }
+
+    /// The installed position, for the next hello. `None` means that nothing was ever loaded.
+    pub fn resume(&self) -> Option<&Resume> {
+        self.held.as_ref()
+    }
+
+    pub fn door(&self) -> Option<Door> {
+        self.link.as_ref().map(|link| link.door)
+    }
+
+    /// What the connected host reports. Anything it does not list is absent.
+    pub fn capability(&self, id: &str) -> CapabilityState {
+        self.link
+            .as_ref()
+            .and_then(|link| link.capabilities.iter().find(|found| found.id == id))
+            .map_or(CapabilityState::Absent, |found| found.state)
+    }
+
+    /// All tasks. A task keeps its place through updates and snapshots, and new ones go last.
+    pub fn tasks(&self) -> &[Task] {
+        &self.view.tasks.rows
+    }
+
+    pub fn task(&self, id: &str) -> Option<&Task> {
+        self.view.tasks.get(id)
+    }
+
+    pub fn repos(&self) -> &[Repo] {
+        &self.view.repos.rows
+    }
+
+    pub fn repo(&self, id: &str) -> Option<&Repo> {
+        self.view.repos.get(id)
+    }
+
+    pub fn routes(&self) -> &[Route] {
+        &self.view.routes.rows
+    }
+
+    pub fn route(&self, id: &str) -> Option<&Route> {
+        self.view.routes.get(id)
+    }
+
+    /// Builds the frame for a command, or says why the current rows rule it out.
+    ///
+    /// Reuse `req` only to repeat identical content. `studio_wire::encode_client` checks its
+    /// spelling. The debug output of the frame contains the person's text, so do not log it.
+    pub fn command(
+        &self,
+        req: impl Into<String>,
+        command: Command<'_>,
+    ) -> Result<ClientFrame, Rejection> {
+        if !self.is_live() {
+            return Err(Rejection::NotLive);
+        }
+        let (tag, payload, expect) = match command {
+            Command::Start {
+                repo,
+                base,
+                route,
+                text,
+            } => {
+                let found = self.repo(repo).filter(|found| found.ready);
+                if found.ok_or(Rejection::RepoUnavailable)?.base != base {
+                    return Err(Rejection::Changed);
+                }
+                self.check_scope(route, text)?;
+                let payload = json!({
+                    "text": text, "repo": repo, "base": base, "route": route, "branch": AUTO_BRANCH
+                });
+                ("task.start", payload, None)
+            }
+            Command::Revise {
+                expect,
+                route,
+                text,
+            } => {
+                self.bound(&expect)?;
+                self.check_scope(route, text)?;
+                let payload = json!({ "text": text, "route": route });
+                ("task.revise", payload, Some(expect))
+            }
+            Command::Stop { expect } => {
+                self.task(&expect.task).ok_or(Rejection::TaskMissing)?;
+                ("task.stop", json!({}), Some(expect))
+            }
+            Command::Recheck { expect, candidate } => {
+                self.sealed(&expect, candidate)?;
+                let payload = json!({ "candidate": candidate });
+                ("task.recheck", payload, Some(expect))
+            }
+            Command::Propose { expect, candidate } => {
+                let task = self.sealed(&expect, candidate)?;
+                if let Some(code) = &task.blocked {
+                    return Err(Rejection::Blocked(code.clone()));
+                }
+                let payload = json!({ "candidate": candidate, "branch": task.branch });
+                ("task.propose", payload, Some(expect))
+            }
+            Command::Deny { expect, decision } => {
+                self.open(&expect, decision)?;
+                let payload = json!({ "decision": decision });
+                ("task.deny", payload, Some(expect))
+            }
+            Command::Press {
+                expect,
+                decision,
+                subject,
+            } => {
+                if self.door() != Some(Door::Person) {
+                    return Err(Rejection::PersonOnly);
+                }
+                if self.open(&expect, decision)?.subject != subject {
+                    return Err(Rejection::Changed);
+                }
+                return Ok(ClientFrame::Press {
+                    req: req.into(),
+                    decision: decision.into(),
+                    subject: subject.into(),
+                });
+            }
+        };
+        Ok(ClientFrame::Submit {
+            req: req.into(),
+            tag: tag.into(),
+            payload,
+            expect,
+        })
+    }
+
+    fn bound(&self, expect: &Subject) -> Result<&Task, Rejection> {
+        let task = self.task(&expect.task).ok_or(Rejection::TaskMissing)?;
+        if task.revision != expect.revision {
+            return Err(Rejection::Changed);
+        }
+        Ok(task)
+    }
+
+    fn sealed(&self, expect: &Subject, candidate: &str) -> Result<&Task, Rejection> {
+        let task = self.bound(expect)?;
+        match &task.candidate {
+            Some(sealed) if sealed.digest == candidate => Ok(task),
+            _ => Err(Rejection::Changed),
+        }
+    }
+
+    fn open(&self, expect: &Subject, decision: &str) -> Result<&Decision, Rejection> {
+        let open = self.bound(expect)?.decision.as_ref();
+        open.filter(|open| open.id == decision)
+            .ok_or(Rejection::DecisionClosed)
+    }
+
+    fn check_scope(&self, route: &str, text: &str) -> Result<(), Rejection> {
+        let route = self.route(route).filter(|route| route.ready);
+        let role = route.ok_or(Rejection::RouteUnavailable)?.role;
+        if !matches!(role, Role::Build | Role::Ui) {
+            return Err(Rejection::RouteRole);
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(Rejection::TextTooLong);
+        }
+        // The host trims as JavaScript does, which also removes a byte order mark.
+        if text.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
+            return Err(Rejection::TextMissing);
+        }
+        Ok(())
+    }
+
+    fn check_epoch(&self, epoch: &str) -> Result<(), Fault> {
+        match &self.link {
+            Some(link) if link.epoch == epoch => Ok(()),
+            _ => Err(Fault::Epoch),
+        }
+    }
+
+    /// Builds a snapshot aside. Returns true once its last part has replaced the view.
+    fn stage(&mut self, at: Resume, part: u64, parts: u64, rows: Vec<Row>) -> Result<bool, Fault> {
+        self.check_epoch(&at.epoch)?;
+        self.status = Status::Syncing;
+        let partial = self.staged.take();
+        let mut staged = if part == 0 {
+            Staged {
+                at,
+                parts,
+                next: 0,
+                batch: Batch::default(),
+            }
+        } else {
+            partial
+                .filter(|held| held.at == at && held.parts == parts && held.next == part)
+                .ok_or(Fault::Gap)?
+        };
+        for row in rows {
+            staged
+                .batch
+                .push(&row.table, row.id, row.rev, Some(row.row))?;
+        }
+        staged.next += 1;
+        if staged.next < parts {
+            self.staged = Some(staged);
+            return Ok(false);
+        }
+        let Staged { at, batch, .. } = staged;
+        self.view = View {
+            tasks: self.view.tasks.replaced(batch.tasks)?,
+            repos: self.view.repos.replaced(batch.repos)?,
+            routes: self.view.routes.replaced(batch.routes)?,
+        };
+        self.held = Some(at);
+        Ok(true)
+    }
+
+    /// Applies all of a delta or none of it.
+    fn change(&mut self, from: Resume, to: String, changes: Vec<Change>) -> Result<(), Fault> {
+        self.check_epoch(&from.epoch)?;
+        if self.staged.is_some() || self.held.as_ref() != Some(&from) {
+            return Err(Fault::Gap);
+        }
+        let mut batch = Batch::default();
+        for change in changes {
+            batch.push(&change.table, change.id, change.rev, change.row)?;
+        }
+        self.view.tasks.check_room(&batch.tasks)?;
+        self.view.repos.check_room(&batch.repos)?;
+        self.view.routes.check_room(&batch.routes)?;
+        // Nothing below can fail, so the tables and the cursor move together.
+        self.view.tasks.edit(batch.tasks);
+        self.view.repos.edit(batch.repos);
+        self.view.routes.edit(batch.routes);
+        self.held = Some(Resume {
+            epoch: from.epoch,
+            cursor: to,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct View {
+    tasks: Table<Task>,
+    repos: Table<Repo>,
+    routes: Table<Route>,
+}
+
+/// A validated change. `None` removes the row.
+struct Edit<T> {
+    id: String,
+    row: Option<T>,
+}
+
+/// Validated changes that are not visible yet.
+#[derive(Default)]
+struct Batch {
+    tasks: Vec<Edit<Task>>,
+    repos: Vec<Edit<Repo>>,
+    routes: Vec<Edit<Route>>,
+}
+
+impl Batch {
+    fn push(
+        &mut self,
+        table: &str,
+        id: String,
+        rev: u64,
+        row: Option<JsonObject>,
+    ) -> Result<(), Fault> {
+        match table {
+            Task::TABLE => read_into(&mut self.tasks, id, rev, row),
+            Repo::TABLE => read_into(&mut self.repos, id, rev, row),
+            Route::TABLE => read_into(&mut self.routes, id, rev, row),
+            // The protocol lets a host publish tables that this client does not know.
+            _ => Ok(()),
+        }
+    }
+}
+
+fn read_into<T: Record>(
+    edits: &mut Vec<Edit<T>>,
+    id: String,
+    rev: u64,
+    row: Option<JsonObject>,
+) -> Result<(), Fault> {
+    if edits.len() >= T::LIMIT {
+        return Err(Fault::Limit);
+    }
+    let row = row
+        .map(|row| rows::read(&id, rev, row).ok_or(Fault::Row(T::TABLE)))
+        .transpose()?;
+    edits.push(Edit { id, row });
+    Ok(())
+}
+
+/// Rows in a stable order with their places by identity.
+struct Table<T> {
+    rows: Vec<T>,
+    index: HashMap<String, usize>,
+}
+
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Record> Table<T> {
+    fn get(&self, id: &str) -> Option<&T> {
+        self.rows.get(*self.index.get(id)?)
+    }
+
+    /// The table after a complete snapshot. Rows that were already listed keep their order.
+    fn replaced(&self, edits: Vec<Edit<T>>) -> Result<Self, Fault> {
+        let mut rows: Vec<T> = edits.into_iter().filter_map(|edit| edit.row).collect();
+        let place = |row: &T| self.index.get(row.id()).copied().unwrap_or(usize::MAX);
+        rows.sort_by_cached_key(place);
+        let mut index = HashMap::with_capacity(rows.len());
+        for (at, row) in rows.iter().enumerate() {
+            index.insert(row.id().to_owned(), at);
+        }
+        // Two parts named the same row, so neither version can be trusted.
+        if index.len() < rows.len() {
+            return Err(Fault::Row(T::TABLE));
+        }
+        Ok(Self { rows, index })
+    }
+
+    fn check_room(&self, edits: &[Edit<T>]) -> Result<(), Fault> {
+        let (mut added, mut removed) = (0, 0);
+        for edit in edits {
+            match (self.index.contains_key(&edit.id), &edit.row) {
+                (false, Some(_)) => added += 1,
+                (true, None) => removed += 1,
+                _ => {}
+            }
+        }
+        if self.rows.len() + added > T::LIMIT + removed {
+            return Err(Fault::Limit);
+        }
+        Ok(())
+    }
+
+    /// Touches only the named rows, unless a removal has to close the space it leaves.
+    fn edit(&mut self, edits: Vec<Edit<T>>) {
+        let mut first_removed = usize::MAX;
+        for Edit { id, row } in edits {
+            match (self.index.get(&id).copied(), row) {
+                (Some(at), Some(row)) => self.rows[at] = row,
+                (Some(at), None) => {
+                    self.index.remove(&id);
+                    first_removed = first_removed.min(at);
+                }
+                (None, Some(row)) => {
+                    self.index.insert(id, self.rows.len());
+                    self.rows.push(row);
+                }
+                (None, None) => {}
+            }
+        }
+        if first_removed == usize::MAX {
+            return;
+        }
+        self.rows.retain(|row| self.index.contains_key(row.id()));
+        for (at, row) in self.rows.iter().enumerate().skip(first_removed) {
+            if let Some(place) = self.index.get_mut(row.id()) {
+                *place = at;
+            }
+        }
+    }
+}
