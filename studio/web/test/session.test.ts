@@ -47,7 +47,17 @@ class FakeSocket {
   last(t: ClientFrame["t"]): any { return this.sent.findLast((frame) => frame.t === t); }
 }
 
-function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", broken = false) {
+/** The storage of one browser profile or, for the pairing code, of one tab. */
+const storage = (map: Map<string, string>, broken = false) => ({
+  getItem: (key: string) => map.get(key) ?? null,
+  setItem: (key: string, value: string) => {
+    if (broken) throw new Error("quota");
+    map.set(key, value);
+  },
+  removeItem: (key: string) => void map.delete(key),
+});
+
+function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", broken = false, tab = new Map<string, string>()) {
   const time = clock();
   const sockets: FakeSocket[] = [];
   const views: View[] = [];
@@ -58,14 +68,8 @@ function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", 
       sockets.push(socket);
       return socket;
     },
-    storage: {
-      getItem: (key) => map.get(key) ?? null,
-      setItem: (key, value) => {
-        if (broken) throw new Error("quota");
-        map.set(key, value);
-      },
-      removeItem: (key) => void map.delete(key),
-    },
+    storage: storage(map, broken),
+    tab: storage(tab, broken),
     voice: {
       view: { state: "off", reason: null, partial: "", seconds: 0 },
       onchange: () => {}, allowMic: async () => {}, dictate: async () => "", stop: () => {},
@@ -74,7 +78,7 @@ function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", 
     report: () => {},
   });
   session.port.subscribe((view) => void views.push(view));
-  return { session, port: session.port, time, sockets, views, map, view: () => views.at(-1)!, socket: () => sockets.at(-1)! };
+  return { session, port: session.port, time, sockets, views, map, tab, view: () => views.at(-1)!, socket: () => sockets.at(-1)! };
 }
 
 function serve(socket: FakeSocket, rows: Row[], door: "person" | "frame" = "person") {
@@ -135,6 +139,50 @@ describe("connection", () => {
     const made = rig(undefined, "http://studio.example");
     expect((await failure(made.port.connect(TOKEN))).code).toBe("insecure");
     expect(made.sockets).toHaveLength(0);
+  });
+
+  test("a reload in the same tab connects again without the pairing code", async () => {
+    const made = await paired([REPO]);
+    expect([...made.map.values()].join()).not.toContain(TOKEN);
+    const next = rig(made.map, undefined, false, made.tab);
+    expect(next.view().status).toBe("connecting");
+    serve(next.socket(), [REPO]);
+    expect(next.socket().last("hello").token).toBe(TOKEN);
+    expect(next.view().status).toBe("online");
+    expect(next.view().repos).toHaveLength(1);
+    // Another tab has storage of its own.
+    expect(rig(made.map).sockets).toHaveLength(0);
+  });
+
+  test("only a code that the host accepted is kept, and a refused one is forgotten", async () => {
+    const made = rig();
+    const wrong = failure(made.port.connect(TOKEN));
+    made.socket().onopen?.();
+    expect(made.tab.size).toBe(0);
+    made.socket().host({ t: "refused", req: "hello", code: "unauthenticated", detail: "Pair again" });
+    expect((await wrong).code).toBe("unauthenticated");
+    expect(made.tab.size).toBe(0);
+
+    const { tab } = await paired([]);
+    expect(tab.size).toBe(1);
+    const next = rig(undefined, undefined, false, tab);
+    next.socket().onopen?.();
+    next.socket().host({ t: "refused", req: "hello", code: "unauthenticated", detail: "Pair again" });
+    expect(next.view().status).toBe("unpaired");
+    expect(tab.size).toBe(0);
+    next.time.run(60_000);
+    expect(next.sockets).toHaveLength(1);
+  });
+
+  test("a damaged code or blocked storage leaves the page as if it was never paired", async () => {
+    const damaged = rig(undefined, undefined, false, new Map([["studio.pairing.v1", "no\nline"]]));
+    expect(damaged.view().status).toBe("unpaired");
+    expect(damaged.sockets).toHaveLength(0);
+    const blocked = rig(undefined, undefined, true);
+    const done = blocked.port.connect(TOKEN);
+    serve(blocked.socket(), []);
+    await done;
+    expect(blocked.view().status).toBe("online");
   });
 
   test("a split snapshot appears whole and is acknowledged after it is shown", async () => {

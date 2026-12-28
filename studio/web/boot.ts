@@ -11,9 +11,9 @@ const later: Later = (work, ms) => {
   return () => clearTimeout(timer);
 };
 
-function openStorage(): Storage | null {
+function openStorage(name: "localStorage" | "sessionStorage"): Storage | null {
   try {
-    return window.localStorage;
+    return window[name];
   } catch {
     return null; // The browser blocks storage. The session tells the person when a draft is at risk.
   }
@@ -26,7 +26,8 @@ const voice = browserDictation(later);
 const session = new Session({
   origin: location.origin,
   open: (url) => new WebSocket(url),
-  storage: openStorage(),
+  storage: openStorage("localStorage"),
+  tab: openStorage("sessionStorage"),
   voice,
   later,
   report: (error) => reportError(error),

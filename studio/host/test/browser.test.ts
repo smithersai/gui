@@ -80,7 +80,7 @@ test("a person takes a task from the browser to a branch", async () => {
   expect(git(project, "show", `${branch}:src/slug.ts`)).toEndWith("export const limit = 40")
   expect(fingerprint(project)).toEqual(before)
   expect(tab.problems).toEqual([])
-  // The pairing code stays out of everything that the browser keeps.
+  // The pairing code stays out of everything that outlives the tab or leaves the browser.
   expect(await tab.read("JSON.stringify(localStorage) + location.href + document.cookie")).not.toContain(host.tokens.web)
 })
 
@@ -108,7 +108,7 @@ test("a short task fills the window, and a long request folds", async () => {
   expect(tab.problems).toEqual([])
 })
 
-test("the native app starts, the browser continues and a reload keeps the draft", async () => {
+test("the native app starts, the browser continues and a reload keeps the draft and the pairing", async () => {
   const { base, chrome, host } = await open(1_000)
   const native = await Peer.native(host.socket, host.tokens.native)
   await native.until(() => native.row("route", "builder")?.ready === true && native.row("repo", "orchard")?.ready === true)
@@ -125,11 +125,15 @@ test("the native app starts, the browser continues and a reload keeps the draft"
   // The page saves a quarter of a second after the last key.
   await Bun.sleep(400)
   await tab.call("Page.reload")
-  await pair(tab, host.tokens.web)
   await tab.until("the draft is back", `document.querySelector("#request")?.value === "the next idea"`)
   await tab.shows(REQUEST)
+  await picture(tab, "reload")
   expect(id).not.toBe("")
   expect(tab.problems).toEqual([])
+  // Another tab is another place, so it asks for the code.
+  const other = await chrome.visit(host.url)
+  await other.shows("Connect host")
+  expect(await other.text()).not.toContain(REQUEST)
 })
 
 test("a choice stays when only its status changes", async () => {

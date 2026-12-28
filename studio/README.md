@@ -24,7 +24,7 @@ bun src/main.ts serve
 1. `init` writes `~/Library/Application Support/Smithers Studio/settings.json`. Nothing is allowed until you review it.
 2. Set `client.login`. If you keep more than one Claude login, set `client.profile` to the settings folder of the one to use. Add each word of `confirmed` once it is true for your account. No program can prove them for you.
 3. `check` tests each account without sending a prompt.
-4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you.
+4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you. The browser tab keeps it across a reload and forgets it when you close the tab.
 
 | Command | Result |
 |---|---|

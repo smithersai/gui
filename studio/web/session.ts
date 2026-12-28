@@ -1,10 +1,12 @@
 // The browser's connection, projection and drafts. Nothing here touches the page.
 //
 // Assumptions for the paired local case. One origin serves one workspace for one person, so a new
-// pairing token on the same origin belongs to the same person. The token lives in memory only, and
-// a reload needs pairing again. Drafts are plain text in this browser profile's storage. Stored
-// drafts stay hidden until the host accepts a person session, so the UI should read draft(key)
-// again when status first becomes "online".
+// pairing token on the same origin belongs to the same person. An accepted token stays in the storage
+// of its tab, so a reload connects again, and a refused one is removed. That storage ends with the tab,
+// and no other origin can read it. A cookie would reach every server on this computer, because cookies
+// ignore the port. Drafts are plain text in this browser profile's storage. Stored drafts stay hidden
+// until the host accepts a person session, so the UI should read draft(key) again when status first
+// becomes "online".
 //
 // A command is sent once. If its answer is lost the error is marked uncertain, because the host may
 // have acted. Only the projection can show what happened.
@@ -31,6 +33,7 @@ export const LIMITS = {
 } as const;
 const BUILD = "studio-web-1";
 const AUTO_BRANCH = "smithers/auto";
+const PAIRING = "studio.pairing.v1";
 
 export type RepoRow = Readonly<{
   id: string; name: string; base: string; branch: string | null; excluded: number;
@@ -88,6 +91,8 @@ export interface SessionDeps {
   origin: string;
   open(url: string): SocketLike;
   storage: DraftStorage | null;
+  /** The storage of this tab. It keeps the pairing token across a reload. */
+  tab: DraftStorage | null;
   voice: Voice;
   later: Later;
   report(error: unknown): void;
@@ -403,6 +408,9 @@ export class Session {
     this.#drafts = new Drafts(deps.storage, deps.later, () => this.#publish());
     this.#view = this.#compose();
     deps.voice.onchange = () => this.#publish();
+    const token = this.#remembered((tab) => tab.getItem(PAIRING));
+    // The view reports a failure, so its rejection needs no second report.
+    if (token) void this.#connect(token).catch(() => {});
     this.port = Object.freeze<Port>({
       subscribe: (callback) => {
         this.#listeners.add(callback);
@@ -461,6 +469,21 @@ export class Session {
     this.#status = status;
     this.#notice = notice;
     return this.#publish();
+  }
+
+  /** A browser that blocks the storage of a tab only costs the person another pairing. */
+  #remembered<T>(use: (tab: DraftStorage) => T): T | null {
+    try {
+      return this.#deps.tab === null ? null : use(this.#deps.tab);
+    } catch {
+      return null;
+    }
+  }
+
+  #forget(): void {
+    this.#token = null;
+    this.#proven = false;
+    this.#remembered((tab) => tab.removeItem(PAIRING));
   }
 
   #hello(token: string): string {
@@ -580,8 +603,7 @@ export class Session {
       }
       if (frame.t !== "refused" || frame.req !== HELLO_REQUEST) throw damaged();
       if (frame.code === "unauthenticated" || frame.code === "forbidden") {
-        this.#token = null;
-        this.#proven = false;
+        this.#forget();
       }
       return this.#drop(refusal(frame), frame.code !== "unsupported_version");
     }
@@ -628,6 +650,7 @@ export class Session {
     link.cursor = cursor;
     if (this.#status !== "online") {
       this.#proven = true;
+      this.#remembered((tab) => tab.setItem(PAIRING, this.#token ?? ""));
       this.#drafts.allow(link.door === "person");
       link.cancel();
       link.cancel = this.#deps.later(() => { this.#attempts = 0; }, LIMITS.stableMs);

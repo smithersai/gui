@@ -788,7 +788,7 @@ export function mount(root, port) {
     if (state.draft.text.length > limit || encoder.encode(state.draft.text).length > limit) return "The request exceeds 16 KiB. Shorten it before sending."
     if (view.status === "unpaired") return state.awaitingDraft ?
       "Connect to restore drafts saved in this browser and start work." :
-      "Connect to start work. After a reload, reconnect to see saved drafts."
+      "Connect to start work and to see saved drafts."
     if (view.status === "connecting") return "You can keep editing while the host connects."
     if (view.status !== "online") return "Keep drafting. Reconnect to send your request."
     if (state.warning) return state.warning
