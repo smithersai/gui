@@ -1176,7 +1176,7 @@ export function mount(root, port) {
     reconcile.disabled = Boolean(capture)
     message(quoteHint, state.quote ? state.quote.split("\n", 1)[0] : "")
     message(repoInfo, repo ? `${repoLabel(repo)} · Isolated copy${repo.excluded ?
-      ` · ${repo.excluded} local items excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
+      ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
     message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")
     message(routeInfo, route ? `${roles[route.role]} · ${routeLabel(route)} · ${destination(route)}` : "")
     context.hidden = !state.editing || (repoInfo.hidden && routeInfo.hidden && baseInfo.hidden)

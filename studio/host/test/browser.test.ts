@@ -1,6 +1,6 @@
 /** A real Chrome, the real page and a real host. Only the model is scripted. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
-import { renameSync } from "node:fs"
+import { renameSync, writeFileSync } from "node:fs"
 import { Chrome, type Tab } from "./support/chrome.ts"
 import { branches, type Host, launch as start, makePlace } from "./support/hosts.ts"
 import { fingerprint, git, Peer } from "./support/scripted.ts"
@@ -44,12 +44,15 @@ async function request(tab: Tab, text = REQUEST): Promise<void> {
 
 test("a person takes a task from the browser to a branch", async () => {
   const { base, chrome, host, project } = await open(0)
-  const before = fingerprint(project)
   const tab = await chrome.visit(host.url)
   await pair(tab, host.tokens.web)
   await picture(tab, "start")
   await request(tab)
   await tab.shows("+export const limit = 40")
+  // The person edits the same file by hand while the change waits. The branch gets what was reviewed, and the
+  // file keeps what they wrote.
+  writeFileSync(`${project}/src/slug.ts`, "export const slug = 2\n")
+  const before = fingerprint(project)
   await picture(tab, "review")
   // The summary shows a name as code, and its backticks are gone.
   const summary = `(() => { const name = document.querySelector("article p code"); return [name?.textContent, name?.closest("p")?.textContent] })()`

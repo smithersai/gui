@@ -147,6 +147,12 @@ pub(super) fn phase(task: &Task) -> &'static str {
     }
 }
 
+/// The person's own edits, which the worker does not see.
+fn left_out(repo: &Repo) -> String {
+    let items = if repo.excluded == 1 { "item" } else { "items" };
+    format!("{} local {items} excluded", repo.excluded)
+}
+
 fn repo_label(repo: &Repo) -> String {
     // Zeros until the host has read the repository, and in one without a commit.
     let read = repo.base.bytes().any(|digit| digit != b'0');
@@ -826,10 +832,7 @@ impl<P: Port> WorkingPage<P> {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(words(repo_label(repo))),
                         )
-                        .child(note(format!(
-                            "Base {} · {} local items excluded",
-                            repo.base, repo.excluded
-                        )));
+                        .child(note(format!("Base {} · {}", repo.base, left_out(repo))));
                     if enabled {
                         item = item.child(
                             row().child(
@@ -1234,8 +1237,8 @@ impl<P: Port> WorkingPage<P> {
             && let Some(repo) = model.repo(id)
         {
             notices.push(note(format!(
-                "Isolated copy · Base {base} · {} local items excluded",
-                repo.excluded
+                "Isolated copy · Base {base} · {}",
+                left_out(repo)
             )));
         }
         if let Some(route) = draft.chosen(model) {
