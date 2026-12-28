@@ -13,7 +13,7 @@ Studio is a voice-first coding workspace in development beside the existing Smit
 
 ## Run the host
 
-You need macOS 27, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.
+You need macOS 27 or Linux, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. On Linux, Git must be at `/usr/bin/git` and `/bin/ps` must be the one from procps. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.
 
 ```sh
 bun src/main.ts init --repo /path/to/repository
@@ -21,10 +21,10 @@ bun src/main.ts check
 bun src/main.ts serve
 ```
 
-1. `init` writes `~/Library/Application Support/Smithers Studio/settings.json`. Nothing is allowed until you review it.
+1. `init` writes `~/Library/Application Support/Smithers Studio/settings.json`, or `~/.local/share/smithers-studio/settings.json` on Linux. Nothing is allowed until you review it.
 2. Set `client.login`. If you keep more than one Claude login, set `client.profile` to the settings folder of the one to use. Add each word of `confirmed` once it is true for your account. No program can prove them for you.
 3. `check` tests each account without sending a prompt.
-4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you. The browser tab keeps it across a reload, and again when you reopen a closed tab. A new tab asks for it.
+4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you. The browser tab keeps it across a reload, and again when you reopen a closed tab. A new tab asks for it. Browsers count every server on one port as the same site, so stop using the tab before another program takes the port.
 
 | Command | Result |
 |---|---|
@@ -58,6 +58,8 @@ To keep work moving when a model is unavailable, give it an ordered list of othe
 - The task says which model did the work and why. The list is part of what you approve, so changing it changes the permission.
 
 - One host runs per folder. `--home PATH` selects another folder.
+- The host only listens on its own computer. To use the browser from another one, run `ssh -L PORT:127.0.0.1:PORT HOST` with the port that `pair` prints. Both numbers must be that port.
+- On Linux, all host and browser tests pass. No real model has worked there yet, and there is no native app.
 - If the host dies, the next start compares your branches with its journal. It never repeats a prompt or an approval by itself.
 - `logs/host.jsonl` holds identifiers, codes and durations. Requests, source, names and paths never enter it.
 - Every model that `settings.json` allows can read the folders you list there. Models propose text edits and run no commands.

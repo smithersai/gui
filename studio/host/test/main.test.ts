@@ -111,6 +111,13 @@ test("init names what is missing, and the next command works as it is printed", 
   expect(again.out).not.toContain("Set author")
   expect(again.out).toContain("Set client.program to the path of Claude Code. It was not found.")
 
+  // Without `--home` each system gets its usual place for the data of one person.
+  const usual = process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio"
+  const plain = { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
+  const { stdout } = spawnSync(BUN, ["--no-install", MAIN, "init", "--repo", project], { encoding: "utf8", env: plain })
+  expect(existsSync(join(dirname(home), usual, "settings.json"))).toBe(true)
+  expect(stdout).not.toContain("--home")
+
   // PATH may name a folder by its place in the current one. The host runs elsewhere.
   rmSync(spaced, { recursive: true })
   writeFileSync(join(dirname(home), "claude"), "")

@@ -29,10 +29,14 @@ env:
 
 jobs:
   host:
-    name: Studio host
-    # macOS 27. The SQLite of macOS 26 can corrupt a write-ahead log, so the host refuses to run there.
-    # https://www.sqlite.org/wal.html
-    runs-on: xcode-27
+    name: Studio host (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS 27. The SQLite of macOS 26 can corrupt a write-ahead log, so the host refuses to run there.
+        # https://www.sqlite.org/wal.html
+        system: [xcode-27, ubuntu-latest]
+    runs-on: ${{ matrix.system }}
     timeout-minutes: 15
     defaults:
       run:

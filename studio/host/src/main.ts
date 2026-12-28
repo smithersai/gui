@@ -28,7 +28,7 @@ const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
 const quoted = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
 const near = relative(process.cwd(), process.argv[1] ?? "")
 const PROGRAM = [process.argv0, near.startsWith("..") ? process.argv[1] ?? "" : near].map(quoted).join(" ")
-const HOME = join(homedir(), "Library", "Application Support", "Smithers Studio")
+const HOME = join(homedir(), process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio")
 const next = (home: string, command: string): string =>
   `${PROGRAM} ${command}${home === HOME ? "" : ` --home ${quoted(home)}`}`
 const USAGE = `Usage: ${PROGRAM} <init|check|serve|pair|mcp|status|stop> [--home PATH]

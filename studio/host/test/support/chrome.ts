@@ -9,7 +9,7 @@ import { join } from "node:path"
 
 const PROGRAMS = [
   process.env.STUDIO_CHROME ?? "", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Chromium.app/Contents/MacOS/Chromium"
+  "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/chromium"
 ]
 const FLAGS = [
   "--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",

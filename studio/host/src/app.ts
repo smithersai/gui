@@ -243,7 +243,9 @@ export async function findGit(): Promise<string> {
  */
 export async function isHeldByOrphan(folder: string): Promise<boolean> {
   const { promise, reject, resolve } = Promise.withResolvers<string>()
-  const child = spawn("/bin/ps", ["-axwwE", "-o", "pid=,ppid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
+  // A client can hide the folder from its arguments but not from its environment, which each system lists its own way.
+  const every = process.platform === "linux" ? "axwwe" : "-axwwE"
+  const child = spawn("/bin/ps", [every, "-o", "pid=,ppid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
   const chunks: Buffer[] = []
   child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk))
   child.on("error", reject)
