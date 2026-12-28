@@ -59,6 +59,8 @@ jobs:
         with:
           submodules: false
           persist-credentials: false
+      - name: Test TestFlight prerequisites and release stages offline
+        run: ruby .github/tests/testflight.rb
       - uses: actions/setup-node@v4
         with:
           node-version: "26.15.1"

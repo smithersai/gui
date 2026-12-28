@@ -64,6 +64,7 @@ jobs:
       # Fail in seconds, naming every missing secret, instead of after the
       # Zig builds. ios/RELEASE.md says how to create each one.
       - name: Check release secrets
+        shell: bash
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           SMITHERS_IOS_PROVISIONING_PROFILE_NAME: ${{ secrets.SMITHERS_IOS_PROVISIONING_PROFILE_NAME }}
@@ -82,7 +83,8 @@ jobs:
             APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_API_KEY_P8 IOS_SIGNING_P12_BASE64 \
             IOS_SIGNING_P12_PASSWORD IOS_PROVISIONING_PROFILE_BASE64 \
             IOS_SHARE_EXTENSION_PROVISIONING_PROFILE_BASE64; do
-            if [ -z "${!name}" ]; then
+            value="${!name}"
+            if [[ -z "${value//[[:space:]]/}" ]]; then
               echo "::error::Secret ${name} is not set in the ios-release environment; see ios/RELEASE.md"
               missing=1
             fi
@@ -250,7 +252,8 @@ jobs:
           # collide across branches.
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
-      - name: Archive + upload to TestFlight
+      - name: Archive and export signed IPA
+        id: archive
         env:
           # Signing inputs consumed by the script.
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
@@ -259,9 +262,7 @@ jobs:
           # gap between "Share" and "Extension"; pass it as a secret so the
           # exact string survives without the workflow having to embed it.
           SHARE_EXTENSION_PROVISIONING_PROFILE_SPECIFIER: ${{ secrets.SMITHERS_IOS_SHARE_EXTENSION_PROVISIONING_PROFILE_NAME }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          SKIP_UPLOAD: "1"
           MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
           CURRENT_PROJECT_VERSION: ${{ steps.meta.outputs.build_number }}
           PLUE_BASE_URL: ${{ vars.PLUE_BASE_URL || 'https://jjhub.tech' }}
@@ -271,8 +272,15 @@ jobs:
           # script itself — see its re-exec preamble.
           ./ios/scripts/build-and-upload-testflight.sh
 
+      - name: Upload signed IPA to TestFlight
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: ./ios/scripts/upload-testflight.sh build/ios-archive/*.ipa
+
       - name: Upload .ipa as workflow artifact (diagnostic)
-        if: always()
+        if: always() && steps.archive.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
           name: SmithersiOS-${{ steps.meta.outputs.marketing_version }}-${{ steps.meta.outputs.build_number }}

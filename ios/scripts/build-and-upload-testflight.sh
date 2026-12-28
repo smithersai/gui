@@ -8,7 +8,7 @@
 # Designed to run identically on a developer laptop AND on GitHub Actions.
 # The only difference is where the inputs come from:
 #
-#   Inputs (all REQUIRED):
+#   Signing inputs (required):
 #     DEVELOPMENT_TEAM             Apple Team ID (10 chars, e.g. ABCDE12345).
 #     PROVISIONING_PROFILE_SPECIFIER
 #                                  Name of the App Store provisioning profile
@@ -19,6 +19,7 @@
 #                                  for com.smithers.ios.ShareExtension. The
 #                                  value on Apple may contain literal multiple
 #                                  spaces — pass it through verbatim.
+#   Upload inputs (required unless SKIP_UPLOAD is set):
 #     APP_STORE_CONNECT_API_KEY_ID Key ID from appstoreconnect.apple.com/access/api.
 #     APP_STORE_CONNECT_ISSUER_ID  Issuer ID from that same page.
 #     APP_STORE_CONNECT_API_KEY_P8 Literal contents of the AuthKey_XXX.p8 file
@@ -69,9 +70,11 @@ require() {
 require DEVELOPMENT_TEAM
 require PROVISIONING_PROFILE_SPECIFIER
 require SHARE_EXTENSION_PROVISIONING_PROFILE_SPECIFIER
-require APP_STORE_CONNECT_API_KEY_ID
-require APP_STORE_CONNECT_ISSUER_ID
-require APP_STORE_CONNECT_API_KEY_P8
+if [ -z "${SKIP_UPLOAD:-}" ]; then
+    require APP_STORE_CONNECT_API_KEY_ID
+    require APP_STORE_CONNECT_ISSUER_ID
+    require APP_STORE_CONNECT_API_KEY_P8
+fi
 
 # project.yml:397 embeds ghostty/zig-out/lib/ghostty-vt.xcframework as a
 # linked framework. ghostty/.gitignore excludes zig-out/, so a fresh
@@ -104,9 +107,6 @@ EXPORT_METHOD="${EXPORT_METHOD:-app-store}"
 echo "→ Ticket 0125 iOS release build"
 echo "  MARKETING_VERSION       = ${MARKETING_VERSION}"
 echo "  CURRENT_PROJECT_VERSION = ${CURRENT_PROJECT_VERSION}"
-echo "  DEVELOPMENT_TEAM        = ${DEVELOPMENT_TEAM}"
-echo "  PROVISIONING_PROFILE    = ${PROVISIONING_PROFILE_SPECIFIER}"
-echo "  SHARE_EXT_PROFILE       = ${SHARE_EXTENSION_PROVISIONING_PROFILE_SPECIFIER}"
 echo "  EXPORT_METHOD           = ${EXPORT_METHOD}"
 
 BUILD_DIR="build/ios-archive"
@@ -199,12 +199,12 @@ if [ ${EXPORT_STATUS} -ne 0 ]; then
     exit 3
 fi
 
-IPA_PATH="$(ls -1 "${EXPORT_PATH}"/*.ipa 2>/dev/null | head -1 || true)"
-if [ -z "${IPA_PATH}" ] || [ ! -f "${IPA_PATH}" ]; then
-    echo "error: export succeeded but no .ipa found under ${EXPORT_PATH}." >&2
+IPAS=("${EXPORT_PATH}"/*.ipa)
+if [ "${#IPAS[@]}" -ne 1 ] || [ ! -f "${IPAS[0]}" ] || [ ! -s "${IPAS[0]}" ]; then
+    echo "error: expected exactly one non-empty .ipa under ${EXPORT_PATH}." >&2
     exit 3
 fi
-echo "  → ${IPA_PATH}"
+echo "  → ${IPAS[0]}"
 
 # -------------------------------------------------------------------------
 # 3. Upload to TestFlight using App Store Connect API.
@@ -214,36 +214,4 @@ if [ -n "${SKIP_UPLOAD:-}" ]; then
     exit 0
 fi
 
-# altool looks up the p8 key on disk under ~/.appstoreconnect/private_keys/
-# (or one of a few other documented paths). Materialize the secret there.
-KEY_DIR="${HOME}/.appstoreconnect/private_keys"
-mkdir -p "${KEY_DIR}"
-KEY_FILE="${KEY_DIR}/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
-# Write with restrictive perms — this is credential material.
-umask 077
-printf '%s' "${APP_STORE_CONNECT_API_KEY_P8}" > "${KEY_FILE}"
-umask 022
-
-echo "→ Uploading to TestFlight..."
-set +e
-xcrun altool --upload-app \
-    --type ios \
-    --file "${IPA_PATH}" \
-    --apiKey "${APP_STORE_CONNECT_API_KEY_ID}" \
-    --apiIssuer "${APP_STORE_CONNECT_ISSUER_ID}"
-UPLOAD_STATUS=$?
-set -e
-
-# Always shred the key material even on failure. The directory itself
-# can stick around — altool caches against it.
-rm -f "${KEY_FILE}"
-
-if [ ${UPLOAD_STATUS} -ne 0 ]; then
-    echo "error: TestFlight upload failed (exit ${UPLOAD_STATUS})." >&2
-    echo "       Check that the API key has the 'App Manager' role and" >&2
-    echo "       that the bundle id is registered in App Store Connect." >&2
-    exit 4
-fi
-
-echo "✓ Ticket 0125 iOS release uploaded to TestFlight."
-echo "  Processing usually takes 5–15 minutes; testers see it after that."
+exec "$(dirname "$0")/upload-testflight.sh" "${IPAS[0]}"

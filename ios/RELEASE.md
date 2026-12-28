@@ -10,18 +10,21 @@ releasable. Feature work continues in 0122/0123/0124.
 
 ## TL;DR for the owner (first-time setup)
 
-You need to populate **three secrets** in the repo and register the bundle
-id with Apple once. After that, every push to `main` produces a signed
-TestFlight build automatically.
+Register the app and share extension with Apple and configure the ten
+required secrets in the GitHub `ios-release` environment. Each push to
+`main` starts the TestFlight workflow. It checks all ten inputs before
+checkout and reports every missing or blank name without printing values.
 
-1. Register the bundle id in App Store Connect: `com.smithers.ios`.
-2. Create an App Store Connect API key (Admin / App Manager role).
-3. Export your distribution certificate + provisioning profile.
-4. Paste six values into GitHub repo secrets (table below).
-5. Push to `main`. The `iOS TestFlight` workflow does the rest.
+1. Register `com.smithers.ios` and `com.smithers.ios.ShareExtension`.
+2. Create an App Store Connect API key (Admin or App Manager role).
+3. Export your distribution certificate and both provisioning profiles.
+4. Configure the [release secrets](#release-secrets) and check the exact
+   profile names, including any internal spaces.
 
-That is it. If a step below is tedious, it is tedious because Apple makes
-it tedious — not because this runbook is underspecified.
+Run `ruby .github/tests/testflight.rb` from the repository root for an
+offline rehearsal. It uses synthetic inputs and stand-ins for Xcode and
+App Store Connect. Only the hosted run can verify environment configuration,
+signing and upload. The simulator test lives in the separate CI workflow.
 
 ---
 
@@ -82,7 +85,7 @@ You need the private key + certificate as a single `.p12`:
 4. The encoded blob goes in `IOS_SIGNING_P12_BASE64`, the password in
    `IOS_SIGNING_P12_PASSWORD`.
 
-### 6. Export the provisioning profile
+### 6. Export the provisioning profiles
 
 1. <https://developer.apple.com/account/resources/profiles/list>
    → `+` → iOS → Distribution → **App Store** → pick bundle id
@@ -93,13 +96,14 @@ You need the private key + certificate as a single `.p12`:
 4. Put the encoded blob in `IOS_PROVISIONING_PROFILE_BASE64` and the
    human-readable profile name (the one you typed in step 1) in
    `SMITHERS_IOS_PROVISIONING_PROFILE_NAME`.
+5. Repeat for `com.smithers.ios.ShareExtension`, using the two share
+   extension secrets below. The extension profile cannot replace the app profile.
 
 ---
 
-## Repo secrets reference
+## Release secrets
 
-All secrets live under Settings → Secrets and variables → Actions,
-in the `ios-release` environment.
+Configure these values under Settings → Environments → `ios-release` → Environment secrets.
 
 | Secret name | Source | Example shape |
 |---|---|---|
@@ -110,19 +114,9 @@ in the `ios-release` environment.
 | `APP_STORE_CONNECT_API_KEY_P8` | the `.p8` file contents (paste literally, including `-----BEGIN PRIVATE KEY-----` markers) | multi-line PEM |
 | `IOS_SIGNING_P12_BASE64` | `base64 -i Certificates.p12` | base64 blob |
 | `IOS_SIGNING_P12_PASSWORD` | password you set in Keychain Access export | any string |
-| `IOS_PROVISIONING_PROFILE_BASE64` | `base64 -i *.mobileprovision` | base64 blob |
-
-The **minimum three** values the owner typically has to plug in fresh
-(the ones not derivable from local tooling) are:
-
-1. `APPLE_TEAM_ID`
-2. `APP_STORE_CONNECT_KEY_ID` + `APP_STORE_CONNECT_ISSUER_ID` +
-   `APP_STORE_CONNECT_API_KEY_P8` (one API key, three fields).
-3. `SMITHERS_IOS_PROVISIONING_PROFILE_NAME`.
-
-The certificate and profile secrets (`IOS_SIGNING_P12_*` and
-`IOS_PROVISIONING_PROFILE_BASE64`) are derived from your local
-Keychain / developer portal and only change when a cert rotates.
+| `IOS_PROVISIONING_PROFILE_BASE64` | App profile encoded with `base64 -i` | base64 blob |
+| `SMITHERS_IOS_SHARE_EXTENSION_PROVISIONING_PROFILE_NAME` | Exact share extension profile name | `Smithers iOS Share Extension` |
+| `IOS_SHARE_EXTENSION_PROVISIONING_PROFILE_BASE64` | Share extension profile encoded with `base64 -i` | base64 blob |
 
 ---
 
@@ -156,8 +150,10 @@ monotonic workflow run counter. This means:
 
 1. Edit `project.yml` → `targets.SmithersiOS.settings.base.MARKETING_VERSION`.
 2. Commit and push to `main`.
-3. The `iOS TestFlight` workflow picks up the push, archives, and
-   uploads. Watch the Actions tab for completion (~8 minutes).
+3. In `iOS TestFlight`, check the release secrets, signed archive and
+   TestFlight upload steps separately. A failed prerequisite blocks the
+   archive. An archive failure blocks upload. A diagnostic artifact alone
+   does not confirm delivery.
 4. ~5 minutes later, internal testers see the build in the TestFlight
    app on their devices.
 
@@ -190,11 +186,11 @@ CI upload is failing and you need to bisect signing vs. code issues.
 # below), you MUST scrub those three variables first.
 export DEVELOPMENT_TEAM="ABCDE12345"                       # your Team ID
 export PROVISIONING_PROFILE_SPECIFIER="Smithers iOS App Store"
+export SHARE_EXTENSION_PROVISIONING_PROFILE_SPECIFIER="Smithers iOS Share Extension"
+# For a local archive only, set SKIP_UPLOAD=1 and omit the three API inputs.
 export APP_STORE_CONNECT_API_KEY_ID="AB12CD34EF"
 export APP_STORE_CONNECT_ISSUER_ID="69a6de7f-....-a4c6"
 export APP_STORE_CONNECT_API_KEY_P8="$(cat ~/.appstoreconnect/private_keys/AuthKey_AB12CD34EF.p8)"
-# Optional, only if you want to dry-run without touching TestFlight:
-# export SKIP_UPLOAD=1
 
 ./ios/scripts/build-and-upload-testflight.sh
 ```
