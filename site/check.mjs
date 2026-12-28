@@ -1,5 +1,6 @@
 // Reuse the browser test runner from web/apps/sh. See README for standalone checks.
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { after, before, test } from "node:test"
 
@@ -29,30 +30,29 @@ async function open(t, options) {
   return page
 }
 
-test("the request, diff and local result fit both themes without shifting", async t => {
+test("the page fits both themes from phone to desktop and shows the picture of its theme", async t => {
   const page = await open(t, { hasTouch: true })
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme })
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), colorScheme)
+    await page.waitForFunction(name => {
+      const image = document.querySelector("figure img")
+      return image.currentSrc.endsWith(name) && image.complete && image.naturalWidth === 2560 && image.naturalHeight === 2080
+    }, `review-${colorScheme}.webp`)
     for (const width of [280, 320, 390, 768, 791, 900, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 })
-      const review = page.locator(".review")
-      const initial = await review.boundingBox()
-      const run = page.getByRole("button", { name: "Run test" })
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
       assert.equal(await page.locator(".wordmark").evaluate(el => el.offsetHeight), 44)
       assert.ok(await page.evaluate(() =>
         [...document.querySelectorAll("header a, main a, button")].every(el =>
-          el.offsetWidth >= 44 && el.offsetHeight >= 44)))
-      await run.press("Enter")
-      const verdict = await page.locator(".review [role=status]").textContent()
-      assert.match(verdict, /Before\s+Failed\s+09:10 → 09:45/)
-      assert.match(verdict, /After\s+Passed\s+09:45 → 09:10/)
-      assert.equal((await review.boundingBox()).height, initial.height, `Review height at ${width}px`)
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
-      await page.getByRole("button", { name: "Show diff" }).press("Space")
-      assert.ok(await page.locator("#diff").isVisible())
-      assert.ok(await run.evaluate(el => el === document.activeElement))
+          el.offsetWidth >= 44 && el.offsetHeight >= 44)), `Targets at ${width}px`)
+      assert.ok(await page.evaluate(() => {
+        const button = document.querySelector(".copy").getBoundingClientRect()
+        const text = document.createRange()
+        text.selectNodeContents(document.querySelector("#commands code"))
+        return [...text.getClientRects()].every(line => line.top >= button.bottom || line.bottom <= button.top ||
+          line.left + 160 <= button.left)
+      }), `The button covers the start of a command at ${width}px`)
     }
   }
 })
@@ -75,32 +75,21 @@ test("keyboard navigation opens the product menu and returns focus", async t => 
   assert.equal(await links.count(), 0)
 })
 
-test("the bundled audio plays only on request, pauses and resumes with reduced motion", async t => {
-  const page = await open(t, { reducedMotion: "reduce" })
-  assert.equal(await page.locator("audio").evaluate(el => el.paused && el.readyState === 0), true)
-  await page.getByRole("button", { name: "Play example" }).press("Enter")
-  await page.waitForFunction(() => document.querySelector("audio").currentTime > 0)
-  assert.deepEqual(await page.evaluate(() => document.getAnimations().map(a => a.animationName)), [])
-  await page.getByRole("button", { name: "Pause example" }).press("Space")
-  assert.ok(await page.locator("audio").evaluate(el => el.paused))
-  await page.getByRole("button", { name: "Resume" }).press("Enter")
-  await page.getByRole("button", { name: "Play again" }).waitFor()
-  assert.ok(await page.locator("audio").evaluate(el => el.ended))
-})
-
-test("playback failure leaves a transcript and a working test", async t => {
+test("the button copies exactly the commands of the Studio readme", async t => {
   const page = await open(t)
-  await page.locator("audio").evaluate(el => { el.src = "missing.mp3" })
-  await page.locator(".play").click()
-  await page.getByText(/Audio unavailable/).waitFor()
-  assert.ok(await page.locator("blockquote").isVisible())
-  await page.locator(".run").click()
-  assert.ok(await page.locator("#results").isVisible())
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  await page.getByRole("button", { name: "Copy" }).press("Enter")
+  await page.getByRole("button", { name: "Copied" }).waitFor()
+  const lines = (await page.evaluate(() => navigator.clipboard.readText())).trim().split("\n")
+  assert.deepEqual(lines.slice(0, 2), ["git clone https://github.com/smithersai/gui", "cd gui/studio/host"])
+  const readme = await readFile(new URL("../studio/README.md", import.meta.url), "utf8")
+  assert.equal(lines.length, 4)
+  for (const line of lines.slice(2)) assert.ok(readme.split("\n").includes(line), line)
 })
 
-test("without JavaScript the recording, transcript, docs and diff are accessible", async t => {
+test("without JavaScript the commands, links and limits are readable", async t => {
   const page = await open(t, { javaScriptEnabled: false, viewport: { width: 320, height: 640 } })
-  for (const selector of ["audio[controls]", "blockquote", "nav a", "#diff"]) {
+  for (const selector of ["#commands", "nav a", "figure img", ".facts", ".limits"]) {
     assert.ok(await page.locator(selector).first().isVisible())
   }
   assert.equal(await page.getByRole("button").count(), 0)

@@ -4,13 +4,13 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <title>Smithers · Code by voice</title>
-    <meta name="description" content="Preview the Smithers coding workspace. Hear a request, review one diff from two agents, and run the example test in your browser.">
+    <title>Smithers Studio · Your agents write. You decide.</title>
+    <meta name="description" content="Smithers Studio gives a request to a coding model, shows you the exact change and creates a local branch when you approve it. Native on the Mac and in a browser.">
     <link rel="icon" href="paper/mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="paper/paper.css">
     <link rel="stylesheet" href="site.css">
     <script defer src="paper/product-menu.js"></script>
-    <script defer src="example.js"></script>
+    <script defer src="copy.js"></script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
@@ -19,77 +19,49 @@
       <smithers-products></smithers-products>
       <nav aria-label="Project">
         <a href="https://smithers.sh/docs/">Docs</a>
-        <a href="https://github.com/smithersai/gui">GitHub <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/smithersai/gui/tree/main/studio">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
     </header>
 
     <main id="main">
-      <h1>Code by <em>voice.</em></h1>
-      <p class="lead">Tell Smithers what to change. Your coding agents work in parallel and bring you one diff to review.</p>
+      <h1>Your agents write. <em>You decide.</em></h1>
+      <p class="lead">Studio gives your request to a coding model, shows you the exact change, and creates a local branch when you approve it.</p>
 
-      <figure aria-label="Sample coding flow">
-        <figcaption>
-          In development <span aria-hidden="true">·</span>
-          <a href="https://smithers.sh/docs/durable-flows/">How flows work <span aria-hidden="true">↗</span></a>
-        </figcaption>
-        <div class="flow sm-grid">
-          <div class="request">
-            <blockquote>“Show the newest comments first. Write a test for it.”</blockquote>
-            <audio id="request-audio" controls preload="none" src="request.mp3" aria-label="Spoken example"></audio>
-            <div class="player" hidden>
-              <button class="sui-button play" type="button" aria-controls="request-audio">
-                <svg aria-hidden="true" width="15" height="16" viewBox="0 0 16 16" fill="currentColor">
-                  <path class="triangle" d="M3 2a1 1 0 0 1 1.5-.86l10 6a1 1 0 0 1 0 1.72l-10 6A1 1 0 0 1 3 14z"/>
-                  <path class="pause" d="M3 2h3.5v12H3zm6.5 0H13v12H9.5z"/>
-                </svg>
-                <span>Play example</span>
-              </button>
-              <span class="duration" aria-hidden="true">0:04</span>
-              <!-- RMS envelope of the 3.6 s sample in 68 equal windows. -->
-              <svg class="wave" aria-hidden="true" viewBox="0 0 272 32" preserveAspectRatio="none" stroke-width="2.5" stroke-linecap="round">
-                <path id="amplitude" d="M2 15v2M6 15v2M10 15v2M14 14v4M18 13v6M22 12v8M26 5v22M30 3v26M34 7v18M38 10v12M42 9v14M46 8v16M50 9v14M54 9v14M58 9v14M62 7v18M66 5v22M70 6v20M74 1v30M78 8v16M82 13v6M86 14v4M90 13v6M94 7v18M98 7v18M102 8v16M106 9v14M110 9v14M114 13v6M118 13v6M122 15v2M126 8v16M130 6v20M134 9v14M138 12v8M142 14v4M146 15v2M150 14v4M154 15v2M158 15v2M162 15v2M166 15v2M170 15v2M174 15v2M178 15v2M182 15v2M186 15v2M190 10v12M194 5v22M198 6v20M202 9v14M206 7v18M210 12v8M214 14v4M218 10v12M222 7v18M226 9v14M230 13v6M234 15v2M238 15v2M242 10v12M246 10v12M250 10v12M254 12v8M258 14v4M262 15v2M266 15v2M270 15v2"/>
-                <use href="#amplitude"/>
-              </svg>
-            </div>
-            <p class="notice" role="status"></p>
-          </div>
+      <div class="start">
+        <pre id="commands" tabindex="0" aria-label="Commands to run Studio from source"><code>git clone https://github.com/smithersai/gui
+cd gui/studio/host
+bun install --frozen-lockfile --ignore-scripts
+bun src/main.ts init --repo /path/to/repository</code></pre>
+        <button class="copy" type="button" hidden>Copy</button>
+        <p>
+          In development. Needs macOS 27, Bun 1.4.1, Git and Claude Code.
+          <a href="https://github.com/smithersai/gui/tree/main/studio#run-the-host">Finish setup <span aria-hidden="true">↗</span></a>
+        </p>
+      </div>
 
-          <div class="router" aria-hidden="true">
-            <svg class="routes horizontal" viewBox="0 0 400 200" fill="none">
-              <path d="M0 100C32 100 22 135 64 135"/>
-              <path d="M340 129C376 129 348 32 400 32"/>
-              <path d="M340 129C383 129 354 142 400 142"/>
-              <image href="paper/agent-desk.svg" x="50" y="18" width="300" height="164"/>
-            </svg>
-            <svg class="routes vertical" viewBox="0 0 280 144" fill="none">
-              <path d="M140 0Q140 12 126 12H50Q26 12 26 36V82Q26 94 38 94H54"/>
-              <path d="M229 90H242Q254 90 254 102V112Q254 132 234 132H152Q140 132 140 144"/>
-              <image href="paper/agent-desk.svg" x="45" y="20" width="190" height="104"/>
-            </svg>
-          </div>
-
-          <section class="review" aria-label="Proposed changes">
-            <div id="diff">
-              <h2><code>comments.ts</code> Codex</h2>
-              <code class="removed"><span class="sr-only">Removed </span>- feed.sort(byOldest)</code>
-              <code class="added"><span class="sr-only">Added </span>+ feed.sort(byNewest)</code>
-              <h2><code>comments.test.ts</code> Claude</h2>
-              <code class="added"><span class="sr-only">Added </span>+ expect(feed[0]).toBe(latest)</code>
-            </div>
-            <div id="results" hidden>
-              <h2>Newest comment comes first</h2>
-              <div class="cases"></div>
-            </div>
-            <button class="run" type="button" aria-controls="diff results" hidden>
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 4l4 4-4 4m6 0h4"/>
-              </svg>
-              <span>Run test</span>
-            </button>
-            <div class="sr-only" role="status"></div>
-          </section>
-        </div>
+      <figure>
+        <picture>
+          <source srcset="review-dark.webp" media="(prefers-color-scheme: dark)">
+          <img src="review-light.webp" width="1280" height="1040" alt="Studio in a browser. The request asks for different slugs of at most 40 characters. Below it are the summary of the model, the exact diff and the button Create branch.">
+        </picture>
+        <figcaption>A real task in the browser, written by Claude Opus 5.6. The Mac app shows the same work.</figcaption>
       </figure>
+
+      <ul class="facts">
+        <li><h2>Your files stay as they are</h2><p>Each attempt works in a copy of its own. Studio never writes to your files, index or current branch.</p></li>
+        <li><h2>Change your mind</h2><p>Correct a request while a model works on it. The earlier attempt can no longer finish the task.</p></li>
+        <li><h2>Close the window</h2><p>The host keeps working. Open the task again in the app or in a browser.</p></li>
+        <li><h2>Only you approve</h2><p>Agents can start work through MCP and ask for a branch. No tool can approve one.</p></li>
+      </ul>
+
+      <section class="limits" aria-labelledby="limits">
+        <h2 id="limits">What it doesn't do yet</h2>
+        <ul>
+          <li>There is no download. You build the Mac app yourself.</li>
+          <li>Studio doesn't run your tests. Run them on the new branch.</li>
+          <li>Dictation is built in, but nobody has tested it with a real voice.</li>
+        </ul>
+      </section>
     </main>
   </body>
 </html>
