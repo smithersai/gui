@@ -10,7 +10,7 @@
 mod controls;
 mod editor;
 mod review;
-pub use review::{evidence, runs};
+pub use review::{code, evidence, runs};
 pub mod window;
 
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};

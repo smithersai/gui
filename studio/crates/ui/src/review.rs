@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
@@ -95,12 +96,12 @@ impl Diff {
     }
 }
 
-/// The look of [`mono`], for a part whose parent already says the same. Code shows each character:
-/// with ligatures the font joins `--` into one dash and moves it.
-fn code() -> Div {
+/// The look of code, without words for a screen reader. Every character stays apart: the ligatures of
+/// Geist Mono join `--` and move it. They are `liga`, so GPUI's own switch, `calt`, leaves them on.
+pub fn code() -> Div {
     div()
         .font_family("Geist Mono")
-        .font_features(FontFeatures::disable_ligatures())
+        .font_features(FontFeatures(Arc::new(vec![("liga".into(), 0)])))
         .text_size(px(14.))
         .line_height(px(22.))
 }
