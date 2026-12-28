@@ -1,0 +1,13 @@
+[package]
+name = "studio-ui"
+version = "0.1.0"
+description = "The native Smithers working page"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+studio-composer = { path = "../composer" }
+studio-model = { path = "../model" }
+studio-wire = { path = "../wire" }

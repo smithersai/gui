@@ -1,0 +1,155 @@
+//! The composer handles its own shortcuts. Only a settled edit crosses the
+//! page boundary. Selection-only moves notify the entity without emitting
+//! ComposerEvent::Changed, so observe those separately for Back and Forward.
+
+use super::*;
+use gpui::Entity;
+use studio_composer::{Buffer, Composer, ComposerEvent, EditToken, Mode, Selection};
+
+pub(super) type Token = EditToken;
+
+pub(super) struct Editor(Entity<Composer>);
+
+impl Editor {
+    pub fn new<P: Port>(search: bool, window: &mut Window, cx: &mut Cx<P>) -> Self {
+        let (mode, hint) = if search {
+            (Mode::Search, "Search tasks, repositories and branches")
+        } else {
+            (Mode::Request, "What should change?")
+        };
+        let field = cx.new(|cx| Composer::new(Buffer::default(), mode, hint, cx));
+        cx.subscribe_in(
+            &field,
+            window,
+            move |page, field, event: &ComposerEvent, w, cx| {
+                let input = field.read(cx);
+                match event {
+                    ComposerEvent::Changed(token) if *token == input.edit_token() => {
+                        if search {
+                            if !input.is_composing() {
+                                page.rail_cursor = 0;
+                                page.rail.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                page.filter(cx);
+                            }
+                        } else {
+                            page.changed(cx);
+                        }
+                    }
+                    ComposerEvent::SubmitRequested(token)
+                        if *token == input.edit_token()
+                            && !input.is_composing()
+                            && field.focus_handle(cx).is_focused(w) =>
+                    {
+                        if search {
+                            if matches!(page.sheet, Some(Sheet::Work)) {
+                                page.open_result(w, cx);
+                            }
+                        } else {
+                            page.submit(cx);
+                        }
+                    }
+                    ComposerEvent::Rejected(error) => {
+                        if search {
+                            page.notice = Some(error.to_string());
+                        } else {
+                            page.here.message = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .detach();
+        if !search {
+            cx.observe_in(&field, window, |page, entity, _, cx| {
+                let input = entity.read(cx);
+                let selection = input.selection();
+                let draft = &page.here.draft;
+                if !input.is_composing()
+                    && (draft.selection != selection.range()
+                        || draft.reversed != (selection.head < selection.anchor))
+                {
+                    page.changed(cx);
+                }
+            })
+            .detach();
+        }
+        Self(field)
+    }
+
+    pub fn element(&self) -> Entity<Composer> {
+        self.0.clone()
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.0.focus_handle(cx), cx);
+    }
+
+    pub fn focused(&self, window: &Window, cx: &App) -> bool {
+        self.0.focus_handle(cx).is_focused(window)
+    }
+
+    pub fn text<'a>(&self, cx: &'a App) -> &'a str {
+        self.0.read(cx).text()
+    }
+
+    pub fn marked(&self, cx: &App) -> bool {
+        self.0.read(cx).is_composing()
+    }
+
+    pub fn token(&self, cx: &App) -> Token {
+        self.0.read(cx).edit_token()
+    }
+
+    pub fn load(&self, draft: &Draft, window: &mut Window, cx: &mut App) {
+        let selection = if draft.reversed {
+            Selection {
+                anchor: draft.selection.end,
+                head: draft.selection.start,
+            }
+        } else {
+            Selection {
+                anchor: draft.selection.start,
+                head: draft.selection.end,
+            }
+        };
+        let (mode, hint) = if draft.revision.is_some() {
+            (Mode::Correction, "Edit the complete instruction")
+        } else {
+            (Mode::Request, "What should change?")
+        };
+        self.0.update(cx, |input, cx| {
+            // A corrupt oversized cache entry is read-only in the page. Clear
+            // the previous task's buffer without ever saving over the cache.
+            let text = if draft.oversized() { "" } else { &draft.text };
+            if input.load_draft(text, selection, window, cx).is_ok() {
+                input.set_mode(mode, hint, cx);
+            }
+        });
+    }
+
+    pub fn sync(&self, draft: &mut Draft, cx: &App) -> bool {
+        let input = self.0.read(cx);
+        let selection = input.selection();
+        let reversed = selection.head < selection.anchor;
+        if draft.text == input.text()
+            && draft.selection == selection.range()
+            && draft.reversed == reversed
+        {
+            return false;
+        }
+        if draft.text != input.text() {
+            input.text().clone_into(&mut draft.text);
+        }
+        draft.selection = selection.range();
+        draft.reversed = reversed;
+        true
+    }
+
+    pub fn insert(&self, token: Token, text: &str, w: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |input, cx| {
+            input.insert_dictation(&token, text, w, cx).is_ok()
+        })
+    }
+}

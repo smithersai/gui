@@ -1,0 +1,870 @@
+//! Mount with `cx.new(|cx| WorkingPage::new(port, window, cx))`. Supply Geist,
+//! Geist Mono and the colored mark.svg asset. Keep the port on the UI thread.
+//! After updating the host session, release its mutable borrow and call
+//! `page.update(cx, |page, cx| page.observe(event, window, cx))`.
+//! A page and its draft namespace belong to one person and one host. Composer
+//! shortcuts are local to the focused entity. No global key registration is needed.
+
+#![forbid(unsafe_code)]
+
+mod controls;
+mod editor;
+mod review;
+pub use review::{evidence, runs};
+pub mod window;
+
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+
+use gpui::{
+    App, Context, FocusHandle, Focusable, ScrollHandle, UniformListScrollHandle, Window, prelude::*,
+};
+use studio_model::{Command, MAX_TEXT_BYTES, Model, Phase, Role, Route, Task};
+use studio_wire::{Door, Subject};
+
+use editor::Editor;
+use review::{Confirmation, Diff};
+
+/// Every call is synchronous and nonblocking. Return only display-safe errors.
+/// A successful enqueue is not a receipt. Always report the terminal event,
+/// including Unknown for every outstanding command lost on disconnect.
+pub trait Port: 'static {
+    /// Unique across reconnects. This can be studio_link::Ticket.
+    type Ticket: Copy + Eq;
+
+    fn model(&self) -> &Model;
+    /// Validate with the live Model::command and queue once on the person session.
+    fn send(&mut self, command: Command<'_>) -> Result<Self::Ticket, String>;
+    fn read_text(&mut self, digest: &str) -> Result<Self::Ticket, String>;
+    fn reconnect(&mut self) -> Result<(), String>;
+
+    /// Use the local cache. None as a key means the unsent new task.
+    fn restore(&self, task: Option<&str>) -> Option<Draft>;
+    /// Coalesce by task, preserve write order and report Saved after storage acknowledges.
+    fn save(&mut self, task: Option<&str>, draft: &Draft, sequence: u64) -> Result<(), String>;
+
+    /// Expose only on-device recognition. Permission never starts a recording.
+    fn microphone(&self) -> Microphone;
+    fn request_permission(&mut self) -> Result<(), String>;
+    fn start_listening(&mut self, id: u64) -> Result<(), String>;
+    /// Idempotent, including while starting. Shut down even on loss of the view.
+    fn stop_listening(&mut self, id: u64);
+}
+
+/// Restorable full instruction. Offsets are ordered UTF-16 code unit offsets.
+/// The selected route records the exact catalog terms the person saw.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub text: String,
+    pub selection: Range<usize>,
+    pub reversed: bool,
+    pub revision: Option<u64>,
+    /// Repository identity and base commit.
+    pub target: Option<(String, String)>,
+    pub route: Option<Route>,
+    pub line: Option<Reference>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub digest: String,
+    /// One-based line in the exact unified diff, including its headers.
+    pub line: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Microphone {
+    Unavailable(String),
+    NeedsPermission,
+    Requesting,
+    Denied(String),
+    Ready,
+}
+
+pub enum Speech {
+    Listening,
+    Partial(String),
+    /// Capture is now off. Deliver a single final, including on manual stop.
+    Final(String),
+    Failed(String),
+}
+
+pub enum Event<T> {
+    /// Projection, connection or microphone capability changed.
+    Updated,
+    Accepted {
+        ticket: T,
+        task: String,
+    },
+    Refused {
+        ticket: T,
+        detail: String,
+    },
+    Unknown(T),
+    /// Only complete, digest-verified UTF-8 text. Return an error on interruption.
+    Text {
+        ticket: T,
+        result: Result<String, String>,
+    },
+    Saved {
+        task: Option<String>,
+        sequence: u64,
+        result: Result<(), String>,
+    },
+    Speech {
+        id: u64,
+        event: Speech,
+    },
+    Notice(String),
+}
+
+type Key = Option<String>;
+type Cx<'a, P> = Context<'a, WorkingPage<P>>;
+
+#[derive(Default)]
+struct Place {
+    draft: Draft,
+    surface: ScrollHandle,
+    diff: UniformListScrollHandle,
+    diff_cursor: usize,
+    message: Option<String>,
+    transcript: Option<String>,
+    storage: Option<(u64, Storage)>,
+}
+
+enum Storage {
+    Queued,
+    Saved,
+    Failed(String),
+}
+
+impl Place {
+    fn open(port: &impl Port, key: &Key) -> Self {
+        let task = key.as_deref().and_then(|id| port.model().task(id));
+        let draft = port.restore(key.as_deref()).unwrap_or_else(|| {
+            task.map_or_else(Draft::default, |t| Draft::for_task(t, port.model()))
+        });
+        Self {
+            draft,
+            ..Self::default()
+        }
+    }
+}
+
+impl Draft {
+    fn oversized(&self) -> bool {
+        self.text.len() > studio_composer::MAX_BYTES
+    }
+
+    fn for_task(task: &Task, model: &Model) -> Self {
+        let end = task.text.encode_utf16().count();
+        Self {
+            revision: Some(task.revision),
+            target: Some((task.plan.repo.clone(), task.plan.base.clone())),
+            text: task.text.clone(),
+            selection: end..end,
+            route: model
+                .route(&task.plan.route.id)
+                .filter(|r| r.provider == task.plan.route.provider)
+                .cloned(),
+            ..Self::default()
+        }
+    }
+
+    fn bound_to(&self, task: &Task) -> bool {
+        self.revision == Some(task.revision)
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|(id, base)| *id == task.plan.repo && *base == task.plan.base)
+    }
+
+    fn chosen<'a>(&self, model: &'a Model) -> Option<&'a Route> {
+        let selected = self.route.as_ref()?;
+        model
+            .route(&selected.id)
+            .filter(|live| *live == selected && runnable(live))
+    }
+}
+
+fn runnable(route: &Route) -> bool {
+    route.ready && matches!(route.role, Role::Build | Role::Ui)
+}
+
+enum Sheet {
+    Work,
+    Repos,
+    Models,
+    Permission,
+    Confirm(Box<Confirmation>),
+}
+
+struct Recording {
+    id: u64,
+    key: Key,
+    revision: Option<u64>,
+    decision: Option<String>,
+    candidate: Option<String>,
+    target: Option<(String, String)>,
+    line: Option<Reference>,
+    token: editor::Token,
+    held: bool,
+    listening: bool,
+    stopping: bool,
+    partial: String,
+    moved: bool,
+}
+
+impl Recording {
+    fn still_bound(&self, key: &Key, draft: &Draft, task: Option<&Task>) -> bool {
+        !self.moved
+            && self.key == *key
+            && self.target == draft.target
+            && self.line == draft.line
+            && task.map(|t| t.revision) == self.revision
+            && task.is_none_or(|t| draft.bound_to(t))
+            && question(task) == self.decision.as_deref()
+            && task
+                .and_then(|t| t.candidate.as_ref())
+                .map(|c| c.digest.as_str())
+                == self.candidate.as_deref()
+    }
+}
+
+enum Intent {
+    Submit(Box<Draft>),
+    Stop,
+    Recheck,
+    Propose,
+    Deny,
+    Press,
+}
+
+struct Pending<T> {
+    ticket: T,
+    key: Key,
+    intent: Intent,
+    rev: Option<u64>,
+    accepted: Option<String>,
+}
+
+/// A durable host projection plus transient, per-task view state.
+/// No work is launched from a render or a speech callback.
+pub struct WorkingPage<P: Port> {
+    port: Rc<RefCell<P>>,
+    editor: Editor,
+    search: Editor,
+    root: FocusHandle,
+    heading: FocusHandle,
+    rail_focus: FocusHandle,
+    diff_focus: FocusHandle,
+    sheet: Option<Sheet>,
+    key: Key,
+    here: Place,
+    history: HashMap<Key, Place>,
+    back: Vec<Key>,
+    forward: Vec<Key>,
+    rail: UniformListScrollHandle,
+    rail_cursor: usize,
+    needs_you: bool,
+    filtered: Option<Vec<usize>>,
+    requests: Vec<Pending<P::Ticket>>,
+    blob: Option<(P::Ticket, String)>,
+    failed_blob: Option<String>,
+    diff: Option<Diff>,
+    recording: Option<Recording>,
+    sequence: u64,
+    notice: Option<String>,
+}
+
+impl<P: Port> WorkingPage<P> {
+    pub fn new(port: Rc<RefCell<P>>, window: &mut Window, cx: &mut Cx<P>) -> Self {
+        let here = Place::open(&*port.borrow(), &None);
+        let editor = Editor::new(false, window, cx);
+        let search = Editor::new(true, window, cx);
+        editor.load(&here.draft, window, cx);
+        editor.focus(window, cx);
+        cx.observe_window_activation(window, |page, window, cx| {
+            if !window.is_window_active() {
+                page.deactivate(window, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |page, visibility, window, cx| {
+            if !visibility.is_visible() {
+                page.deactivate(window, cx);
+            }
+        })
+        .detach();
+        cx.on_focus_lost(window, Self::deactivate).detach();
+        cx.on_release(|page, _| page.stop_recording()).detach();
+        Self {
+            port,
+            here,
+            editor,
+            search,
+            root: cx.focus_handle(),
+            heading: cx.focus_handle(),
+            rail_focus: cx.focus_handle().tab_stop(true),
+            diff_focus: cx.focus_handle().tab_stop(true),
+            sheet: None,
+            key: None,
+            history: HashMap::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            rail: UniformListScrollHandle::new(),
+            rail_cursor: 0,
+            needs_you: false,
+            filtered: None,
+            requests: Vec::new(),
+            blob: None,
+            failed_blob: None,
+            diff: None,
+            recording: None,
+            sequence: 0,
+            notice: None,
+        }
+    }
+
+    /// Call on the main thread, after releasing any borrow of the port.
+    pub fn observe(&mut self, event: Event<P::Ticket>, window: &mut Window, cx: &mut Cx<P>) {
+        match event {
+            Event::Updated => {
+                self.filter(cx);
+                self.reconcile(window, cx);
+                self.check_context(window, cx);
+            }
+            Event::Accepted { ticket, task } => {
+                if let Some(pending) = self.requests.iter_mut().find(|p| p.ticket == ticket) {
+                    pending.accepted = Some(task);
+                    self.reconcile(window, cx);
+                }
+            }
+            Event::Refused { ticket, detail } => self.failed(ticket, detail),
+            Event::Unknown(ticket) => self.failed(
+                ticket,
+                "Outcome unknown. Check the latest work before repeating this request.".into(),
+            ),
+            Event::Text { ticket, result } => {
+                if let Some((_, digest)) = self.blob.take_if(|(id, _)| *id == ticket) {
+                    match result {
+                        Ok(text) => self.diff = Some(Diff::new(digest, text)),
+                        Err(error) => {
+                            self.failed_blob = Some(digest);
+                            self.here.message = Some(error);
+                        }
+                    }
+                }
+            }
+            Event::Saved {
+                task,
+                sequence,
+                result,
+            } => {
+                if let Some(place) = self.place_mut(&task)
+                    && let Some((current, status)) = &mut place.storage
+                    && *current == sequence
+                {
+                    *status = result.map_or_else(Storage::Failed, |_| Storage::Saved);
+                }
+            }
+            Event::Speech { id, event } => self.speech(id, event, window, cx),
+            Event::Notice(message) => self.notice = Some(message),
+        }
+        cx.notify();
+    }
+
+    fn place_mut(&mut self, key: &Key) -> Option<&mut Place> {
+        if *key == self.key {
+            Some(&mut self.here)
+        } else {
+            self.history.get_mut(key)
+        }
+    }
+
+    fn save(&mut self, key: &Key) {
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let port = self.port.clone();
+        if let Some(place) = self.place_mut(key) {
+            if place.draft.oversized() {
+                return;
+            }
+            let result = port
+                .borrow_mut()
+                .save(key.as_deref(), &place.draft, sequence);
+            place.storage = Some((
+                sequence,
+                result.map_or_else(Storage::Failed, |_| Storage::Queued),
+            ));
+        }
+    }
+
+    fn changed(&mut self, cx: &mut Cx<P>) {
+        if !self.here.draft.oversized()
+            && !self.editor.marked(cx)
+            && self.editor.sync(&mut self.here.draft, cx)
+        {
+            self.save(&self.key.clone());
+        }
+        cx.notify();
+    }
+
+    fn show(&mut self, sheet: Option<Sheet>, window: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.search.marked(cx) {
+            return;
+        }
+        self.interrupt();
+        self.sheet = sheet;
+        match self.sheet {
+            Some(Sheet::Work) => self.search.focus(window, cx),
+            Some(_) => window.focus(&self.heading, cx),
+            None => self.editor.focus(window, cx),
+        }
+        self.filter(cx);
+        cx.notify();
+    }
+
+    fn deactivate(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        self.interrupt();
+        if matches!(self.sheet, Some(Sheet::Confirm(_))) {
+            self.show(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn go(&mut self, key: Key, window: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.search.marked(cx) {
+            return;
+        }
+        if key != self.key {
+            self.back.push(self.key.clone());
+            self.forward.clear();
+            self.visit(key, window, cx);
+        } else {
+            self.show(None, window, cx);
+        }
+    }
+
+    fn travel(&mut self, back: bool, window: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.search.marked(cx) || self.sheet.is_some() {
+            return;
+        }
+        let (from, to) = if back {
+            (&mut self.back, &mut self.forward)
+        } else {
+            (&mut self.forward, &mut self.back)
+        };
+        if let Some(key) = from.pop() {
+            to.push(self.key.clone());
+            self.visit(key, window, cx);
+        }
+    }
+
+    fn visit(&mut self, key: Key, window: &mut Window, cx: &mut Cx<P>) {
+        self.interrupt();
+        self.changed(cx);
+        let place = self
+            .history
+            .remove(&key)
+            .unwrap_or_else(|| Place::open(&*self.port.borrow(), &key));
+        self.history.insert(
+            std::mem::replace(&mut self.key, key),
+            std::mem::replace(&mut self.here, place),
+        );
+        self.editor.load(&self.here.draft, window, cx);
+        self.show(None, window, cx);
+        self.check_context(window, cx);
+    }
+
+    fn current<'a>(&self, model: &'a Model) -> Option<&'a Task> {
+        self.key.as_deref().and_then(|id| model.task(id))
+    }
+
+    fn check_context(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        let port = self.port.clone();
+        let live = port.borrow();
+        let model = live.model();
+        let task = self.current(model);
+        let digest = task
+            .and_then(|t| t.candidate.as_ref())
+            .map(|c| c.diff.as_str());
+        let invalid = match &self.sheet {
+            Some(Sheet::Confirm(open)) => !open.matches(model, task),
+            _ => false,
+        };
+        let stop = self.recording.as_ref().is_some_and(|r| {
+            live.microphone() != Microphone::Ready
+                || !r.still_bound(&self.key, &self.here.draft, task)
+        });
+        if self
+            .blob
+            .as_ref()
+            .is_some_and(|(_, d)| Some(d.as_str()) != digest)
+        {
+            self.blob = None;
+        }
+        let request = digest.filter(|d| {
+            model.is_live()
+                && self.blob.is_none()
+                && self.failed_blob.as_deref() != Some(*d)
+                && self.diff.as_ref().is_none_or(|diff| diff.digest != *d)
+        });
+        let request = request.map(str::to_owned);
+        drop(live);
+        if stop {
+            self.interrupt();
+        }
+        if invalid {
+            self.show(None, window, cx);
+            self.here.message = Some("This decision changed. Review the current change.".into());
+        }
+        if let Some(digest) = request {
+            self.load_diff(digest);
+        }
+    }
+
+    fn load_diff(&mut self, digest: String) {
+        match self.port.borrow_mut().read_text(&digest) {
+            Ok(ticket) => {
+                self.failed_blob = None;
+                self.blob = Some((ticket, digest));
+            }
+            Err(message) => {
+                self.failed_blob = Some(digest);
+                self.here.message = Some(message);
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.requests.iter().any(|p| p.key == self.key)
+    }
+
+    fn blocked(&self, model: &Model, cx: &App) -> Option<&'static str> {
+        let draft = &self.here.draft;
+        if self.recording.is_some() {
+            return Some("Finish dictation and review your words.");
+        }
+        if self.here.transcript.is_some() {
+            return Some("Insert or discard your transcript first.");
+        }
+        if draft.line.is_some() {
+            return Some("Insert the line reference or clear the selection.");
+        }
+        if self.editor.marked(cx) {
+            return Some("Finish editing this phrase.");
+        }
+        if self.busy() {
+            return Some("Waiting for the host…");
+        }
+        if draft.text.trim().is_empty() {
+            return Some("Describe what should change.");
+        }
+        if draft.text.len() > MAX_TEXT_BYTES {
+            return Some("Shorten this request to 16 KiB.");
+        }
+        if !model.is_live() {
+            return Some("Reconnect to send your request.");
+        }
+        if let Some(task) = self.current(model) {
+            if !draft.bound_to(task) {
+                return Some("Review the new revision before sending.");
+            }
+            if task.text == draft.text && !matches!(task.phase, Phase::Failed | Phase::Stopped) {
+                return Some("Edit the full instruction to change this work.");
+            }
+            if matches!(
+                task.phase,
+                Phase::Applying | Phase::Unknown | Phase::Stopping
+            ) {
+                return Some("Wait for the host to resolve the current work.");
+            }
+        } else {
+            if self.key.is_some() {
+                return Some("This task is no longer listed.");
+            }
+            let Some((repo, base)) = &draft.target else {
+                return Some("Choose a repository to start.");
+            };
+            if model.repo(repo).is_none_or(|r| !r.ready || r.base != *base) {
+                return Some("Review the repository and choose its current base.");
+            }
+        }
+        if draft.chosen(model).is_none() {
+            return Some("Choose a ready model for implementation or interface work.");
+        }
+        None
+    }
+
+    fn submit(&mut self, cx: &mut Cx<P>) {
+        if self.sheet.is_some() || self.editor.marked(cx) {
+            return;
+        }
+        self.changed(cx);
+        if let Some(reason) = self.blocked(self.port.borrow().model(), cx) {
+            self.here.message = Some(reason.into());
+            return;
+        }
+        let draft = self.here.draft.clone();
+        let Some(route) = draft.route.as_ref() else {
+            return;
+        };
+        let Some((repo, base)) = &draft.target else {
+            return;
+        };
+        let command = if let (Some(task), Some(revision)) = (&self.key, draft.revision) {
+            Command::Revise {
+                expect: Subject {
+                    task: task.clone(),
+                    revision,
+                },
+                route: &route.id,
+                text: &draft.text,
+            }
+        } else if self.key.is_none() {
+            Command::Start {
+                repo,
+                base,
+                route: &route.id,
+                text: &draft.text,
+            }
+        } else {
+            return;
+        };
+        self.enqueue(command, Intent::Submit(Box::new(draft.clone())), cx);
+    }
+
+    fn enqueue(&mut self, command: Command<'_>, intent: Intent, cx: &mut Cx<P>) {
+        let stop = matches!(intent, Intent::Stop);
+        if self
+            .requests
+            .iter()
+            .any(|p| p.key == self.key && (!stop || matches!(p.intent, Intent::Stop)))
+        {
+            return;
+        }
+        let rev = {
+            let port = self.port.borrow();
+            let model = port.model();
+            if !model.is_live() {
+                return;
+            }
+            self.current(model).map(|t| t.rev)
+        };
+        match self.port.borrow_mut().send(command) {
+            Ok(ticket) => {
+                self.requests.push(Pending {
+                    ticket,
+                    key: self.key.clone(),
+                    intent,
+                    rev,
+                    accepted: None,
+                });
+                self.here.message = None;
+            }
+            Err(message) => self.here.message = Some(message),
+        }
+        cx.notify();
+    }
+
+    fn failed(&mut self, ticket: P::Ticket, message: String) {
+        if let Some(index) = self.requests.iter().position(|p| p.ticket == ticket) {
+            let pending = self.requests.remove(index);
+            if let Some(place) = self.place_mut(&pending.key) {
+                place.message = Some(message.clone());
+            }
+            if pending.key != self.key {
+                self.notice = Some(message);
+            }
+        }
+    }
+
+    // Receipts and projection updates can arrive in either order. Never replace
+    // a person's newer draft or take focus away from a different task.
+    fn reconcile(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        let port = self.port.clone();
+        for index in (0..self.requests.len()).rev() {
+            let pending = &self.requests[index];
+            let Some(id) = &pending.accepted else {
+                continue;
+            };
+            let live = port.borrow();
+            let model = live.model();
+            let Some(task) = model.task(id) else { continue };
+            if !model.is_live() || pending.rev.is_some_and(|rev| task.rev <= rev) {
+                continue;
+            }
+            if let Intent::Submit(sent) = &pending.intent
+                && sent.revision.is_some_and(|rev| task.revision <= rev)
+            {
+                continue;
+            }
+            let id = id.clone();
+            let pending = self.requests.remove(index);
+            let Intent::Submit(sent) = pending.intent else {
+                continue;
+            };
+            let mut next = if pending.key.is_some() {
+                Draft::for_task(task, model)
+            } else {
+                Draft {
+                    route: sent.route.clone(),
+                    target: sent.target.clone(),
+                    ..Draft::default()
+                }
+            };
+            drop(live);
+            let current = self.key == pending.key;
+            if current && (self.editor.marked(cx) || self.recording.is_some()) {
+                continue;
+            }
+            if current {
+                self.changed(cx);
+            }
+            let Some(place) = self.place_mut(&pending.key) else {
+                continue;
+            };
+            let draft = &place.draft;
+            if draft.text != sent.text
+                || draft.revision != sent.revision
+                || draft.target != sent.target
+                || draft.route != sent.route
+                || draft.line != sent.line
+            {
+                place.message = Some("Earlier request accepted. Your edits are still here.".into());
+                continue;
+            }
+            if next.text == sent.text {
+                next.selection = draft.selection.clone();
+                next.reversed = draft.reversed;
+            }
+            place.draft = next;
+            place.message = None;
+            self.save(&pending.key);
+            if current {
+                self.editor.load(&self.here.draft, window, cx);
+                if pending.key.is_none() && self.sheet.is_none() {
+                    self.go(Some(id), window, cx);
+                }
+            }
+        }
+    }
+
+    fn start_recording(&mut self, held: bool, window: &mut Window, cx: &mut Cx<P>) {
+        if self.sheet.is_some()
+            || self.recording.is_some()
+            || self.here.transcript.is_some()
+            || self.editor.marked(cx)
+            || self.here.draft.oversized()
+            || !window.is_window_active()
+        {
+            return;
+        }
+        let port = self.port.clone();
+        let live = port.borrow();
+        if live.microphone() != Microphone::Ready {
+            return;
+        }
+        let task = self.current(live.model());
+        if self.key.is_some() && task.is_none_or(|t| !self.here.draft.bound_to(t)) {
+            self.here.message = Some("Review the current revision before dictating.".into());
+            cx.notify();
+            return;
+        }
+        self.editor.focus(window, cx);
+        self.sequence += 1;
+        let id = self.sequence;
+        let recording = Recording {
+            id,
+            key: self.key.clone(),
+            revision: task.map(|t| t.revision),
+            decision: question(task).map(str::to_owned),
+            token: self.editor.token(cx),
+            candidate: task
+                .and_then(|t| t.candidate.as_ref())
+                .map(|c| c.digest.clone()),
+            target: self.here.draft.target.clone(),
+            line: self.here.draft.line.clone(),
+            held,
+            listening: false,
+            stopping: false,
+            partial: String::new(),
+            moved: false,
+        };
+        drop(live);
+        match port.borrow_mut().start_listening(id) {
+            Ok(()) => self.recording = Some(recording),
+            Err(message) => self.here.message = Some(message),
+        }
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(r) = &mut self.recording
+            && !r.stopping
+        {
+            r.stopping = true;
+            self.port.borrow_mut().stop_listening(r.id);
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(r) = &mut self.recording {
+            r.moved = true;
+        }
+        self.stop_recording();
+    }
+
+    fn speech(&mut self, id: u64, event: Speech, window: &mut Window, cx: &mut Cx<P>) {
+        let Some(r) = self.recording.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        match event {
+            Speech::Listening => r.listening = true,
+            Speech::Partial(text) => r.partial = text,
+            terminal => {
+                let Some(mut r) = self.recording.take() else {
+                    return;
+                };
+                let (words, error) = match terminal {
+                    Speech::Final(words) => (words, None),
+                    Speech::Failed(error) => (std::mem::take(&mut r.partial), Some(error)),
+                    _ => return,
+                };
+                let valid = {
+                    let port = self.port.borrow();
+                    let task = self.current(port.model());
+                    r.still_bound(&self.key, &self.here.draft, task)
+                        && window.is_window_active()
+                        && port.microphone() == Microphone::Ready
+                        && error.is_none()
+                };
+                if valid && !words.is_empty() && self.editor.insert(r.token, &words, window, cx) {
+                    self.changed(cx);
+                } else if let Some(place) = self.place_mut(&r.key) {
+                    if !words.is_empty() {
+                        place.transcript = Some(words);
+                    }
+                    if let Some(error) = error {
+                        place.message = Some(error);
+                    }
+                    if self.key != r.key {
+                        self.notice = Some(
+                            "Dictation ended. Return to the previous draft to review it.".into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn question(task: Option<&Task>) -> Option<&str> {
+    task?.decision.as_ref().map(|d| d.id.as_str())
+}
+
+impl<P: Port> Focusable for WorkingPage<P> {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.root.clone()
+    }
+}
