@@ -87,6 +87,7 @@
   "unsafe_directory": { "what": "Other people can change Studio's private folder, so Studio did not use it.", "next": "Correct the folder's permissions, then restart Studio." },
   "unsafe_file": { "what": "The change named a link or a special file, so Studio did not write it.", "next": "Name regular files in the request, then send it again." },
   "unsafe_path": { "what": "The change named a path that is not safe to use.", "next": "Name regular files in the request, then send it again." },
+  "unsafe_profile": { "what": "The model's profile folder is missing or someone else could have changed it.", "next": "Correct the folder in settings or its permissions, then send the request again." },
   "unsafe_program": { "what": "The model program could have been changed by someone else, so Studio did not run it.", "next": "Install it again in a folder that only you can change." },
   "unsafe_state": { "what": "Other people can read the model's sign-in files, so Studio did not use them.", "next": "Correct the permissions of those files, then send the request again." },
   "unsupported": { "what": "This repository uses a Git feature that Studio does not support.", "next": "Choose another repository." },

@@ -49,7 +49,7 @@ export const CONFIRMATIONS = {
 export type ClientKind = keyof typeof CONFIRMATIONS
 
 export type ClientSettings =
-  | { readonly kind: "claude-max"; readonly program: string; readonly login: string }
+  | { readonly kind: "claude-max"; readonly program: string; readonly login: string; readonly profile?: string }
   | { readonly kind: "codex-chatgpt"; readonly program: string; readonly profile: string }
 
 export interface RepositorySettings {
@@ -190,8 +190,11 @@ function client(value: unknown, at: string): ClientSettings {
   const kind = choice((fields(value, at, ["kind"], ["login", "profile", "program"])).kind, `${at}.kind`,
     Object.keys(CONFIRMATIONS) as ClientKind[])
   if (kind === "claude-max") {
-    const { login, program } = fields(value, at, ["kind", "program", "login"])
-    return { kind, program: path(program, `${at}.program`), login: text(login, `${at}.login`) }
+    const { login, profile, program } = fields(value, at, ["kind", "program", "login"], ["profile"])
+    return {
+      kind, program: path(program, `${at}.program`), login: text(login, `${at}.login`),
+      ...(profile === undefined ? {} : { profile: path(profile, `${at}.profile`) })
+    }
   }
   const { profile, program } = fields(value, at, ["kind", "program", "profile"])
   return { kind, program: path(program, `${at}.program`), profile: path(profile, `${at}.profile`) }

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Smithers Studio</string>
+	<key>CFBundleExecutable</key>
+	<string>smithers-studio</string>
+	<key>CFBundleIconFile</key>
+	<string>Studio</string>
+	<key>CFBundleIdentifier</key>
+	<string>sh.smithers.studio</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Smithers Studio</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>27.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Smithers Studio listens while you hold the dictation button and turns your words into text on this Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Smithers Studio recognizes your dictation on this Mac. The audio is never stored or sent.</string>
+</dict>
+</plist>

@@ -49,6 +49,15 @@ test("a model names each confirmation that is still missing", () => {
   })
 })
 
+test("a Claude client may name its own profile folder", () => {
+  const client = { kind: "claude-max", program: "/usr/bin/false", login: "ada@example.invalid" }
+  expect(parseSettings(settings()).models[0]?.client).toEqual(client as never)
+  const named = settings({ models: [model({ client: { ...client, profile: "/var/empty" } })] })
+  expect(parseSettings(named).models[0]?.client).toEqual({ ...client, profile: "/var/empty" } as never)
+  expect(problem(settings({ models: [model({ client: { ...client, profile: "empty" } })] })))
+    .toStartWith("settings.models[0].client.profile ")
+})
+
 test("a path is resolved, so two names for one repository are found", () => {
   const link = join(root, "link")
   symlinkSync(orchard, link)

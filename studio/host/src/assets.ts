@@ -1,5 +1,5 @@
 /** The complete list of files that the browser surface may load. Nothing else is ever served. */
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 const PAPER = ["mark.svg", "Geist.woff2", "GeistMono.woff2"] as const
@@ -12,6 +12,9 @@ export async function loadBrowser(studio: string): Promise<Map<string, Uint8Arra
   // Both clients read the same sentences. The native app compiles this file in.
   assets.set("/problems.json", readFileSync(join(studio, "protocol", "problems.json")))
   for (const name of PAPER) assets.set(`/paper/${name}`, readFileSync(join(studio, "..", "site", "paper", name)))
+  // The app bundle carries the finished client, because it holds no TypeScript.
+  const finished = join(studio, "web", "main.mjs")
+  if (existsSync(finished)) return assets.set("/main.mjs", readFileSync(finished))
   const built = await Bun.build({
     entrypoints: [join(studio, "web", "boot.ts")],
     target: "browser",

@@ -379,6 +379,23 @@ test("passes a small fixed environment and leaves keys and profiles behind", asy
   }
 })
 
+test("a named profile reaches every launch and must belong to this user alone", async () => {
+  const { options, dir, launches } = await fixture()
+  const profile = join(dir, "profile")
+  const create = () => createClaudeMaxWorker({ ...options, profile })
+  expect(await refusal(create().inspect(never()))).toBe("preflight unsafe_profile")
+  await mkdir(profile, { mode: 0o700 })
+  await chmod(profile, 0o770)
+  expect(await refusal(create().inspect(never()))).toBe("preflight unsafe_profile")
+  expect(await launches()).toEqual([])
+  await chmod(profile, 0o755)
+  await create().answer(PROMPT, never(), async () => {})
+  const started = await launches()
+  expect(started.length).toBeGreaterThan(2)
+  for (const { env } of started) expect(env.CLAUDE_CONFIG_DIR).toBe(profile)
+  expect(() => createClaudeMaxWorker({ ...options, profile: "relative" })).toThrow("invalid_config")
+})
+
 test("gathers fresh evidence for every attempt", async () => {
   const { ask, admissions, launches } = await rig()
   await ask()

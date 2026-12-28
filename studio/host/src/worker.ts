@@ -28,8 +28,8 @@
  * 3. extraUsageOff. Extra usage is turned off in the account's usage settings. The client does
  *    not report this setting before a prompt is sent. A reported overage fails the answer, but
  *    by then the spend has happened.
- * 4. singleProfile. Claude Code is a native install with one default profile in the home folder,
- *    already signed in. No managed policy adds hooks, an API key helper or another model.
+ * 4. singleProfile. Claude Code is a native install that is already signed in, either with its default
+ *    profile in the home folder or with the one that `profile` names. The login check proves which. No managed policy adds hooks, an API key helper or another model.
  *
  * Rules for the host
  * - Run on Bun itself. A compiled single-file app cannot run the effort helper.
@@ -94,6 +94,7 @@ export type WorkerErrorCode =
   | "invalid_config"
   | "invalid_prompt"
   | "unsafe_program"
+  | "unsafe_profile"
   | "unsafe_state"
   | "local_failure"
   | "client_unavailable"
@@ -367,6 +368,8 @@ export interface ClaudeMaxOptions {
   readonly stateDir: string
   /** Private. The email address that must be signed in. */
   readonly login: string
+  /** Absolute path of the client's own settings folder, for people with more than one login. */
+  readonly profile?: string
   readonly route: WorkerRoute
   readonly attest: ClaudeMaxAttestation
   /** Limit for each login or catalog check. */
@@ -378,6 +381,7 @@ interface Config {
   readonly program: string
   readonly stateDir: string
   readonly login: string
+  readonly profile: string | null
   readonly route: WorkerRoute
   readonly inspectMs: number
   readonly answerMs: number
@@ -464,6 +468,7 @@ function readConfig(options: ClaudeMaxOptions): Config {
       program: options.program,
       stateDir: options.stateDir,
       login: options.login.trim().toLowerCase(),
+      profile: options.profile ?? null,
       route,
       inspectMs: options.inspectTimeoutMs ?? 60_000,
       answerMs: options.answerTimeoutMs ?? 30 * 60_000
@@ -478,7 +483,7 @@ function readConfig(options: ClaudeMaxOptions): Config {
       MODEL_ID.test(model) &&
       EFFORT.test(effort) &&
       ADDRESS.test(config.login) &&
-      [config.program, config.stateDir].every((path) => isAbsolute(path) && resolve(path) === path) &&
+      [config.program, config.stateDir, config.profile ?? "/"].every((path) => isAbsolute(path) && resolve(path) === path) &&
       [config.inspectMs, config.answerMs].every(isTimeout) &&
       /^\.?bun(?:$|-)/.test(basename(process.execPath))
     return valid ? config : fail("invalid_config")
@@ -501,6 +506,7 @@ function isTimeout(value: number): boolean {
 async function withSession<T>(config: Config, work: (session: Session) => Promise<T>): Promise<T> {
   const program = await trustedProgram(config.program)
   await requirePrivateState(config.stateDir)
+  if (config.profile !== null) await requireOwnFolder(config.profile)
   const root = await mkdtemp(join(config.stateDir, "claude-"))
   try {
     const temporary = join(root, "tmp")
@@ -513,6 +519,7 @@ async function withSession<T>(config: Config, work: (session: Session) => Promis
       LOGNAME: username,
       PATH: SYSTEM_PATH,
       TMPDIR: temporary,
+      ...(config.profile === null ? {} : { CLAUDE_CONFIG_DIR: config.profile }),
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       // Keeps an @ path inside the prompt as plain text, so the client reads no file for it.
@@ -533,6 +540,12 @@ async function trustedProgram(path: string): Promise<string> {
     fail("unsafe_program")
   }
   return program
+}
+
+/** Whoever can write to a profile could sign it in to another account or add a hook. */
+async function requireOwnFolder(path: string): Promise<void> {
+  const info = await lstat(path).catch(() => fail("unsafe_profile"))
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) fail("unsafe_profile")
 }
 
 async function requirePrivateState(path: string): Promise<void> {

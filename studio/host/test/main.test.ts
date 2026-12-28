@@ -7,7 +7,10 @@ import { fingerprint, makeProject, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
 
-const MAIN = join(import.meta.dir, "../src/main.ts")
+/** `STUDIO_APP` names an app bundle, and then the same tests run on the host inside it. */
+const APP = process.env.STUDIO_APP
+const BUN = APP === undefined ? process.execPath : join(APP, "Contents/Helpers/bun")
+const MAIN = APP === undefined ? join(import.meta.dir, "../src/main.ts") : join(APP, "Contents/Resources/studio/host/src/main.js")
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -20,7 +23,7 @@ interface Result {
 }
 function begin(home: string, ...words: string[]): { readonly child: ChildProcess; readonly result: Promise<Result>; readonly out: () => string } {
   // HOME is the fixture too, so no command can find this computer's own accounts.
-  const child = spawn(process.execPath, ["--no-install", MAIN, ...words, "--home", home], {
+  const child = spawn(BUN, ["--no-install", MAIN, ...words, "--home", home], {
     env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: process.env.TMPDIR ?? "/tmp" }
   })
   let out = ""

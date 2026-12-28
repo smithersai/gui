@@ -82,6 +82,35 @@ jobs:
       - name: Lint Rust
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  app:
+    name: Studio app bundle
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Install Bun (pinned)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.1"
+      - name: Install host dependencies
+        working-directory: studio/host
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install Rust (pinned)
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Build the app
+        run: mac/bundle.sh "$RUNNER_TEMP/app"
+      - name: Test the host inside the app
+        working-directory: studio/host
+        run: STUDIO_APP="$RUNNER_TEMP/app/Smithers Studio.app" bun test ./test/main.test.ts
+
   wasm:
     name: Studio wasm32
     runs-on: ubuntu-latest

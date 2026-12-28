@@ -14,7 +14,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library \
   mac/Dictation.swift -o StudioDictation
 ```
 
-Copy the result to `Contents/Helpers/StudioDictation` in the app bundle.
+[`bundle.sh`](bundle.sh) builds the helper with its embedded `Info.plist` and puts it at `Contents/Helpers/StudioDictation` in the app bundle.
 
 ## Test
 

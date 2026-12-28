@@ -1,6 +1,6 @@
 # Studio
 
-Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host, the browser surface and the native app run from this checkout. There is no signed download yet.
+Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host, the browser surface and the native app run from this checkout or from an app bundle that you build. There is no signed download yet.
 
 | Path | Contents |
 |---|---|
@@ -22,7 +22,7 @@ bun src/main.ts serve
 ```
 
 1. `init` writes `~/Library/Application Support/Smithers Studio/settings.json`. Nothing is allowed until you review it.
-2. Set `client.login`. Add each word of `confirmed` once it is true for your account. No program can prove them for you.
+2. Set `client.login`. If you keep more than one Claude login, set `client.profile` to the settings folder of the one to use. Add each word of `confirmed` once it is true for your account. No program can prove them for you.
 3. `check` tests each account without sending a prompt.
 4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you.
 
@@ -61,6 +61,24 @@ cargo run --locked --release -p studio-app
 - Drafts are saved on this Mac as you type and return after a restart.
 - Every step works from the keyboard. Use Tab to move and Return to activate.
 - Dictation needs the `StudioDictation` helper inside an app bundle. A development build shows **Mic off**, and typing works.
+
+### Build the app bundle
+
+This also needs the Xcode command line tools. Run it from `studio`.
+
+```sh
+mac/bundle.sh ~/Applications
+```
+
+- `Smithers Studio.app` carries its own Bun, host, browser client and dictation helper. It needs neither this checkout nor a developer tool to run.
+- The signature is ad hoc, so only the Mac that built it accepts the app. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything.
+- The first dictation asks for the microphone and for speech recognition. A rebuilt app with an ad hoc signature is new to macOS, so it asks again.
+- To write the settings without Bun, use the copy inside the app.
+
+```sh
+app=~/Applications/"Smithers Studio.app"/Contents
+"$app/Helpers/bun" "$app/Resources/studio/host/src/main.js" init --repo /path/to/repository
+```
 
 ## Tasks
 
@@ -115,11 +133,11 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ### Continuous integration
 
-[`studio.yml`](../.github/workflows/studio.yml) runs the host and native checks on macOS 27 and the `wasm32` check on Linux. It does not run the Lean verification or build the existing GUI.
+[`studio.yml`](../.github/workflows/studio.yml) runs the host, native and app bundle checks on macOS 27 and the `wasm32` check on Linux. It does not run the Lean verification or build the existing GUI.
 
 ## Limitations
 
-- There is no app bundle yet, so a development build has no dictation. The browser surface needs the host on the same Mac.
+- The app bundle is not notarized and nobody has tested dictation in it with a real voice yet. The browser surface needs the host on the same Mac.
 - `init` is the only way to add a repository. The app has no settings screen.
 - The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.

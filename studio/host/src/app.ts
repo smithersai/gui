@@ -165,6 +165,7 @@ export function connectClient({ client, route }: ModelSettings, stateDir: string
   if (client.kind === "claude-max") {
     return createClaudeMaxWorker({
       program: client.program, stateDir, login: client.login, route,
+      ...(client.profile === undefined ? {} : { profile: client.profile }),
       attest: { aliasNamesLogin: true, planCoversUse: true, extraUsageOff: true, singleProfile: true }
     })
   }
@@ -179,6 +180,7 @@ export function connectClient({ client, route }: ModelSettings, stateDir: string
 
 const MODEL_REASONS: Readonly<Record<string, string>> = {
   unsafe_program: "The client program is missing or another user can change it.",
+  unsafe_profile: "The client profile folder is missing or another user can change it.",
   client_unavailable: "The client program could not start.",
   client_failed: "The client program stopped with an error.",
   client_unsupported: "This client version is not supported.",
