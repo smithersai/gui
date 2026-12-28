@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+mod problems;
 mod rows;
 
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ use studio_wire::{
     Subject,
 };
 
+pub use problems::Problem;
 use rows::Record;
 pub use rows::{
     Applied, Candidate, Decision, Evidence, Flow, Label, Phase, Plan, PlanRoute, Proof, ProofKind,

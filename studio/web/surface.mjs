@@ -1,5 +1,5 @@
 import {
-  node, button, icon, put, message, sheet, facts, phaseName, createReview
+  node, button, icon, put, message, sheet, facts, phaseName, problemOf, createReview
 } from "./review.mjs"
 
 const encoder = new TextEncoder()
@@ -55,7 +55,8 @@ function needsAttention(task) {
 function searchText(task, repo) {
   return [
     task.id, task.text, task.branch, task.plan.repo, repo?.name, task.plan.route.id,
-    task.plan.route.provider, task.phase, task.problem, task.note, task.decision?.id,
+    task.plan.route.provider, task.phase, task.problem, task.problem && problemOf(task.problem).what,
+    task.note, task.decision?.id,
     task.applied?.branch, task.applied?.commit, task.candidate?.digest,
     ...task.proofs.map(p => `${p.id} ${p.verdict ?? ""}`),
     ...task.runs.map(r => `${r.flow} ${r.id} ${r.ref ?? ""}`)
@@ -562,7 +563,7 @@ export function mount(root, port) {
         put(item.firstChild, name)
         const detail = state?.suggestions.length ? "Transcript to review" :
           state?.editing ? `Unsent · r${state.draft.revision}` :
-          task.problem || phaseName(task)
+          task.problem ? problemOf(task.problem).what : phaseName(task)
         const subtitle = duplicate ? `${task.id} · ${detail}` : detail
         item.lastChild.classList.toggle("clip", !duplicate)
         put(item.lastChild, subtitle)

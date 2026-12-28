@@ -154,8 +154,8 @@ pub fn runs(task: &Task) -> Div {
     if let Some(message) = &task.note {
         body = body.child(div().line_height(px(25.)).child(message.clone()));
     }
-    if let Some(problem) = &task.problem {
-        body = body.child(note(problem.replace('_', " ")).text_color(rgb(RED)));
+    if let Some(problem) = task.problem_text() {
+        body = body.child(note(problem).text_color(rgb(RED)));
     }
     if let Some(applied) = &task.applied {
         body = body
@@ -167,6 +167,26 @@ pub fn runs(task: &Task) -> Div {
             .child(mono(&applied.commit));
     }
     body
+}
+
+/// Why no branch can be created now. The result above already says when one exists.
+fn hold<'a>(task: &Task, code: &'a str) -> Option<&'a str> {
+    Some(match code {
+        "outcome_unknown" => {
+            "Studio is checking what happened. New work can start when the check ends."
+        }
+        "busy" if task.runs.iter().any(|run| run.withdrawn) => {
+            "Earlier workers have not confirmed they stopped. Branch creation is on hold."
+        }
+        "busy" => "The required evidence is not complete yet.",
+        "stopped" => "Work was stopped. Send the request again to start a new revision.",
+        "proof_failed" => {
+            "Required evidence failed. Read the results, then recheck or change the request."
+        }
+        "proof_missing" => "Required evidence is incomplete. Recheck the missing results.",
+        "already_applied" => return None,
+        other => other,
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -577,7 +597,9 @@ impl<P: Port> WorkingPage<P> {
                     enabled,
                 ));
         } else if let Some(code) = &task.blocked {
-            actions = actions.child(note(format!("Blocked · {}", code.replace('_', " "))));
+            if let Some(reason) = hold(task, code) {
+                actions = actions.child(note(reason.to_owned()));
+            }
         } else {
             let enabled = ready && task.phase == Phase::Review;
             actions = actions.child(primary(

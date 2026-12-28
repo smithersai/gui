@@ -70,7 +70,7 @@ The `git` module gives each attempt its own checkout. Applying an approved chang
 
 ## Run the checks
 
-You need Bun 1.4.1 and rustup. Run each block from the repository root. The first run downloads dependencies. The Rust tests start the real host, so install the host dependencies first.
+You need Bun 1.4.1 and rustup. Run each block from the repository root. The first run downloads dependencies. The Rust tests start the real host, so install the host dependencies first. The browser tests need Google Chrome. They run it without a window, with a profile of their own, and it can only reach this computer.
 
 ```sh
 cd studio/host

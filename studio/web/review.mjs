@@ -1,3 +1,5 @@
+import problems from "./problems.json" with { type: "json" }
+
 const paths = {
   mic: "M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6",
   hold: "M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4",
@@ -118,13 +120,26 @@ export function phaseName(task) {
   return phases[task.phase] || "Status unavailable"
 }
 
+/** The sentence for a host code. A newer host may send a code that this page does not know. */
+export function problemOf(code) {
+  return Object.hasOwn(problems, code) ? problems[code] :
+    { what: `This step stopped with the code ${code}.`, next: "Send the request again." }
+}
+
+/** The task row names one problem. Only work without a change needs the advice about sending it again. */
+function problemText(task) {
+  if (!task.problem) return ""
+  const { what, next } = problemOf(task.problem)
+  return task.blocked === null || task.blocked === "no_candidate" ? `${what} ${next}` : what
+}
+
 function blocker(task) {
   const explanations = {
-    outcome_unknown: "The host cannot confirm what happened. Wait for it to reconcile the outcome before continuing.",
+    outcome_unknown: "Studio is checking what happened. New work can start when the check ends.",
     busy: task.runs.some(run => run.withdrawn) ?
       "Earlier workers have not confirmed they stopped. Branch creation is on hold." : "",
     stopped: "Work was stopped. Edit the request to start a new revision.",
-    no_candidate: task.phase === "failed" ? "No sealed change was reported. Review the interruption and edit the request to continue." : "",
+    no_candidate: task.phase === "failed" && !task.problem ? "The work ended without a change. Send the request again." : "",
     proof_failed: "Required evidence failed. Inspect the results and recheck or revise the request.",
     proof_missing: "Required evidence is incomplete. Recheck the missing results.",
     already_applied: ""
@@ -767,13 +782,13 @@ export function createReview(article, port, actions) {
       `Worker acknowledgement pending · r${task.revision}`
     put(acknowledgement, ack)
     message(progress, task.note)
-    message(problem, task.problem ? `Host reported ${task.problem}.` : "")
+    message(problem, problemText(task))
     message(blocked, blocker(task))
     stale.hidden = !flags.stale
     const state = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
     if (lastStatus !== state && !flags.stale) {
       lastStatus = state
-      actions.announce(`${phaseName(task)}. ${ack}. ${blocker(task)}`)
+      actions.announce(`${phaseName(task)}. ${ack}. ${problemText(task)} ${blocker(task)}`)
     }
     renderActivity()
     change.hidden = proofSection.hidden = !task.candidate

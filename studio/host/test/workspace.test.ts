@@ -355,7 +355,8 @@ test("work admitted by a lost host is held as unknown and not started", async ()
   expect(app.store.outbox().items).toHaveLength(1);
   app.reconcile(run, { commit: null, evidence: "process-group-empty" });
   await app.idle();
-  expect(taskAt(app)).toMatchObject({ phase: "failed", problem: "confirmed_ended", runs: [] });
+  // The person needs the reason, not the fact that the host closed the question.
+  expect(taskAt(app)).toMatchObject({ phase: "failed", problem: "host_lost", runs: [] });
   expect(app.store.outbox().items).toEqual([]);
   expect(app.calls).toEqual([]);
 });

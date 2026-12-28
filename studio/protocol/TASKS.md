@@ -115,7 +115,7 @@ Every launch has `flow` `run` `task` `revision` `repo` `base`.
 | `text` `plan` `branch` | Current scope, resolved plan, latest target branch |
 | `seed` | Digest or `null` |
 | `stopRequested` | Stop applies until the next revision |
-| `problem` `note` | Latest failure code and progress note, or `null` |
+| `problem` `note` | Latest failure code and progress note, or `null`. A report that closes an unknown outcome keeps the earlier code. [`problems.json`](problems.json) holds a sentence and a next action for each code. Show the code itself only when it is not listed |
 | `runs` | Up to 32 of `{ id, flow, revision, candidate, ref, status, withdrawn, at }`. Ended runs are removed |
 | `candidate` | Candidate or `null` |
 | `proofs` | One `{ id, kind, independent, verdict, log, failures }` per requirement once a candidate exists |

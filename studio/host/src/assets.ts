@@ -9,6 +9,8 @@ const PAGE = ["index.html", "style.css", "surface.mjs", "review.mjs"] as const
 export async function loadBrowser(studio: string): Promise<Map<string, Uint8Array>> {
   const assets = new Map<string, Uint8Array>()
   for (const name of PAGE) assets.set(`/${name}`, readFileSync(join(studio, "web", name)))
+  // Both clients read the same sentences. The native app compiles this file in.
+  assets.set("/problems.json", readFileSync(join(studio, "protocol", "problems.json")))
   for (const name of PAPER) assets.set(`/paper/${name}`, readFileSync(join(studio, "..", "site", "paper", name)))
   const built = await Bun.build({
     entrypoints: [join(studio, "web", "boot.ts")],

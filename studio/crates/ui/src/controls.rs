@@ -3,7 +3,7 @@ use gpui::{
     ClickEvent, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria, ScrollStrategy,
     Stateful, div, img, px, rgb, svg, uniform_list,
 };
-use studio_model::{Repo, Status};
+use studio_model::{Problem, Repo, Status};
 
 pub(super) const PAPER: u32 = 0xfaf9f6;
 pub(super) const INK: u32 = 0x20211e;
@@ -638,7 +638,11 @@ impl<P: Port> WorkingPage<P> {
                                     let detail = format!(
                                         "{} · {}",
                                         repo,
-                                        task.problem.as_deref().unwrap_or(phase(task))
+                                        task.problem
+                                            .as_deref()
+                                            .map_or(phase(task).into(), |code| {
+                                                Problem::of(code).what
+                                            })
                                     );
                                     Some(
                                         column()

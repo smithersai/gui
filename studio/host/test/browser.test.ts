@@ -1,0 +1,117 @@
+/** A real Chrome, the real page and a real host. Only the model is scripted. */
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { Chrome, type Tab } from "./support/chrome.ts"
+import { branches, type Host, launch as start, makePlace } from "./support/hosts.ts"
+import { fingerprint, git, Peer } from "./support/scripted.ts"
+
+setDefaultTimeout(90_000)
+
+const REQUEST = "append src/slug.ts export const limit = 40"
+const cleanups: Array<() => unknown> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+async function launch(...words: Parameters<typeof start>): Promise<Host> {
+  const host = await start(...words)
+  cleanups.push(host.kill)
+  return host
+}
+async function open(delay: number) {
+  const place = makePlace()
+  cleanups.push(place.remove)
+  const [host, chrome] = await Promise.all([launch(place.home, place.project, delay), Chrome.open()])
+  cleanups.push(chrome.close)
+  return { ...place, host, chrome }
+}
+async function pair(tab: Tab, code: string): Promise<void> {
+  await tab.click("Connect host")
+  await tab.type("dialog[open] input", code)
+  await tab.click("Connect")
+  await tab.until("the page is online", `[...document.querySelectorAll(".online")].some((item) => item.checkVisibility())`)
+}
+/** Set STUDIO_PICTURES to a folder to see what the tests saw. */
+const picture = async (tab: Tab, name: string): Promise<void> => {
+  const folder = process.env.STUDIO_PICTURES
+  if (folder !== undefined) await tab.picture(`${folder}/${name}.png`)
+}
+async function request(tab: Tab, text = REQUEST): Promise<void> {
+  await tab.type("#request", text)
+  await tab.pick("Repository", "Orchard")
+  await tab.pick("Model for this request", "builder")
+  await tab.click("Start")
+}
+
+test("a person takes a task from the browser to a branch", async () => {
+  const { base, chrome, host, project } = await open(0)
+  const before = fingerprint(project)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  await picture(tab, "start")
+  await request(tab)
+  await tab.shows("+export const limit = 40")
+  await picture(tab, "review")
+  await tab.click("Create branch…")
+  await tab.click("Review decision…")
+  await tab.shows("Nothing is pushed.")
+  await picture(tab, "decision")
+  // A script on the page cannot decide for the person, even after the time to read has passed.
+  await Bun.sleep(500)
+  await tab.read(`[...document.querySelectorAll("dialog[open] button")].find((item) => item.innerText.trim() === "Create local branch").click()`)
+  await Bun.sleep(300)
+  expect(branches(project)).toEqual(["main"])
+  await tab.click("Create local branch")
+  await tab.shows("Local branch created")
+  await picture(tab, "branch")
+
+  const branch = branches(project).find((name) => name !== "main") ?? ""
+  expect(branch).toMatch(/^smithers\/[0-9a-f-]{36}-r1$/)
+  expect(git(project, "rev-parse", `${branch}^`)).toBe(base)
+  expect(git(project, "show", `${branch}:src/slug.ts`)).toEndWith("export const limit = 40")
+  expect(fingerprint(project)).toEqual(before)
+  expect(tab.problems).toEqual([])
+  // The pairing code stays out of everything that the browser keeps.
+  expect(await tab.read("JSON.stringify(localStorage) + location.href + document.cookie")).not.toContain(host.tokens.web)
+})
+
+test("the native app starts, the browser continues and a reload keeps the draft", async () => {
+  const { base, chrome, host } = await open(1_000)
+  const native = await Peer.native(host.socket, host.tokens.native)
+  await native.until(() => native.row("route", "builder")?.ready === true && native.row("repo", "orchard")?.ready === true)
+  const id = await native.start(REQUEST, base)
+  native.close()
+
+  const tab = await chrome.visit(host.url)
+  await tab.type("#request", "typed before pairing")
+  await pair(tab, host.tokens.web)
+  await tab.click(REQUEST)
+  await tab.shows("+export const limit = 40")
+  await tab.click("New work")
+  await tab.type("#request", "the next idea")
+  // The page saves a quarter of a second after the last key.
+  await Bun.sleep(400)
+  await tab.call("Page.reload")
+  await pair(tab, host.tokens.web)
+  await tab.until("the draft is back", `document.querySelector("#request")?.value === "the next idea"`)
+  await tab.shows(REQUEST)
+  expect(id).not.toBe("")
+  expect(tab.problems).toEqual([])
+})
+
+test("a crashed host is found again and the prompt is not repeated", async () => {
+  const { chrome, home, host, project, prompts } = await open(60_000)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  await request(tab)
+  await tab.shows("Request accepted")
+  while (prompts().length === 0) await Bun.sleep(10)
+  await host.kill()
+  await tab.until("the page says that it is offline", `![...document.querySelectorAll(".online")].some((item) => item.checkVisibility())`)
+  expect(await tab.text()).toContain(REQUEST)
+  await launch(home, project, 0)
+  // The page keeps its pairing in memory and finds the next host by itself.
+  await tab.until("the task says what happened and what to do", `
+    document.querySelector("article")?.innerText.includes("Studio stopped while this step was running. Send the request again.")`, 40_000)
+  await picture(tab, "failed")
+  expect(prompts()).toEqual(["builder"])
+  expect(branches(project)).toEqual(["main"])
+})

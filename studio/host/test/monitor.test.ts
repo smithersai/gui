@@ -52,8 +52,8 @@ test("a log that cannot be written is counted and stops nothing", () => {
 test("the browser gets a complete page and nothing from another place", async () => {
   const assets = await loadBrowser(join(import.meta.dir, "../.."))
   expect([...assets.keys()].sort()).toEqual([
-    "/index.html", "/main.mjs", "/paper/Geist.woff2", "/paper/GeistMono.woff2", "/paper/mark.svg", "/review.mjs",
-    "/style.css", "/surface.mjs"
+    "/index.html", "/main.mjs", "/paper/Geist.woff2", "/paper/GeistMono.woff2", "/paper/mark.svg", "/problems.json",
+    "/review.mjs", "/style.css", "/surface.mjs"
   ])
   const text = (name: string): string => Buffer.from(assets.get(name) ?? []).toString("utf8")
   // Everything that the page, its styles and its modules load is in the list, or the page would break.

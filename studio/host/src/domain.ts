@@ -509,7 +509,9 @@ export function step(task: Task | null, input: Input, context: Context): Step {
       const run = task.runs.find((found) => found.id === input.run);
       if (run === undefined) return refuse("stale_run");
       const runs = input.outcome === "ended" ? without(task, run) : replaced(task, { ...run, status: "unknown" });
-      return accept({ ...task, runs, problem: run.withdrawn ? task.problem : input.code }, context);
+      // The first report of an unknown outcome says why. The report that closes it knows no better reason.
+      const kept = run.withdrawn || (run.status === "unknown" && input.outcome === "ended" && task.problem !== null);
+      return accept({ ...task, runs, problem: kept ? task.problem : input.code }, context);
     }
   }
 }

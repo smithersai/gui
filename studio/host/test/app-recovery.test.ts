@@ -1,9 +1,9 @@
 /** Ends whole hosts with SIGKILL and checks what the next one makes of the remains. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
-import { type ChildProcess, spawn } from "node:child_process"
-import { existsSync, readFileSync, rmSync } from "node:fs"
+import { existsSync } from "node:fs"
 import { join } from "node:path"
-import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
+import { branches, type Host, launch as start, makePlace } from "./support/hosts.ts"
+import { fingerprint, git, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(90_000)
 
@@ -11,49 +11,16 @@ const cleanups: Array<() => unknown> = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
-
-interface Host {
-  readonly child: ChildProcess
-  readonly url: string
-  readonly socket: string
-  readonly tokens: { readonly web: string; readonly native: string }
-  readonly kill: () => Promise<void>
+async function launch(...words: Parameters<typeof start>): Promise<Host> {
+  const host = await start(...words)
+  cleanups.push(host.kill)
+  return host
 }
-
-async function launch(home: string, project: string, delay: number): Promise<Host> {
-  const child = spawn(process.execPath, ["--no-install", join(import.meta.dir, "support/host-process.ts"), home, project, String(delay)], {
-    stdio: ["ignore", "pipe", "inherit"], env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: process.env.TMPDIR ?? "/tmp" }
-  })
-  const ended = new Promise<void>((done) => child.once("exit", () => done()))
-  cleanups.push(async () => {
-    child.kill("SIGKILL")
-    await ended
-  })
-  const line = await new Promise<string>((done, fail) => {
-    child.stdout?.once("data", (chunk: Buffer) => done(chunk.toString()))
-    child.once("exit", () => fail(new Error("the host did not start")))
-  })
-  return {
-    ...JSON.parse(line), child,
-    kill: async () => {
-      child.kill("SIGKILL")
-      await ended
-    }
-  }
-}
-
 function place() {
-  const { base, project, root } = makeProject()
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-  const home = join(root, "home")
-  const prompts = (): string[] => {
-    const path = join(home, "prompts.log")
-    return existsSync(path) ? readFileSync(path, "utf8").trimEnd().split("\n") : []
-  }
-  return { base, project, home, prompts }
+  const made = makePlace()
+  cleanups.push(made.remove)
+  return made
 }
-const branches = (project: string): string[] =>
-  git(project, "for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n")
 const REQUEST = "append src/slug.ts export const limit = 40"
 const SETTLED = new Set(["review", "stopped", "failed", "applied", "deciding"])
 

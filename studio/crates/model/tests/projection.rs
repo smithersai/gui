@@ -479,6 +479,38 @@ fn a_table_cannot_grow_without_bound() {
 }
 
 #[test]
+fn a_failure_code_becomes_a_cause_and_a_next_action() {
+    let mut model = Model::default();
+    assert_eq!(send(&mut model, welcome("e1", Door::Person)), Ok(None));
+    let mut text = |row: Value| {
+        let rows = vec![task("t1", 1, row)];
+        let mark = "c1";
+        assert_eq!(send(&mut model, snapshot(mark, 0, 1, rows)), acked(mark));
+        model.task("t1").unwrap().problem_text()
+    };
+    let cause = "The model did not answer in time.";
+    let advice = "Send the request again, or choose another model.";
+    assert_eq!(text(json!({"problem": null})), None);
+    assert_eq!(
+        text(json!({"problem": "timeout", "blocked": null})),
+        Some(format!("{cause} {advice}"))
+    );
+    assert_eq!(
+        text(json!({"problem": "timeout", "blocked": "no_candidate", "decision": null})),
+        Some(format!("{cause} {advice}"))
+    );
+    // The reason for the hold says what to do, so two different instructions never appear together.
+    assert_eq!(
+        text(json!({"problem": "timeout", "blocked": "outcome_unknown", "decision": null})),
+        Some(cause.to_owned())
+    );
+    assert_eq!(
+        text(json!({"problem": "from_a_newer_host", "blocked": null})),
+        Some("This step stopped with the code from_a_newer_host. Send the request again.".into())
+    );
+}
+
+#[test]
 fn a_large_view_changes_one_row_in_place() {
     let mut model = Model::default();
     assert_eq!(send(&mut model, welcome("e1", Door::Person)), Ok(None));

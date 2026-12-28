@@ -197,6 +197,18 @@ test("Stop is confirmed or unknown, and a new revision leads back", () => {
   expect(code(failed, revise(failed), "person")).toBe("accepted");
 });
 
+test("the reason for an unknown outcome survives the report that closes it", () => {
+  const task = working();
+  const run = live(task, "attempt");
+  const lost = settle(task, run, "unknown", "timeout");
+  expect(lost.problem).toBe("timeout");
+  expect(settle(lost, run, "unknown", "service_failed").problem).toBe("service_failed");
+  const closed = settle(lost, run, "ended", "confirmed_ended");
+  expect(taskRow(closed)).toMatchObject({ phase: "failed", problem: "timeout" });
+  // A new revision starts without the old problem.
+  expect(ok(closed, revise(closed), "person").task.problem).toBeNull();
+});
+
 test("an unknown Apply blocks everything until the host has evidence", () => {
   const ready = publish(working()).task;
   const asked = ok(ready, proposal(ready), "person").task;
