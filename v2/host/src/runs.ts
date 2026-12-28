@@ -295,7 +295,7 @@ export class Runs {
     const run = this.#run(id), repo = await this.repo(run.space), folder = this.#o.store.get("space", run.space)!.folder
     const log = new Log(this.#o.store, `${id}/${job.id}`)
     const r = await this.#shell(id, job.id, job.command!, folder, repo, log, signal)
-    return signal.aborted ? { state: "stopped", note: "Stopped." } : r.code === 0 ? { state: "done", note: `Passed in ${seconds(r.ms)}.` } : { state: "failed", note: r.why }
+    return signal.aborted ? { state: "stopped", note: "Stopped." } : r.code === 0 ? { state: "done", note: r.ms < 1000 ? "Passed." : `Passed in ${seconds(r.ms)}.` } : { state: "failed", note: r.why }
   }
   async #shell(id: string, step: string, command: string, folder: string, repo: Repo, log: Log, signal: AbortSignal): Promise<{ code: number; tail: string; why: string; ms: number }> {
     const open = this.#fence() === "none"

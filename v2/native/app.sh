@@ -18,7 +18,7 @@ else
   product="$work/build/arm64-apple-macosx/debug"
   bundle="$work/Smithers.app"
 fi
-swift build -j 4 --scratch-path "$work/build" --cache-path "$work/cache" ${args[@]+"${args[@]}"}
+swift build -j 4 ${SWIFT_FLAGS:-} --scratch-path "$work/build" --cache-path "$work/cache" ${args[@]+"${args[@]}"}
 if "$phone"; then
   contents="$bundle"; resources="$bundle"; executable="$bundle"
 else

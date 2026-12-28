@@ -139,6 +139,8 @@ struct DeviceFailure: LocalizedError { let message: String; init(_ message: Stri
     #else
     guard UIApplication.shared.applicationState != .active else { return }
     #endif
+    // Outside of an app bundle the system throws here, for example in a test.
+    guard Bundle.main.bundleIdentifier != nil else { return }
     let center = UNUserNotificationCenter.current(); center.delegate = self
     center.setNotificationCategories([UNNotificationCategory(identifier: "question", actions: [UNNotificationAction(identifier: "show", title: "Show question", options: .foreground)], intentIdentifiers: [])])
     let id = UUID().uuidString; actions[id] = pressed
