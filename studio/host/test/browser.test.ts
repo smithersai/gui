@@ -108,6 +108,14 @@ test("a short task fills the window, and a long request folds", async () => {
   expect(await tab.read<number>(lines)).toBeGreaterThan(6)
   await tab.click("Show less")
   expect(await tab.read<number>(lines)).toBe(6)
+
+  // Two tasks with one title are told apart by the start of their ids, as their branches are.
+  await tab.click("New work")
+  await request(tab)
+  const rows = `[...document.querySelectorAll(".task-link")].map((row) => row.innerText)`
+  await tab.until("three tasks are listed", `${rows}.length === 3`)
+  const twins = (await tab.read<string[]>(rows)).filter((row) => row.startsWith(`${REQUEST}\n`))
+  expect(twins.map((row) => /\n[0-9a-f]{8} · \w/.test(row))).toEqual([true, true])
   expect(tab.problems).toEqual([])
 })
 

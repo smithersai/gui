@@ -573,7 +573,7 @@ export function mount(root, port) {
         const detail = state?.suggestions.length ? "Transcript to review" :
           state?.editing ? `Unsent · r${state.draft.revision}` :
           task.problem ? problemOf(task.problem).what : phaseName(task)
-        const subtitle = duplicate ? `${task.id} · ${detail}` : detail
+        const subtitle = duplicate ? `${task.id.slice(0, 8)} · ${detail}` : detail
         item.lastChild.classList.toggle("clip", !duplicate)
         put(item.lastChild, subtitle)
         item.title = `${name} · ${subtitle}`
