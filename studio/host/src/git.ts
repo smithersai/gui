@@ -128,6 +128,12 @@ export interface Target {
   readonly revision: number
 }
 
+/** `found` is the branch's commit, or null when there is no such branch. */
+export interface BranchState {
+  readonly found: string | null
+  readonly holds: boolean
+}
+
 export type ApplyOutcome =
   | { readonly kind: "applied" | "already_applied"; readonly ref: string; readonly commit: string }
   /** A null `found` means that another ref or a lock blocks this name. */
@@ -337,6 +343,20 @@ export class GitWorkspaces {
     const gitDir = await this.#repository(project)
     const entries = await this.#list(["ls-tree", "-r", "-z", "--full-tree", commit], { gitDir })
     return entries.filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1))
+  }
+
+  /**
+   * Observes the branch of one revision. `holds` tells whether it is at `commit` or grew from it, so a
+   * person who already continued on the branch does not make a finished Apply look lost.
+   */
+  async branch(project: string, task: string, revision: number, commit: string): Promise<BranchState> {
+    requireObjectId("commit", commit)
+    const gitDir = await this.#repository(project)
+    const found = await this.#resolve(gitDir, branchRef(task, revision))
+    if (found === null) return { found, holds: false }
+    if (found === commit) return { found, holds: true }
+    const { code } = await this.#exec(["merge-base", "--is-ancestor", commit, found], { gitDir, allow: [0, 1, 128] })
+    return { found, holds: code === 0 }
   }
 
   /** Creates the checkout, or returns the existing one for the same work and commit. */

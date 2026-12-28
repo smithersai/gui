@@ -1,0 +1,291 @@
+/**
+ * The settings file of one person. It is the only place where repositories, models and agents get
+ * permission. The host never reads permission from a repository, a client or a model.
+ *
+ *   const settings = readSettings("/Users/me/Library/Application Support/Smithers Studio/settings.json")
+ *
+ *   {
+ *     "version": 1,
+ *     "author": { "name": "Ada", "email": "ada@example.com" },
+ *     "repositories": [
+ *       { "id": "orchard", "name": "Orchard", "path": "/Users/ada/orchard", "folders": ["src/"] }
+ *     ],
+ *     "models": [
+ *       {
+ *         "id": "opus", "name": "Claude Opus", "role": "build", "family": "opus",
+ *         "model": "claude-opus-5-6", "effort": "xhigh", "account": "Personal Max",
+ *         "client": { "kind": "claude-max", "program": "/Users/ada/.local/bin/claude", "login": "ada@example.com" },
+ *         "confirmed": ["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile"]
+ *       }
+ *     ],
+ *     "checks": ["merge-markers"],
+ *     "reviewer": null,
+ *     "agents": []
+ *   }
+ *
+ * Every problem names the field and says what it must hold, so a person can fix the file without
+ * reading this code. Unknown fields are refused, because a typo must not silently drop a limit.
+ */
+import { lstatSync, readFileSync, realpathSync } from "node:fs"
+import { isAbsolute } from "node:path"
+import { PERMISSIONS, type Permission } from "./attachment.ts"
+import { isFolder, isSourcePath } from "./changes.ts"
+import { CLAUDE_MAX_ROUTE, type WorkerRoute } from "./worker.ts"
+
+export const MAX_SETTINGS_BYTES = 256 * 1024
+const MAX_ENTRIES = 32
+const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
+/** Agents wait at most this long before a person has to approve them again. */
+export const MAX_AGENT_HOURS = 24 * 7
+
+/** What the operator confirms about each client, because no program can prove it. */
+export const CONFIRMATIONS = {
+  "claude-max": ["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile"],
+  "codex-chatgpt": [
+    "account-names-login", "plan-covers-use", "extra-usage-off", "profile-locked", "no-local-extensions",
+    "no-auto-update"
+  ]
+} as const
+export type ClientKind = keyof typeof CONFIRMATIONS
+
+export type ClientSettings =
+  | { readonly kind: "claude-max"; readonly program: string; readonly login: string }
+  | { readonly kind: "codex-chatgpt"; readonly program: string; readonly profile: string }
+
+export interface RepositorySettings {
+  readonly id: string
+  readonly name: string
+  /** Canonical path of the main checkout. */
+  readonly path: string
+  readonly folders: readonly string[]
+  readonly files: readonly string[]
+  readonly create: readonly string[]
+}
+
+export interface ModelSettings {
+  readonly name: string
+  readonly role: "build" | "ui" | "review"
+  readonly route: WorkerRoute
+  readonly client: ClientSettings
+  /** Confirmations that are still missing. The model stays unavailable until this is empty. */
+  readonly unconfirmed: readonly string[]
+}
+
+export interface AgentSettings {
+  readonly id: string
+  readonly name: string
+  readonly repository: string
+  readonly model: string
+  readonly may: readonly Permission[]
+  readonly hours: number
+}
+
+export interface Settings {
+  readonly author: { readonly name: string; readonly email: string }
+  readonly repositories: readonly RepositorySettings[]
+  readonly models: readonly ModelSettings[]
+  readonly checks: ReadonlyArray<"merge-markers">
+  /** Id of the review model that must pass every change, or null. */
+  readonly reviewer: string | null
+  readonly agents: readonly AgentSettings[]
+  /** Fixed browser port, or null to keep the port that the host picked first. */
+  readonly port: number | null
+}
+
+/** The message names a field and never repeats its value, so it is safe to log. */
+export class SettingsError extends Error {
+  override readonly name = "SettingsError"
+}
+
+function refuse(field: string, need: string): never {
+  throw new SettingsError(`${field} ${need}`)
+}
+
+type Fields = Readonly<Record<string, unknown>>
+
+function fields(value: unknown, at: string, required: readonly string[], optional: readonly string[] = []): Fields {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) refuse(at, "must be an object")
+  const known = new Set([...required, ...optional])
+  for (const name of Object.keys(value)) if (!known.has(name)) refuse(`${at}.${name}`, "is not a known setting")
+  for (const name of required) if (!Object.hasOwn(value, name)) refuse(`${at}.${name}`, "is missing")
+  return value as Fields
+}
+
+function list(value: unknown, at: string, most = MAX_ENTRIES): readonly unknown[] {
+  if (!Array.isArray(value) || value.length > most) refuse(at, `must be a list of at most ${most} entries`)
+  return value
+}
+
+function text(value: unknown, at: string, most = 200): string {
+  if (
+    typeof value !== "string" || value.trim() === "" || value !== value.trim() || Buffer.byteLength(value) > most ||
+    /[\p{Cc}\p{Cs}]/u.test(value)
+  ) {
+    refuse(at, `must be plain text of at most ${most} bytes`)
+  }
+  return value
+}
+
+function identifier(value: unknown, at: string): string {
+  if (typeof value !== "string" || !ID.test(value)) {
+    refuse(at, "must hold 1 to 40 lowercase letters, digits or hyphens")
+  }
+  return value
+}
+
+function choice<T extends string>(value: unknown, at: string, known: readonly T[]): T {
+  const found = known.find((item) => item === value)
+  if (found === undefined) refuse(at, `must be one of ${known.join(", ")}`)
+  return found
+}
+
+function path(value: unknown, at: string): string {
+  if (typeof value !== "string" || !isAbsolute(value)) refuse(at, "must be an absolute path")
+  return value
+}
+
+function canonical(value: unknown, at: string): string {
+  try {
+    return realpathSync(path(value, at))
+  } catch (error) {
+    if (error instanceof SettingsError) throw error
+    refuse(at, "does not exist or cannot be opened")
+  }
+}
+
+function unique<T>(items: readonly T[], key: (item: T) => string, at: string): readonly T[] {
+  if (new Set(items.map(key)).size !== items.length) refuse(at, "must not repeat an entry")
+  return items
+}
+
+function repository(value: unknown, at: string): RepositorySettings {
+  const item = fields(value, at, ["id", "name", "path"], ["folders", "files", "create"])
+  const paths = (name: "create" | "files"): string[] =>
+    list(item[name] ?? [], `${at}.${name}`, 256).map((entry, index) => {
+      if (typeof entry !== "string" || !isSourcePath(entry)) {
+        refuse(`${at}.${name}[${index}]`, "must be a relative path to a source file")
+      }
+      return entry
+    })
+  const folders = list(item.folders ?? [], `${at}.folders`).map((entry, index) => {
+    if (typeof entry !== "string" || !isFolder(entry)) {
+      refuse(`${at}.folders[${index}]`, 'must be a relative folder that ends in a slash, such as "src/", or "./" for all')
+    }
+    return entry
+  })
+  const files = paths("files")
+  const create = paths("create")
+  if (folders.length + files.length + create.length === 0) {
+    refuse(at, "must allow at least one folder or file, or no model can work in it")
+  }
+  return {
+    id: identifier(item.id, `${at}.id`), name: text(item.name, `${at}.name`), path: canonical(item.path, `${at}.path`),
+    folders, files, create
+  }
+}
+
+function client(value: unknown, at: string): ClientSettings {
+  const kind = choice((fields(value, at, ["kind"], ["login", "profile", "program"])).kind, `${at}.kind`,
+    Object.keys(CONFIRMATIONS) as ClientKind[])
+  if (kind === "claude-max") {
+    const { login, program } = fields(value, at, ["kind", "program", "login"])
+    return { kind, program: path(program, `${at}.program`), login: text(login, `${at}.login`) }
+  }
+  const { profile, program } = fields(value, at, ["kind", "program", "profile"])
+  return { kind, program: path(program, `${at}.program`), profile: path(profile, `${at}.profile`) }
+}
+
+function model(value: unknown, at: string): ModelSettings {
+  const item = fields(value, at, ["id", "name", "role", "family", "model", "effort", "account", "client", "confirmed"])
+  const run = client(item.client, `${at}.client`)
+  const needed: readonly string[] = CONFIRMATIONS[run.kind]
+  const confirmed = list(item.confirmed, `${at}.confirmed`).map((entry, index) =>
+    choice(entry, `${at}.confirmed[${index}]`, needed))
+  const service = run.kind === "claude-max"
+    ? { provider: CLAUDE_MAX_ROUTE.provider, payer: CLAUDE_MAX_ROUTE.payer, destination: CLAUDE_MAX_ROUTE.destination }
+    : { provider: "openai", payer: "chatgpt-subscription", destination: "openai" }
+  return {
+    name: text(item.name, `${at}.name`),
+    role: choice(item.role, `${at}.role`, ["build", "ui", "review"]),
+    client: run,
+    unconfirmed: needed.filter((name) => !confirmed.includes(name)),
+    route: {
+      id: identifier(item.id, `${at}.id`),
+      ...service,
+      family: text(item.family, `${at}.family`, 40),
+      account: text(item.account, `${at}.account`),
+      model: text(item.model, `${at}.model`),
+      effort: text(item.effort, `${at}.effort`, 40)
+    }
+  }
+}
+
+function agent(value: unknown, at: string, settings: Pick<Settings, "models" | "repositories">): AgentSettings {
+  const item = fields(value, at, ["id", "name", "repository", "model", "may"], ["hours"])
+  const repositoryId = identifier(item.repository, `${at}.repository`)
+  const modelId = identifier(item.model, `${at}.model`)
+  if (!settings.repositories.some(({ id }) => id === repositoryId)) refuse(`${at}.repository`, "is not listed in repositories")
+  if (!settings.models.some(({ role, route }) => role !== "review" && route.id === modelId)) {
+    refuse(`${at}.model`, "is not a build or ui model in models")
+  }
+  const hours = item.hours ?? 8
+  if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 1 || hours > MAX_AGENT_HOURS) {
+    refuse(`${at}.hours`, `must be a whole number from 1 to ${MAX_AGENT_HOURS}`)
+  }
+  const may = list(item.may, `${at}.may`).map((entry, index) => choice(entry, `${at}.may[${index}]`, PERMISSIONS))
+  return {
+    id: identifier(item.id, `${at}.id`), name: text(item.name, `${at}.name`), repository: repositoryId, model: modelId,
+    may: unique(may, (entry) => entry, `${at}.may`), hours
+  }
+}
+
+/** Reads settings that were already parsed. Paths are resolved here, so they must exist. */
+export function parseSettings(value: unknown): Settings {
+  const root = fields(value, "settings", ["version", "author", "repositories", "models"],
+    ["checks", "reviewer", "agents", "port"])
+  if (root.version !== 1) refuse("settings.version", "must be 1")
+  const by = fields(root.author, "settings.author", ["name", "email"])
+  const author = { name: text(by.name, "settings.author.name"), email: text(by.email, "settings.author.email") }
+  if (/[<>]/.test(author.name + author.email)) refuse("settings.author", "must not contain < or >")
+  const repositories = list(root.repositories, "settings.repositories").map((item, index) =>
+    repository(item, `settings.repositories[${index}]`))
+  const models = list(root.models, "settings.models").map((item, index) => model(item, `settings.models[${index}]`))
+  unique(repositories, ({ id }) => id, "settings.repositories")
+  unique(repositories, (item) => item.path, "settings.repositories")
+  unique(models, ({ route }) => route.id, "settings.models")
+  const checks = unique(
+    list(root.checks ?? [], "settings.checks").map((item, index) =>
+      choice(item, `settings.checks[${index}]`, ["merge-markers"] as const)),
+    (item) => item, "settings.checks")
+  const reviewer = root.reviewer === undefined || root.reviewer === null ? null
+    : identifier(root.reviewer, "settings.reviewer")
+  if (reviewer !== null && !models.some(({ role, route }) => role === "review" && route.id === reviewer)) {
+    refuse("settings.reviewer", "must name a model whose role is review")
+  }
+  const agents = unique(
+    list(root.agents ?? [], "settings.agents").map((item, index) =>
+      agent(item, `settings.agents[${index}]`, { models, repositories })),
+    ({ id }) => id, "settings.agents")
+  const port = root.port ?? null
+  if (port !== null && (typeof port !== "number" || !Number.isInteger(port) || port < 1024 || port > 65_535)) {
+    refuse("settings.port", "must be a whole number from 1024 to 65535")
+  }
+  return { author, repositories, models, checks, reviewer, agents, port }
+}
+
+/** Reads the file only when no other user can have written it. */
+export function readSettings(file: string): Settings {
+  const info = lstatSync(file, { throwIfNoEntry: false })
+  if (info === undefined) throw new SettingsError(`There is no settings file at ${file}`)
+  if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) {
+    throw new SettingsError("The settings file must be a regular file that only you can change")
+  }
+  if (info.size > MAX_SETTINGS_BYTES) throw new SettingsError("The settings file is too large")
+  let value: unknown
+  try {
+    value = JSON.parse(readFileSync(file, "utf8"))
+  } catch {
+    throw new SettingsError("The settings file is not valid JSON")
+  }
+  return parseSettings(value)
+}

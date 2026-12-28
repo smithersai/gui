@@ -1,0 +1,235 @@
+/**
+ * The command line of Studio. The native app starts `serve` and everything else is for people.
+ *
+ *   bun src/main.ts init --repo PATH      writes a settings file to review
+ *   bun src/main.ts check                 explains the settings and tests every account
+ *   bun src/main.ts serve                 runs the host until it is stopped
+ *   bun src/main.ts pair                  prints the browser address and its pairing code
+ *   bun src/main.ts mcp AGENT             connects an agent over standard input and output
+ *   bun src/main.ts status                tells whether the host runs and what it recorded last
+ *   bun src/main.ts stop                  ends the host and keeps all work
+ *
+ * `--home PATH` selects another private folder. Exit codes are 0 for success, 1 for a problem that the
+ * message explains and 2 for a wrong command.
+ */
+import { spawnSync } from "node:child_process"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
+import { homedir } from "node:os"
+import { basename, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { parseArgs } from "node:util"
+import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
+import { loadBrowser } from "./assets.ts"
+import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
+
+const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
+const USAGE = `Usage: studio <init|check|serve|pair|mcp|status|stop> [--home PATH]
+  init --repo PATH   write a settings file for one repository, then review it
+  check              explain the settings and test every account
+  serve              run the host until it is stopped
+  pair               print the browser address and its pairing code
+  mcp AGENT          connect an agent from settings over standard input and output
+  status             show whether the host runs
+  stop               end the host and keep all work`
+
+/** Carries a message for the person who typed the command. */
+class Stop extends Error {}
+const say = (line: string): void => void process.stdout.write(`${line}\n`)
+
+interface Session {
+  readonly pid: number
+  readonly url: string
+  readonly socket: string
+}
+
+/**
+ * The running host, or null. Only an answer on its private socket counts. The process id alone proves
+ * nothing, because after a crash the system may give it to a program that `stop` must never end.
+ */
+async function readSession(home: string): Promise<Session | null> {
+  let found: Session
+  try {
+    found = JSON.parse(readFileSync(join(home, "run", SESSION_FILE), "utf8")) as Session
+  } catch {
+    return null
+  }
+  const socket = connect(found.socket)
+  const answers = await new Promise<boolean>((done) => {
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+  socket.destroy()
+  return answers ? found : null
+}
+
+async function requireSession(home: string): Promise<Session> {
+  const session = await readSession(home)
+  if (session === null) throw new Stop("Studio is not running. Start it with: studio serve")
+  return session
+}
+
+const settingsFile = (home: string): string => join(home, "settings.json")
+
+async function serve(home: string): Promise<void> {
+  const studio = await openStudio({ home, settings: readSettings(settingsFile(home)), assets: await loadBrowser(STUDIO) })
+  const done = Promise.withResolvers<void>()
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(name, () => done.resolve())
+  // One line for the app that started this process. It holds no token.
+  say(JSON.stringify({ ready: true, url: studio.url, socket: studio.socket }))
+  await done.promise
+  await studio.close()
+}
+
+async function pair(home: string): Promise<void> {
+  const { url } = await requireSession(home)
+  const { web } = JSON.parse(readFileSync(join(home, "run", "identity.json"), "utf8")) as { web: string }
+  say(`Open ${url}`)
+  say(`Pairing code: ${web}`)
+  say("Give this code to nobody. Whoever has it can approve work as you.")
+}
+
+async function mcp(home: string, agent: string): Promise<void> {
+  if (!/^[a-z0-9-]{1,40}$/.test(agent)) throw new Stop("Name an agent from settings.json.")
+  await requireSession(home)
+  const path = join(home, "run", `agent-${agent}.sock`)
+  if (!existsSync(path)) throw new Stop("Settings do not list this agent.")
+  const socket = connect(path)
+  const done = Promise.withResolvers<void>()
+  socket.once("error", () => done.reject(new Stop("The Studio host ended this connection.")))
+  socket.once("close", () => done.resolve())
+  process.stdin.pipe(socket)
+  socket.pipe(process.stdout)
+  await done.promise
+}
+
+function find(name: string): string | null {
+  for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
+    const path = join(folder, name)
+    if (folder !== "" && existsSync(path)) return realpathSync(path)
+  }
+  return null
+}
+
+const gitConfig = (repo: string, key: string): string =>
+  spawnSync(GIT, ["-C", repo, "config", "--get", key], { encoding: "utf8" }).stdout.trim()
+
+/** Writes what this computer can tell and leaves every permission open for the person to give. */
+function init(home: string, repo: string | undefined): void {
+  if (repo === undefined) throw new Stop("Name the repository with --repo PATH.")
+  const file = settingsFile(home)
+  if (existsSync(file)) throw new Stop(`Settings already exist at ${file}. Edit that file.`)
+  const path = realpathSync(resolve(repo))
+  if (!existsSync(join(path, ".git")) || !lstatSync(join(path, ".git")).isDirectory()) {
+    throw new Stop("That folder is not the main checkout of a Git repository.")
+  }
+  const folders = ["src/", "lib/", "app/", "test/", "tests/", "docs/"].filter((name) => existsSync(join(path, name)))
+  const claude = find("claude")
+  const id = basename(path).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "repository"
+  const settings = {
+    version: 1,
+    author: { name: gitConfig(path, "user.name") || "Your name", email: gitConfig(path, "user.email") || "you@example.com" },
+    repositories: [{ id, name: basename(path), path, folders: folders.length > 0 ? folders : ["./"] }],
+    models: [{
+      id: "opus", name: "Claude Opus", role: "build", family: "opus", model: "claude-opus-5-6", effort: "xhigh",
+      account: "Personal Max", client: { kind: "claude-max", program: claude ?? "/path/to/claude", login: "you@example.com" },
+      confirmed: []
+    }],
+    checks: ["merge-markers"], reviewer: null, agents: []
+  }
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" })
+  say(`Wrote ${file}`)
+  say("Review it before you start.")
+  say(`1. ${settings.repositories[0]?.folders.join(" ")} in ${id} may be sent to the model and changed in private copies.`)
+  say("2. Set client.login to the address that is signed in to Claude Code.")
+  say(`3. Add these words to "confirmed" once each one is true. ${CONFIRMATIONS["claude-max"].join(", ")}`)
+  say("Then run: studio check")
+}
+
+async function check(home: string): Promise<void> {
+  const settings = readSettings(settingsFile(home))
+  for (const { files, create, folders, name, path } of settings.repositories) {
+    say(`${name} at ${path}`)
+    say(`  models may read and change: ${[...folders, ...files, ...create].join(" ")}`)
+  }
+  const scratch = join(home, "check")
+  let ready = 0
+  for (const model of settings.models) {
+    const { name, role, route, unconfirmed } = model
+    say(`${name} (${role}) ${route.model} at ${route.effort} on ${route.account}, paid by ${route.payer}`)
+    if (unconfirmed.length > 0) {
+      say(`  not ready: confirm ${unconfirmed.join(", ")} in settings.json`)
+      continue
+    }
+    mkdirSync(scratch, { recursive: true, mode: 0o700 })
+    try {
+      await connectClient(model, realpathSync(scratch)).inspect(new AbortController().signal)
+      ready += 1
+      say("  ready: the account, model and effort were confirmed. No prompt was sent.")
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unexpected"
+      say(`  not ready: ${code}`)
+    }
+  }
+  if (ready === 0) throw new Stop("No model is ready yet, so tasks cannot start. Everything else works.")
+}
+
+async function status(home: string): Promise<void> {
+  const { pid, url } = await requireSession(home)
+  say(`Studio runs at ${url} (process ${pid})`)
+  const log = join(home, "logs", "host.jsonl")
+  if (existsSync(log)) for (const line of readFileSync(log, "utf8").trimEnd().split("\n").slice(-8)) say(line)
+}
+
+async function stop(home: string): Promise<void> {
+  const { pid } = await requireSession(home)
+  process.kill(pid, "SIGTERM")
+  for (let waited = 0; waited < 15_000; waited += 50) {
+    if ((await readSession(home)) === null) return say("Studio stopped. Unfinished work is kept and shown at the next start.")
+    await Bun.sleep(50)
+  }
+  throw new Stop("Studio is still ending its work. Check again shortly.")
+}
+
+async function main(): Promise<number> {
+  let values: { home?: string; repo?: string }
+  let words: string[]
+  try {
+    ({ values, positionals: words } = parseArgs({
+      args: process.argv.slice(2), allowPositionals: true,
+      options: { home: { type: "string" }, repo: { type: "string" } }
+    }))
+  } catch {
+    process.stderr.write(`${USAGE}\n`)
+    return 2
+  }
+  const [command, name] = words
+  const home = resolve(values.home ?? join(homedir(), "Library", "Application Support", "Smithers Studio"))
+  if (words.length !== (command === "mcp" ? 2 : 1) || (values.repo !== undefined && command !== "init")) {
+    process.stderr.write(`${USAGE}\n`)
+    return 2
+  }
+  try {
+    switch (command) {
+      case "init": init(home, values.repo); break
+      case "check": await check(home); break
+      case "serve": await serve(home); break
+      case "pair": await pair(home); break
+      case "mcp": await mcp(home, name ?? ""); break
+      case "status": await status(home); break
+      case "stop": await stop(home); break
+      default:
+        process.stderr.write(`${USAGE}\n`)
+        return 2
+    }
+    return 0
+  } catch (error) {
+    const known = error instanceof Stop || error instanceof SettingsError || error instanceof AppError
+    process.stderr.write(`${known ? error.message : "Studio stopped because of an unexpected problem."}\n`)
+    if (!known && process.env.STUDIO_DEBUG === "1") console.error(error)
+    return 1
+  }
+}
+
+process.exit(await main())

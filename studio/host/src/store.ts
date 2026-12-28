@@ -57,6 +57,7 @@ export const LIMITS = {
   busyMs: 1_000
 } as const
 
+/** Earlier versions can corrupt a write-ahead log. See https://www.sqlite.org/wal.html */
 export const MINIMUM_SQLITE = "3.51.3"
 
 const SCHEMA_VERSION = 1

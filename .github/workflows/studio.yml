@@ -22,17 +22,17 @@ concurrency:
 env:
   # Selects this toolchain for every cargo command, whatever the runner default is.
   RUSTUP_TOOLCHAIN: "1.100.0"
-  # Bounds compiler memory on the standard runner.
-  CARGO_BUILD_JOBS: "2"
 
 jobs:
-  check:
-    name: Studio libraries
-    runs-on: macos-26
-    timeout-minutes: 20
+  host:
+    name: Studio host
+    # macOS 27. The SQLite of macOS 26 can corrupt a write-ahead log, so the host refuses to run there.
+    # https://www.sqlite.org/wal.html
+    runs-on: xcode-27
+    timeout-minutes: 15
     defaults:
       run:
-        working-directory: studio
+        working-directory: studio/host
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -43,21 +43,50 @@ jobs:
         with:
           bun-version: "1.4.1"
       - name: Install host dependencies
-        working-directory: studio/host
         run: bun install --frozen-lockfile --ignore-scripts
       - name: Check host types and tests
-        working-directory: studio/host
         env:
           # Bounds the TypeScript compiler heap.
           NODE_OPTIONS: "--max-old-space-size=3072"
         run: bun run check
+
+  native:
+    name: Studio native
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      # Bounds compiler memory on the standard runner.
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: false
+          persist-credentials: false
       - name: Install Rust (pinned)
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Test Rust
         run: cargo test --locked --workspace
       - name: Lint Rust
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  wasm:
+    name: Studio wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Install Rust (pinned)
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --no-self-update
       - name: Check Rust for wasm32
         run: cargo check --locked --workspace --target wasm32-unknown-unknown

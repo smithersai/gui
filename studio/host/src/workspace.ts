@@ -15,7 +15,7 @@
  * - It holds an exclusive host lease for `directory` before opening and until the process ends. An
  *   admission by any earlier incarnation is then known to belong to a host that is gone.
  * - `directory` is the private directory that `store` was opened in.
- * - `rows` hold public values only. They stay fixed while the workspace is open. Open again to change them.
+ * - `rows` hold public values only. `configure` replaces them, for example when HEAD moves.
  * - `enact` follows the contract in flows.ts. An attempt must await `channel.acknowledge()` after its
  *   authenticated worker has read the scope. Without that its candidate is refused.
  *
@@ -98,6 +98,7 @@ export interface Unresolved {
   readonly run: string;
   readonly task: string;
   readonly flow: Launch["flow"];
+  readonly launch: Launch;
   readonly code: string;
   /** False when delivery failed on the host side. Use `retry` once the cause is gone. */
   readonly reconcilable: boolean;
@@ -121,6 +122,8 @@ export interface Workspace {
   readonly start: () => void;
   /** Resolves when no command or delivery is in progress. Parked launches do not count. */
   readonly idle: () => Promise<void>;
+  /** Replaces the public repo and route rows and tells every listener when something changed. */
+  readonly configure: (rows: readonly Row[]) => void;
   readonly unresolved: () => Unresolved[];
   readonly reconcile: (run: string, inspection: Inspection) => void;
   /** Offers a parked launch again. This never repeats an effect. */
@@ -200,7 +203,9 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CONCURRENCY) {
     throw new StoreError("invalid_input", "concurrency");
   }
-  const config = checkedRows(options.rows);
+  let config = checkedRows(options.rows);
+  const initial = digest(config);
+  const revisions = new Map(config.map(({ id, rev, table }) => [`${table}/${id}`, rev]));
   const incarnation = randomUUID();
   const operations = new Operations(store.db, options.now);
   operations.install();
@@ -252,6 +257,9 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       return fault("store", codeOf(error));
     }
     pump();
+    notify();
+  };
+  function notify(): void {
     for (const listener of listeners) {
       try {
         listener();
@@ -259,7 +267,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
         fault("listener", codeOf(error));
       }
     }
-  };
+  }
 
   const commit = <T>(send: () => Promise<T>): Promise<T> => track(send().finally(changed));
 
@@ -303,7 +311,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     }
   };
 
-  const flows = await openFlows({ directory: options.directory, db: store.db, incarnation, isCurrent, enact });
+  const flows = await openFlows({ directory: options.directory, db: store.db, incarnation, isCurrent, enact, onWarning: (code) => fault("engine", code) });
 
   const park = (entry: Entry, code: string): void => {
     entry.state = "parked";
@@ -458,15 +466,34 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   };
 
   let shown: { epoch: string; seq: number; projection: Projection } | undefined;
+  /** Unchanged rows keep their identity. A changed or returning row moves past every earlier `rev`. */
+  const configure = (rows: readonly Row[]): void => {
+    const held = new Map(config.map((item) => [`${item.table}/${item.id}`, item]));
+    const next = checkedRows(rows).map((item) => {
+      const key = `${item.table}/${item.id}`;
+      const before = held.get(key);
+      if (before !== undefined && canonical(before.row) === canonical(item.row)) return before;
+      const rev = Math.max(item.rev, (revisions.get(key) ?? 0) + (before === undefined ? 2 : 1));
+      revisions.set(key, rev);
+      return { ...item, rev };
+    });
+    if (next.length === config.length && next.every((item, index) => item === config[index])) return;
+    config = next;
+    if (shown !== undefined) shown = { ...shown, seq: -1 };
+    notify();
+  };
   const view = (): Projection => {
     const at = store.cursor();
     if (shown !== undefined && shown.seq === at.seq && shown.epoch === at.epoch) return shown.projection;
     const { cursor, rows } = catalog.clients.tasks();
-    // The configuration is part of the epoch, so one cursor never names two different views.
+    // The first configuration is part of the epoch and a later one is part of the cursor, so one
+    // cursor never names two different views and a change reaches connected clients as a delta.
     const epoch = shown?.epoch === cursor.epoch
       ? shown.projection.epoch
-      : digest([PROJECTION_VERSION, cursor.epoch, config]);
-    const projection: Projection = { epoch, cursor: String(cursor.seq), rows: [...config, ...rows] };
+      : digest([PROJECTION_VERSION, cursor.epoch, initial]);
+    const now = digest(config);
+    const mark = now === initial ? String(cursor.seq) : `${cursor.seq}-${now.slice(0, 32)}`;
+    const projection: Projection = { epoch, cursor: mark, rows: [...config, ...rows] };
     shown = { ...cursor, projection };
     return projection;
   };
@@ -510,9 +537,10 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       pump();
     },
     idle,
+    configure,
     unresolved: () =>
       [...entries.values()].filter(({ state }) => state === "parked").map(({ claim, code, launch }) => ({
-        run: launch.run, task: launch.task, flow: launch.flow, code, reconcilable: claim !== null,
+        run: launch.run, task: launch.task, flow: launch.flow, launch, code, reconcilable: claim !== null,
       })),
     reconcile: (run, { commit: created, evidence }) => {
       const entry = parked(run);

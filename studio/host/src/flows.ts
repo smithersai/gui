@@ -46,7 +46,9 @@ import { BunRuntime } from "@smthrs/platform-bun"
 import type { Database } from "bun:sqlite"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as ManagedRuntime from "effect/ManagedRuntime"
+import * as References from "effect/References"
 import * as Schema from "effect/Schema"
 import { createHash } from "node:crypto"
 import { lstatSync, mkdirSync, realpathSync } from "node:fs"
@@ -95,6 +97,8 @@ export interface FlowOptions {
   readonly incarnation: string
   readonly isCurrent: (launch: Launch) => boolean
   readonly enact: Enact
+  /** Receives warnings of the engine as fixed words. Nothing is ever printed. It must not throw. */
+  readonly onWarning?: (code: string) => void
 }
 
 export type FlowResult =
@@ -104,6 +108,15 @@ export type FlowResult =
   | { readonly kind: "held"; readonly owner: string }
   /** `code` is a valid code for a `settled` report. */
   | { readonly kind: "unknown"; readonly code: string }
+
+/** Keeps only the words of the engine's own message, so an identifier or a value cannot follow them. */
+function warnings(report: FlowOptions["onWarning"]): Logger.Logger<unknown, void> {
+  return Logger.make(({ message }) => {
+    const [first] = Array.isArray(message) ? message : [message]
+    const words = String(first).split(/[;{(=]/, 1)[0]?.match(/[A-Za-z-]+/g) ?? []
+    report?.(words.join("_").toLowerCase().slice(0, 64) || "engine_warning")
+  })
+}
 
 export interface StudioFlows {
   /** Safe to repeat with the same launch at any time, including after a crash. */
@@ -408,7 +421,10 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
     throw flowError(error)
   }
   const runtime = ManagedRuntime.make(
-    BunRuntime.layerHost({ ...location, owner: { hostId: ENGINE_HOST } }, register)
+    BunRuntime.layerHost({ ...location, owner: { hostId: ENGINE_HOST } }, register).pipe(
+      Layer.provideMerge(Logger.layer([warnings(options.onWarning)])),
+      Layer.provideMerge(Layer.succeed(References.MinimumLogLevel, "Warn"))
+    )
   )
   try {
     await runtime.runPromise(Effect.void)

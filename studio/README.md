@@ -1,17 +1,44 @@
 # Studio
 
-Studio is a voice-first coding workspace in development beside the existing Smithers GUI. This milestone provides library foundations for native, browser and host code. There is no app to launch yet.
+Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host runs today and serves the browser surface. The native app is not finished.
 
 | Path | Contents |
 |---|---|
-| `host/` | TypeScript modules for tasks, storage, Git, speech and routing |
+| `host/` | The host program and its TypeScript modules for tasks, storage, Git, speech and routing |
+| `web/` | The browser surface that the host serves |
 | `crates/` | Rust code for native and browser targets, including `studio-wire` |
 | `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
 | `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
 
+## Run the host
+
+You need macOS 27, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.
+
+```sh
+bun src/main.ts init --repo /path/to/repository
+bun src/main.ts check
+bun src/main.ts serve
+```
+
+1. `init` writes `~/Library/Application Support/Smithers Studio/settings.json`. Nothing is allowed until you review it.
+2. Set `client.login`. Add each word of `confirmed` once it is true for your account. No program can prove them for you.
+3. `check` tests each account without sending a prompt.
+4. While `serve` runs, `bun src/main.ts pair` prints the browser address and its pairing code. Whoever has the code can approve work as you.
+
+| Command | Result |
+|---|---|
+| `status` | Shows whether the host runs and its last log lines |
+| `stop` | Ends the host and keeps all work |
+| `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |
+
+- One host runs per folder. `--home PATH` selects another folder.
+- If the host dies, the next start compares your branches with its journal. It never repeats a prompt or an approval by itself.
+- `logs/host.jsonl` holds identifiers, codes and durations. Requests, source, names and paths never enter it.
+- Every model that `settings.json` allows can read the folders you list there. Models propose text edits and run no commands.
+
 ## Tasks
 
-The host library accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. The [task rules](protocol/TASKS.md) define every payload and refusal.
+The host accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. The [task rules](protocol/TASKS.md) define every payload and refusal.
 
 - After `task.start`, each command names the revision it applies to. Outdated commands are refused, except `task.stop`.
 - Repeating an identical request never acts twice, even after a restart.
@@ -62,11 +89,14 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ### Continuous integration
 
-[`studio.yml`](../.github/workflows/studio.yml) runs the host and Rust checks on macOS. It does not run the Lean verification or build the existing GUI.
+[`studio.yml`](../.github/workflows/studio.yml) runs the host and native checks on macOS 27 and the `wasm32` check on Linux. It does not run the Lean verification or build the existing GUI.
 
 ## Limitations
 
-- Studio has no app binary, browser client or dictation.
-- The task catalog stores launches that nothing runs yet, and `speech` and `routing` are not connected to a running product.
+- There is no native app or dictation yet. The browser surface needs the host on the same Mac.
+- The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
+- A model that becomes unavailable is shown with its reason. Studio does not switch to another one by itself.
+- If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
+- The only built-in check looks for merge markers. Studio does not run your tests.
 - The `wasm32` check compiles code without running it.
 - The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.
