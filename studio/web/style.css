@@ -390,7 +390,7 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-head { border-bottom: 1px solid var(--line) }
 .sheet-head h2 { flex: 1 }
 .sheet-body { padding: 20px 24px; display: grid; gap: 16px }
-.sheet-actions { justify-content: flex-end; border-top: 1px solid var(--line) }
+.sheet-actions { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line) }
 .sheet-body input { width: 100% }
 .sheet-body .prose { max-height: 28dvh; overflow: auto; padding: 12px; background: var(--wash); border-radius: 6px }
 .sheet-body section + section { padding-top: 16px; border-top: 1px solid var(--line) }

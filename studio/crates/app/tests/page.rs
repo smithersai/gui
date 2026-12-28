@@ -388,6 +388,12 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
     app.choose("Create local branch");
     assert!(app.page().contains("Release any held keys."));
     assert_eq!(app.task().unwrap().phase, Phase::Deciding);
+    let subject = app.task().unwrap().decision.unwrap().subject;
+    assert!(!app.page().contains(&subject));
+    app.choose("Show exact identifiers");
+    assert!(app.page().contains(&subject));
+    app.choose("Hide exact identifiers");
+    assert!(!app.page().contains(&subject));
     app.wait_to_decide();
     app.choose("Create local branch");
     let applied = app.reach(Phase::Applied).applied.unwrap();

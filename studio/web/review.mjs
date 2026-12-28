@@ -396,20 +396,20 @@ function confirmation(root, task, repo, valid, press) {
   approve.disabled = true
   const decision = task.decision
   const candidate = task.candidate
+  const exact = node("details", "", node("summary", "", "Exact identifiers"), facts([
+    ["Exact ref", `refs/heads/${task.branch}`], ["Base", task.plan.base], ["Task", task.id],
+    ["Candidate", candidate.digest], ["Tree", candidate.tree], ["Diff", candidate.diff],
+    ["Files", candidate.files], ["Decision", decision.id], ["Subject SHA-256", decision.subject]
+  ]))
   body.append(
-    node("h3", "", `${repo.name} · ${repo.where}`),
     node("p", "", "Create a new local branch from this sealed change. The current checkout stays untouched. Nothing is pushed."),
     facts([
-      ["Repository", task.plan.repo], ["Branch", task.branch], ["Exact ref", `refs/heads/${task.branch}`],
-      ["Base", task.plan.base], ["Task", task.id], ["Revision", `r${task.revision}`]
+      ["Branch", task.branch], ["Repository", `${repo.name} · ${repo.where}`], ["Revision", `r${task.revision}`],
+      ["Requested by", decision.by]
     ]),
     node("div", "prose", task.text),
     node("p", "", evidenceText(task)),
-    facts([
-      ["Candidate", candidate.digest], ["Tree", candidate.tree], ["Diff", candidate.diff],
-      ["Files", candidate.files], ["Decision", decision.id], ["Requested by", decision.by],
-      ["Subject SHA-256", decision.subject]
-    ]),
+    exact,
     guard
   )
   actions.append(button("Cancel", close), approve)

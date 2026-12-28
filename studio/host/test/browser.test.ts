@@ -54,6 +54,13 @@ test("a person takes a task from the browser to a branch", async () => {
   await tab.click("Review decision…")
   await tab.shows("Nothing is pushed.")
   await picture(tab, "decision")
+  // The button is on screen without scrolling, and the identifiers are one click away.
+  const onScreen = `(() => { const button = [...document.querySelectorAll("dialog[open] button")].find((item) => item.innerText.trim() === "Create local branch"); const { bottom } = button.getBoundingClientRect(); return bottom <= innerHeight })()`
+  expect(await tab.read<boolean>(onScreen)).toBe(true)
+  expect(await tab.text()).not.toContain("Subject SHA-256")
+  await tab.read(`document.querySelector("dialog[open] summary").click()`)
+  await tab.shows("Subject SHA-256")
+  expect(await tab.read<boolean>(onScreen)).toBe(true)
   // A script on the page cannot decide for the person, even after the time to read has passed.
   await Bun.sleep(500)
   await tab.read(`[...document.querySelectorAll("dialog[open] button")].find((item) => item.innerText.trim() === "Create local branch").click()`)

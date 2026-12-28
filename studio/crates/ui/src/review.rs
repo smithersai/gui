@@ -249,6 +249,7 @@ pub(super) struct Confirmation {
     ready: Box<dyn Fn(&App) -> bool>,
     gesture: Option<Gesture>,
     retry: bool,
+    exact: bool,
 }
 
 impl Confirmation {
@@ -260,6 +261,7 @@ impl Confirmation {
             repository,
             gesture: None,
             retry: false,
+            exact: false,
             ready: Box::new(move |cx| {
                 cx.background_executor().now() - entered >= Duration::from_millis(400)
             }),
@@ -694,14 +696,32 @@ impl<P: Port> WorkingPage<P> {
             .child(mono(&task.branch).w_full().min_w_0().whitespace_normal().font_weight(FontWeight::MEDIUM))
             .child(note(format!("Task {} · r{} · Requested by {}", task.id, task.revision, decision.by)))
             .child(task.text.clone()).child(evidence(task));
-        for (name, value) in [
+        // The decision is about the words above. The identifiers are for whoever compares them.
+        let label = if open.exact {
+            "Hide exact identifiers"
+        } else {
+            "Show exact identifiers"
+        };
+        body = body.child(row().child(button(
+            "exact",
+            label,
+            true,
+            cx.listener(|p, _, _, cx| {
+                if let Some(Sheet::Confirm(open)) = &mut p.sheet {
+                    open.exact = !open.exact;
+                    cx.notify();
+                }
+            }),
+        )));
+        let exact = [
             ("Exact base", &task.plan.base),
             ("Change", &candidate.digest),
             ("Tree", &candidate.tree),
             ("Diff", &candidate.diff),
             ("Decision", &decision.id),
             ("Subject", &decision.subject),
-        ] {
+        ];
+        for (name, value) in exact.into_iter().filter(|_| open.exact) {
             // Keep tokens intact for assistive technology. An explicit width
             // lets GPUI wrap an unbroken digest at grapheme boundaries.
             body = body.child(
