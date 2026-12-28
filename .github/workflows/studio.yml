@@ -6,10 +6,12 @@ on:
     branches: [main]
     paths:
       - "studio/**"
+      - "site/paper/**"
       - ".github/workflows/studio.yml"
   pull_request:
     paths:
       - "studio/**"
+      - "site/paper/**"
       - ".github/workflows/studio.yml"
 
 permissions:
@@ -51,6 +53,10 @@ jobs:
           # Bounds the TypeScript compiler heap.
           NODE_OPTIONS: "--max-old-space-size=3072"
         run: bun run check
+      - name: Check the verification workflow
+        run: |
+          bun test --no-install ./verification
+          bun --no-install verification/run.ts --group web --run ci --state "$RUNNER_TEMP/verification"
 
   native:
     name: Studio native

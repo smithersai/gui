@@ -154,7 +154,7 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ### Continuous integration
 
-[`studio.yml`](../.github/workflows/studio.yml) runs the host, native and app bundle checks on macOS 27 and the `wasm32` check on Linux. It does not run the Lean verification or build the existing GUI.
+[`studio.yml`](../.github/workflows/studio.yml) runs the host, native and app bundle checks on macOS 27 and the `wasm32` check on Linux. It also tests the [verification workflow](host/verification/README.md), which runs the same checks and the Lean verification on your own machine with a receipt for each. CI does not run the Lean verification or build the existing GUI.
 
 ## Limitations
 

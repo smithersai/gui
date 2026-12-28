@@ -32,13 +32,17 @@ const FILES: Record<string, string> = {
   "Cargo.toml": "[workspace]\nmembers = [\"crates/*\"]\n",
   "Cargo.lock": "version = 4\n",
   "crates/core/src/lib.rs": "pub fn one() -> u8 { 1 }\n",
+  "../site/paper/mark.svg": "<svg/>\n",
   "formal/check-operation.ts": "console.log(\"checked\")\n",
   "host/package.json": "{\"type\":\"module\"}\n",
   "host/tsconfig.json": JSON.stringify({ compilerOptions: compiler, include: ["src/**/*.ts"] }),
   "host/src/one.ts": `export const one: number = 1 // ${PRIVATE}\n`,
   "host/test/one.test.ts": suite,
+  "protocol/problems.json": "{}\n",
   "web/tsconfig.json": JSON.stringify({ compilerOptions: compiler, include: ["*.ts"], exclude: ["test"] }),
-  "web/main.ts": "import type { Shape } from \"./shape.ts\"\nconst shape: Shape = { one: 1 }\nconsole.log(shape)\n",
+  "web/main.ts": "import type { Shape } from \"./shape.ts\"\nimport \"./page.mjs\"\nconst shape: Shape = { one: 1 }\nconsole.log(shape)\n",
+  // The host serves this JSON beside the page, from another folder.
+  "web/page.mjs": "import problems from \"./problems.json\" with { type: \"json\" }\nconsole.log(problems)\n",
   "web/shape.ts": "export interface Shape { readonly one: number }\n",
   "web/test/main.test.ts": suite
 }
@@ -179,7 +183,10 @@ test("each group runs its fixed commands in order, and a repeat replays every re
     web: [
       ["web-typecheck", "bun", "", "--no-install", `./host/${tsc}`, "--project", "web/tsconfig.json"],
       ["web-test", "bun", "", "test", "--no-install", "./web/test"],
-      ["web-bundle", "bun", "", "build", "--target=browser", "--outdir", "scratch", "./web/main.ts", "./web/shape.ts"]
+      [
+        "web-bundle", "bun", "", "build", "--target=browser", "--external=*.json", "--outdir", "scratch",
+        "./web/main.ts", "./web/shape.ts"
+      ]
     ],
     rust: [
       ["rust-format", "cargo", "", "fmt", "--all", "--", "--check"],
@@ -311,6 +318,25 @@ test("a changed input invalidates a verdict, and a run keeps its scope", async (
   expect((await check(place, { ...rust, env: { ...rust.env, CARGO_BUILD_JOBS: "3" } })).passed).toBe(true)
   expect(await codeOf(check(place, { ...rust, env: { ...rust.env, RUSTUP_TOOLCHAIN: "nightly" } })))
     .toBe("inputs_changed")
+})
+
+test("everything that the tests of a group load belongs to its identity", async () => {
+  // The host tests serve the page to a browser, and the native tests start that host.
+  const shared = ["host/src/one.ts", "protocol/problems.json", "web/shape.ts", "../site/paper/mark.svg"]
+  const reads: Record<Group, string[]> = {
+    host: shared, rust: ["crates/core/src/lib.rs", ...shared], web: ["host/src/one.ts", "web/shape.ts"],
+    formal: ["formal/check-operation.ts", "host/src/one.ts"]
+  }
+  for (const [group, paths] of Object.entries(reads) as Array<[Group, string[]]>) {
+    const place = project()
+    const { runner } = standIns()
+    for (const [index, path] of paths.entries()) {
+      const run = `${group}-${index}`
+      expect((await check(place, { group, run, runner })).passed).toBe(true)
+      appendFileSync(join(place.studio, path), "\n")
+      expect([group, path, await codeOf(check(place, { group, run }))]).toEqual([group, path, "inputs_changed"])
+    }
+  }
 })
 
 test("inputs that move during a stage or between stages end as drift", async () => {

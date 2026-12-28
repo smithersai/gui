@@ -2,6 +2,8 @@
 
 You are working inside the Smithers GUI macOS app repository. This app provides a native interface for the Smithers workflow orchestrator and JJHub code collaboration platform.
 
+Before you land a change under `studio/`, follow [Verify Studio](.claude/skills/verify-studio/SKILL.md).
+
 ## Smithers CLI
 
 The `smithers` CLI (package: `smithers-orchestrator`) manages durable AI workflow execution.

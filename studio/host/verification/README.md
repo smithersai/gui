@@ -5,6 +5,7 @@ This Smithers workflow proves one part of a Studio checkout with a fixed list of
 - `flow.ts` holds the stages, the durable flow, the identity rules and the program runner.
 - `run.ts` is the command line entry.
 - `flow.test.ts` tests the workflow with the real engine and stand-ins for most external programs.
+- The [verify-studio skill](../../../.claude/skills/verify-studio/SKILL.md) tells an agent which groups a change needs and how to report them.
 
 ## Run
 
@@ -56,7 +57,7 @@ A report has this shape. The values are placeholders.
 | `host-test` | `bun test ./test` | a complete summary with at least one pass and no failure | 30 min |
 | `web-typecheck` | `tsc --project web/tsconfig.json` | none | 10 min |
 | `web-test` | `bun test ./web/test` | the same summary | 30 min |
-| `web-bundle` | `bun build --target=browser` for every top-level module in `web` | one output for each module, not all empty | 5 min |
+| `web-bundle` | `bun build --target=browser --external=*.json` for every top-level module in `web` | one output for each module, not all empty | 5 min |
 | `rust-format` | `cargo fmt --all -- --check` | none | 5 min |
 | `rust-test` | `cargo test --locked --workspace` | at least one pass and no failed result line | 90 min |
 | `rust-clippy` | `cargo clippy --locked --workspace --all-targets -- -D warnings` | Cargo reports that it finished | 60 min |
@@ -94,12 +95,12 @@ A run is bound to a SHA-256 digest when it starts. The digest covers these parts
 
 | Group | Required inputs |
 |---|---|
-| `host` | `host` |
+| `host` | `host`, `web`, `protocol`, `../site/paper` |
 | `web` | `web`, `host/src`, `host/package.json` |
-| `rust` | `Cargo.toml`, `Cargo.lock`, `crates` |
+| `rust` | `Cargo.toml`, `Cargo.lock`, `crates`, `host`, `web`, `protocol`, `../site/paper` |
 | `formal` | `formal`, `host/src`, `host/package.json` |
 
-Lockfiles and tool configuration files count as well when they exist. `INPUTS` in `flow.ts` has the full list. Directories named `node_modules`, `target`, `.git` and `.jj` are skipped. Symbolic links are refused, because the content behind them could change unseen.
+The host tests open the page in a browser, and the native tests start the real host. Lockfiles and tool configuration files count as well when they exist. `INPUTS` in `flow.ts` has the full list. Directories named `node_modules`, `target`, `.git` and `.jj` are skipped. Symbolic links are refused, because the content behind them could change unseen.
 
 The inputs are checked at the start of every invocation and before and after every program. A verdict for old content is therefore never reported for new content.
 

@@ -199,7 +199,8 @@ function stagesOf(group: Group, depth: number, studio: string): readonly Stage[]
       return [
         bun("web-typecheck", 10, "exit", "--no-install", `./host/${TSC}`, "--project", "web/tsconfig.json"),
         bun("web-test", 30, "bun-tests", "test", "--no-install", "./web/test"),
-        bun("web-bundle", 5, "bundle", "build", "--target=browser", "--outdir", SCRATCH, ...entries)
+        // The host serves this JSON beside the page, from `protocol`.
+        bun("web-bundle", 5, "bundle", "build", "--target=browser", "--external=*.json", "--outdir", SCRATCH, ...entries)
       ]
     }
     case "rust":
@@ -219,15 +220,17 @@ function stagesOf(group: Group, depth: number, studio: string): readonly Stage[]
   }
 }
 
+/** What a host needs to serve the page. The host tests open it, and the native tests start a host. */
+const PAGE = ["web", "protocol", "../site/paper"]
 /** Paths relative to Studio. An absent optional path is part of the identity too. */
 const INPUTS: Record<Group, { readonly required: readonly string[]; readonly optional: readonly string[] }> = {
-  host: { required: ["host"], optional: ["package.json", "bun.lock", "bunfig.toml"] },
+  host: { required: ["host", ...PAGE], optional: ["package.json", "bun.lock", "bunfig.toml"] },
   web: {
     required: ["web", "host/src", "host/package.json"],
     optional: ["host/bun.lock", "package.json", "bun.lock", "bunfig.toml"]
   },
   rust: {
-    required: ["Cargo.toml", "Cargo.lock", "crates"],
+    required: ["Cargo.toml", "Cargo.lock", "crates", "host", ...PAGE],
     optional: [
       "rust-toolchain.toml", "rust-toolchain", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml",
       ".cargo/config.toml"
