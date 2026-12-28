@@ -30,7 +30,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import { PERMISSIONS, type Permission } from "./attachment.ts"
 import { isFolder, isSourcePath } from "./changes.ts"
-import { CLAUDE_MAX_ROUTE, type WorkerRoute } from "./worker.ts"
+import { CLAUDE_MAX_ROUTE, sharesBoundary, type WorkerRoute } from "./worker.ts"
 
 export const MAX_SETTINGS_BYTES = 256 * 1024
 const MAX_ENTRIES = 32
@@ -69,6 +69,8 @@ export interface ModelSettings {
   readonly client: ClientSettings
   /** Confirmations that are still missing. The model stays unavailable until this is empty. */
   readonly unconfirmed: readonly string[]
+  /** Models that may do the work when this one is unavailable before a prompt is sent, in order. */
+  readonly alternates: readonly string[]
 }
 
 export interface AgentSettings {
@@ -196,7 +198,14 @@ function client(value: unknown, at: string): ClientSettings {
 }
 
 function model(value: unknown, at: string): ModelSettings {
-  const item = fields(value, at, ["id", "name", "role", "family", "model", "effort", "account", "client", "confirmed"])
+  const item = fields(value, at, ["id", "name", "role", "family", "model", "effort", "account", "client", "confirmed"],
+    ["alternates"])
+  const role = choice(item.role, `${at}.role`, ["build", "ui", "review"])
+  const alternates = unique(
+    list(item.alternates ?? [], `${at}.alternates`, 4).map((entry, index) => identifier(entry, `${at}.alternates[${index}]`)),
+    (entry) => entry, `${at}.alternates`)
+  // A review names the exact model that a person asked for, so nobody else can stand in.
+  if (role === "review" && alternates.length > 0) refuse(`${at}.alternates`, "is not available for a review model")
   const run = client(item.client, `${at}.client`)
   const needed: readonly string[] = CONFIRMATIONS[run.kind]
   const confirmed = list(item.confirmed, `${at}.confirmed`).map((entry, index) =>
@@ -206,7 +215,7 @@ function model(value: unknown, at: string): ModelSettings {
     : { provider: "openai", payer: "chatgpt-subscription", destination: "openai" }
   return {
     name: text(item.name, `${at}.name`),
-    role: choice(item.role, `${at}.role`, ["build", "ui", "review"]),
+    role, alternates,
     client: run,
     unconfirmed: needed.filter((name) => !confirmed.includes(name)),
     route: {
@@ -253,6 +262,14 @@ export function parseSettings(value: unknown): Settings {
   unique(repositories, ({ id }) => id, "settings.repositories")
   unique(repositories, (item) => item.path, "settings.repositories")
   unique(models, ({ route }) => route.id, "settings.models")
+  for (const [index, { alternates, route }] of models.entries()) {
+    for (const [place, id] of alternates.entries()) {
+      const other = models.find((item) => item.role !== "review" && item.route.id === id)
+      const at = `settings.models[${index}].alternates[${place}]`
+      if (other === undefined || id === route.id) refuse(at, "must name another build or ui model in models")
+      if (!sharesBoundary(route, other.route)) refuse(at, "must use the same provider, account, payer and destination")
+    }
+  }
   const checks = unique(
     list(root.checks ?? [], "settings.checks").map((item, index) =>
       choice(item, `settings.checks[${index}]`, ["merge-markers"] as const)),

@@ -54,6 +54,10 @@ export interface WorkerRoute {
   readonly model: string
   readonly effort: string
 }
+/** Another model may take over only when the same account pays and the data goes to the same place. */
+export const sharesBoundary = (one: WorkerRoute, other: WorkerRoute): boolean =>
+  (["provider", "account", "payer", "destination"] as const).every((field) => one[field] === other[field])
+
 export interface ServiceAnswer {
   readonly model: string
   readonly effort: string

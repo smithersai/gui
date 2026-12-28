@@ -32,6 +32,17 @@ bun src/main.ts serve
 | `stop` | Ends the host and keeps all work |
 | `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |
 
+To keep work moving when a model is unavailable, give it an ordered list of other `build` or `ui` models from the same file.
+
+```json
+"alternates": ["backup"]
+```
+
+- An alternate must use the same provider, account, payer and destination. A review model cannot have one.
+- Studio switches only before it sends the prompt. Once a prompt may have been sent, no other model is asked.
+- A login or payer mismatch never causes a switch. It stops the attempt.
+- The task says which model did the work and why. The list is part of what you approve, so changing it changes the permission.
+
 - One host runs per folder. `--home PATH` selects another folder.
 - If the host dies, the next start compares your branches with its journal. It never repeats a prompt or an approval by itself.
 - `logs/host.jsonl` holds identifiers, codes and durations. Requests, source, names and paths never enter it.
@@ -111,7 +122,7 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 - There is no app bundle yet, so a development build has no dictation. The browser surface needs the host on the same Mac.
 - `init` is the only way to add a repository. The app has no settings screen.
 - The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
-- A model that becomes unavailable is shown with its reason. Studio does not switch to another one by itself.
+- A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
 - The only built-in check looks for merge markers. Studio does not run your tests.
 - The `wasm32` check compiles code without running it.

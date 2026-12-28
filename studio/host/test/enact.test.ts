@@ -16,7 +16,9 @@ import { GitError, GitWorkspaces } from "../src/git.ts"
 import type { SubmitCommand } from "../src/server.ts"
 import { StateStore } from "../src/store.ts"
 import type { Row } from "../src/wire.ts"
-import { type ServiceAnswer, type TextWorker, WorkerError, type WorkerRoute } from "../src/worker.ts"
+import {
+  type ServiceAnswer, type TextWorker, WorkerError, type WorkerErrorCode, type WorkerPhase, type WorkerRoute
+} from "../src/worker.ts"
 import { openWorkspace } from "../src/workspace.ts"
 
 setDefaultTimeout(120_000)
@@ -214,6 +216,7 @@ async function direct(f: Fixture, changes: Partial<EnactOptions> = {}) {
   })
   const acknowledged: string[] = []
   const accepted: string[] = []
+  const notes: string[] = []
   const run = (launch: Launch, signal = new AbortController().signal, known = true): Promise<TerminalReport> =>
     enactment.enact(launch, signal, (commit) => { accepted.push(commit) }, launch.flow !== "attempt" ? null : {
       acknowledge: async () => {
@@ -221,10 +224,13 @@ async function direct(f: Fixture, changes: Partial<EnactOptions> = {}) {
         acknowledged.push(launch.run)
         return { ok: true, task: launch.task, seq: 1 }
       },
-      progress: async () => ({ ok: true, task: launch.task, seq: 1 })
+      progress: async (note) => {
+        notes.push(note)
+        return { ok: true, task: launch.task, seq: 1 }
+      }
     })
   const seals = (): number => db.query("SELECT run FROM evidence_seal").all().length
-  return { enactment, evidence, acknowledged, accepted, run, seals }
+  return { enactment, evidence, acknowledged, accepted, notes, run, seals }
 }
 
 // The whole workspace, from a submitted task to a branch
@@ -454,6 +460,87 @@ test("only the exact approved route, scope and base reach a model", async () => 
   expect(await run(attemptOf(f))).toMatchObject(moved)
   expect(acknowledged).toHaveLength(1)
   expect(seals()).toBe(0)
+})
+
+/** A model that fails before it asks for permission to send, which is where a client checks its account. */
+const down = (route: WorkerRoute, code: WorkerErrorCode, phase: WorkerPhase = "preflight"): Fake => ({
+  ...fake(route, build),
+  answer: async (_prompt, _signal, admitted) => {
+    if (phase !== "preflight") await admitted()
+    throw new WorkerError(code, phase)
+  }
+})
+const BACKUP: WorkerRoute = { ...BUILDER, id: "backup", model: "claude-sonnet-fixture" }
+const THIRD: WorkerRoute = { ...BUILDER, id: "third", model: "claude-haiku-fixture" }
+const withAlternates = ({ grant }: Fixture): Grant => ({
+  ...grant,
+  routes: [
+    { role: "build", route: BUILDER, alternates: ["third", "backup"] }, { role: "ui", route: BACKUP },
+    { role: "build", route: THIRD }, { role: "review", route: REVIEWER }
+  ]
+})
+
+test("an approved alternate takes over only while nothing was sent, and says so", async () => {
+  const f = await fixture()
+  const grant = withAlternates(f)
+  const backup = fake(BACKUP, build)
+  const first = await direct(f, {
+    grant, workers: [down(BUILDER, "model_not_newest"), down(THIRD, "client_failed"), backup, f.reviewer]
+  })
+  expect(first.enactment.resolve({ repo: "orchard", base: f.base, route: "builder" })?.route.id).toBe("builder")
+  candidateOf(await first.run(attemptOf(f)))
+  expect(backup.prompts).toHaveLength(1)
+  expect(first.notes.at(-1)).toBe(`${BUILDER.model} is not available. The settings name an older model. ` +
+    "The approved alternate claude-sonnet-fixture is doing this work.")
+
+  // Each of these stops the attempt with its own reason, and the alternate never sees the prompt.
+  for (const [broken, outcome, code] of [
+    [down(BUILDER, "service_failed", "sent"), "unknown", "service_failed"],
+    [down(BUILDER, "client_failed", "admitted"), "ended", "client_failed"],
+    [down(BUILDER, "payer_mismatch"), "ended", "payer_mismatch"],
+    [down(BUILDER, "login_mismatch"), "ended", "login_mismatch"],
+    [down(BUILDER, "invalid_prompt"), "ended", "invalid_prompt"]
+  ] as const) {
+    const each = await direct(f, { grant, workers: [broken, backup, f.reviewer] })
+    expect(await each.run(attemptOf(f)), code).toMatchObject({ outcome, code })
+    expect(each.notes).toEqual([])
+  }
+  expect(backup.prompts).toHaveLength(1)
+
+  // With nobody left, the person reads the reason of the model that they chose.
+  const none = await direct(f, { grant, workers: [down(BUILDER, "catalog_unverified"), down(BACKUP, "client_failed"), f.reviewer] })
+  expect(await none.run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "catalog_unverified" })
+
+  // An alternate still answers to the same base, and a moved base stops everyone.
+  const late = await direct(f, { grant, workers: [down(BUILDER, "client_failed"), backup, f.reviewer] })
+  move(f)
+  expect(await late.run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "head_moved" })
+  expect(backup.prompts).toHaveLength(1)
+})
+
+test("an alternate is part of the permission and never changes who pays or where data goes", async () => {
+  const f = await fixture()
+  const [builder, backup, third, reviewer] = withAlternates(f).routes
+  if (!builder || !backup || !third || !reviewer) throw new Error("expected four routes")
+  const refused: Array<Grant["routes"]> = [
+    [{ ...builder, alternates: ["nobody"] }, backup, reviewer],
+    [{ ...builder, alternates: ["builder"] }, backup, reviewer],
+    [{ ...builder, alternates: ["backup", "backup"] }, backup, reviewer],
+    [{ ...builder, alternates: ["reviewer"] }, backup, reviewer],
+    [builder, backup, third, { ...reviewer, alternates: ["backup"] }],
+    ...(["provider", "account", "payer", "destination"] as const).map((field): Grant["routes"] =>
+      [{ ...builder, alternates: ["backup"] }, { ...backup, route: { ...BACKUP, [field]: "elsewhere" } }, reviewer])
+  ]
+  for (const routes of refused) {
+    await expect(direct(f, { grant: { ...f.grant, routes } })).rejects.toThrow("invalid_grant")
+  }
+  const plain: Grant = { ...f.grant, routes: [{ ...builder, alternates: [] }, backup, third, reviewer] }
+  const none: Grant = { ...f.grant, routes: [{ role: "build", route: BUILDER }, backup, third, reviewer] }
+  // An empty list means what the older form without the field meant.
+  expect(envelopeOf(plain)).toBe(envelopeOf(none))
+  const orders = [["third", "backup"], ["backup", "third"]].map((alternates) =>
+    envelopeOf({ ...f.grant, routes: [{ ...builder, alternates }, backup, third, reviewer] }))
+  expect(new Set([...orders, envelopeOf(plain)]).size).toBe(3)
 })
 
 test("state and evidence made under one grant refuse every other grant", async () => {

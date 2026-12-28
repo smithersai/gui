@@ -57,11 +57,13 @@ import {
   ChangeError, type Plan as ChangePlan, isFolder, isSourcePath, isWithin, SourceChange
 } from "./changes.ts"
 import { isPlan, type Launch, type Plan } from "./domain.ts"
+import problems from "../../protocol/problems.json" with { type: "json" }
 import { type Apply, type Attempt, EvidenceError, type EvidenceStore, type SealedEvidence } from "./evidence.ts"
 import type { TerminalReport } from "./flows.ts"
 import { type Candidate as Snapshot, GitError, type GitErrorCode, type GitWorkspaces } from "./git.ts"
 import {
   type ServiceAnswer,
+  sharesBoundary,
   type TextWorker,
   WORKER_LIMITS,
   WorkerError,
@@ -89,6 +91,8 @@ export interface RouteGrant {
   readonly role: "build" | "ui" | "review"
   /** Every field must equal the route of the worker that serves it. */
   readonly route: WorkerRoute
+  /** Ids of granted build or ui routes that may take over before a prompt is sent, in order. */
+  readonly alternates?: readonly string[]
 }
 
 /** `spec` is the digest that the operator approved. Take it from MERGE_MARKERS or `reviewSpec`. */
@@ -191,6 +195,12 @@ const BEFORE_REF: ReadonlySet<GitErrorCode> = new Set<GitErrorCode>([
   "candidate_changed", "candidate_moving", "commit_mismatch", "not_reviewable", "workspace_damaged"
 ])
 
+/** The model cannot be used now, and nothing about the request, the person or the payer is wrong. */
+const UNAVAILABLE: ReadonlySet<EnactErrorCode> = new Set<EnactErrorCode>([
+  "route_unavailable", "client_unavailable", "client_failed", "service_failed", "timeout", "protocol_violation",
+  "catalog_unverified", "model_not_newest", "effort_unsupported"
+])
+
 const MERGE_MARKERS_RULE = {
   name: "merge-markers",
   /** Raise this when the same pattern starts to judge a diff differently. */
@@ -233,7 +243,9 @@ export function envelopeOf({ author, repos, requirements = [], routes }: Grant):
     "studio-envelope-2",
     sorted(repos.map(({ create, files, folders = [], id, project }) =>
       [id, project, sorted(files), sorted(create), sorted(folders)])),
-    sorted(routes.map(({ role, route }) => [role, factsOf(route)])),
+    // Without alternates this is the older form, so work that was sealed before keeps its permission.
+    sorted(routes.map(({ alternates = [], role, route }) =>
+      [role, factsOf(route), ...(alternates.length === 0 ? [] : [alternates])])),
     sorted(requirements.map((item) => [item.kind, item.id, item.spec, item.kind === "review" ? item.route : null])),
     [author.name, author.email]
   ]))
@@ -263,6 +275,44 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     const worker = workerFor(route)
     if (worker === null) throw new EnactError("route_unavailable")
     return { route, worker }
+  }
+
+  /** Stops an attempt before it gets a checkout when neither the chosen model nor an alternate has a worker. */
+  function requireSeat(id: string): void {
+    try {
+      seatFor(id, "build", "ui")
+    } catch (error) {
+      const alternates = grant.routes.find(({ route }) => route.id === id)?.alternates ?? []
+      const served = grant.routes.some(({ route }) => alternates.includes(route.id) && workerFor(route) !== null)
+      if (!(error instanceof EnactError) || error.code !== "route_unavailable" || !served) throw error
+    }
+  }
+
+  /**
+   * Asks the chosen model, or the next approved alternate when a model is unavailable. Once the run was
+   * admitted, a prompt may have been sent, so from then on nobody else is asked.
+   */
+  async function askAny(id: string, prompt: string, signal: AbortSignal, ready: () => Promise<void>, channel: AttemptChannel) {
+    const first = grant.routes.find(({ route }) => route.id === id)
+    let why: EnactErrorCode | undefined
+    for (const next of [id, ...first?.alternates ?? []]) {
+      let admitted = false
+      try {
+        const seat = seatFor(next, "build", "ui")
+        if (first !== undefined && why !== undefined) {
+          await channel.progress(`${first.route.model} is not available. ${problems[why].what} ` +
+            `The approved alternate ${seat.route.model} is doing this work.`)
+        }
+        return await ask(seat, prompt, signal, () => {
+          admitted = true
+          return ready()
+        })
+      } catch (error) {
+        if (admitted || !(error instanceof EnactError) || !UNAVAILABLE.has(error.code)) throw error
+        why ??= error.code
+      }
+    }
+    throw new EnactError(why ?? "route_unavailable")
   }
 
   function repoFor({ repo }: Launch): RepoGrant {
@@ -333,7 +383,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
   ): Promise<TerminalReport> {
     if (channel === null) throw new EnactError("not_acknowledged")
     const repo = repoFor(launch)
-    const seat = seatFor(launch.route, "build", "ui")
+    requireSeat(launch.route)
     const earlier = launch.seed === null ? null : diffOf(sealed(repo, launch, launch.seed))
 
     const work = { project: repo.project, workId: `${envelope}/${launch.run}` }
@@ -350,7 +400,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     const prompt = earlier === null
       ? change.prompt
       : `${change.prompt}\n${quoted(EARLIER_ATTEMPT, change.brief, earlier)}`
-    const reply = await ask(seat, prompt, signal, () => requireBase(repo, launch))
+    const reply = await askAny(launch.route, prompt, signal, () => requireBase(repo, launch), channel)
 
     // A valid plan repeats the brief, so the worker has read exactly this request and these files.
     const plan = change.plan(reply)
@@ -624,6 +674,10 @@ function plansOf({ author, repos, routes }: Grant, requirements: Requirement[]):
     isUnique(repos.map(({ id }) => id)) &&
     isUnique(routes.map(({ route }) => route.id)) &&
     routes.every(({ route }) => factsOf(route).every((fact) => fact.trim() !== "")) &&
+    routes.every(({ alternates = [], role, route }) => isUnique([route.id, ...alternates]) && alternates.every((id) => {
+      const other = routes.find((item) => item.role !== "review" && item.route.id === id)
+      return role !== "review" && other !== undefined && sharesBoundary(route, other.route)
+    })) &&
     repos.every(({ create, files, folders = [] }) =>
       files.length + create.length + folders.length > 0 && folders.every(isFolder)) &&
     isAuthorText(author.name) && isAuthorText(author.email)

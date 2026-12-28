@@ -201,6 +201,8 @@ const REPOSITORY_REASONS: Readonly<Record<string, string>> = {
   timed_out: "Git did not answer in time."
 }
 
+const CHECKING = "Checking this account."
+
 const codeOf = (error: unknown): string =>
   typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "unexpected"
 
@@ -213,7 +215,7 @@ function grantOf({ author, checks, models, repositories, reviewer }: Settings): 
   return {
     author, requirements,
     repos: repositories.map(({ create, files, folders, id, path }) => ({ id, project: path, files, create, folders })),
-    routes: models.map(({ role, route }) => ({ role, route }))
+    routes: models.map(({ alternates, role, route }) => ({ role, route, alternates }))
   }
 }
 
@@ -311,7 +313,7 @@ async function assemble(
   type Seat = { readonly model: ModelSettings; readonly worker: TextWorker | null; reason: string | null }
   const seats = settings.models.map((model): Seat => {
     const dir = privateFolder(join(clientDir, model.route.id))
-    let reason: string | null = "Checking this account."
+    let reason: string | null = CHECKING
     let worker: TextWorker | null = null
     if (model.unconfirmed.length > 0) reason = `Confirm this in settings first. ${model.unconfirmed.join(", ")}`
     else {
@@ -324,6 +326,11 @@ async function assemble(
     }
     return { model, worker, reason }
   })
+
+  /** The alternate that would do the work now, when the check of the chosen model has failed. */
+  const standIn = ({ model, reason }: Seat): Seat | undefined =>
+    reason === null || reason === CHECKING ? undefined : model.alternates
+      .map((id) => seats.find((seat) => seat.model.route.id === id)).find((seat) => seat?.reason === null)
 
   // Repositories
   type Place = { readonly settings: RepositorySettings; head: string | null; branch: string | null; excluded: number; reason: string | null }
@@ -338,13 +345,19 @@ async function assemble(
         ready: head !== null && reason === null, reason
       }
     })),
-    ...seats.map(({ model: { name, role, route }, reason }): Row => ({
-      table: "route", id: route.id, rev: 1,
-      row: {
-        id: route.id, name, provider: route.provider, model: route.model, effort: route.effort, account: route.account,
-        payer: route.payer, destination: route.destination, role, ready: reason === null, reason
+    ...seats.map((seat): Row => {
+      const { model: { name, role, route }, reason } = seat
+      const other = standIn(seat)
+      return {
+        table: "route", id: route.id, rev: 1,
+        row: {
+          id: route.id, name: other === undefined ? name : `${name} (now ${other.model.name})`,
+          provider: route.provider, model: route.model, effort: route.effort, account: route.account,
+          payer: route.payer, destination: route.destination, role, ready: reason === null || other !== undefined,
+          reason: other === undefined ? reason : null
+        }
       }
-    }))
+    })
   ]
 
   async function readPlace(place: Place): Promise<void> {

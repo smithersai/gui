@@ -197,6 +197,14 @@ test("Stop is confirmed or unknown, and a new revision leads back", () => {
   expect(code(failed, revise(failed), "person")).toBe("accepted");
 });
 
+test("the note of an attempt stays readable until the next attempt", () => {
+  const task = working();
+  const noted = ok(task, { t: "progress", ...at(task), run: live(task, "attempt"), note: "An alternate does this." }, "worker").task;
+  const sealed = ok(noted, { t: "candidate", ...at(noted), run: live(noted, "attempt"), candidate: A }, "host").task;
+  expect(sealed).toMatchObject({ note: "An alternate does this.", candidate: { digest: A.digest } });
+  expect(ok(sealed, revise(sealed), "person").task.note).toBeNull();
+});
+
 test("the reason for an unknown outcome survives the report that closes it", () => {
   const task = working();
   const run = live(task, "attempt");

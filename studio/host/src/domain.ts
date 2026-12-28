@@ -339,7 +339,9 @@ function dispatch(task: Task, launches: Launch[], context: Context, halts: strin
     withdrawn: false,
     at: context.at,
   }));
-  return accept({ ...task, problem: null, note: null, runs: [...task.runs, ...runs] }, context, launches, halts);
+  // The note belongs to the attempt that wrote the change, so checks and Apply leave it readable.
+  const note = launches.some(({ flow }) => flow === "attempt") ? null : task.note;
+  return accept({ ...task, problem: null, note, runs: [...task.runs, ...runs] }, context, launches, halts);
 }
 
 function attempt(task: Task, run: string | undefined, context: Context, halts: string[] = []): Step {

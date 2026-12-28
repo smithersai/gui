@@ -102,6 +102,20 @@ test("no folder or file setting can leave the repository", () => {
   }
 })
 
+test("an alternate model shares the account, the payer and the destination of the first choice", () => {
+  const models = (changes: object, other: object = {}): unknown =>
+    settings({ models: [model({ alternates: ["backup"], ...changes }), model({ id: "backup", ...other })] })
+  expect(parseSettings(models({})).models[0]?.alternates).toEqual(["backup"])
+  expect(parseSettings(settings()).models[0]?.alternates).toEqual([])
+  const at = "settings.models[0].alternates"
+  expect(problem(models({ alternates: ["nobody"] }))).toBe(`${at}[0] must name another build or ui model in models`)
+  expect(problem(models({}, { role: "review" }))).toBe(`${at}[0] must name another build or ui model in models`)
+  expect(problem(models({ role: "review" }))).toBe(`${at} is not available for a review model`)
+  expect(problem(models({}, { account: "Another account" })))
+    .toBe(`${at}[0] must use the same provider, account, payer and destination`)
+  expect(problem(models({ alternates: ["backup", "backup"] }))).toStartWith(at)
+})
+
 test("a file that another user could have written is refused", () => {
   const file = join(root, "settings.json")
   expect(() => readSettings(file)).toThrow("There is no settings file at")
