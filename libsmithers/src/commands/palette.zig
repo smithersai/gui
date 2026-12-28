@@ -35,6 +35,9 @@ const Candidate = struct {
 const AddOptions = struct {
     section: ?[]const u8 = null,
     shortcut: ?[]const u8 = null,
+    /// Score for items matched by something other than their title or
+    /// subtitle, such as a slash command alias.
+    fallback_score: ?i32 = null,
 };
 
 const ItemMeta = struct {
@@ -226,7 +229,11 @@ fn collect(self: *Palette, mode: structs.PaletteMode, query: []const u8, items: 
             defer self.allocator.free(id);
             const title = try std.fmt.allocPrint(self.allocator, "/{s}", .{cmd.name});
             defer self.allocator.free(title);
-            try add(items, self.allocator, id, title, cmd.description, "slash", 20, query, .{ .section = "Slash Commands" });
+            const slash_score = try slash.score(self.allocator, cmd, query);
+            try add(items, self.allocator, id, title, cmd.description, "slash", 20, query, .{
+                .section = "Slash Commands",
+                .fallback_score = if (slash_score) |value| 20 + value else null,
+            });
         }
     }
 
@@ -267,8 +274,9 @@ fn collectFiles(self: *Palette, query: []const u8, items: *std.ArrayList(Candida
         if (entry.kind == .directory and std.mem.startsWith(u8, entry.name, ".")) continue;
         const id = try std.fmt.allocPrint(self.allocator, "file:{s}/{s}", .{ root, entry.name });
         defer self.allocator.free(id);
+        const before = items.items.len;
         try add(items, self.allocator, id, entry.name, root, "file", 40, query, .{ .section = "Files" });
-        count += 1;
+        if (items.items.len > before) count += 1;
     }
 }
 
@@ -293,7 +301,7 @@ fn add(
     options: AddOptions,
 ) !void {
     const maybe_score = try score(allocator, title, subtitle, query, base);
-    const final_score = maybe_score orelse return;
+    const final_score = maybe_score orelse options.fallback_score orelse return;
     var candidate = Candidate{
         .id = try allocator.dupe(u8, id),
         .title = undefined,
@@ -412,6 +420,54 @@ fn lessThan(_: void, lhs: Candidate, rhs: Candidate) bool {
     if (lhs.score != rhs.score) return lhs.score < rhs.score;
     if (!std.mem.eql(u8, lhs.kind, rhs.kind)) return std.mem.lessThan(u8, lhs.kind, rhs.kind);
     return std.mem.lessThan(u8, lhs.title, rhs.title);
+}
+
+test "palette lists slash commands matched by alias" {
+    const app = try App.create(std.testing.allocator, .{});
+    defer app.destroy();
+    const p = try Palette.create(app);
+    defer p.destroy();
+    p.setMode(.commands);
+
+    const cases = [_]struct { query: []const u8, id: []const u8 }{
+        .{ .query = "exit", .id = "\"slash:quit\"" },
+        .{ .query = "vcs", .id = "\"slash:changes\"" },
+    };
+    for (cases) |case| {
+        p.setQuery(case.query);
+        const json = p.itemsJson();
+        defer ffi.stringFree(json);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(json.ptr.?, 0), case.id) != null);
+    }
+}
+
+test "palette file search looks past the first 100 entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var name_buf: [32]u8 = undefined;
+    for (0..150) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "zqx-{d:0>3}.txt", .{i});
+        try tmp.dir.writeFile(.{ .sub_path = name, .data = "" });
+    }
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const app = try App.create(std.testing.allocator, .{});
+    defer app.destroy();
+    _ = try app.openWorkspace(path);
+    const p = try Palette.create(app);
+    defer p.destroy();
+    p.setMode(.files);
+
+    for (0..150) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "zqx-{d:0>3}.txt", .{i});
+        p.setQuery(name);
+        const json = p.itemsJson();
+        defer ffi.stringFree(json);
+        var title_buf: [64]u8 = undefined;
+        const title = try std.fmt.bufPrint(&title_buf, "\"title\":\"{s}\"", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(json.ptr.?, 0), title) != null);
+    }
 }
 
 test "palette scores exact command first" {

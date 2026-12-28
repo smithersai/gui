@@ -18,7 +18,11 @@ The default build produces `zig-out/lib/libsmithers.a` and installs
 
 ## Architecture
 
-- `src/apprt/embedded.zig` contains every exported `smithers_*` C ABI function.
+- `src/apprt/embedded.zig` exports the app, session, client, palette, slash
+  command, CWD and persistence C ABI. `src/core/ffi.zig` exports
+  `smithers_core_*`, and `src/obs_ffi.zig` exports `smithers_obs_*`.
+- `smithers_core_cache_query` ignores `where_sql` for now: rows come back
+  unfiltered, and `limit` and `offset` count unfiltered rows.
 - `src/apprt/action.zig` and `src/apprt/structs.zig` mirror the public ABI
   structs, enums, opaque-handle conventions, and tagged-union action pattern.
 - `src/App.zig` owns workspaces, recents, sessions, runtime callbacks, and

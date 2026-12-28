@@ -77,14 +77,18 @@ object CoreBridge {
 Zig side — `src/jni_bindings.zig` emits matching `Java_com_smithers_androidcore_CoreBridge_<method>`
 exports. JVM resolves them by name on first call; no `RegisterNatives`.
 
-All handles (`session`, `observer`) are 64-bit pointers packed into
-`jlong`. Kotlin treats them as opaque.
+All handles are 64-bit values in `jlong`, and Kotlin treats them as opaque.
+`session` is a pointer; `observer` is an id that is never reused. Once an
+observer is unsubscribed or its session is closed, polling it returns `0` and
+unsubscribing it does nothing.
 
 ### Threading model
 
 - Zig spawns one Bionic pthread per session ("event-loop thread").
 - `nativeTick`, `nativeSubscribe`, `nativeUnsubscribe`,
-  `nativeLatestCounter` are safe from any thread.
+  `nativeLatestCounter` are safe from any thread while the session is open.
+- `nativeCloseSession` frees any observers still subscribed. Do not overlap
+  it with other calls that take the same session.
 - The subscribe path on Android does NOT call back into the JVM. It
   installs a pure-C observer that atomically stores the latest counter
   value in the session's observer struct. Kotlin polls
@@ -159,6 +163,19 @@ ls -l zig-out/lib/libsmithers_core.so   # requires NDK
 
 Without the NDK: the build still succeeds but emits
 `libsmithers_core.a` only. That's enough to verify portability.
+
+### Run the JNI layer tests
+
+```
+cd poc/android-core
+zig build test      # runs on the host, no NDK needed
+```
+
+To check that a host build ignores a configured NDK:
+
+```
+ANDROID_NDK_ROOT=/nonexistent zig build -Dtarget=x86_64-linux-gnu
+```
 
 ### Build the APK
 

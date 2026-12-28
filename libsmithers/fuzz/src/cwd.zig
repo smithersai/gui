@@ -11,6 +11,13 @@ test "fuzz cwd resolve" {
     try std.testing.fuzz({}, fuzzOne, .{ .corpus = fuzz_corpus.corpus });
 }
 
+test "unicode seed contains multibyte UTF-8" {
+    for (fuzz_corpus.corpus) |seed| {
+        if (std.mem.indexOf(u8, seed, "東京") != null) return;
+    }
+    return error.SeedNotFound;
+}
+
 fn fuzzOne(_: void, input: []const u8) !void {
     const bounded = input[0..@min(input.len, max_input)];
 

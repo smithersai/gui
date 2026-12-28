@@ -11,14 +11,35 @@ test "fuzz action tag roundtrip" {
     try std.testing.fuzz({}, fuzzOne, .{ .corpus = fuzz_corpus.corpus });
 }
 
-fn fuzzOne(_: void, input: []const u8) !void {
-    const payload = if (input.len > 1)
-        input[1..@min(input.len, max_payload + 1)]
-    else
-        "";
-    const selector = if (input.len == 0) 0 else input[0] % 12;
+test "named action seeds decode to their intended action" {
+    try expectSeed(10, "https://smithers.sh/run/run-1");
+    try expectSeed(6, "Saved Workflow completed");
+    try expectSeed(9, "copy this text");
+}
 
-    switch (selector) {
+fn expectSeed(selector: u8, payload: []const u8) !void {
+    for (fuzz_corpus.corpus) |seed| {
+        const decoded = decode(seed);
+        if (decoded.selector == selector and
+            std.mem.eql(u8, std.mem.trim(u8, decoded.payload, "\r\n"), payload)) return;
+    }
+    return error.SeedNotFound;
+}
+
+const Decoded = struct { selector: u8, payload: []const u8 };
+
+fn decode(input: []const u8) Decoded {
+    return .{
+        .selector = if (input.len == 0) 0 else input[0] % 12,
+        .payload = if (input.len > 1) input[1..@min(input.len, max_payload + 1)] else "",
+    };
+}
+
+fn fuzzOne(_: void, input: []const u8) !void {
+    const decoded = decode(input);
+    const payload = decoded.payload;
+
+    switch (decoded.selector) {
         0 => try expectTag(.none, action.Action.none),
         1 => try expectStringAction(.open_workspace, action.Action{ .open_workspace = payload }, payload),
         2 => try expectTag(.close_workspace, action.Action.close_workspace),

@@ -1,1 +1,1 @@
-/search cafe Tokyo key=value
+/search café 東京 key=value

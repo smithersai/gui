@@ -107,7 +107,14 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeCloseSession(
     const ptr: usize = @bitCast(handle);
     if (ptr == 0) return;
     const s: *core.Session = @ptrFromInt(ptr);
+    // Unlink first so stale handles stop resolving; free only after destroy(),
+    // when the core can no longer invoke observerCallback.
+    var remaining = claimSessionObservers(s);
     s.destroy();
+    while (remaining) |obs| {
+        remaining = obs.next;
+        observer_allocator.destroy(obs);
+    }
 }
 
 export fn Java_com_smithers_androidcore_CoreBridge_nativeTick(
@@ -123,17 +130,72 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeTick(
 
 // Subscription pool: the PoC UI polls `nativeLatestCounter` on a short
 // timer; on subscribe we install a callback that simply stores the newest
-// counter into a 64-bit atomic stored in a per-session "observer" box. Box
-// lifetime is tied to the session (freed on close) via the `user_data`
-// slot — Zig never frees it because our contract says the host owns
-// `user_data`. We free it from `nativeCloseSession` on the Kotlin side via
-// a reverse handle the Kotlin layer tracks. For the canary we keep it
-// simple: one observer per session, allocated at subscribe, freed when
-// unsubscribed.
+// counter into a 64-bit atomic in an Observer. Zig core never frees
+// `user_data`, so this file owns every Observer: it is freed by whichever of
+// `nativeUnsubscribe` or `nativeCloseSession` unlinks it from the registry.
+//
+// Kotlin gets a never-reused id rather than a pointer, so a stale handle
+// fails the registry lookup instead of touching freed memory.
 
 const Observer = struct {
     latest: std.atomic.Value(u64) = .{ .raw = 0 },
+    session: *core.Session,
+    handle: u64 = 0,
+    next: ?*Observer = null,
 };
+
+const observer_allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
+
+// Guards the list and handle counter. Never held across a call into the core.
+var observers_mutex: std.Thread.Mutex = .{};
+var observers: ?*Observer = null;
+var next_observer_handle: u64 = 1;
+
+fn registerObserver(obs: *Observer) u64 {
+    observers_mutex.lock();
+    defer observers_mutex.unlock();
+    obs.handle = next_observer_handle;
+    next_observer_handle += 1;
+    obs.next = observers;
+    observers = obs;
+    return obs.handle;
+}
+
+/// Unlinks and returns the observer, or null if it is not live on `session`.
+/// Never dereferences `session`, which may already be closed.
+fn claimObserver(session: *core.Session, handle: u64) ?*Observer {
+    observers_mutex.lock();
+    defer observers_mutex.unlock();
+    var link = &observers;
+    while (link.*) |obs| : (link = &obs.next) {
+        if (obs.handle == handle and obs.session == session) {
+            link.* = obs.next;
+            return obs;
+        }
+    }
+    return null;
+}
+
+/// Unlinks every observer of `session` and returns them as a list.
+fn claimSessionObservers(session: *core.Session) ?*Observer {
+    observers_mutex.lock();
+    defer observers_mutex.unlock();
+    var claimed: ?*Observer = null;
+    var link = &observers;
+    while (link.*) |obs| {
+        if (obs.session == session) {
+            link.* = obs.next;
+            obs.next = claimed;
+            claimed = obs;
+        } else {
+            link = &obs.next;
+        }
+    }
+    return claimed;
+}
 
 fn observerCallback(counter: u64, user_data: ?*anyopaque) callconv(.c) void {
     const obs: *Observer = @ptrCast(@alignCast(user_data orelse return));
@@ -149,18 +211,14 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeSubscribe(
     if (ptr == 0) return 0;
     const s: *core.Session = @ptrFromInt(ptr);
 
-    const obs = std.heap.c_allocator.create(Observer) catch return 0;
-    obs.* = .{};
+    const obs = observer_allocator.create(Observer) catch return 0;
+    obs.* = .{ .session = s };
 
     _ = s.subscribe(&observerCallback, obs) catch {
-        std.heap.c_allocator.destroy(obs);
+        observer_allocator.destroy(obs);
         return 0;
     };
-    // Pack: high 32 bits = subscription id, low 64 bits = observer pointer.
-    // We actually need both to unsubscribe. Since jlong is 64 bits, return
-    // the observer pointer (unique) and keep the sub_id inside the
-    // Observer struct for lookup. Simplifies the Kotlin side.
-    return @bitCast(@intFromPtr(obs));
+    return @bitCast(registerObserver(obs));
 }
 
 export fn Java_com_smithers_androidcore_CoreBridge_nativeLatestCounter(
@@ -168,10 +226,15 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeLatestCounter(
     _: jclass,
     observer_handle: jlong,
 ) callconv(.c) jlong {
-    const ptr: usize = @bitCast(observer_handle);
-    if (ptr == 0) return 0;
-    const obs: *Observer = @ptrFromInt(ptr);
-    return @bitCast(obs.latest.load(.acquire));
+    const handle: u64 = @bitCast(observer_handle);
+    // Load under the lock so the observer cannot be freed mid-read.
+    observers_mutex.lock();
+    defer observers_mutex.unlock();
+    var it = observers;
+    while (it) |obs| : (it = obs.next) {
+        if (obs.handle == handle) return @bitCast(obs.latest.load(.acquire));
+    }
+    return 0;
 }
 
 export fn Java_com_smithers_androidcore_CoreBridge_nativeUnsubscribe(
@@ -181,10 +244,12 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeUnsubscribe(
     observer_handle: jlong,
 ) callconv(.c) void {
     const s_ptr: usize = @bitCast(session_handle);
-    const o_ptr: usize = @bitCast(observer_handle);
-    if (s_ptr == 0 or o_ptr == 0) return;
+    const handle: u64 = @bitCast(observer_handle);
+    if (s_ptr == 0 or handle == 0) return;
     const s: *core.Session = @ptrFromInt(s_ptr);
-    const obs: *Observer = @ptrFromInt(o_ptr);
+    // Unlinking is the atomic claim: a repeated, concurrent or wrong-session
+    // call finds nothing and must not free the observer.
+    const obs = claimObserver(s, handle) orelse return;
 
     // Look up sub_id by matching user_data pointer. `Session.subs` is
     // internal; we don't have a public "find by user_data" API. For the
@@ -202,7 +267,7 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeUnsubscribe(
     s.sub_mutex.unlock();
 
     if (target_id != 0) s.unsubscribe(target_id);
-    std.heap.c_allocator.destroy(obs);
+    observer_allocator.destroy(obs);
 }
 
 // ---- JNI_OnLoad -----------------------------------------------------------
@@ -214,6 +279,94 @@ export fn Java_com_smithers_androidcore_CoreBridge_nativeUnsubscribe(
 
 export fn JNI_OnLoad(_: *JavaVM, _: ?*anyopaque) callconv(.c) jint {
     return JNI_VERSION_1_6;
+}
+
+// ---- Tests ----------------------------------------------------------------
+//
+// Run with `zig build test`. Observers use std.testing.allocator here, so a
+// double free or a leak fails the test.
+
+const testing = std.testing;
+const newSession = Java_com_smithers_androidcore_CoreBridge_nativeNewSession;
+const closeSession = Java_com_smithers_androidcore_CoreBridge_nativeCloseSession;
+const tick = Java_com_smithers_androidcore_CoreBridge_nativeTick;
+const subscribe = Java_com_smithers_androidcore_CoreBridge_nativeSubscribe;
+const latestCounter = Java_com_smithers_androidcore_CoreBridge_nativeLatestCounter;
+const unsubscribe = Java_com_smithers_androidcore_CoreBridge_nativeUnsubscribe;
+
+var test_env_storage: u8 = 0;
+const test_env: *JNIEnv = @ptrCast(&test_env_storage);
+
+fn expectCallback(observer: jlong) !void {
+    for (0..2000) |_| {
+        if (latestCounter(test_env, null, observer) != 0) return;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    return error.CallbackNotDelivered;
+}
+
+test "wrong-session unsubscribe leaves the observer subscribed" {
+    const a = newSession(test_env, null);
+    try testing.expect(a != 0);
+    defer closeSession(test_env, null, a);
+    const b = newSession(test_env, null);
+    try testing.expect(b != 0);
+    defer closeSession(test_env, null, b);
+    const observer = subscribe(test_env, null, a);
+    try testing.expect(observer != 0);
+
+    unsubscribe(test_env, null, b, observer);
+    _ = tick(test_env, null, a);
+    try expectCallback(observer);
+    unsubscribe(test_env, null, a, observer);
+}
+
+test "repeated unsubscribe is a no-op and stale handles read zero" {
+    const s = newSession(test_env, null);
+    try testing.expect(s != 0);
+    defer closeSession(test_env, null, s);
+    const observer = subscribe(test_env, null, s);
+    try testing.expect(observer != 0);
+
+    unsubscribe(test_env, null, s, observer);
+    unsubscribe(test_env, null, s, observer);
+    try testing.expectEqual(@as(jlong, 0), latestCounter(test_env, null, observer));
+}
+
+test "closing a session frees its remaining observers" {
+    const s = newSession(test_env, null);
+    try testing.expect(s != 0);
+    const first = subscribe(test_env, null, s);
+    const second = subscribe(test_env, null, s);
+    try testing.expect(first != 0 and second != 0);
+
+    closeSession(test_env, null, s);
+    try testing.expectEqual(@as(jlong, 0), latestCounter(test_env, null, first));
+    unsubscribe(test_env, null, s, second);
+}
+
+test "concurrent unsubscribe and poll free the observer once" {
+    const s = newSession(test_env, null);
+    try testing.expect(s != 0);
+    defer closeSession(test_env, null, s);
+
+    for (0..200) |_| {
+        const observer = subscribe(test_env, null, s);
+        try testing.expect(observer != 0);
+        const poller = try std.Thread.spawn(.{}, pollMany, .{observer});
+        defer poller.join();
+        const other = try std.Thread.spawn(.{}, unsubscribeOnce, .{ s, observer });
+        defer other.join();
+        unsubscribeOnce(s, observer);
+    }
+}
+
+fn pollMany(observer: jlong) void {
+    for (0..100) |_| _ = latestCounter(test_env, null, observer);
+}
+
+fn unsubscribeOnce(session: jlong, observer: jlong) void {
+    unsubscribe(test_env, null, session, observer);
 }
 
 // ---- Build-time sanity check ---------------------------------------------

@@ -6,7 +6,7 @@ Zig 0.15.2 and uses `std.testing.fuzz`.
 ## Targets
 
 - `slash`: `smithers_slashcmd_parse`
-- `cwd`: `smithers_cwd_resolve` plus the internal resolver for embedded NULs
+- `cwd`: `smithers_cwd_resolve` plus the internal resolver for inputs without NULs
 - `client`: `smithers_client_call`
 - `persistence`: `smithers_persistence_save_sessions`
 - `action`: action tag and C payload conversion
@@ -24,6 +24,12 @@ zig build
 
 This compiles every target and runs the checked-in seed corpus once. It does not
 start continuous fuzzing unless `--fuzz` is passed to the build runner.
+
+To test `run.sh` itself with stub `docker`, `zig` and `timeout` commands:
+
+```sh
+sh tests/run_test.sh
+```
 
 ## Native fuzzing on Linux
 
@@ -62,7 +68,11 @@ Or explicitly:
 
 ```sh
 docker build -t libsmithers-fuzz libsmithers/fuzz
-docker run --rm libsmithers-fuzz ./run.sh --short
+mkdir -p libsmithers/fuzz/crashes
+docker run --rm \
+  -v "$PWD/libsmithers/fuzz/crashes:/crashes" \
+  -e LIBSMITHERS_FUZZ_CRASH_DIR=/crashes \
+  libsmithers-fuzz ./run.sh --short
 ```
 
 The Dockerfile is written for that exact build context. Since Docker cannot copy
@@ -83,15 +93,19 @@ crashes/<target>/<timestamp>/input.bin
 crashes/<target>/<timestamp>/fuzz.log
 ```
 
-`input.bin` is the newest native Zig fuzzer corpus file the script can identify
-from `.zig-cache`. If no current input is available, the report says so.
+Docker runs mount the host's `libsmithers/fuzz/crashes` directory, so these files
+remain after the container exits.
+
+`input.bin` is the most recently modified native Zig fuzzer corpus file in
+`.zig-cache` that changed after the target started. If there is none, the report
+says so.
 
 ## Reducing crashes
 
 1. Put the crashing bytes in the target corpus directory, for example
    `corpus/slash/crash.bin`.
-2. Add an `@embedFile("../corpus/slash/crash.bin")` entry to that target's
-   corpus list.
+2. Add `"crash.bin"` to that target's `.seeds` list in `build.zig`. Names are
+   relative to `corpus/<target>/`.
 3. Run `zig build run-slash` to replay without continuous fuzzing.
 4. Delete chunks from the corpus file and rerun until the smallest crashing
    input remains.

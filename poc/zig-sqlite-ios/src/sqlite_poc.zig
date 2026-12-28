@@ -186,8 +186,14 @@ export fn sqpoc_get_text(
     buf_len: i32,
 ) callconv(.c) i64 {
     const hh = h orelse return -2;
-    const out = buf orelse return -2;
-    if (buf_len <= 0) return -2;
+    const out = buf orelse {
+        setLastError(hh, "invalid buffer");
+        return -2;
+    };
+    if (buf_len <= 0) {
+        setLastError(hh, "invalid buffer");
+        return -2;
+    }
 
     const sql = "SELECT text FROM poc WHERE id = ? LIMIT 1;";
     var stmt: ?*sqlite3_stmt = null;
@@ -206,7 +212,10 @@ export fn sqpoc_get_text(
         setLastError(hh, std.mem.sliceTo(sqlite3_errmsg(hh.db), 0));
         return -2;
     }
-    const text = sqlite3_column_text(stmt, 0) orelse return -1;
+    const text = sqlite3_column_text(stmt, 0) orelse {
+        setLastError(hh, "text column is NULL or could not be read");
+        return -2;
+    };
     const len: usize = @intCast(sqlite3_column_bytes(stmt, 0));
     const cap: usize = @intCast(buf_len - 1);
     const copy = @min(len, cap);
@@ -225,6 +234,36 @@ export fn sqpoc_last_error(h: ?*Handle) callconv(.c) [*:0]const u8 {
 // XCTest in the Xcode harness.
 
 const testing = std.testing;
+
+test "get_text records an error for an invalid buffer" {
+    const h = sqpoc_open(":memory:") orelse return error.OpenFailed;
+    defer sqpoc_close(h);
+    var out: [8]u8 = undefined;
+
+    try testing.expectEqual(@as(i32, 1), sqpoc_insert_row(h, 1, null));
+    try testing.expectEqual(@as(i64, -2), sqpoc_get_text(h, 1, null, 8));
+    try testing.expectEqualStrings("invalid buffer", std.mem.span(sqpoc_last_error(h)));
+
+    try testing.expectEqual(@as(i32, 1), sqpoc_insert_row(h, 1, null));
+    try testing.expectEqual(@as(i64, -2), sqpoc_get_text(h, 1, &out, 0));
+    try testing.expectEqualStrings("invalid buffer", std.mem.span(sqpoc_last_error(h)));
+}
+
+test "get_text reports a NULL column as an error, not a missing row" {
+    const h = sqpoc_open(":memory:") orelse return error.OpenFailed;
+    defer sqpoc_close(h);
+    const sql =
+        "DROP TABLE poc;" ++
+        "CREATE TABLE poc (id INTEGER PRIMARY KEY, text TEXT);" ++
+        "INSERT INTO poc (id, text) VALUES (1, NULL);";
+    try testing.expectEqual(SQLITE_OK, sqlite3_exec(h.db, sql, null, null, null));
+
+    var out: [8]u8 = undefined;
+    try testing.expectEqual(@as(i64, 1), sqpoc_count_rows(h));
+    try testing.expectEqual(@as(i64, -2), sqpoc_get_text(h, 1, &out, @intCast(out.len)));
+    try testing.expectEqualStrings("text column is NULL or could not be read", std.mem.span(sqpoc_last_error(h)));
+    try testing.expectEqual(@as(i64, -1), sqpoc_get_text(h, 2, &out, @intCast(out.len)));
+}
 
 test "open/insert/query/close round-trip on host" {
     var tmp = testing.tmpDir(.{});

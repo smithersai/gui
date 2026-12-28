@@ -103,7 +103,7 @@ test "integration: bad Origin rejected by plue with HandshakeOriginRejected" {
     try testing.expectError(ws.Error.HandshakeOriginRejected, res);
 }
 
-test "integration: resize + echo hello round-trip" {
+test "integration: resize + command output round-trip" {
     const maybe = try loadStack(testing.allocator);
     const stack = maybe orelse {
         try testing.expect(true);
@@ -125,12 +125,16 @@ test "integration: resize + echo hello round-trip" {
     });
     defer client.deinit();
 
+    // Bound each blocking read so a silent server cannot stall the deadline check.
+    const timeout = std.posix.timeval{ .sec = 10, .usec = 0 };
+    try std.posix.setsockopt(client.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+
     // Send a resize first (text/JSON control message).
     try client.sendResize(120, 40);
-    // Then send keystrokes for `echo hello\n`.
-    try client.writeBinary("echo hello\n");
+    // Then run a command whose output never appears in its own typed echo.
+    try client.writeBinary("echo $((40+2))x\n");
 
-    // Read binary events until we see "hello\n" in the accumulated stream.
+    // Read binary events until the computed marker appears in the stream.
     var accum: std.ArrayList(u8) = .empty;
     defer accum.deinit(allocator);
 
@@ -144,7 +148,7 @@ test "integration: resize + echo hello round-trip" {
         switch (ev.kind) {
             .binary, .text => {
                 try accum.appendSlice(allocator, ev.payload);
-                if (std.mem.indexOf(u8, accum.items, "hello\n") != null or std.mem.indexOf(u8, accum.items, "hello\r\n") != null) {
+                if (std.mem.indexOf(u8, accum.items, "42x") != null) {
                     found = true;
                     break;
                 }

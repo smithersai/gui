@@ -32,6 +32,13 @@ describe("normalizeRoute", () => {
     expect(normalizeRoute(normalizeRoute("/foo%2Fbar")!)).toBe("/foo/bar");
   });
 
+  test("keeps an encoded percent sign idempotent", () => {
+    for (const route of ["/100%25", "/foo%2525bar"]) {
+      expect(normalizeRoute(route)).toBe(route);
+    }
+    expect(joinRoute(normalizeRoute("/100%25"), "details")).toBe("/100%25/details");
+  });
+
   test("rejects empty / whitespace input", () => {
     expect(normalizeRoute("")).toBeNull();
     expect(normalizeRoute("   ")).toBeNull();

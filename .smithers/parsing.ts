@@ -25,8 +25,9 @@ export function parseTicketId(input: string): TicketId | null {
 
   // Strip directory components.
   const base = raw.replace(/^.*\//, "");
-  // Strip extension (.md, .mdx, .txt, etc).
-  const noExt = base.replace(/\.[a-z0-9]+$/i, "");
+  // Strip extension (.md, .mdx, .txt, etc). Extensions start with a letter, so
+  // a dotted version such as "v1.2" stays in the slug.
+  const noExt = base.replace(/\.[a-z][a-z0-9]*$/i, "");
 
   const m = /^(\d+)(?:-(.*))?$/.exec(noExt);
   if (!m) return null;

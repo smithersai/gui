@@ -68,6 +68,7 @@ pub fn parseBody(allocator: std.mem.Allocator, body: []const u8) Err!ParsedBody 
     errdefer allocator.free(msgs);
 
     var i: usize = 0;
+    errdefer freeValueJsons(allocator, msgs[0..i]);
     for (arr.items) |elem| {
         if (elem != .object) return Err.JsonMalformed;
         const obj = elem.object;
@@ -198,6 +199,13 @@ test "parseBody: unknown operation fails" {
     ;
     const r = parseBody(testing.allocator, body);
     try testing.expectError(Err.UnknownOperation, r);
+}
+
+test "parseBody: rejected batch frees earlier values" {
+    const body =
+        \\[{"headers":{"operation":"insert"},"key":"k","value":{"id":1}},{"headers":{"operation":"truncate"}}]
+    ;
+    try testing.expectError(Err.UnknownOperation, parseBody(testing.allocator, body));
 }
 
 test "parseBody: unknown control fails" {

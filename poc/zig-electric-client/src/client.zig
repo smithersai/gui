@@ -71,12 +71,18 @@ pub const Client = struct {
     pub fn init(allocator: std.mem.Allocator, cfg: Config, persistence: *Persistence) !Client {
         const cursor = try persistence.loadCursor(cfg.shape_key);
         if (cursor) |c| {
+            // The store may use a different allocator, so take our own copies.
+            defer persistence.allocator.free(c.handle);
+            defer persistence.allocator.free(c.offset);
+            const handle = try allocator.dupe(u8, c.handle);
+            errdefer allocator.free(handle);
+            const offset = try allocator.dupe(u8, c.offset);
             return .{
                 .allocator = allocator,
                 .cfg = cfg,
                 .persistence = persistence,
-                .handle = c.handle,
-                .offset = c.offset,
+                .handle = handle,
+                .offset = offset,
                 // Resuming from a persisted cursor means we already
                 // caught up in a previous session — start in the
                 // "post-snapshot" regime so incoming rows count as
@@ -113,7 +119,8 @@ pub const Client = struct {
             queryValue(self.offset),
         });
         if (self.handle) |h| try buf.print(self.allocator, "&handle={f}", .{queryValue(h)});
-        if (live) try buf.appendSlice(self.allocator, "&live=true");
+        // Electric rejects live requests for the initial offset.
+        if (live and !std.mem.eql(u8, self.offset, "-1")) try buf.appendSlice(self.allocator, "&live=true");
         return buf.toOwnedSlice(self.allocator);
     }
 
@@ -142,6 +149,13 @@ pub const Client = struct {
             200, 204 => {},
             401 => return Err.Unauthorized,
             403 => return Err.Forbidden,
+            409 => {
+                // Electric reports an expired handle as 409 + must-refetch.
+                if (!(try hasMustRefetch(self.allocator, resp.body))) return Err.BadStatus;
+                self.stats.must_refetch_seen += 1;
+                try self.resetForRefetch();
+                return 0;
+            },
             else => return Err.BadStatus,
         }
 
@@ -175,7 +189,12 @@ pub const Client = struct {
             for (parsed.messages) |m| {
                 switch (m.op) {
                     .insert, .update => {
-                        self.persistence.upsertItem(m.key, m.value_json) catch return Err.IoError;
+                        // Updates may carry only the key and changed columns.
+                        if (m.op == .update) {
+                            self.persistence.mergeItem(m.key, m.value_json) catch return Err.IoError;
+                        } else {
+                            self.persistence.upsertItem(m.key, m.value_json) catch return Err.IoError;
+                        }
                         applied += 1;
                         // "Snapshot" ends when we've seen our first
                         // up-to-date. Any inserts before that (across
@@ -218,13 +237,18 @@ pub const Client = struct {
 
     /// Drive the shape to "caught up" — fetch until an `up-to-date`
     /// control arrives. Returns once we've seen at least one up-to-date.
+    /// Returns `MustRefetch` if the server invalidated the shape. The cursor
+    /// is already reset; clear the shape's stale rows, then call this again
+    /// to load the new snapshot.
     pub fn catchUp(self: *Client) Err!void {
         const starting = self.stats.up_to_date_seen;
+        const refetches = self.stats.must_refetch_seen;
         // Snapshot + live-poll loop, bounded so unit tests can't hang.
         var iter: u32 = 0;
         while (self.stats.up_to_date_seen == starting) : (iter += 1) {
             if (iter >= 64) return Err.IoError;
             _ = try self.pollOnce(iter != 0);
+            if (self.stats.must_refetch_seen != refetches) return Err.MustRefetch;
         }
     }
 
@@ -239,9 +263,10 @@ pub const Client = struct {
     fn setHandle(self: *Client, v: []const u8) !void {
         if (self.handle) |old| {
             if (std.mem.eql(u8, old, v)) return;
-            self.allocator.free(old);
         }
-        self.handle = try self.allocator.dupe(u8, v);
+        const new = try self.allocator.dupe(u8, v);
+        if (self.handle) |old| self.allocator.free(old);
+        self.handle = new;
     }
 
     fn setOffset(self: *Client, v: []const u8) !void {
@@ -251,15 +276,28 @@ pub const Client = struct {
     }
 
     fn resetForRefetch(self: *Client) !void {
+        try self.setOffset("-1");
         if (self.handle) |old| {
             self.allocator.free(old);
             self.handle = null;
         }
-        self.allocator.free(self.offset);
-        self.offset = try self.allocator.dupe(u8, "-1");
         try self.persistence.deleteCursor(self.cfg.shape_key);
     }
 };
+
+/// True when an Electric error body carries the `must-refetch` control.
+fn hasMustRefetch(allocator: std.mem.Allocator, body: []const u8) Err!bool {
+    var parsed = message.parseBody(allocator, body) catch |e| switch (e) {
+        error.OutOfMemory => return Err.OutOfMemory,
+        else => return false,
+    };
+    defer parsed.deinit(allocator);
+    defer message.freeValueJsons(allocator, parsed.messages);
+    for (parsed.messages) |m| {
+        if (m.op == .must_refetch) return true;
+    }
+    return false;
+}
 
 /// Compare two Electric offset tokens. Electric offsets are `lsn_hi_lsn_lo`
 /// decimal strings; higher pair means newer data. Returns true when
@@ -286,6 +324,43 @@ fn parseOffset(s: []const u8) ?OffsetPair {
 // -----------------------------------------------------------------------
 
 const testing = std.testing;
+
+const test_cfg: Config = .{
+    .host = "127.0.0.1",
+    .port = 1,
+    .table = "poc_items",
+    .where = "repository_id IN ('1')",
+    .bearer = "test",
+    .shape_key = "cursor",
+};
+
+test "resume: cursor strings belong to the client allocator" {
+    var store_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer testing.expect(store_gpa.deinit() == .ok) catch @panic("store leaked");
+    const p = try Persistence.openInMemory(store_gpa.allocator());
+    defer p.close();
+    try p.saveCursor(test_cfg.shape_key, "h-1", "1_0");
+    var c = try Client.init(testing.allocator, test_cfg, p);
+    defer c.deinit();
+    try testing.expectEqualStrings("h-1", c.handle.?);
+    try testing.expectEqualStrings("1_0", c.offset);
+}
+
+test "cursor replacement: allocation failure keeps the old cursor" {
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.saveCursor(test_cfg.shape_key, "h-old", "1_0");
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var c = try Client.init(failing.allocator(), test_cfg, p);
+    defer c.deinit();
+    failing.fail_index = failing.alloc_index;
+
+    try testing.expectError(error.OutOfMemory, c.setHandle("h-new"));
+    try testing.expectEqualStrings("h-old", c.handle.?);
+    try testing.expectError(error.OutOfMemory, c.resetForRefetch());
+    try testing.expectEqualStrings("h-old", c.handle.?);
+    try testing.expectEqualStrings("1_0", c.offset);
+}
 
 test "offsetRegressed: monotonic" {
     try testing.expectEqual(false, offsetRegressed("0_0", "1_0"));

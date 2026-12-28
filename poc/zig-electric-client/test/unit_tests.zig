@@ -36,6 +36,8 @@ const FakeServer = struct {
     truncate_next: bool = false,
     /// When set, stop serving and exit the loop.
     stop: bool = false,
+    /// Set once a request carries the bearer token from `defaultConfig`.
+    saw_bearer: bool = false,
 
     fn spawn(allocator: std.mem.Allocator) !*FakeServer {
         const addr = try std.net.Address.parseIp("127.0.0.1", 0);
@@ -129,6 +131,11 @@ const FakeServer = struct {
         const head = buf[0..total];
         const first_line_end = std.mem.indexOfScalar(u8, head, '\r') orelse head.len;
         try self.recordRequest(head[0..first_line_end]);
+        if (std.mem.indexOf(u8, head, "\r\nAuthorization: Bearer jjhub_deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\r\n") != null) {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.saw_bearer = true;
+        }
 
         const resp_owned = self.popResponse() orelse {
             // No response queued — send a 500 so the test can detect it.
@@ -517,6 +524,100 @@ test "must-refetch: cursor is wiped and client returns to offset=-1" {
     try testing.expect((try p.loadCursor("tC")) == null);
 }
 
+test "must-refetch: a 409 shape rotation resets the cursor" {
+    var server = try FakeServer.spawn(testing.allocator);
+    defer server.deinit();
+    const resp = try errorResponse(409, "Conflict", "[{\"headers\":{\"control\":\"must-refetch\"}}]");
+    defer testing.allocator.free(resp);
+    try server.enqueueResponse(resp);
+
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.saveCursor("t409", "h-old", "3_0");
+    var c = try Client.init(testing.allocator, defaultConfig(server, "t409"), p);
+    defer c.deinit();
+
+    try testing.expectEqual(@as(usize, 0), try c.pollOnce(true));
+    try testing.expectEqual(@as(u32, 1), c.stats.must_refetch_seen);
+    try testing.expectEqualStrings("-1", c.offset);
+    try testing.expect(c.handle == null);
+    try testing.expect((try p.loadCursor("t409")) == null);
+}
+
+test "catchUp: must-refetch lets the caller clear rows before the new snapshot" {
+    var server = try FakeServer.spawn(testing.allocator);
+    defer server.deinit();
+    const rotated = try errorResponse(409, "Conflict", "[{\"headers\":{\"control\":\"must-refetch\"}}]");
+    defer testing.allocator.free(rotated);
+    try server.enqueueResponse(rotated);
+    const snap = try snapshotResponse("h-new", "1_0",
+        \\[{"headers":{"operation":"insert"},"key":"poc/B","value":{"id":2}},{"headers":{"control":"up-to-date"}}]
+    );
+    defer testing.allocator.free(snap);
+    try server.enqueueResponse(snap);
+
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.upsertItem("poc/A", "{\"id\":1}");
+    try p.saveCursor("tRefetch", "h-old", "3_0");
+    var c = try Client.init(testing.allocator, defaultConfig(server, "tRefetch"), p);
+    defer c.deinit();
+
+    try testing.expectError(electric.Error.MustRefetch, c.catchUp());
+    try p.clearItems();
+    _ = try c.pollOnce(true);
+    try testing.expectEqual(@as(usize, 1), try p.countItems());
+    try testing.expect((try p.getItem("poc/A")) == null);
+    try testing.expectEqual(@as(usize, 2), server.requestCount());
+    try testing.expect(std.mem.indexOf(u8, server.requests.items[1], "offset=-1") != null);
+    try testing.expect(std.mem.indexOf(u8, server.requests.items[1], "live=true") == null);
+}
+
+test "chunked: missing final chunk keeps the persisted cursor" {
+    var server = try FakeServer.spawn(testing.allocator);
+    defer server.deinit();
+    try server.enqueueResponse(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" ++
+            "electric-handle: h-t\r\nelectric-offset: 2_0\r\n\r\n",
+    );
+
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.saveCursor("tTrunc", "h-t", "1_0");
+    var c = try Client.init(testing.allocator, defaultConfig(server, "tTrunc"), p);
+    defer c.deinit();
+
+    try testing.expectError(electric.Error.HttpMalformed, c.pollOnce(true));
+    const cur = (try p.loadCursor("tTrunc")).?;
+    defer testing.allocator.free(cur.handle);
+    defer testing.allocator.free(cur.offset);
+    try testing.expectEqualStrings("1_0", cur.offset);
+}
+
+test "update: partial row keeps unchanged columns" {
+    var server = try FakeServer.spawn(testing.allocator);
+    defer server.deinit();
+    const resp = try snapshotResponse("h-p", "1_0",
+        \\[
+        \\  {"headers":{"operation":"insert"},"key":"poc/1","value":{"id":1,"name":"a","n":5}},
+        \\  {"headers":{"operation":"update"},"key":"poc/1","value":{"id":1,"name":"b"}},
+        \\  {"headers":{"control":"up-to-date"}}
+        \\]
+    );
+    defer testing.allocator.free(resp);
+    try server.enqueueResponse(resp);
+
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    var c = try Client.init(testing.allocator, defaultConfig(server, "tPartial"), p);
+    defer c.deinit();
+    _ = try c.pollOnce(false);
+
+    const v = (try p.getItem("poc/1")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("{\"id\":1,\"name\":\"b\",\"n\":5}", v);
+}
+
 test "reconnect: after disconnect, next poll resumes at persisted offset" {
     var server = try FakeServer.spawn(testing.allocator);
     defer server.deinit();
@@ -647,14 +748,8 @@ test "authorization header: Bearer token is forwarded to server" {
     defer c.deinit();
     _ = try c.pollOnce(false);
 
-    // The server's FakeServer.handleOne only captured the first line. For
-    // this test, extend capture: we re-read from the socket-level recorded
-    // request buffer. Since handleOne captures up to the terminator already,
-    // we can reuse: but we captured only the first line. Simplify: do a
-    // manual second request with full-header capture.
-    // (Left intentionally light; a richer assertion lives in the
-    //  integration test against the real proxy.)
     try testing.expect(c.stats.last_status == 200);
+    try testing.expect(server.saw_bearer);
 }
 
 test "snapshot split across two fetches: rows accumulate without duplication" {

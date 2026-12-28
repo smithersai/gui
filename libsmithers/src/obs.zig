@@ -11,8 +11,8 @@
 //!   - Lives in process-static state. Initialised lazily on first use.
 //!   - All state guarded by a single mutex. We're not in the hot path of any
 //!     latency-sensitive loop; correctness over micro-optimisation.
-//!   - Event strings stored in an arena that resets when the ring laps. The
-//!     ring slot we're about to overwrite already won the last reference.
+//!   - Each ring slot owns copies of its event strings, freed when a newer
+//!     event overwrites the slot.
 //!   - Histogram = exponential bucket cumulative counts (1ms .. 60s, 13 buckets).
 //!     Cheap, low-resolution, sufficient for "is this slow?" dev tooling.
 
@@ -89,8 +89,6 @@ const MethodStats = struct {
 
 const State = struct {
     mu: std.Thread.Mutex = .{},
-    arena_state: std.heap.ArenaAllocator,
-    arena: std.mem.Allocator,
     backing: std.mem.Allocator,
 
     ring: [ring_capacity]?Event = @splat(null),
@@ -108,14 +106,17 @@ const State = struct {
 
     fn init(self: *State, backing: std.mem.Allocator) void {
         self.* = .{
-            .arena_state = std.heap.ArenaAllocator.init(backing),
-            .arena = undefined,
             .backing = backing,
             .counters = std.StringHashMap(u64).init(backing),
             .methods = std.StringHashMap(MethodStats).init(backing),
             .started_at_ms = std.time.milliTimestamp(),
         };
-        self.arena = self.arena_state.allocator();
+    }
+
+    fn freeEvent(self: *State, ev: Event) void {
+        self.backing.free(ev.subsystem);
+        self.backing.free(ev.name);
+        if (ev.fields_json) |f| self.backing.free(f);
     }
 };
 
@@ -173,26 +174,19 @@ pub fn record(
         return;
     }
 
-    // When the ring fully laps, reset the arena and clear stale slots so we
-    // never read freed memory. This is the only point where event strings
-    // become invalid. Hosts that have not drained by then lose those events.
-    if (s.head == 0 and s.seq != 0) {
-        _ = s.arena_state.reset(.retain_capacity);
-        s.ring = @splat(null);
-    }
-
-    const subsystem_copy = s.arena.dupe(u8, subsystem) catch {
+    const subsystem_copy = s.backing.dupe(u8, subsystem) catch {
         s.dropped += 1;
         s.mu.unlock();
         return;
     };
-    const name_copy = s.arena.dupe(u8, name) catch {
+    const name_copy = s.backing.dupe(u8, name) catch {
+        s.backing.free(subsystem_copy);
         s.dropped += 1;
         s.mu.unlock();
         return;
     };
     const fields_copy: ?[]const u8 = if (fields_json) |f|
-        s.arena.dupe(u8, f) catch null
+        s.backing.dupe(u8, f) catch null
     else
         null;
 
@@ -207,7 +201,10 @@ pub fn record(
         .fields_json = fields_copy,
     };
 
-    if (s.ring[s.head] != null) s.dropped += 1;
+    if (s.ring[s.head]) |old| {
+        s.freeEvent(old);
+        s.dropped += 1;
+    }
     s.ring[s.head] = ev;
     s.head = (s.head + 1) % ring_capacity;
 
@@ -218,13 +215,15 @@ pub fn record(
     if (cb) |func| {
         var sub_buf: [256]u8 = undefined;
         var name_buf: [256]u8 = undefined;
-        const sub_z = toStackZ(&sub_buf, ev.subsystem) orelse return;
-        const name_z = toStackZ(&name_buf, ev.name) orelse return;
+        // Another thread may overwrite this event's slot and free its strings
+        // once the lock is released, so read the caller's arguments instead.
+        const sub_z = toStackZ(&sub_buf, subsystem) orelse return;
+        const name_z = toStackZ(&name_buf, name) orelse return;
 
         var fields_z_buf: ?[:0]u8 = null;
         defer if (fields_z_buf) |b| std.heap.c_allocator.free(b);
         var fields_z_ptr: ?[*:0]const u8 = null;
-        if (ev.fields_json) |f| {
+        if (fields_json) |f| {
             fields_z_buf = std.heap.c_allocator.dupeZ(u8, f) catch null;
             if (fields_z_buf) |b| fields_z_ptr = b.ptr;
         }
@@ -413,6 +412,88 @@ pub fn recordSpan(
     const now_ns = std.time.nanoTimestamp();
     const dur_ms: i64 = @intCast(@divTrunc(now_ns - start_ns, std.time.ns_per_ms));
     record(level, subsystem, name, dur_ms, fields_json);
+}
+
+test "ring overwrites only the oldest event and counts the drop" {
+    const allocator = std.testing.allocator;
+    const previous_level = currentMinLevel();
+    defer setMinLevel(previous_level);
+    setMinLevel(.trace);
+
+    for (0..ring_capacity) |_| record(.trace, "obs.ring", "fill", null, null);
+    const s = st();
+    const dropped_before = s.dropped;
+    record(.trace, "obs.ring", "newest", null, null);
+    try std.testing.expectEqual(dropped_before + 1, s.dropped);
+
+    const json = try drainJson(allocator, 0);
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice([]struct { seq: u64 }, allocator, json, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+    try std.testing.expectEqual(ring_capacity, parsed.value.len);
+    for (parsed.value, 0..) |ev, i| {
+        try std.testing.expectEqual(s.seq - ring_capacity + 1 + i, ev.seq);
+    }
+}
+
+const RaceCheck = struct {
+    const token_base: i64 = 1 << 40;
+    const events_per_worker = 2 * ring_capacity;
+
+    calls: std.atomic.Value(usize) = .init(0),
+    mismatches: std.atomic.Value(usize) = .init(0),
+
+    fn onEvent(
+        userdata: ?*anyopaque,
+        _: u64,
+        _: i64,
+        _: u8,
+        subsystem_z: [*:0]const u8,
+        name_z: [*:0]const u8,
+        duration_ms: i64,
+        fields_json_z: ?[*:0]const u8,
+    ) callconv(.c) void {
+        if (duration_ms < token_base) return;
+        const self: *RaceCheck = @ptrCast(@alignCast(userdata.?));
+        _ = self.calls.fetchAdd(1, .monotonic);
+        var name_buf: [64]u8 = undefined;
+        var fields_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "race-{d}", .{duration_ms}) catch unreachable;
+        const fields = std.fmt.bufPrint(&fields_buf, "{{\"token\":{d}}}", .{duration_ms}) catch unreachable;
+        const matches = std.mem.eql(u8, std.mem.span(subsystem_z), "obs.race") and
+            std.mem.eql(u8, std.mem.span(name_z), name) and
+            fields_json_z != null and std.mem.eql(u8, std.mem.span(fields_json_z.?), fields);
+        if (!matches) _ = self.mismatches.fetchAdd(1, .monotonic);
+    }
+
+    fn run(worker: usize) void {
+        for (0..events_per_worker) |i| {
+            const token = token_base + @as(i64, @intCast(worker * events_per_worker + i));
+            var name_buf: [64]u8 = undefined;
+            var fields_buf: [64]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "race-{d}", .{token}) catch unreachable;
+            const fields = std.fmt.bufPrint(&fields_buf, "{{\"token\":{d}}}", .{token}) catch unreachable;
+            record(.trace, "obs.race", name, token, fields);
+        }
+    }
+};
+
+test "callback receives its own event strings while other threads wrap the ring" {
+    const previous_level = currentMinLevel();
+    defer setMinLevel(previous_level);
+    setMinLevel(.trace);
+    var check: RaceCheck = .{};
+    setCallback(RaceCheck.onEvent, &check);
+    defer setCallback(null, null);
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, RaceCheck.run, .{i});
+    for (threads) |thread| thread.join();
+
+    try std.testing.expectEqual(threads.len * RaceCheck.events_per_worker, check.calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), check.mismatches.load(.monotonic));
 }
 
 test "record + drain roundtrip" {

@@ -145,7 +145,9 @@ pub fn resolveBinaryPath(
 
 fn isExecutable(path: []const u8) bool {
     std.posix.access(path, std.posix.X_OK) catch return false;
-    return true;
+    // X_OK also succeeds for searchable directories, which cannot be run.
+    const stat = std.fs.cwd().statFile(path) catch return false;
+    return stat.kind == .file;
 }
 
 fn hasAuthDir(allocator: std.mem.Allocator, home_dir: ?[]const u8, auth_dir: ?[]const u8) !bool {
@@ -166,6 +168,27 @@ fn hasApiKey(env_lookup: EnvLookup, api_key_env: ?[]const u8) bool {
     const key = api_key_env orelse return false;
     const value = env_lookup(key) orelse return false;
     return value.len > 0;
+}
+
+test "resolveBinaryPath skips a directory named like the command" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("first/codex");
+    try tmp.dir.makePath("second");
+    const file = try tmp.dir.createFile("second/codex", .{ .mode = 0o755 });
+    file.close();
+
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(root);
+    const path_env = try std.fmt.allocPrint(allocator, "{s}/first:{s}/second", .{ root, root });
+    defer allocator.free(path_env);
+    const expected = try std.fs.path.join(allocator, &.{ root, "second", "codex" });
+    defer allocator.free(expected);
+
+    const found = (try resolveBinaryPath(allocator, path_env, "codex")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(found);
+    try std.testing.expectEqualStrings(expected, found);
 }
 
 test "classify precedence" {

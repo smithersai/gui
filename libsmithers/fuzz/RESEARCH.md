@@ -111,7 +111,11 @@ macOS via Docker:
 
 ```sh
 docker build -t libsmithers-fuzz libsmithers/fuzz
-docker run --rm libsmithers-fuzz ./run.sh --short
+mkdir -p libsmithers/fuzz/crashes
+docker run --rm \
+  -v "$PWD/libsmithers/fuzz/crashes:/crashes" \
+  -e LIBSMITHERS_FUZZ_CRASH_DIR=/crashes \
+  libsmithers-fuzz ./run.sh --short
 ```
 
 Docker image requirements:

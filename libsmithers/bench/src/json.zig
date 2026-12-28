@@ -2,12 +2,12 @@ const std = @import("std");
 const zbench = @import("zbench");
 const common = @import("common.zig");
 
-// Measures the JSON serde path used for model transport across the narrow C
-// ABI. The model layer validates the model name, parses std.json.Value, then
-// stringifies it back out for representative Smithers payload sizes.
+// Measures a std.json baseline: parse into std.json.Value, then stringify, for
+// representative Smithers payload sizes. This does not call libsmithers, so it
+// cannot detect regressions in the libsmithers model layer.
 
 const narrative =
-    "JSON serde round-trips representative RunSummary, Workflow, ChatBlock, Ticket, and SearchResult payloads through libsmithers model descriptors.";
+    "std.json baseline round-trips representative RunSummary, Workflow, ChatBlock, Ticket, and SearchResult payloads through std.json.Value; it does not call libsmithers.";
 
 const run_summary_json =
     \\{"runId":"run-2026-04-21-0001","workflowName":"Ship GUI","status":"running","workspacePath":"/Users/williamcory/gui","startedAt":"2026-04-21T10:15:30Z","currentNode":"task:test","agents":[{"id":"codex","name":"Codex","status":"working"}],"cost":{"usd":0.42,"tokens":12345}}

@@ -22,18 +22,42 @@ test "fuzz palette query" {
     try std.testing.fuzz({}, fuzzOne, .{ .corpus = fuzz_corpus.corpus });
 }
 
-fn fuzzOne(_: void, input: []const u8) !void {
+test "named palette seeds decode to their intended query" {
+    try expectSeed(.all, "terminal");
+    try expectSeed(.all, "wrkflw");
+    try expectSeed(.all, "café 東京");
+}
+
+fn expectSeed(mode: structs.PaletteMode, query: []const u8) !void {
+    for (fuzz_corpus.corpus) |seed| {
+        const decoded = decode(seed);
+        if (decoded.mode == mode and
+            std.mem.eql(u8, std.mem.trim(u8, decoded.query, "\r\n"), query)) return;
+    }
+    return error.SeedNotFound;
+}
+
+const Decoded = struct { mode: structs.PaletteMode, query: []const u8 };
+
+fn decode(input: []const u8) Decoded {
     const selector = if (input.len == 0) 0 else input[0];
-    const query_raw = if (input.len > 1) input[1..] else "";
-    const query = query_raw[0..@min(query_raw.len, max_query)];
+    const query = if (input.len > 1) input[1..] else "";
+    return .{
+        .mode = modes[selector % modes.len],
+        .query = query[0..@min(query.len, max_query)],
+    };
+}
+
+fn fuzzOne(_: void, input: []const u8) !void {
+    const decoded = decode(input);
 
     var app = try App.create(std.testing.allocator, .{});
     defer app.destroy();
     var palette = try Palette.create(app);
     defer palette.destroy();
 
-    palette.setMode(modes[selector % modes.len]);
-    palette.setQuery(query);
+    palette.setMode(decoded.mode);
+    palette.setQuery(decoded.query);
 
     const result = palette.itemsJson();
     defer ffi.stringFree(result);

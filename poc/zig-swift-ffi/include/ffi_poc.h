@@ -45,6 +45,8 @@ void ffi_close_session(ffi_session_t s);
 
 // Increment the counter and post an event onto the session's queue.
 // Safe to call from any thread. Returns the counter value posted.
+// If memory runs out, the event is not queued: the counter still advances and
+// its new value is returned, but no subscriber receives that value.
 uint64_t ffi_tick(ffi_session_t s);
 
 // Register a subscriber. Returns a handle that must be passed to unsubscribe.

@@ -5,15 +5,20 @@ Standalone zbench suite for libsmithers hot paths. The executable links
 
 ## Setup
 
+From the repository root:
+
 ```sh
-cd /Users/williamcory/gui/libsmithers
+cd libsmithers
 zig build
 
-cd /Users/williamcory/gui/libsmithers/bench
+cd bench
 zig build
 ./zig-out/bin/smithers-bench
 ./zig-out/bin/smithers-bench --group palette
 ```
+
+Run the tests (this also needs the `libsmithers.a` built above) with
+`zig build test` from `libsmithers/bench`.
 
 `build.zig.zon` pins zbench `v0.11.2`, the latest tag I found that builds with
 Zig 0.15.2. zbench `v0.13.0` declares a Zig 0.16 development minimum. No
@@ -28,18 +33,19 @@ vendored fallback is used.
 - `palette`: query plus JSON scoring for 10, 1k, and 100k synthetic workspace
   candidates. The public palette ABI has no safe bulk-load hook for large
   backing stores, so this mirrors the current libsmithers scorer/serializer.
+  Each size runs a selective query (one match) and a `_broad` query (all match).
 - `client`: `smithers_client_call` local `echo` calls, avoiding network and CLI
   fallback.
-- `stream`: `smithers_event_stream_next` drain loops over fixture streams of
-  10, 1k, and 10k events.
+- `stream`: fixture streams of 10, 1k, and 10k events; each timed run creates
+  the stream, drains it with `smithers_event_stream_next`, and frees it.
 - `persistence`: SQLite save+load round trips for 1, 10, 100, and 1000
   sessions.
-- `json`: model JSON parse/stringify round trips for RunSummary, Workflow,
-  ChatBlock, Ticket, and SearchResult payloads.
+- `json`: `std.json` parse/stringify baseline on RunSummary, Workflow, ChatBlock,
+  Ticket, and SearchResult payloads; it does not call libsmithers.
 - `action`: current action conversion path, `cvalAlloc`, for every variant and
   back into a Zig union.
-- `lifecycle`: app_new + one workspace + one chat session + free, cold and
-  warm.
+- `lifecycle`: app_new + one workspace + one chat session + free, with a repeated
+  `smithers_init` call (`repeated_init`) and without (`warm`); neither is a cold start.
 
 Each measured function creates a fresh arena allocator. zbench allocation
 tracking only sees allocations through that allocator; libsmithers C ABI return
@@ -52,6 +58,9 @@ Palette rows over 10 ms are flagged as cliffs.
 ## Host Baseline
 
 Host: Apple M3 Max, arm64, macOS 26.2, Zig 0.15.2.
+
+`baseline.txt` predates the `_broad` palette rows, the `lifecycle.repeated_init`
+name (recorded as `lifecycle.cold`), and the corrected group descriptions.
 
 Full committed output is in `baseline.txt`. Representative run:
 
