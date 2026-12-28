@@ -11,7 +11,8 @@ let package = Package(
   targets: [
     .binaryTarget(name: "SmithersCore", path: "Core/SmithersCore.xcframework"),
     .target(name: "SmithersKit", dependencies: ["SmithersCore"]),
-    .executableTarget(name: "Smithers", dependencies: ["SmithersKit", "SwiftTerm"], resources: [.copy("Resources")]),
+    .executableTarget(name: "Smithers", dependencies: ["SmithersKit", "SwiftTerm"], resources: [.copy("Resources")], swiftSettings: [.swiftLanguageMode(.v6)]),
+    .testTarget(name: "SmithersTests", dependencies: ["Smithers", "SmithersKit"], exclude: ["judge.sh"], swiftSettings: [.swiftLanguageMode(.v6)]),
     .testTarget(name: "SmithersKitTests", dependencies: ["SmithersKit"]),
   ]
 )

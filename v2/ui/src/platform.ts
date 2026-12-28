@@ -15,6 +15,8 @@ export interface Sound {
   /** The microphone as PCM16 mono, 24,000 samples a second. */
   capture(frame: (pcm: Int16Array) => void, ended: (why?: string) => void): Promise<Stop>
   play(item: number, offset: number, pcm: Int16Array): void
+  /** Set by `Voice`. Call it often while an item plays, and at the end of what came: how many of its samples were heard. */
+  heard?: (item: number, samples: number) => void
   /** Silence at once. Returns the item and how many of its samples were really heard. */
   hush(): { item: number; samples: number } | undefined
 }

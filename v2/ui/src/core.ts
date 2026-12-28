@@ -106,8 +106,12 @@ export class Core {
   /** @internal */ slice(item: number, off: number, len: number): string { this.#x.sm_item_text(this.#out, this.#c, item); const p = this.#d.getUint32(this.#out, true), n = this.#d.getUint32(this.#out + 4, true); return off >= n ? "" : this.#text(p + off, Math.min(len, n - off)) }
   /** @internal */ item(item: number): any { const rev = this.rev, held = this.#items.get(item); if (held?.rev === rev) return held.row; this.#x.sm_item_json(this.#out, this.#c, item); const s = this.#str(), row = s === "" ? undefined : JSON.parse(s); if (this.#items.size > 2000) this.#items.clear(); this.#items.set(item, { rev, row }); return row }
   /** @internal */ spans(row: Row): Span[] {
-    const n = Math.min(this.#x.sm_spans(this.#c, row.item, row.off, row.len, this.#out + 32, SPANS), SPANS), d = this.#d, found: Span[] = []
-    const at = Array.from({ length: n }, (_, i) => { const p = this.#out + 32 + i * SPAN; return [d.getUint32(p, true), d.getUint32(p + 4, true), d.getUint32(p + 8, true), d.getUint32(p + 12, true), d.getUint32(p + 16, true)] as const })
+    // Few rows have more than 512 styles. One that has gets room of its own.
+    let from = this.#out + 32, room = SPANS, n = this.#x.sm_spans(this.#c, row.item, row.off, row.len, from, room)
+    while (n >= room) { if (room > SPANS) this.#x.sm_dealloc(from, room * SPAN); room *= 4; from = this.#x.sm_alloc(room * SPAN); if (from === 0) throw new Error("out of memory"); n = this.#x.sm_spans(this.#c, row.item, row.off, row.len, from, room) }
+    const d = this.#d, found: Span[] = []
+    const at = Array.from({ length: n }, (_, i) => { const p = from + i * SPAN; return [d.getUint32(p, true), d.getUint32(p + 4, true), d.getUint32(p + 8, true), d.getUint32(p + 12, true), d.getUint32(p + 16, true)] as const })
+    if (room > SPANS) this.#x.sm_dealloc(from, room * SPAN)
     for (const [off, len, url, urlLen, style] of at) found.push({ text: this.slice(row.item, off, len), style, ...(urlLen > 0 ? { url: this.slice(row.item, url, urlLen) } : {}) })
     return found
   }

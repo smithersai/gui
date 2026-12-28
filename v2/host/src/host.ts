@@ -17,6 +17,7 @@ import { Elsewhere } from "./elsewhere.ts"
 import { Meter } from "./meter.ts"
 import { beside } from "./place.ts"
 import { Ops } from "./ops.ts"
+import { Plugins, type PluginsOptions } from "./plugins.ts"
 import type { Backend } from "./pty.ts"
 import { Router } from "./router.ts"
 import { Runs, type RunsOptions } from "./runs.ts"
@@ -27,6 +28,7 @@ import { Termd } from "./termd.ts"
 import { Terminals } from "./terminals.ts"
 import { type Actor, Refusal } from "./wire.ts"
 import { Views } from "./views.ts"
+import { Voice } from "./voice.ts"
 import { Watch } from "./watch.ts"
 
 export const VERSION = "2.0.0-dev"
@@ -34,9 +36,9 @@ export type HostOptions = {
   data: string; port?: number; hostname?: string; names?: string[]; web?: string; cloud?: boolean; name?: string
   /** The host program for other kinds of computers, one folder for each. */
   programs?: string
-  agents?: readonly AgentPort[]; terminals?: () => Promise<Backend>; worktree?: RunsOptions["worktree"]; log?: (text: string) => void
+  agents?: readonly AgentPort[]; terminals?: () => Promise<Backend>; worktree?: RunsOptions["worktree"]; plugins?: Partial<PluginsOptions>; log?: (text: string) => void
 }
-export type Host = { url: string; token: string; mcpToken: string; store: Store; ops: Ops; runs: Runs; router: Router; coordinator: Coordinator; meter: Meter; /** Milliseconds from the call to an open socket. */ ready: number; close(): Promise<void> }
+export type Host = { url: string; token: string; mcpToken: string; store: Store; ops: Ops; runs: Runs; router: Router; coordinator: Coordinator; meter: Meter; plugins: Plugins; /** Milliseconds from the call to an open socket. */ ready: number; close(): Promise<void> }
 
 export class InUse extends Error { constructor(readonly data: string) { super(`Another host already uses ${data}.`) } }
 
@@ -75,23 +77,28 @@ export async function openHost(o: HostOptions): Promise<Host> {
 
   const engine = onDemand(() => openEngine(join(o.data, "engine"), (r, s, signal) => runs.enter(r, s, signal), (w) => log(`engine: ${w}`)))
   const runs: Runs = new Runs({
-    store, router, asks, meter, data: o.data, door, ...(o.worktree ? { worktree: o.worktree } : {}),
-    perform: (op, args, actor) => ops.perform(op, args, actor), ended: (run) => coordinator.ended(run),
+    store, router, asks, meter, data: o.data, door,
+    worktree: o.worktree ?? ((repo, folder, at) => plugins.worktree(repo, folder, at)), drop: (repo, folder) => plugins.dropWorktree(repo, folder),
+    perform: (op, args, actor, signal) => ops.perform(op, args, actor, undefined, signal), ended: (run) => voice.ended(run),
     engine: async () => engine
   })
-  const ops: Ops = new Ops({ store, runs, asks, views, router, meter, data: o.data, say: (space, item, words, via) => coordinator.hear(space, item, words, via), wake: (space) => coordinator.wake(space) })
+  const ops: Ops = new Ops({ store, runs, asks, views, router, meter, data: o.data, say: (space, item, words, via) => voice.hear(space, item, words, via), wake: (space) => coordinator.wake(space) })
   const coordinator: Coordinator = new Coordinator({ store, router, runs, asks, meter, ops, door })
+  const voice: Voice = new Voice({ store, ops, meter, runs, talk: coordinator, data: o.data, log })
+  for (const op of voice.ops()) ops.add(op)
   const terminals = new Terminals(store, o.terminals ?? (() => Termd.connect(o.data)))
   for (const op of terminals.ops()) ops.add(op)
   const elsewhere = new Elsewhere({ data: o.data, version: VERSION, programs: o.programs ?? beside("programs", "../../programs"), log })
   for (const op of [...elsewhere.ops(), attachOp]) ops.add(op)
   const watch = new Watch({ store, meter, file: join(o.data, "host.db"), version: VERSION, clients: () => server.clients() })
   for (const op of watch.ops((id) => { const r = store.get("run", id); if (!r) throw new Refusal("missing", "That run does not exist."); return r })) ops.add(op)
+  const plugins: Plugins = new Plugins(ops, { data: o.data, version: VERSION, log, ...o.plugins })
+  for (const op of plugins.ops()) ops.add(op)
 
   const hostname = o.hostname ?? "127.0.0.1"
   const server = serve({
     unit: (name, ms, ok) => watch.op(name, ms, ok),
-    store, ops, mcp: new Mcp(ops, VERSION), terminals, token, who: (t) => callers.get(t), port: o.port ?? 0, hostname, names: ["127.0.0.1", "localhost", "[::1]", ...(o.names ?? [])],
+    store, ops, mcp: new Mcp(ops, VERSION), terminals, voice, token, who: (t) => callers.get(t), port: o.port ?? 0, hostname, names: ["127.0.0.1", "localhost", "[::1]", ...(o.names ?? [])],
     files: join(o.data, "files"), web: o.web ?? beside("web", "../../ui/dist"), version: VERSION, cloud: o.cloud ?? false, name: o.name ?? computer().replace(/\.local$/, "")
   })
   address = `http://127.0.0.1:${server.port}`
@@ -99,15 +106,16 @@ export async function openHost(o: HostOptions): Promise<Host> {
   writeFileSync(join(o.data, "host.json"), JSON.stringify({ url: server.url, pid: process.pid, version: VERSION }), { mode: 0o600 })
 
   runs.resume(); coordinator.resume()
+  void plugins.load().catch((e) => log(`plugins: ${e}`))
   void router.detect().catch((e) => log(`agents: ${e}`))
   const ready = performance.now() - at
 
   let closing: Promise<void> | undefined
   return {
-    url: server.url, token, mcpToken, store, ops, runs, router, coordinator, meter, ready,
+    url: server.url, token, mcpToken, store, ops, runs, router, coordinator, meter, plugins, ready,
     close: () => closing ??= (async () => {
-      watch.close(); elsewhere.close(); coordinator.close(); const over = runs.close()
-      await server.stop(); await engine.close(); await over
+      watch.close(); elsewhere.close(); voice.close(); coordinator.close(); const over = runs.close()
+      await server.stop(); await engine.close(); await over; await plugins.close()
       await terminals.close(); router.close(); store.close(); held.close()
     })()
   }

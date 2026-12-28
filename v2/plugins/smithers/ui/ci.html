@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>CI</title>
+<style>
+/* kit.css */
+</style>
+<main id="app"></main>
+<script>
+/* kit.js */
+</script>
+<script>
+let busy = false
+const again = async (d) => { const now = await Kit.call("ci_status", { folder: d.folder }, true); if (now) Kit.data = now }
+// The forge is asked again only while it works on something.
+Kit.every(30000, (d) => { if (!busy && d.forge?.runs.some((r) => r.state === "working" || r.state === "queued")) void again(d) })
+const running = (d) => d.jobs.some((j) => j.state === "working" || j.state === "queued")
+
+function job(d, j, state) {
+  const key = `job ${j.id}`, open = state[key] ?? (j.state === "failed" || j.state === "lost"), steps = j.steps.filter((s) => !s.fine || s.state), usual = d.forge?.usual?.[j.workflow]
+  return h("li", {},
+    h("button", { class: "row", key, "aria-expanded": String(open), click: () => Kit.keep({ [key]: !open }) }, mark(j.state), h("span", { class: "grow" }, j.title),
+      h("small", {}, j.skip ?? [j.state === "done" ? "" : Kit.words(j.state), time(j.ms), j.ms !== undefined && usual ? `GitHub: ${time(usual)}` : ""].filter(Boolean).join(" · "))),
+    open && h("div", { class: "under" }, steps.length === 0 && h("small", {}, j.skip ?? "It has no steps."), steps.map((s) => h("div", { class: "row small" }, mark(s.state ?? (s.skip ? "skipped" : "waiting")), h("span", { class: "grow" }, s.title), h("small", {}, s.skip ?? (s.ms ? time(s.ms) : ""))))),
+    open && j.tail && h("pre", { key: `log ${j.id}`, tabindex: 0, "aria-label": `Output of ${j.title}` }, j.tail))
+}
+Kit.start((d, state) => {
+  const flows = [...new Set(d.jobs.map((j) => j.workflow))], c = d.change, going = running(d), told = d.forge
+  return [
+    h("header", {}, h("div", {}, h("h1", { role: "status" }, going ? "It runs here" : d.ran ? `It ${d.ran.verdict} here in ${time(d.ran.ms)}` : d.jobs.some((j) => !j.skip) ? "Not run here yet" : "Nothing to run here"), h("small", {}, `${count(c.count, "changed file")}${c.since ? ` since ${c.since}` : ""} on ${c.branch || "no branch"}`)),
+      h("button", { class: "main", key: "run", disabled: busy || going || !d.jobs.some((j) => !j.skip), click: async () => { busy = true; Kit.show(); try { await Kit.call("ci_run", { folder: d.folder }) } catch { /* the page says why */ } finally { busy = false; Kit.show() } } }, d.ran ? "Run it again" : "Run it here")),
+    flows.map((w) => [h("h2", {}, w), h("ul", {}, d.jobs.filter((j) => j.workflow === w).map((j) => job(d, j, state)))]),
+    h("h2", {}, "On GitHub"),
+    !told ? h("p", { class: "small" }, "It is asking.") : told.missing ? h("p", { class: "small" }, told.missing) : told.runs.length === 0 ? h("p", { class: "small" }, "GitHub has not run anything for this branch.") :
+      h("ul", {}, told.runs.map((r) => h("li", {}, h("div", { class: "row" }, mark(r.state), h("span", { class: "grow" }, r.workflow, !r.here && h("small", {}, "  an older commit")), h("small", {}, [r.state === "done" ? "" : Kit.words(r.state), time(r.ms), Kit.ago(r.at)].filter(Boolean).join(" · ")), r.url && h("button", { class: "link", key: `open ${r.id}`, "aria-label": `Open ${r.workflow} on GitHub`, click: () => void Kit.open(r.url) }, "Open"))))),
+    d.notes.map((n) => h("p", { class: "small", style: "margin-top: 8px" }, n)),
+    d.idle.length > 0 && [h("button", { class: "link small", style: "margin-top: 8px", key: "idle", "aria-expanded": String(!!state.idle), click: () => Kit.keep({ idle: !state.idle }) }, `${count(d.idle.length, "other check")} not for this change`), state.idle && h("ul", {}, d.idle.map((i) => h("li", { class: "small" }, `${i.title}: ${i.why}`)))]
+  ]
+})
+</script>
+</html>

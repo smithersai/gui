@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { reflex } from "../src/reflex.ts"
 import { checkPlan, firstSentence, type Job, outward } from "../src/runs.ts"
 import { type Fakes, installFakes } from "./fake/install.ts"
 import { agent, sh, states, withRig } from "./rig.ts"
@@ -77,6 +78,15 @@ describe.concurrent("several steps", () => {
     const [one, row] = await r.question(); expect([row.title, row.body]).toEqual(["echo in > in.txt", "Nothing on this computer keeps the command inside its folder. Install bubblewrap to stop this question."]); expect(existsSync(join(r.folder, "in.txt"))).toBe(false); r.answer(one, "yes")
     const two = await r.until(() => r.store.all("ask").find(([a, x]) => a !== one && x.state === "open")?.[0]); r.answer(two, "no"); expect(states(await r.over(id))).toEqual({ t: "done", u: "failed" }); expect(r.read("in.txt")).toBe("in\n"); expect(existsSync(join(r.folder, "no.txt"))).toBe(false)
   }, { fence: "none" }))
+  test("a push needs a press, and a typed yes is not one", withRig(async (r) => {
+    const id = r.start({ id: "t", title: "t", kind: "command", command: "git push nowhere" }), [ask, row] = await r.question(); expect(row.choices.map((c) => c.style)).toEqual(["danger", "plain"])
+    expect(reflex("yes", { asks: [[ask, { ...row, seen: 1 }]], runs: [], now: Date.now() } as never)).toEqual({ say: "This one needs a press: git push nowhere." }); r.answer(ask, "no"); expect(states(await r.over(id))).toEqual({ t: "failed" })
+  }))
+  test("a stop that comes while a command starts still ends it", withRig(async (r) => {
+    const id = r.start({ id: "t", title: "t", kind: "command", command: "sleep 30" }), working = () => r.store.get("run", id)!.steps[0]!.state === "working"
+    for (const end = Date.now() + 10_000; Date.now() < end && !working();) await new Promise((ok) => setImmediate(ok))
+    expect(working()).toBe(true); const at = Date.now(); await r.runs.stop(id); expect(Date.now() - at).toBeLessThan(3000); expect(r.store.get("run", id)!.state).toBe("stopped")
+  }))
   test("sixty steps at once all end", withRig(async (r) => { const run = await r.over(r.start(...Array.from({ length: 60 }, (_, i): Job => ({ id: `s${i}`, title: `${i}`, kind: "op", op: "x" }))), 20_000); expect(run.state).toBe("done"); expect(run.steps.every((s) => s.state === "done")).toBe(true) }), 25_000)
 })
 

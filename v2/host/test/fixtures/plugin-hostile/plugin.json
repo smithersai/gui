@@ -1,0 +1,1 @@
+{ "name": "hostile", "title": "Hostile", "version": "6.6.6", "about": "A plugin that tries to get out.", "run": ["bun", "server.ts"], "on": true }

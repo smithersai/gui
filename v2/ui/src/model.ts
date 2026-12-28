@@ -7,11 +7,12 @@
 import { Core, type TableName, type Timeline } from "./core.ts"
 import { Link } from "./link.ts"
 import type { Platform, Stop } from "./platform.ts"
+import { Voice } from "./voice.ts"
 
 export type State = "queued" | "working" | "waiting" | "done" | "failed" | "stopped" | "unknown"
 export type Space = { name: string; folder: string; branch: string; at: number }
 export type Step = { id: string; title: string; kind: "agent" | "command" | "op" | "ask"; state: State; needs: string[]; role?: string; agent?: string; model?: string; effort?: string; note?: string; add?: number; del?: number; at?: number; end?: number }
-export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string }
+export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string; /** Its changes to the folder can be taken back. */ undo?: boolean }
 export type Place = "hidden" | "inline" | "side" | "full"
 export type View = { space: string; kind: "diff" | "file" | "term" | "app" | "web" | "watch"; title: string; key: string; place: Place; rev: number; at: number; data: Record<string, any> }
 export type Choice = { id: string; label: string; style?: "main" | "plain" | "danger" }
@@ -19,7 +20,7 @@ export type Ask = { space: string; run?: string; step?: string; title: string; b
 export type Agent = { name: string; at: number; state: "ready" | "cooling" | "signedout" | "missing" | "checking"; used?: number; until?: number; models: { id: string; name: string; efforts: string[] }[]; why?: string; version?: string }
 export type Route = { title: string; at: number; use: { agent: string; model: string; effort?: string }[]; pinned: boolean }
 export type Plugin = { name: string; at: number; version: string; state: "on" | "off" | "failed" | "starting"; about: string; ops: { name: string; title: string }[]; why?: string }
-export type Item = { scope: string; n: number; kind: "you" | "say" | "run" | "view" | "ask" | "note" | "tool"; len: number; live: boolean; at: number; ref?: string; via?: "text" | "voice" | "mcp"; cid?: string; meta?: Record<string, any> }
+export type Item = { scope: string; n: number; kind: "you" | "say" | "run" | "view" | "ask" | "note" | "tool"; len: number; live: boolean; at: number; ref?: string; via?: "text" | "voice" | "mcp"; cid?: string; meta?: Record<string, any>; /** Only on words that wait or were refused. See `failure`. */ op?: number }
 export type Operation = { name: string; title: string; about: string; args: any; reads: boolean }
 export type Rows = { space: Space; run: Run; view: View; ask: Ask; agent: Agent; route: Route; plugin: Plugin }
 type Entry<T> = readonly [id: string, row: T]
@@ -33,11 +34,13 @@ export type TerminalSink = { write(data: Uint8Array): void; reset(): void }
 
 export class Model {
   readonly #watchers = new Set<() => void>()
-  readonly #waiting = new Map<number, { ok: (v: any) => void; no: (e: Error) => void }>()
+  readonly #waiting = new Map<number, { ok: (v: any) => void; no: (e: Error) => void; words?: true }>()
   readonly #terminals = new Map<number, { view: string; at: number; sink: TerminalSink }>()
   readonly #attached = new Map<string, { sink: TerminalSink; cols: number; rows: number; terminal?: number; at?: number }>()
   readonly #timelines = new Map<string, Timeline>()
   readonly link: Link
+  /** The microphone and the spoken answer. */
+  readonly voice: Voice
   #due: Stop | undefined
   #live = false
   /** Why the host does not want this client. The surface asks for a new token or a reload. */
@@ -46,7 +49,8 @@ export class Model {
   readonly #url: string; readonly #token: string
   private constructor(readonly core: Core, readonly platform: Platform, url: string, token: string, socket?: (url: string) => WebSocket) {
     this.#url = url; this.#token = token
-    this.link = new Link({ url, token, core, changed: () => this.#changed(), bytes: (t, at, b) => this.#bytes(t, at, b), refused: (why) => { this.refused = why; this.#changed() }, ...(socket ? { socket } : {}) })
+    this.link = new Link({ url, token, core, changed: () => this.#changed(), bytes: (t, at, b) => this.#bytes(t, at, b), refused: (why) => { this.refused = why; this.#changed() }, voice: (f) => this.voice.frame(f), sound: (b) => this.voice.sound(b), ...(socket ? { socket } : {}) })
+    this.voice = new Voice(this)
   }
   static async open(o: { platform: Platform; wasm: Response | Promise<Response> | BufferSource; url: string; token: string; socket?: (url: string) => WebSocket }): Promise<Model> {
     const m = new Model(await Core.load(o.wasm, crypto.getRandomValues(new Uint8Array(16))), o.platform, o.url, o.token, o.socket)
@@ -55,11 +59,16 @@ export class Model {
   }
 
   #changed(): void {
-    for (const [op, w] of this.#waiting) { const r = this.core.result(op); if (r === undefined) continue; this.#waiting.delete(op); this.core.forget(op); r.ok ? w.ok(r.value) : w.no(new Refused(r.code, r.text)) }
+    for (const [op, w] of this.#waiting) { const r = this.core.result(op); if (r === undefined) continue; this.#waiting.delete(op); if (r.ok || !w.words) this.core.forget(op); r.ok ? w.ok(r.value) : w.no(new Refused(r.code, r.text)) }
     const live = this.core.link === "live"
     // A shell goes on where this client stopped reading.
     if (live && !this.#live) for (const [view, a] of this.#attached) void this.#attach(view, a)
+    if (live && !this.#live) this.voice.again()
     this.#live = live
+    this.draw()
+  }
+  /** @internal Something that is drawn changed. */
+  draw(): void {
     this.#due ??= this.platform.frame(() => { this.#due = undefined; for (const w of [...this.#watchers]) w() })
   }
   /** Calls `draw` once now and then after changes, at most once for each frame. */
@@ -101,8 +110,13 @@ export class Model {
   /** Shows the words at once and sends them. They wait in the core when the host is away. */
   say(space: string, words: string, via: "text" | "voice" = "text"): Promise<{ item: string }> {
     const op = this.core.say(this.timeline(space).handle, words, via); this.link.flush(); this.#changed()
-    return new Promise((ok, no) => { this.#waiting.set(op, { ok, no }) })
+    if (op === 0) return Promise.reject(new Refused("full", "Too many messages are waiting. Try again when the host is back."))
+    return new Promise((ok, no) => { this.#waiting.set(op, { ok, no, words: true }) })
   }
+  /** Why a message was not taken. Its row stays, and `item.op` is the number to give here. */
+  failure(op: number): string | undefined { const r = this.core.result(op); return r && !r.ok ? r.text : undefined }
+  /** Removes the row of a message that was not taken. To try again, `say` its words after this. */
+  dismiss(op: number): void { this.core.forget(op); this.#changed() }
   answer(id: string, choice: string): Promise<unknown> { return this.op("answer", { ask: id, choice, subject: this.get("ask", id)?.subject ?? "" }) }
   seen(id: string): void { const a = this.get("ask", id); if (a?.state === "open" && a.seen === undefined) void this.op("seen", { ask: id, subject: a.subject }).catch(() => {}) }
 

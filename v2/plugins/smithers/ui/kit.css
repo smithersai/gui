@@ -1,0 +1,46 @@
+/* The look of the host when it gives one, and the look of Smithers when it does not. */
+:root {
+  color-scheme: light dark;
+  --paper: var(--color-background-primary, light-dark(#ffffff, #141521));
+  --wash: var(--color-background-secondary, light-dark(#f8f9fc, #191a2b));
+  --ink: var(--color-text-primary, light-dark(#181929, #f5f4ff));
+  --muted: var(--color-text-secondary, light-dark(#595f72, #b4b6cb));
+  --line: var(--color-border-primary, light-dark(#dcdfe8, #3c3e55));
+  --brand: var(--color-text-info, light-dark(#4438bc, #bdb3ff));
+  --focus: var(--color-ring-primary, light-dark(#5243d8, #b1bcff));
+  --run: light-dark(#6146ca, #c3aeff);
+  --success: var(--color-text-success, light-dark(#067551, #68deb0));
+  --danger: var(--color-text-danger, light-dark(#b12842, #ff90a0));
+  --signal: #ffdc3d;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--paper); color: var(--ink); font: 15px/23px var(--font-sans, Geist, system-ui, sans-serif); font-variant-numeric: tabular-nums; padding: 12px; overflow-wrap: anywhere; }
+header { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-bottom: 12px; }
+header > :first-child { flex: 1 1 240px; }
+h1 { font-size: 15px; line-height: 20px; font-weight: 600; }
+h2 { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--muted); margin: 16px 0 4px; }
+small, .small { font-size: 13px; line-height: 18px; color: var(--muted); }
+code, pre { font: 13px/20px var(--font-mono, "Geist Mono", ui-monospace, monospace); }
+pre { background: var(--wash); border-radius: 6px; padding: 8px; margin: 4px 0 8px 28px; max-height: 320px; overflow: auto; white-space: pre-wrap; }
+ul { list-style: none; padding: 0; border-top: 1px solid var(--line); }
+li { border-bottom: 1px solid var(--line); padding: 8px 0; }
+.row { display: flex; gap: 8px; align-items: baseline; width: 100%; min-height: 28px; text-align: start; }
+.row > .grow { flex: 1; min-width: 0; }
+.row > small { text-align: end; flex: none; max-width: 45%; }
+.under { margin-inline-start: 28px; }
+.mark { width: 20px; flex: none; text-align: center; color: var(--muted); }
+.working, .queued { color: var(--run); } .done { color: var(--success); } .failed, .lost { color: var(--danger); }
+.asks { background: var(--signal); color: #242032; border-radius: 4px; }
+button, input { font: inherit; color: inherit; border-radius: 6px; min-height: 28px; }
+button { background: none; border: 1px solid var(--line); padding: 2px 10px; cursor: pointer; font-size: 13px; line-height: 18px; }
+button.main { background: var(--brand); border-color: var(--brand); color: var(--paper); }
+button.danger { color: var(--danger); border-color: var(--danger); }
+button.row { border: 0; padding: 0; font-size: 15px; line-height: 23px; }
+button.link { border: 0; padding: 0 2px; color: var(--brand); text-decoration: underline; }
+button:disabled { opacity: .5; cursor: default; }
+input { background: var(--paper); border: 1px solid var(--line); padding: 2px 8px; font-size: 13px; min-width: 0; flex: 1 1 160px; }
+form, .choices { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+p.small { margin: 4px 0; }
+.error { color: var(--danger); margin-bottom: 12px; white-space: pre-wrap; }
+@media (pointer: coarse) { button, input { min-height: 44px; } }

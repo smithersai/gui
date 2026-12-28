@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smithers</title>
+<meta name="description" content="Say what you want. The best agents you have get it done.">
+<link rel="icon" href="data:,">
+<script>
+try {
+  var t = localStorage.getItem("theme");
+  if (t !== "light" && t !== "dark") t = location.hash === "#dark" ? "dark" : location.hash === "#light" ? "light" : "";
+  if (t) document.documentElement.dataset.theme = t;
+} catch (e) {}
+</script>
+<style>
+@font-face{font-family:Geist;src:url("Geist.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url("GeistMono.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{
+  color-scheme:light;
+  --paper:#ffffff;--surface:#ffffff;--wash:#f8f9fc;--ink:#181929;--muted:#595f72;--line:#dcdfe8;
+  --brand:#4438bc;--focus:#5243d8;--run:#6146ca;--success:#067551;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --paper:#141521;--surface:#1b1c2b;--wash:#191a2b;--ink:#f5f4ff;--muted:#b4b6cb;--line:#3c3e55;
+    --brand:#bdb3ff;--focus:#b1bcff;--run:#c3aeff;--success:#68deb0;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --paper:#141521;--surface:#1b1c2b;--wash:#191a2b;--ink:#f5f4ff;--muted:#b4b6cb;--line:#3c3e55;
+  --brand:#bdb3ff;--focus:#b1bcff;--run:#c3aeff;--success:#68deb0;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{
+  background:var(--paper);color:var(--ink);
+  font-family:Geist,system-ui,sans-serif;font-size:15px;line-height:23px;
+  font-variant-numeric:tabular-nums;font-synthesis:none;
+}
+a{color:var(--brand);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+a:focus-visible,button:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:6px}
+.page{max-width:720px;margin:0 auto;padding:0 24px}
+header{height:44px;display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line)}
+.name{font-weight:600}
+nav{display:flex;align-items:center;gap:16px}
+.theme-btn{
+  font-family:"Geist Mono",monospace;font-size:13px;line-height:18px;color:var(--muted);
+  background:none;border:1px solid var(--line);border-radius:6px;padding:4px 10px;min-height:28px;cursor:pointer;
+}
+.theme-btn:hover{color:var(--ink)}
+.hero{padding:64px 0 0}
+h1{font-size:15px;line-height:23px;font-weight:600}
+.hero p{margin-top:8px}
+hr{border:0;border-top:1px solid var(--line);margin:48px 0}
+.label{font-family:"Geist Mono",monospace;font-size:13px;line-height:18px;color:var(--muted);margin-bottom:12px}
+.cmd{position:relative;background:var(--wash);border-radius:6px;padding:12px 16px}
+.cmd pre{font-variant-ligatures:none;font-family:"Geist Mono",monospace;font-size:13px;line-height:20px;white-space:pre;overflow-x:auto}
+.copy-btn{
+  position:absolute;top:8px;right:8px;
+  font-family:"Geist Mono",monospace;font-size:13px;line-height:18px;color:var(--muted);
+  background:var(--wash);border:1px solid var(--line);border-radius:6px;padding:2px 8px;cursor:pointer;
+}
+.copy-btn:hover{color:var(--ink)}
+.needs{margin-top:12px;font-size:13px;line-height:18px;color:var(--muted)}
+.frame{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--paper)}
+.frame-top{height:44px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 16px;border-bottom:1px solid var(--line)}
+.frame-top .status{font-size:13px;line-height:18px;color:var(--run);white-space:nowrap}
+.frame-body{padding:16px}
+.you{display:flex;justify-content:flex-end;padding:8px 0 16px}
+.bubble{background:var(--wash);border-radius:14px;padding:12px 16px;max-width:80%;white-space:pre-wrap}
+.answer p{margin-top:8px}
+.answer code{font-family:"Geist Mono",monospace;font-size:13px;background:var(--wash);padding:1px 4px;border-radius:4px}
+.run{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:12px 16px;margin-top:12px}
+.run-head{display:flex;align-items:center;gap:12px;height:28px}
+.run-title{font-weight:600;font-size:15px;line-height:20px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-meta{font-size:13px;line-height:18px;color:var(--muted);white-space:nowrap}
+.step{display:flex;align-items:center;gap:8px;min-height:32px;font-size:13px;line-height:18px}
+.step .mark{width:16px;flex-shrink:0;text-align:center;color:var(--success)}
+.step .num{color:var(--muted);white-space:nowrap}
+.step .note{margin-left:auto;color:var(--muted);white-space:nowrap}
+.composer{display:flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:24px;padding:8px;margin-top:16px}
+.composer .mic{width:32px;height:32px;display:grid;place-items:center;color:var(--muted);flex-shrink:0}
+.composer .ph{color:var(--muted);padding:4px}
+.facts{list-style:none}
+.facts li+li{margin-top:12px}
+table{width:100%;border-collapse:collapse;font-size:13px;line-height:18px}
+th{font-weight:600;color:var(--muted);text-align:left;padding:0 12px 8px 0;border-bottom:1px solid var(--line)}
+td{padding:8px 12px 8px 0;vertical-align:top;border-bottom:1px solid var(--line)}
+footer{margin-top:48px;border-top:1px solid var(--line);padding:16px 0 40px;font-size:13px;line-height:18px}
+@media (max-width:600px){
+  .page{padding:0 16px}
+  .frame-body{padding:12px}
+  .bubble{padding:12px}
+  .cmd{display:flex;flex-direction:column}
+  .copy-btn{position:static;align-self:flex-end;margin-top:8px}
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <span class="name">Smithers</span>
+    <nav>
+      <a href="https://github.com/smithersai/gui">GitHub</a>
+      <button class="theme-btn" id="theme-btn" type="button">Dark</button>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <h1>Say what you want. The best agents you have get it done.</h1>
+      <p>It runs on your computer and uses the agent plans you already pay for.</p>
+    </section>
+    <hr>
+    <section>
+      <p class="label">Try it from source</p>
+      <div class="cmd">
+        <pre id="cmd">git clone -b v2-from-scratch https://github.com/smithersai/gui
+cd gui/v2 && ./build.sh out && ./out/smithers-host --open ~/your-project</pre>
+        <button class="copy-btn" id="copy-btn" type="button">Copy</button>
+      </div>
+      <p class="needs">It needs <a href="https://bun.sh">Bun</a> 1.4 and <a href="https://ziglang.org/download/">Zig</a> 0.17.</p>
+    </section>
+    <hr>
+    <section>
+      <p class="label">The one screen</p>
+      <div class="frame" aria-label="A drawing of the app">
+        <div class="frame-top">
+          <span class="name">parser</span>
+          <span class="status">◐ 1 working</span>
+        </div>
+        <div class="frame-body">
+          <div class="you">
+            <div class="bubble">The add function gives wrong answers. Fix it and run the tests.</div>
+          </div>
+          <div class="answer">
+            <p>I started it.</p>
+            <div class="run">
+              <div class="run-head">
+                <span class="run-title">Fix add</span>
+                <span class="run-meta">Claude Opus · 9 s</span>
+              </div>
+              <div class="step">
+                <span class="mark">✓</span>
+                <span>Fix add</span>
+                <span class="num">+1 −1</span>
+                <span class="note">Tests pass</span>
+              </div>
+            </div>
+            <p style="margin-top:12px">add subtracted. It adds now, and <code>bun test</code> passes.</p>
+          </div>
+          <div class="composer">
+            <span class="mic" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="7" y="2.5" width="6" height="10" rx="3"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0"/><path d="M10 15v2.5"/></svg></span>
+            <span class="ph">Say something, or type</span>
+          </div>
+        </div>
+      </div>
+    </section>
+    <hr>
+    <section>
+      <ul class="facts">
+        <li>Work moves to another provider when one stops.</li>
+        <li>You can speak to work that is running.</li>
+        <li>It goes on after a crash or a closed window.</li>
+        <li>There are no tabs, threads or agents to manage.</li>
+      </ul>
+    </section>
+    <hr>
+    <section>
+      <table>
+        <thead>
+          <tr><th>Works today</th><th>In progress</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Mac and Linux host</td><td>Mac and iPhone app</td></tr>
+          <tr><td>Browser app</td><td>Voice</td></tr>
+          <tr><td>Claude, Codex and Gemini through their own programs</td><td>Smithers Cloud</td></tr>
+          <tr><td>Undo, terminals and MCP</td><td></td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+  <footer>
+    <a href="https://github.com/smithersai/gui">github.com/smithersai/gui</a>
+  </footer>
+</div>
+<script>
+(function () {
+  var b = document.getElementById("theme-btn");
+  function isDark() {
+    var t = document.documentElement.dataset.theme;
+    return t === "dark" || (!t && matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+  function label() { b.textContent = isDark() ? "Light" : "Dark"; }
+  b.addEventListener("click", function () {
+    var t = isDark() ? "light" : "dark";
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem("theme", t); } catch (e) {}
+    label();
+  });
+  label();
+  var c = document.getElementById("copy-btn"), pre = document.getElementById("cmd");
+  function done() { c.textContent = "Copied"; setTimeout(function () { c.textContent = "Copy"; }, 1200); }
+  function fallback(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) {}
+    ta.remove();
+  }
+  c.addEventListener("click", function () {
+    var text = pre.textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(text); });
+    } else { fallback(text); }
+  });
+})();
+</script>
+</body>
+</html>

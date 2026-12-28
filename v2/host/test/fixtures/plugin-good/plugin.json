@@ -1,0 +1,5 @@
+{
+  "name": "fixture", "title": "Fixture", "version": "1.2.3", "about": "A well-behaved plugin for tests.",
+  "run": ["bun", "server.ts"], "on": true, "env": ["FIXTURE_LOG", "FIXTURE_TOKEN"],
+  "needs": [{ "program": "git", "why": "Install Git." }]
+}

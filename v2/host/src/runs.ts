@@ -10,7 +10,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { AgentFault, type AgentEvent, type Session, type TurnEnd } from "./agents/port.ts"
 import { Child } from "./agents/child.ts"
-import type { Asks } from "./asks.ts"
+import { type Asks, PRESS_NO } from "./asks.ts"
 import { END, type Engine } from "./engine.ts"
 import { type FileChange, Repo } from "./git.ts"
 import { Log } from "./log.ts"
@@ -70,11 +70,12 @@ export type RunsOptions = {
   store: Store; router: Router; asks: Asks; meter: Meter; data: string
   /** The address and the token with which an agent reaches the host's own operations. */
   door: (actor: Actor) => { url: string; token: string } | undefined
-  perform: (op: string, args: Args, actor: Actor) => Promise<Json>
+  perform: (op: string, args: Args, actor: Actor, signal?: AbortSignal) => Promise<Json>
   /** Called once for each run that ended, after its rows are saved. */
   ended: (run: string) => void
   /** A plugin can make better folders than plain Git does. */
   worktree?: (repo: Repo, folder: string, at: string) => Promise<Repo>
+  drop?: (repo: Repo, folder: string) => Promise<void>
   engine: () => Promise<Engine>
   /** What keeps a command inside its folder. */
   fence?: Fence
@@ -224,7 +225,7 @@ export class Runs {
     const state = forced ?? (steps.some((s) => s.state === "failed") ? "failed" : steps.some((s) => s.state !== "done") ? "stopped" : "done")
     const made = this.changes(id), { store } = this.#o
     store.change((tx) => {
-      tx.edit("run", id, { steps, state, end: now, ...(note ? { note } : {}) })
+      tx.edit("run", id, { steps, state, end: now, ...(note ? { note } : {}), ...(made.length > 0 ? { undo: true } : {}) })
       if (made.length > 0) tx.put("view", `v_${id}`, { space: run.space, kind: "diff", title: run.title, key: `diff:${id}`, place: "hidden", rev: 1, at: now, data: { run: id, add: steps.reduce((n, s) => n + (s.add ?? 0), 0), del: steps.reduce((n, s) => n + (s.del ?? 0), 0) } })
     })
     for (const g of [...this.#gates]) g()
@@ -255,7 +256,7 @@ export class Runs {
       for (const p of pairs) {
         try { for (const f of (await repo.apply(p.to, p.from)).files) files.add(f); taken.push(p) } catch (error) { for (const t of taken.reverse()) await repo.apply(t.from, t.to); throw error }
       }
-      this.#o.store.change((tx) => tx.edit("run", id, { note: UNDONE }))
+      this.#o.store.change((tx) => tx.edit("run", id, { note: UNDONE, undo: false }))
       return [...files]
     } finally { free() }
   }
@@ -283,7 +284,7 @@ export class Runs {
     const run = this.#run(id), key = `${id}/${job.id}`, { store } = this.#o
     // Nobody knows whether an operation that was cut off took effect, and a repeat could do it twice.
     if (again) return { state: "failed", note: "The computer restarted during this step. It is not known whether it took effect." }
-    const value = await this.#o.perform(job.op!, job.args ?? {}, { kind: "step", space: run.space, run: id, step: job.id })
+    const value = await this.#o.perform(job.op!, job.args ?? {}, { kind: "step", space: run.space, run: id, step: job.id }, signal)
     if (signal.aborted) return { state: "stopped", note: "Stopped." }
     const text = typeof value === "string" ? value : JSON.stringify(value, null, 1)
     store.change((tx) => store.add(tx, { scope: key, kind: "say" }, text))
@@ -298,7 +299,7 @@ export class Runs {
   }
   async #shell(id: string, step: string, command: string, folder: string, repo: Repo, log: Log, signal: AbortSignal): Promise<{ code: number; tail: string; why: string; ms: number }> {
     const open = this.#fence() === "none"
-    if ((open || outward(command)) && !await this.#permit(id, step, command, { command, folder }, signal, open ? "Nothing on this computer keeps the command inside its folder. Install bubblewrap to stop this question." : "")) return { code: -1, tail: "", why: "It was not allowed.", ms: 0 }
+    if ((open || outward(command)) && !await this.#permit(id, step, command, { command, folder }, signal, open ? "Nothing on this computer keeps the command inside its folder. Install bubblewrap to stop this question." : "", outward(command))) return { code: -1, tail: "", why: "It was not allowed.", ms: 0 }
     const call = newId("t"), at = performance.now(), decoder = new TextDecoder()
     let tail = ""
     log.on({ t: "tool", id: call, name: "shell", title: command })
@@ -306,6 +307,7 @@ export class Runs {
     child.endInput()
     const stop = () => child.stop(), timer = setTimeout(stop, COMMAND_MS)
     signal.addEventListener("abort", stop, { once: true })
+    if (signal.aborted) stop() // It came while the command started.
     const exit = await child.exited
     clearTimeout(timer); signal.removeEventListener("abort", stop)
     const code = exit.code ?? -1, ms = performance.now() - at
@@ -314,9 +316,9 @@ export class Runs {
   }
 
   /** Asks a person before something that the sandbox cannot take back. */
-  async #permit(id: string, step: string, title: string, subject: Json, signal: AbortSignal, why = ""): Promise<boolean> {
+  async #permit(id: string, step: string, title: string, subject: Json, signal: AbortSignal, why = "", final = false): Promise<boolean> {
     const { asks } = this.#o, run = this.#run(id)
-    const question = asks.open({ space: run.space, run: id, step, title: title.length > 120 ? `${title.slice(0, 117)}…` : title, body: [title.length > 120 ? title : "", why].filter(Boolean).join("\n\n"), subject })
+    const question = asks.open({ space: run.space, run: id, step, title: title.length > 120 ? `${title.slice(0, 117)}…` : title, body: [title.length > 120 ? title : "", why].filter(Boolean).join("\n\n"), subject, ...(final ? { choices: PRESS_NO } : {}) })
     this.#edit(id, step, { state: "waiting" })
     try { return await asks.wait(question, signal) === "yes" } finally { if (!this.#closing && !isOver(this.#step(id, step).state)) this.#edit(id, step, { state: "working" }) }
   }
@@ -393,7 +395,7 @@ export class Runs {
           session = await port.open({
             cwd: folder, model: use.model, hands, system: STANDING, ...(use.effort ? { effort: use.effort } : {}), ...(work.ref ? { resume: work.ref } : {}), ...(door ? { mcp: door } : {}),
             // An agent that runs inside our own sandbox may do what the sandbox allows, except reach outside.
-            approve: async (call, stop) => (port.fenced && this.#fence() !== "none" && !outward(call.title)) || this.#permit(id, job.id, call.title, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]))
+            approve: async (call, stop) => (port.fenced && this.#fence() !== "none" && !outward(call.title)) || this.#permit(id, job.id, call.title, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]), "", outward(call.title))
           })
           this.#sessions.set(key, session)
           end = await speak(words)
@@ -501,7 +503,7 @@ export class Runs {
   async #finish(id: string, job: Job, work: Work, main: Repo): Promise<void> {
     const key = `${id}/${job.id}`
     if (work.before && !work.folder) { work.after = await main.snapshot(`${key}/after`); if (!await main.same(work.before, work.after)) work.pairs = [{ from: work.before, to: work.after }] }
-    if (work.folder) { await main.dropWorktree(work.folder); delete work.folder }
+    if (work.folder) { await (this.#o.drop ?? ((r, f) => r.dropWorktree(f)))(main, work.folder); delete work.folder }
     this.#save(key, work)
     let add = 0, del = 0
     for (const p of work.pairs ?? []) for (const f of await main.changes(p.from, p.to)) { add += f.add; del += f.del }

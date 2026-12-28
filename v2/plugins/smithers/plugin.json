@@ -1,0 +1,10 @@
+{
+  "name": "smithers",
+  "title": "Smithers",
+  "version": "1.0.0",
+  "about": "Warm worktrees, commands in sandboxes, and the verdict of CI before CI.",
+  "run": ["bun", "server.ts"],
+  "on": true,
+  "needs": [{ "program": "git", "why": "Install the developer tools with xcode-select --install, or Git from your package manager." }],
+  "provides": { "worktree": { "make": "worktree_make", "drop": "worktree_drop" } }
+}

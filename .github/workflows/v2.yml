@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, runs, host, agents, ui, proof, core]
+        part: [types, runs, host, agents, voice, plugins, ui, proof, core]
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

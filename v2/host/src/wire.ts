@@ -1,5 +1,7 @@
 /** The protocol of docs/PROTOCOL.md as types, and the one place that checks what a client sends. */
 
+import type { PlayedFrame, VoiceFrame } from "./voice/port.ts"
+
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json | undefined }
 export type Args = { readonly [key: string]: Json | undefined }
 
@@ -25,7 +27,7 @@ export type Step = {
   note?: string
   add?: number; del?: number; at?: number; end?: number
 }
-export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string }
+export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string; /** Its changes to the folder can be taken back. */ undo?: boolean }
 export type Place = "hidden" | "inline" | "side" | "full"
 export type ViewKind = "diff" | "file" | "term" | "app" | "web" | "watch"
 export type View = { space: string; kind: ViewKind; title: string; key: string; place: Place; rev: number; at: number; data: Args }
@@ -66,6 +68,7 @@ export type HostFrame =
   | { t: "done"; id: string; ok: true; value: Json }
   | { t: "done"; id: string; ok: false; code: string; text: string }
   | { t: "pong"; n: number }
+  | VoiceFrame
 
 export type ClientFrame =
   | { t: "hello"; v: number; client: string; token: string; resume?: { epoch: string; cursor: number } }
@@ -74,6 +77,7 @@ export type ClientFrame =
   | { t: "unwatch"; scope: string }
   | { t: "need"; item: string; at: number }
   | { t: "ping"; n: number }
+  | PlayedFrame
 
 export const MAX_FRAME = 8 * 1024 * 1024
 export const PAGE = 200
@@ -120,6 +124,7 @@ export function parseClientFrame(raw: string): ClientFrame | null {
     case "unwatch": return text(x.scope) ? { t: "unwatch", scope: x.scope } : null
     case "need": return text(x.item) && count(x.at) ? { t: "need", item: x.item, at: x.at } : null
     case "ping": return count(x.n) ? { t: "ping", n: x.n } : null
+    case "played": return count(x.item) && count(x.at) && typeof x.cut === "boolean" ? { t: "played", item: x.item, at: x.at, cut: x.cut } : null
     default: return null
   }
 }

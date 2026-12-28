@@ -1,6 +1,6 @@
 # Wire protocol, version 1
 
-One WebSocket connects a client (Mac app, iPhone app, browser) to a host. The host is local or in Smithers Cloud, and the client cannot tell the difference. Text frames are JSON. Binary frames carry terminal bytes only.
+One WebSocket connects a client (Mac app, iPhone app, browser) to a host. The host is local or in Smithers Cloud, and the client cannot tell the difference. Text frames are JSON. Binary frames carry terminal bytes and sound.
 
 The host owns the truth. A client holds a projection, unsent drafts and scroll positions.
 
@@ -10,7 +10,7 @@ The host owns the truth. A client holds a projection, unsent drafts and scroll p
 |---|---|---|
 | `space` | A folder with one conversation | `name` `folder` `branch` `at` |
 | `item` | One entry in a conversation or in a step's own log | `scope` `n` `kind` `len` `live` `ref` `via` `cid` `at` `meta` |
-| `run` | One durable Smithers flow execution | `space` `item` `title` `state` `at` `end` `steps[]` `note` |
+| `run` | One durable Smithers flow execution | `space` `item` `title` `state` `at` `end` `steps[]` `note` `undo` (true while its changes can be taken back) |
 | `view` | One surface with an identity: diff, file, terminal or subapp | `space` `kind` `title` `key` `place` `rev` `data` |
 | `ask` | One decision that waits for a person | `space` `run` `step` `title` `body` `choices[]` `subject` `state` `answer` `note` `seen` `at` |
 | `agent` | One provider and whether it can work now | `name` `state` `used` `until` `models[]` `why` `version` `at` |
@@ -34,6 +34,7 @@ The host owns the truth. A client holds a projection, unsent drafts and scroll p
 {"t":"unwatch","scope":"s_1"}
 {"t":"need","item":"i_9","at":2048}                    // ask for the text from this byte
 {"t":"ping","n":7}
+{"t":"played","item":3,"at":48000,"cut":false}         // how far the client played. See Voice
 ```
 
 `op.id` is the idempotency key. It is unique for one client. The client sends an op again after a reconnect until it sees `done`. The host answers a repeated id with the stored reply and does the work once.
@@ -48,6 +49,8 @@ The host owns the truth. A client holds a projection, unsent drafts and scroll p
 {"t":"done","id":"…","ok":true,"value":{…}}
 {"t":"done","id":"…","ok":false,"code":"stale","text":"A sentence for a person."}
 {"t":"pong","n":7}
+{"t":"voice","space":"s_1","state":"hearing","way":"sound","quiet":2,"words":"fix the"}   // `words` and `text` are optional
+{"t":"speak","space":"s_1","item":"i_9","n":4,"s":"I started it."}
 ```
 
 ## Rules
@@ -96,6 +99,23 @@ Binary, little endian.
 - Input that is typed while the socket is closed is dropped and never replayed.
 - `term.resize {view, cols, rows}` follows the window. The last client that resizes wins.
 
+## Voice
+
+Sound is PCM16, mono, 24 kHz, little endian. One frame of the microphone holds about 20 ms and at most one second.
+
+| Direction | Bytes |
+|---|---|
+| Client to host, microphone | `03` samples |
+| Host to client, loudspeaker | `04` `u32 item` `u32 sample offset` samples |
+
+- `voice.start {space?, hold?, words?, way?}` turns voice on for this socket. When the socket ends, voice ends. The newest microphone in a space wins.
+- A `voice` frame says what to draw: `off` `listening` `hearing` `thinking` `speaking` `muted` `failed`. `way` is `sound`, or `words` when the client recognizes and reads by itself. `text` is one sentence for the person.
+- `item` and `n` share one growing number. Nothing up to `quiet` may be heard any more.
+- A client that hears a person stops the sound at once and sends `played` with `cut: true`. It does not wait for the host. While it plays, it sends `played` about every 200 ms and at the end of each item. `at` counts samples from the start of the item.
+- `speak` is one sentence to read aloud. When it was read, the client sends `played` with its `n` as `item` and `at: 0`.
+
+[VOICE.md](VOICE.md) has the reasons and the rules for clients.
+
 ## What a view shows
 
 | `kind` | `key` | `data` |
@@ -110,8 +130,8 @@ Binary, little endian.
 
 | Item | Keys |
 |---|---|
-| `say` | `from`: `RUN/STEP` whose agent speaks. `by`: the provider, or `reflex` for an answer without a model. `state` of the run |
-| `note` | `why`: `moved` `fault`. `think: true` for reasoning. `from` `to` `fault` when work moved to another provider |
+| `say` | `from`: `RUN/STEP` whose agent speaks. `by`: the provider, or `reflex` for an answer without a model. `state` of the run. `cut: true` when the person stopped a spoken answer: the words are what was heard |
+| `note` | `why`: `moved` `fault` `voice`. `think: true` for reasoning. `from` `to` `fault` when work moved to another provider |
 | `tool` | `name` `title` `ok` |
 
 ## Limits

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for cfbox: `run -q --job-id ID FOLDER -- SCRIPT`, `attach ID`, `stop ID`. A sandbox is a copy of the folder.
+calls="$(dirname "$0")/calls"
+echo "cfbox $*" | head -1 >>"$calls"
+env | sed 's/=.*//' | grep -E 'SECRET|TOKEN|KEY' | sed 's/^/cfbox saw /' >>"$calls"
+[ "$1" = run ] || { [ "$1" != attach ] || echo "it went well after all"; exit 0; }
+for script; do :; done
+case $script in *NO-START*) echo "no box is free"; exit 125;; *BREAK*) exit 255;; esac
+box=$(mktemp -d); cp -R "$5/." "$box"; cd "$box" || exit 1
+sh -c "$script" 2>&1; code=$?
+rm -rf "$box"; exit $code

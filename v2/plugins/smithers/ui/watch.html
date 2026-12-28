@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Watch</title>
+<style>
+/* kit.css */
+</style>
+<main id="app"></main>
+<script>
+/* kit.js */
+</script>
+<script>
+const OPEN = ["asks", "working", "queued", "paused"], SAID = { asks: "Waits for you", working: "Running", queued: "Waiting to start", paused: "Paused", failed: "Failed", done: "Done", stopped: "Stopped" }
+const again = async (d) => { const now = await Kit.call("watch", { folder: d.folder }, true); if (now) Kit.data = now }
+Kit.every(30000, again)
+const row = (i) => h("li", {}, h("div", { class: "row" }, mark(i.state),
+  h("div", { class: "grow" }, h("div", {}, i.title), i.detail && h("small", {}, i.detail)),
+  h("small", {}, [SAID[i.state], i.ms ? time(i.ms) : "", Kit.ago(i.at)].filter(Boolean).join(" · ")),
+  i.url && h("button", { class: "link", key: `open ${i.id}`, "aria-label": `Open ${i.title} on GitHub`, click: () => void Kit.open(i.url) }, "Open")))
+Kit.start((d, state) => {
+  const open = d.items.filter((i) => OPEN.includes(i.state)), past = d.items.filter((i) => !OPEN.includes(i.state)), asks = open.filter((i) => i.state === "asks").length
+  return [
+    h("header", {}, h("div", {}, h("h1", { role: "status" }, open.length === 0 ? "Nothing is running" : `${open.length} going on${asks ? `, ${asks} for you` : ""}`), h("small", {}, `As of ${new Date(d.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`)), h("button", { key: "again", click: () => void again(d) }, "Look again")),
+    d.missing.map((m) => h("p", { class: "small" }, m)),
+    open.length > 0 && h("ul", {}, open.map(row)),
+    past.length > 0 && [h("h2", {}, "Before"), h("ul", {}, (state.all ? past : past.slice(0, 10)).map(row)), past.length > 10 && h("button", { class: "link small", key: "all", click: () => Kit.keep({ all: !state.all }) }, state.all ? "Show fewer" : `Show all ${past.length}`)]
+  ]
+})
+</script>
+</html>

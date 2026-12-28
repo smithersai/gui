@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for gh. It answers with what the test put into the repository, and writes down each call.
+echo "gh $*" >>"$(dirname "$0")/calls"
+[ "$1 $2" = "run list" ] || { echo "The fake gh only lists runs." >&2; exit 1; }
+cat .git/gh.json 2>/dev/null || { echo "failed to determine base repo: no git remotes found" >&2; exit 1; }

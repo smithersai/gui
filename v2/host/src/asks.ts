@@ -15,6 +15,8 @@ export const digest = (x: Json): string => createHash("sha256").update(sorted(x)
 
 export const SOON = 400
 export const YES_NO: Choice[] = [{ id: "yes", label: "Allow", style: "main" }, { id: "no", label: "Don't allow", style: "plain" }]
+/** For what nothing can take back, such as a push. A typed or spoken "yes" is not enough, it needs a press. */
+export const PRESS_NO: Choice[] = [{ id: "yes", label: "Allow", style: "danger" }, { id: "no", label: "Don't allow", style: "plain" }]
 export type Question = { id?: string; space: string; run?: string; step?: string; title: string; body?: string; choices?: Choice[]; subject: Json; does?: Ask["does"]; /** The scope that shows it. */ scope?: string }
 
 export class Asks {

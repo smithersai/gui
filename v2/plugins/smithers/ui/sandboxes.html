@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Sandboxes</title>
+<style>
+/* kit.css */
+</style>
+<main id="app"></main>
+<script>
+/* kit.js */
+</script>
+<script>
+const ended = (s) => s.state === "done" || s.state === "failed" || s.state === "lost"
+Kit.start((d, state) => {
+  const over = d.shards.filter(ended).length, bad = d.shards.filter((s) => s.state === "failed" || s.state === "lost").length, all = over === d.shards.length
+  // One part shows its log at once. Of many, those that failed do.
+  const isOpen = (s) => state[`part ${s.n}`] ?? (d.shards.length === 1 || s.state === "failed" || s.state === "lost")
+  return [
+    h("header", {}, h("div", {}, h("h1", {}, h("code", {}, d.command)), h("small", { role: "status" }, all ? `${bad ? `${bad} of ${count(d.shards.length, "part")} did not pass` : d.shards.length === 1 ? "It passed" : `All ${d.shards.length} parts passed`}${d.ms === undefined ? "" : ` in ${time(d.ms)}`}, in ${d.place}` : `${over} of ${d.shards.length} done, in ${d.place}`)),
+      all && h("button", { key: "again", click: () => void Kit.call("sandbox_run", Kit.input).catch(() => {}) }, "Run it again")),
+    h("ul", {}, d.shards.map((s) => h("li", {},
+      h("button", { class: "row", key: `part ${s.n}`, "aria-expanded": String(isOpen(s)), click: () => Kit.keep({ [`part ${s.n}`]: !isOpen(s) }) }, mark(s.state), h("span", { class: "grow" }, s.title), h("small", {}, [s.state === "done" ? "" : Kit.words(s.state), s.code ? `code ${s.code}` : "", time(s.ms)].filter(Boolean).join(" · "))),
+      isOpen(s) && h("pre", { key: `log ${s.n}`, tabindex: 0, "aria-label": `Output of ${s.title}` }, s.tail || "It has printed nothing.")))),
+    h("p", { class: "small", style: "margin-top: 8px" }, `${count(d.files, "file")} went along${d.left.length ? `. These stayed, because they look like keys or lead out of the folder: ${d.left.join(", ")}` : ", and no keys"}.`, d.where === "here" && d.fence === "none" && " This computer has no fence, so the command could also change files outside its copy.")
+  ]
+})
+</script>
+</html>

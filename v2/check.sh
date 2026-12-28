@@ -3,7 +3,7 @@
 # `./check.sh --box [parts]` runs each part in its own Cloudflare box, with no credentials.
 set -uo pipefail
 cd "$(dirname "$0")"
-all=(types runs host agents ui proof core)
+all=(types runs host agents voice plugins ui proof core)
 # Each test owns a host, an engine and a repository. Four at once keep a small machine honest.
 tests() { bun test --max-concurrency 4 --timeout 20000 "$@"; }
 
@@ -12,7 +12,9 @@ part() {
     types)  (cd host && bun node_modules/typescript/bin/tsc --noEmit -p . && bun node_modules/typescript/bin/tsc --noEmit -p ../ui) ;;
     runs)   (cd host && tests test/runs.test.ts) ;;
     host)   (cd host && tests test/host.test.ts test/fallback.test.ts test/elsewhere.test.ts test/attach.test.ts) ;;
-    agents) (cd host && tests test/agents.test.ts test/git.test.ts test/engine.test.ts test/watch.test.ts test/reflex.test.ts $(ls test/voice.test.ts test/plugins.test.ts 2>/dev/null)) ;;
+    agents) (cd host && tests test/agents.test.ts test/git.test.ts test/engine.test.ts test/watch.test.ts test/reflex.test.ts) ;;
+    voice)  (cd host && tests test/voice.test.ts) ;;
+    plugins) (cd host && tests test/plugins.test.ts) ;;
     ui)     (cd ui && tests ./test) ;;
     proof)  (cd host && d=$(ls -d ./test/model ./test/fuzz ./test/crash 2>/dev/null); [ -z "$d" ] || tests $d) ;;
     core)   (cd core && zig build test --summary all) ;;

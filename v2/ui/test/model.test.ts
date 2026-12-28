@@ -32,7 +32,7 @@ describe.concurrent("the client", () => {
     const run = m.table("run")[0]!; expect(m.table("run")[0]).toBe(run); expect(draws).toBeGreaterThan(2); stop(); expect(await m.op("diff", { run: run[0] })).toMatchObject({ files: [{ path: "c.txt", add: 1 }] })
   }))
   test("a cut socket loses nothing", scene(async ({ m, space, until, talk, sockets }) => {
-    await m.op("check", { command: "for i in 1 2 3 4 5 6 7 8; do echo line $i; sleep 0.05; done" }); const run = await until(() => m.table("run")[0]?.[0], "the run"), scope = `${run}/command`; m.timeline(scope); await until(() => talk(scope).length > 0, "the log"); sockets.at(-1)!.close(); await until(() => m.connection !== "live", "the cut")
+    await m.op("check", { command: "for i in 1 2 3 4 5 6 7 8; do echo line $i; sleep 0.05; done" }); const run = await until(() => m.table("run")[0]?.[0], "the run"), scope = `${run}/command`; m.timeline(scope); await until(() => talk(scope).length > 0, "the log"); sockets.at(-1)!.close()
     const later = m.say(space, "@say after the cut"); await until(() => sockets.length > 1 && m.connection === "live", "the new socket"); await later; await until(() => talk().includes("text: after the cut"), "the answer"); await until(() => m.get("run", run)!.state === "done", "the end")
     const t = m.timeline(scope), tool = Array.from({ length: t.count }, (_, i) => t.row(i)!).find((r) => r.kind === Kind.tool)!; await until(() => t.text(t.row(t.index(tool.key))!).trim() === Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join("\n"), "every line once"); expect(talk().filter((x) => x === "text: after the cut").length).toBe(1)
   }))
@@ -42,6 +42,6 @@ describe.concurrent("the client", () => {
   }))
   test("a terminal goes on after a cut", scene(async ({ m, until, sockets }) => {
     const { view } = await m.op("open", { kind: "term" }); let screen = "", resets = 0; const stop = m.attach(view, { write: (b) => { screen += new TextDecoder().decode(b) }, reset: () => { resets++; screen = "" } }, 80, 24), type = (s: string) => m.type(view, new TextEncoder().encode(s))
-    await until(() => m.get("view", view)?.data.terminal !== undefined, "the shell"); await Bun.sleep(50); type("Y=here; echo one-$((1+1))\r"); await until(() => screen.includes("one-2"), "the echo"); const before = resets; sockets.at(-1)!.close(); await until(() => m.connection !== "live", "the cut"); await until(() => m.connection === "live", "the link"); await Bun.sleep(80); type("echo two-$Y\r"); await until(() => screen.includes("two-here"), "the second echo"); expect(resets).toBe(before); expect(screen.split("one-2").length).toBe(2); stop()
+    await until(() => m.get("view", view)?.data.terminal !== undefined, "the shell"); await Bun.sleep(50); type("Y=here; echo one-$((1+1))\r"); await until(() => screen.includes("one-2"), "the echo"); const before = resets; const n = sockets.length; sockets.at(-1)!.close(); await until(() => sockets.length > n && m.connection === "live", "the link"); await Bun.sleep(80); type("echo two-$Y\r"); await until(() => screen.includes("two-here"), "the second echo"); expect(resets).toBe(before); expect(screen.split("one-2").length).toBe(2); stop()
   }))
 })

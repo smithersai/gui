@@ -48,11 +48,11 @@ export async function attach(data: string, folder: string, input: AsyncIterable<
     for (let tries = 0; ; tries++) {
       const { url, token } = await (host ??= find(data).catch((e) => { host = undefined; throw e }))
       try {
-        return await answer(await fetch(`${url}/mcp`, { method: "POST", body: JSON.stringify(m), signal: signal ?? null, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, timeout: false } as RequestInit))
+        return await answer(await fetch(`${url}/mcp`, { method: "POST", body: JSON.stringify(m), signal: signal ?? null, keepalive: false, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, timeout: false } as RequestInit))
       } catch (e) {
-        // The host moved. Only a call that never arrived is sent again, because one that did may have worked.
+        // The host moved. Each call has its own connection, so a host that is gone always refuses it. Bun 1.4.4 renamed that error. Only a call that never arrived is sent again, because one that did may have worked.
         host = undefined; space = undefined
-        if (tries > 0 || (e as { code?: string }).code !== "ConnectionRefused") throw e
+        if (tries > 0 || (e as { code?: string }).code?.match(/^(ConnectionRefused|ECONNREFUSED)$/) == null) throw e
       }
     }
   }

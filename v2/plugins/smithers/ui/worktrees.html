@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Worktrees</title>
+<style>
+/* kit.css */
+</style>
+<main id="app"></main>
+<script>
+/* kit.js */
+</script>
+<script>
+// The row that asks before it removes, and the words of what would be lost.
+let asking, lost = "", busy = ""
+const again = async (d) => { const now = await Kit.call("worktrees", { folder: d.folder }, true); if (now) Kit.data = now }
+Kit.every(30000, (d) => { if (!asking && !busy) void again(d) })
+
+async function doing(name, d, work) { busy = name; Kit.show(); try { await work(); await again(d) } catch { /* the page says why */ } finally { busy = ""; asking = undefined; Kit.show() } }
+const row = (d, w) => h("li", {},
+  h("div", { class: "row" }, mark(w.state === "ready" ? "ready" : w.state),
+    h("div", { class: "grow" }, h("div", {}, w.name, w.main && h("small", {}, "  the repository")),
+      h("small", {}, [w.branch || `commit ${w.at.slice(0, 10)}`, w.state !== "ready" ? Kit.words(w.state) : w.dirty ? `${count(w.dirty, "changed file")}` : "clean", w.owner && `used by ${w.title || w.owner}`].filter(Boolean).join(" · "))),
+    h("small", {}, Kit.size(w.kb)),
+    !w.main && asking !== w.folder && h("button", { key: `drop ${w.folder}`, "aria-label": `Remove ${w.name}`, disabled: busy !== "", click: async () => { asking = w.folder; lost = "It looks at what would be lost."; Kit.show(); const r = await Kit.call("worktree_losses", { folder: d.folder, worktree: w.folder }, true); lost = !r ? "It cannot say what would be lost." : r.lost.length ? `These would be gone: ${r.lost.join("; ")}.` : "Nothing would be lost."; Kit.show() } }, "Remove")),
+  asking === w.folder && h("div", { class: "under", role: "group", "aria-label": `Remove ${w.name}` }, h("p", { role: "status" }, lost),
+    h("div", { class: "choices" }, h("button", { class: "danger", key: "yes", disabled: busy !== "" || lost.startsWith("It looks"), click: () => doing("drop", d, () => Kit.call("worktree_drop", { folder: d.folder, worktree: w.folder, force: true })) }, busy === "drop" ? "Removing" : "Remove it"), h("button", { key: "no", click: () => { asking = undefined; Kit.show() } }, "Keep it"))))
+
+Kit.start((d) => [
+  h("header", {}, h("h1", {}, count(d.worktrees.length, "worktree")),
+    h("form", { submit: (e) => { e.preventDefault(); const name = e.target.elements.name.value.trim(); if (name && !busy) void doing("make", d, async () => { await Kit.call("worktree_make", { folder: d.folder, name }); document.querySelector("input").value = "" }) } }, h("input", { name: "name", key: "name", "aria-label": "Name of the new branch", placeholder: "New branch", autocomplete: "off" }), h("button", { class: "main", key: "make", disabled: busy !== "" }, busy === "make" ? "Making it" : "Make a worktree"))),
+  h("ul", {}, d.worktrees.map((w) => row(d, w)))
+])
+</script>
+</html>

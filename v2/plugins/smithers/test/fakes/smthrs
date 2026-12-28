@@ -1,0 +1,18 @@
+#!/usr/bin/env bun
+// Stands in for smthrs: workspaces that are folders, and the flows that the test put into the repository.
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { dirname, join } from "node:path"
+const here = dirname(process.argv[1]!), [a, b, ...rest] = process.argv.slice(2), after = (k: string) => rest[rest.indexOf(k) + 1]!, say = (x: unknown) => console.log(JSON.stringify(x))
+appendFileSync(join(here, "calls"), `smthrs ${[a, b, ...rest].join(" ").split("\n")[0]}\n`)
+const box = (id: string) => join(here, id)
+const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: after("--root") })
+if (a === "worktrees" && !existsSync(join(after("--root"), ".git/has-worktrees"))) console.log("smthrs worktrees was removed.")
+else if (a === "worktrees" && b === "list") say([])
+else if (a === "worktrees") { const path = join(after("--dir"), rest[0]!); git("worktree", "add", "-q", ...(rest.includes("--detach") ? ["--detach"] : ["-b", rest[0]!]), path, after("--from")); say({ path, storage: "Its files are shared." }) }
+else if (a === "runs" && b === "list") { const f = join(after("--root"), ".git/runs.json"); if (!existsSync(f)) { console.error("This is not a Smithers project."); process.exit(1) } say({ _tag: "runs", items: JSON.parse(readFileSync(f, "utf8")) }) }
+else if (a === "workspace" && b === "list") say([])
+else if (a === "workspace" && b === "create") { const id = `ws-${after("--name").split("-").at(-1)}`; mkdirSync(box(id)); say({ id, status: "running" }) }
+else if (a === "workspace" && b === "delete") { rmSync(box(rest[0]!), { recursive: true }); say({ deleted: rest[0] }) }
+else if (a === "cp") { cpSync(b!, join(box(rest[0]!.split(":")[0]!), "work"), { recursive: true }); say({ ok: true }) }
+else if (a === "exec") { const r = Bun.spawnSync(["sh", "-c", after("--command")], { cwd: join(box(b!), "work") }); say({ exit_code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }); process.exit(r.exitCode === 0 ? 0 : 1) }
+else { console.error("The fake smthrs does not know that."); process.exit(1) }

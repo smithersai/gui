@@ -8,12 +8,13 @@ import type { Mcp } from "./mcp.ts"
 import type { Ops } from "./ops.ts"
 import type { Batch, Store } from "./store.ts"
 import type { Link, Terminals } from "./terminals.ts"
+import { MIC, type Voice, type VoiceLink } from "./voice.ts"
 import { type Actor, type Args, type Ask, type HostFrame, type Json, MAX_FRAME, parseClientFrame, parseTermIn, type Put, Refusal } from "./wire.ts"
 
-type Client = { ready: boolean; id: string; scopes: Set<string>; hello?: Timer; link?: Link }
+type Client = { ready: boolean; id: string; scopes: Set<string>; hello?: Timer; link?: Link; voice?: VoiceLink }
 type Socket = ServerWebSocket<Client>
 export type ServerOptions = {
-  store: Store; ops: Ops; mcp: Mcp; terminals: Terminals
+  store: Store; ops: Ops; mcp: Mcp; terminals: Terminals; voice: Voice
   /** The secret of the person who owns this host. */
   token: string
   who: (token: string) => Actor | undefined
@@ -91,6 +92,7 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
       if (f.v !== 1) return ws.close(4426, "other version")
       clearTimeout(c.hello); c.ready = true; c.id = f.client; sockets.add(ws)
       o.terminals.join(c.id, c.link = { send: (b) => { ws.send(b) }, waiting: () => ws.getBufferedAmount() })
+      o.voice.join(c.id, c.voice = { frame: (f) => send(ws, f), sound: (b) => { ws.send(b) } })
       const missed = f.resume && store.since(f.resume.epoch, f.resume.cursor)
       send(ws, { t: "welcome", v: 1, epoch: store.epoch, cursor: missed ? f.resume!.cursor : store.cursor, host: { name: o.name, version: o.version, cloud: o.cloud }, ops: ops.for("person").map((x) => ({ name: x.name, title: x.title, about: x.about, args: x.args, reads: x.reads === true })) })
       // Items of a missed change are left out. The client watches its scopes again and gets them in pages.
@@ -114,6 +116,7 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
         for (let at = f.at; at < text.length;) { let end = Math.min(at + 48 * 1024, text.length); while (end < text.length && (text[end]! & 0xc0) === 0x80) end--; send(ws, { t: "text", item: f.item, at, s: text.subarray(at, end).toString("utf8") }); at = end }
         return
       }
+      case "played": o.voice.played(c.id, f); return
       case "ping": return send(ws, { t: "pong", n: f.n })
     }
   }
@@ -151,12 +154,13 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
       open(ws) { ws.data.hello = setTimeout(() => { if (!ws.data.ready) ws.close(4401, "no hello") }, 5000) },
       message(ws, m) {
         if (typeof m === "string") return hear(ws, m)
+        if (ws.data.ready && m[0] === MIC) { if (!o.voice.sound(ws.data.id, m)) ws.close(4400, "bad frame"); return }
         const input = ws.data.ready ? parseTermIn(m) : null
         if (!input) return ws.close(4400, "bad frame")
         o.terminals.write(ws.data.id, input.terminal, input.bytes)
       },
       drain(ws) { if (ws.data.ready) o.terminals.drain(ws.data.id) },
-      close(ws) { clearTimeout(ws.data.hello); sockets.delete(ws); if (ws.data.link) o.terminals.leave(ws.data.id, ws.data.link) }
+      close(ws) { clearTimeout(ws.data.hello); sockets.delete(ws); if (ws.data.link) o.terminals.leave(ws.data.id, ws.data.link); if (ws.data.voice) o.voice.leave(ws.data.id, ws.data.voice) }
     }
   })
   // A proxy closes a socket that is silent for a minute. The beat also finds a client that is gone.
