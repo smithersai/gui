@@ -1,0 +1,1297 @@
+import {
+  node, button, icon, put, message, sheet, facts, phaseName, createReview
+} from "./review.mjs"
+
+const encoder = new TextEncoder()
+const limit = 16384
+const roles = {
+  lead: "Lead",
+  build: "Implementation",
+  ui: "Interface",
+  review: "Independent review"
+}
+const executable = route => route.role === "build" || route.role === "ui"
+const keyFor = id => id == null ? "new" : `task/${id}`
+const short = text => text.replace(/\s+/gu, " ").trim().slice(0, 100)
+const reason = error => error?.message || "The host could not complete this request."
+const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
+const repoLabel = r => `${r.name} / ${r.branch ?? "Detached"} · ${r.where}`
+const destination = r => `${r.provider} · ${r.account} · Paid by ${r.payer} · ${r.destination}`
+const fingerprint = row => row ? JSON.stringify(row) : ""
+const sameSelection = (a, b) => a.anchor === b.anchor && a.head === b.head
+
+function selection(field) {
+  const { selectionStart: start, selectionEnd: end, selectionDirection: direction } = field
+  return direction === "backward" ? { anchor: end, head: start } : { anchor: start, head: end }
+}
+
+function setSelection(field, draft) {
+  const { anchor, head } = draft
+  field.setSelectionRange(Math.min(anchor, head), Math.max(anchor, head), anchor > head ? "backward" : "forward")
+}
+
+function picker(label) {
+  const select = node("select")
+  select.setAttribute("aria-label", label)
+  return select
+}
+
+function options(select, label, rows, format, value) {
+  const items = [new Option(label, "")]
+  for (const row of rows) {
+    const item = new Option(`${format(row)}${row.ready ? "" : " · Unavailable"}`, row.id)
+    items.push(item)
+  }
+  select.replaceChildren(...items)
+  select.value = value || ""
+  if (select.selectedIndex < 0) select.selectedIndex = 0
+}
+
+function needsAttention(task) {
+  return ["review", "deciding", "failed", "unknown"].includes(task.phase) ||
+    Boolean(task.problem) || task.blocked === "proof_failed"
+}
+
+function searchText(task, repo) {
+  return [
+    task.id, task.text, task.branch, task.plan.repo, repo?.name, task.plan.route.id,
+    task.plan.route.provider, task.phase, task.problem, task.note, task.decision?.id,
+    task.applied?.branch, task.applied?.commit, task.candidate?.digest,
+    ...task.proofs.map(p => `${p.id} ${p.verdict ?? ""}`),
+    ...task.runs.map(r => `${r.flow} ${r.id} ${r.ref ?? ""}`)
+  ].join(" ").toLocaleLowerCase()
+}
+
+export function mount(root, port) {
+  const lifetime = new AbortController()
+  const { signal } = lifetime
+  const on = (target, name, fn, options = {}) =>
+    target.addEventListener(name, fn, { ...options, signal })
+  const narrow = matchMedia("(max-width: 1023px)")
+  const sessions = new Map()
+  const operations = new Set()
+  const history = []
+  const forward = []
+  let tasks = new Map()
+  let repos = new Map()
+  let routes = new Map()
+  let view
+  let current
+  let composing = false
+  let capture = null
+  let drawer = null
+  let modal = null
+  let listFrame = 0
+  let pageSize = 60
+  let filter = false
+  let lastRepoRows
+  let lastRouteRows
+  let lastTitle
+  let lastAnnouncement = ""
+  let lastSelection = null
+  let navGeneration = 0
+  let first = true
+  let permissionPending = false
+  let connectionPending = false
+  let localError = ""
+  let previouslyFocused = null
+
+  const brand = node("div", "brand")
+  const mark = node("img")
+  mark.src = "/paper/mark.svg"
+  mark.alt = ""
+  brand.append(mark, node("span", "", "Smithers"))
+  const workButton = button("Work", openWork, "quiet work-toggle", "menu")
+  const back = button("Back", () => travel(history, forward), "quiet square history", "back")
+  const next = button("Forward", () => travel(forward, history), "quiet square history", "forward")
+  for (const b of [back, next]) {
+    b.lastChild.className = "sr"
+    b.title = b.textContent
+  }
+  const crumb = node("div", "crumb")
+  const models = button("Models", openModels, "quiet models")
+  const connection = button("Connect host", connect, "quiet")
+  const online = node("span", "connection online", "Online")
+  const stop = button("Stop work", stopWork, "danger", "stop")
+  const top = node("header", "top", brand, workButton, back, next, crumb, models, online, connection, stop)
+  const banner = node("div", "banner")
+  banner.setAttribute("role", "status")
+  const live = node("div", "sr")
+  live.setAttribute("role", "status")
+  live.setAttribute("aria-atomic", "true")
+
+  const newWork = button("New work", () => navigate(null), "quiet new", "plus")
+  const search = node("input")
+  search.type = "search"
+  search.placeholder = "Search work"
+  search.setAttribute("aria-label", "Search work")
+  search.setAttribute("aria-keyshortcuts", "Meta+K Control+K")
+  const searchBox = node("div", "search", icon("search"), search)
+  const attention = button("Needs you", () => {
+    filter = !filter
+    pageSize = 60
+    renderList()
+  }, "quiet small")
+  const taskList = node("div", "rail-list")
+  const rail = node("nav", "rail", newWork, searchBox, attention, taskList)
+  rail.setAttribute("aria-label", "Work")
+
+  const article = node("article")
+  const reading = node("div", "reading", article)
+  reading.tabIndex = 0
+  reading.setAttribute("aria-label", "Request, activity and evidence")
+  const heading = node("h1", "", "New work")
+  const editorLabel = node("label", "meta")
+  editorLabel.htmlFor = "request"
+  const field = node("textarea")
+  field.id = "request"
+  field.rows = 3
+  field.placeholder = "What should change?"
+  field.setAttribute("aria-describedby", "request-context request-state")
+  field.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter Alt+Space")
+  field.spellcheck = true
+  const partial = node("div", "partial")
+  partial.setAttribute("aria-live", "off")
+  const mic = button("Turn on microphone", toggleVoice, "quiet", "mic")
+  const hold = button("Hold to talk", () => {}, "quiet hold", "hold")
+  hold.setAttribute("aria-keyshortcuts", "Alt+Space")
+  hold.title = "Hold Alt+Space while editing"
+  const micStatus = node("span", "meta end")
+  const micReason = node("p")
+  const unavailable = node("details", "mic-unavailable meta",
+    node("summary", "", icon("mic"), "Mic unavailable", icon("forward")), micReason)
+  const micRow = node("div", "row mic-row", mic, hold, micStatus, unavailable)
+  const editor = node("div", "editor", field, partial, micRow)
+  const repoSelect = picker("Repository")
+  const routeSelect = picker("Model for this request")
+  const start = button("Start", submitDraft, "primary end", "arrow")
+  const cancel = button("Cancel edit", cancelEdit, "quiet")
+  const edit = button("Edit request", () => beginEdit(), "", "edit")
+  const controls = node("div", "row destination", repoSelect, routeSelect, cancel, start)
+  const context = node("div", "context meta")
+  context.id = "request-context"
+  const repoInfo = node("div")
+  const routeInfo = node("div")
+  const baseInfo = node("div", "extra mono")
+  context.append(repoInfo, routeInfo, baseInfo)
+  const stateLine = node("div", "meta grow")
+  stateLine.id = "request-state"
+  const statusRow = node("div", "row request-status", stateLine)
+  const problem = node("div", "error")
+  problem.setAttribute("role", "alert")
+  const reconcile = button("Compare requests", compareDraft)
+  const recover = button("Open accepted work", () => {
+    if (current.accepted) navigate(current.accepted)
+  }, "quiet small")
+  const quoteHint = node("div", "bracket meta")
+  const suggestions = node("div", "suggestions stack")
+  const closed = node("div", "row", edit, node("span", "meta", "Change the full request"))
+  const composeInner = node("div", "compose-inner", heading, closed, editorLabel, quoteHint,
+    editor, controls, context, statusRow, problem, reconcile, recover, suggestions)
+  const composer = node("section", "composer", composeInner)
+  composer.setAttribute("aria-label", "Request editor")
+  const page = node("main", "page", reading, composer)
+  const workspace = node("div", "workspace", rail, page)
+  root.replaceChildren(top, banner, workspace, live)
+
+  const review = createReview(article, port, {
+    root,
+    command: (tag, payload, task) => dispatch(tag, payload, task),
+    press: task => dispatch("press", null, task),
+    quote: includeLine,
+    announce,
+    error: text => {
+      current.error = text
+      draw()
+    }
+  })
+
+  function announce(text) {
+    if (!text || text === lastAnnouncement) return
+    lastAnnouncement = text
+    put(live, text)
+  }
+
+  function readDraft(key) {
+    try {
+      const saved = port.draft(key)
+      if (key === "new" && saved && saved.revision !== 0) {
+        localError = "A saved correction cannot be used as a new request."
+        return null
+      }
+      return saved
+    } catch (error) {
+      localError = `Draft could not be read. ${reason(error)}`
+      return null
+    }
+  }
+
+  function session(id) {
+    const key = keyFor(id)
+    if (sessions.has(key)) {
+      const state = sessions.get(key)
+      restoreDraft(state)
+      return state
+    }
+    const saved = readDraft(key)
+    const task = tasks.get(id)
+    const state = {
+      key, id, last: task, editing: id == null || Boolean(saved),
+      awaitingDraft: !saved && view.status !== "online",
+      draft: saved ? { ...saved } : { text: "", anchor: 0, head: 0, revision: 0 },
+      route: task?.plan.route.id || "", repo: task?.plan.repo || "",
+      routeStamp: "", repoStamp: "", version: 0, error: "", accepted: null,
+      scroll: 0, editorScroll: 0, quote: "", suggestions: [], artifacts: new Map(),
+      focus: "request", warning: ""
+    }
+    sessions.set(key, state)
+    return state
+  }
+
+  // Only the port knows when stored drafts can be read. Preserve the saved
+  // revision so a stale correction still goes through Compare requests.
+  function restoreDraft(state) {
+    if (!state.awaitingDraft || view.status !== "online" || capture?.state === state) return false
+    state.awaitingDraft = false
+    const saved = readDraft(state.key)
+    if (!saved) return false
+    state.draft = { ...saved }
+    state.editing = true
+    state.version++
+    if (state.id != null) scheduleList()
+    return true
+  }
+
+  function remember(state, value = state.draft) {
+    // A local edit, even a deletion or a failed write, wins over a late read.
+    state.awaitingDraft = false
+    try { port.save(state.key, value ? { ...value } : null) }
+    catch (error) { state.error = `Draft not saved. Copy your text. ${reason(error)}` }
+  }
+
+  function saveSelection() {
+    if (!current?.editing || composing || field.value !== current.draft.text) return
+    const range = selection(field)
+    if (sameSelection(current.draft, range)) return
+    Object.assign(current.draft, range)
+    if (capture && capture.state === current && !sameSelection(capture, range)) capture.changed = true
+    if (current.draft.text || current.id != null) remember(current)
+  }
+
+  function sizeEditor() {
+    if (field.hidden || !current.editing || composing) return
+    const top = field.scrollTop
+    const min = current.id == null ? 3 : 1
+    field.rows = min
+    const height = parseFloat(getComputedStyle(field).lineHeight) || 30
+    field.rows = Math.min(6, Math.max(min, Math.ceil(field.scrollHeight / height)))
+    field.scrollTop = top
+  }
+
+  function loadEditor(focus = false) {
+    if (composing) return
+    const d = current.draft
+    if (field.value !== d.text) field.value = d.text
+    setSelection(field, d)
+    sizeEditor()
+    field.scrollTop = current.editorScroll
+    if (focus && current.editing) field.focus({ preventScroll: true })
+  }
+
+  function commitInput() {
+    if (composing || !current.editing) return
+    const changed = current.draft.text !== field.value
+    Object.assign(current.draft, { text: field.value }, selection(field))
+    if (changed) {
+      current.version++
+      current.error = ""
+      if (capture?.state === current) capture.changed = true
+      if (current.quote && !field.value.includes(current.quote)) current.quote = ""
+    }
+    if (changed || !current.awaitingDraft)
+      remember(current, current.id == null && !field.value ? null : current.draft)
+    sizeEditor()
+    draw()
+  }
+
+  function beginEdit(focus = true) {
+    const task = tasks.get(current.id)
+    if (!task || composing) return
+    if (!current.editing) {
+      current.editing = true
+      current.route = task.plan.route.id
+      current.routeStamp = fingerprint(routes.get(current.route))
+      current.draft = {
+        text: task.text, anchor: task.text.length, head: task.text.length, revision: task.revision
+      }
+      current.version++
+      current.error = ""
+      current.editorScroll = 0
+      remember(current)
+      scheduleList()
+    }
+    draw()
+    loadEditor(focus)
+  }
+
+  function discard(state) {
+    state.editing = state.id == null
+    state.draft = { text: "", anchor: 0, head: 0, revision: 0 }
+    state.quote = ""
+    state.version++
+    state.error = ""
+    state.editorScroll = 0
+    remember(state, null)
+    if (state === current && !composing) {
+      draw()
+      loadEditor()
+    }
+    scheduleList()
+  }
+
+  function cancelEdit() {
+    if (composing || capture || pending(current)) return
+    const state = current
+    const task = tasks.get(state.id)
+    if (task && state.draft.revision === task.revision && state.draft.text === task.text) {
+      discard(state)
+      edit.focus()
+      return
+    }
+    const dialog = openSheet("Discard this correction?")
+    dialog.body.append(node("p", "", "The accepted request will stay as it is. This draft will be removed."))
+    dialog.actions.append(button("Keep editing", dialog.close), button("Discard draft", () => {
+      dialog.close()
+      discard(state)
+      edit.focus()
+    }, "danger"))
+  }
+
+  function compareDraft() {
+    const state = current
+    const task = tasks.get(state.id)
+    if (!task || capture || composing) return
+    const revision = task.revision
+    const version = state.version
+    const dialog = openSheet("Reconcile the request")
+    dialog.body.append(
+      node("h3", "", `Accepted · r${revision}`), node("div", "prose", task.text),
+      node("h3", "", `Your draft · r${state.draft.revision}`), node("div", "prose", state.draft.text),
+      node("p", "meta", "Keep your draft to edit it against the latest revision. Sending it will replace the entire accepted request.")
+    )
+    dialog.actions.append(button("Cancel", dialog.close), button(`Keep draft for r${revision}`, () => {
+      dialog.close()
+      const latest = tasks.get(state.id)
+      if (current !== state || latest?.revision !== revision || state.version !== version) {
+        announce("The request changed again. Compare the latest revision.")
+        return
+      }
+      state.draft.revision = revision
+      state.version++
+      state.quote = ""
+      remember(state)
+      draw()
+      loadEditor(true)
+    }, "primary"))
+  }
+
+  function includeLine(task, line, text) {
+    const latest = tasks.get(current.id)
+    if (composing || capture || !latest || latest.id !== task.id ||
+        latest.revision !== task.revision || latest.candidate?.diff !== task.candidate?.diff) return
+    if (current.editing && current.draft.revision !== latest.revision) {
+      compareDraft()
+      return
+    }
+    beginEdit(false)
+    const quote = `Diff r${task.revision}, line ${line} (${task.candidate.diff})\n${text}`
+    const value = `${field.value}${field.value.endsWith("\n") ? "\n" : "\n\n"}${quote}\n`
+    if (value.length > limit || encoder.encode(value).length > limit) {
+      current.error = "This line would exceed 16 KiB. Select and copy a shorter excerpt."
+      draw()
+      return
+    }
+    field.setRangeText(value.slice(field.value.length), field.value.length, field.value.length, "end")
+    current.quote = quote
+    commitInput()
+    field.focus()
+    field.scrollTop = field.scrollHeight
+    announce(`Diff line ${line} included in the editable request.`)
+  }
+
+  function savePlace() {
+    if (!current) return
+    saveSelection()
+    current.scroll = reading.scrollTop
+    current.editorScroll = field.scrollTop
+    current.focus = document.activeElement === field ? "request" : "reading"
+    review.remember()
+  }
+
+  function navigate(id, record = true) {
+    if (composing) return
+    closeDrawer()
+    if (current?.id === id) {
+      if (current.editing) field.focus()
+      else reading.focus()
+      return
+    }
+    if (capture) finishVoice(true)
+    savePlace()
+    if (record && current) {
+      history.push(current.id)
+      if (history.length > 100) history.shift()
+      forward.length = 0
+    }
+    navGeneration++
+    current = session(id)
+    lastRepoRows = lastRouteRows = null
+    draw()
+    loadEditor()
+    reading.scrollTop = current.scroll
+    if (current.editing && (record || current.focus === "request")) field.focus({ preventScroll: true })
+    else reading.focus({ preventScroll: true })
+    scheduleList()
+  }
+
+  function travel(from, to) {
+    if (!from.length || composing) return
+    to.push(current.id)
+    navigate(from.pop(), false)
+  }
+
+  function openWork() {
+    if (composing || modal || root.querySelector("dialog[open]")) return
+    if (narrow.matches || !view.tasks.length) {
+      drawer = sheet(root, "Work", () => {
+        workspace.prepend(rail)
+        drawer = null
+      })
+      drawer.dialog.classList.add("drawer")
+      drawer.body.replaceWith(rail)
+      drawer.actions.remove()
+    }
+    search.focus()
+    search.select()
+  }
+
+  function closeDrawer() {
+    drawer?.close()
+  }
+
+  function scheduleList() {
+    if (listFrame || signal.aborted) return
+    listFrame = requestAnimationFrame(() => {
+      listFrame = 0
+      if (!composing) renderList()
+    })
+  }
+
+  function renderList() {
+    const query = search.value.trim().toLocaleLowerCase()
+    const groups = new Map()
+    let count = 0
+    let matching = 0
+    for (const task of view.tasks) {
+      const state = sessions.get(keyFor(task.id))
+      const needs = needsAttention(task) || state?.editing || state?.suggestions.length
+      if (needs) count++
+      if (filter && !needs) continue
+      if (query && !searchText(task, repos.get(task.plan.repo)).includes(query)) continue
+      matching++
+      if (matching > pageSize) continue
+      if (!groups.has(task.plan.repo)) groups.set(task.plan.repo, [])
+      groups.get(task.plan.repo).push(task)
+    }
+    put(attention.lastChild, `Needs you · ${count}`)
+    attention.setAttribute("aria-pressed", String(filter))
+    const existing = new Map(Array.from(taskList.children, el => [el.dataset.key, el]))
+    const rows = []
+    for (const [repo, group] of groups) {
+      const groupKey = `group/${repo}`
+      const title = existing.get(groupKey) || node("h3", "group")
+      title.dataset.key = groupKey
+      put(title, repos.get(repo)?.name || repo)
+      rows.push(title)
+      for (const task of group) {
+        const key = keyFor(task.id)
+        const state = sessions.get(key)
+        let item = existing.get(key)
+        if (!item) {
+          item = button("", () => navigate(task.id), "task-link")
+          item.dataset.key = key
+          item.firstChild.className = "clip"
+          item.append(node("small", "clip"))
+        }
+        put(item.firstChild, short(task.text))
+        const detail = state?.suggestions.length ? "Transcript to review" :
+          state?.editing ? `Unsent · r${state.draft.revision}` :
+          task.problem || phaseName(task)
+        put(item.lastChild, detail)
+        item.title = `${short(task.text)} · ${detail}`
+        if (current.id === task.id) item.setAttribute("aria-current", "page")
+        else item.removeAttribute("aria-current")
+        rows.push(item)
+      }
+    }
+    if (!matching) rows.push(node("p", "meta", query || filter ? "No matching work." : "No work yet."))
+    if (matching > pageSize) {
+      const more = button(`Show more · ${matching - pageSize} remaining`, () => {
+        const index = pageSize
+        pageSize += 60
+        renderList()
+        taskList.querySelectorAll(".task-link")[index]?.focus()
+      }, "quiet small")
+      rows.push(more)
+    }
+    let cursor = taskList.firstChild
+    for (const row of rows) {
+      if (row === cursor) cursor = cursor.nextSibling
+      else taskList.insertBefore(row, cursor)
+    }
+    while (cursor) {
+      const nextRow = cursor.nextSibling
+      cursor.remove()
+      cursor = nextRow
+    }
+  }
+
+  function openSheet(title) {
+    if (capture) finishVoice(true)
+    modal?.close()
+    const dialog = sheet(root, title, () => {
+      if (modal === dialog) modal = null
+    })
+    modal = dialog
+    return dialog
+  }
+
+  function openModels() {
+    if (composing) return
+    const dialog = openSheet("Models")
+    dialog.body.append(node("p", "meta",
+      "Use a fast, inexpensive lead, Opus for implementation, Astra for interface work and a reviewer from another provider."))
+    const catalog = node("div", "stack")
+    dialog.body.append(catalog, node("p", "meta",
+      "The host configures these routes. Readiness comes from the host. A configured name does not establish which model served a request."))
+    const render = () => {
+      if (!view.routes.length && view.status !== "online") {
+        catalog.replaceChildren(node("p", "", "Connect your host to see its models and accounts."))
+        return
+      }
+      const sections = []
+      for (const [role, label] of Object.entries(roles)) {
+        const group = node("section", "stack", node("h3", "", label))
+        const choices = view.routes.filter(r => r.role === role)
+        if (!choices.length) group.append(node("p", "meta", "No configured route."))
+        for (const route of choices) {
+          const detail = node("div", "stack", node("strong", "", routeLabel(route)),
+            node("div", "meta", destination(route)),
+            node("div", route.ready ? "good" : "error",
+              route.ready ? "Ready" : route.reason || "Service unavailable"))
+          if (executable(route) && current.editing) {
+            const choose = button(current.route === route.id ? "Selected" : "Use for this request", () => {
+              if (routes.get(route.id) !== route) return
+              selectRoute(route.id)
+              dialog.close()
+              field.focus()
+            }, "small")
+            choose.disabled = current.route === route.id || !route.ready
+            detail.append(choose)
+          }
+          group.append(detail)
+        }
+        sections.push(group)
+      }
+      catalog.replaceChildren(...sections)
+    }
+    dialog.refresh = render
+    render()
+    dialog.actions.append(button("Done", dialog.close))
+  }
+
+  async function connect() {
+    if (connectionPending || composing) return
+    if (view.status === "offline") {
+      connectionPending = true
+      localError = ""
+      draw()
+      try { await port.reconnect() }
+      catch (error) { localError = `Reconnect failed. ${reason(error)}` }
+      finally {
+        connectionPending = false
+        if (!signal.aborted) draw()
+      }
+      return
+    }
+    if (view.status !== "unpaired") return
+    const dialog = openSheet("Connect host")
+    const input = node("input")
+    input.type = "password"
+    input.autocomplete = "off"
+    input.spellcheck = false
+    input.id = "pairing-token"
+    const label = node("label", "", "Pairing token")
+    label.htmlFor = input.id
+    const failure = node("p", "error")
+    failure.setAttribute("role", "alert")
+    const submit = button("Connect", async () => {
+      if (!input.value || connectionPending || view.status !== "unpaired") return
+      connectionPending = true
+      submit.disabled = true
+      input.disabled = true
+      put(failure, "")
+      try {
+        await port.connect(input.value)
+        input.value = ""
+        if (dialog.dialog.open) {
+          dialog.close()
+          if (!signal.aborted && !composing && current.editing) field.focus({ preventScroll: true })
+        }
+      } catch (error) {
+        put(failure, reason(error))
+        input.disabled = false
+        input.focus()
+        input.select()
+      } finally {
+        connectionPending = false
+        submit.disabled = false
+        if (!signal.aborted) draw()
+      }
+    }, "primary")
+    input.onkeydown = event => {
+      if (event.key === "Enter" && !event.repeat && !event.isComposing) {
+        event.preventDefault()
+        submit.click()
+      }
+    }
+    dialog.body.append(label, input, failure)
+    dialog.actions.append(button("Cancel", dialog.close), submit)
+    dialog.dialog.addEventListener("close", () => { input.value = "" }, { once: true })
+    input.focus()
+  }
+
+  function selectRoute(id) {
+    if (capture) finishVoice(true)
+    current.route = id
+    current.routeStamp = fingerprint(routes.get(id))
+    current.warning = ""
+    current.version++
+    routeSelect.value = id
+    draw()
+  }
+
+  function syncDestinations() {
+    const state = current
+    const repo = repos.get(state.repo)
+    const route = routes.get(state.route)
+    if (state.id == null && state.repo && state.repoStamp && fingerprint(repo) !== state.repoStamp) {
+      state.repo = ""
+      state.repoStamp = ""
+      state.warning = "The repository changed. Choose the destination again."
+      state.version++
+    }
+    if (state.route && state.routeStamp && fingerprint(route) !== state.routeStamp) {
+      state.route = ""
+      state.routeStamp = ""
+      state.warning = "The model route changed. Review the account and destination again."
+      state.version++
+    }
+    if (state.route && !state.routeStamp && route) state.routeStamp = fingerprint(route)
+    if (view.repos !== lastRepoRows) {
+      options(repoSelect, "Choose repository", view.repos, repoLabel, state.repo)
+      lastRepoRows = view.repos
+    }
+    if (view.routes !== lastRouteRows) {
+      options(routeSelect, "Choose model", view.routes.filter(executable), routeLabel, state.route)
+      lastRouteRows = view.routes
+    }
+    if (repoSelect.value !== state.repo) repoSelect.value = state.repo
+    if (routeSelect.value !== state.route) routeSelect.value = state.route
+  }
+
+  function pending(state, tag) {
+    for (const op of operations) if (op.state === state && (!tag || op.tag === tag)) return op
+    return null
+  }
+
+  function obstacle() {
+    const state = current
+    const task = tasks.get(state.id)
+    const route = routes.get(state.route)
+    const repo = repos.get(state.repo)
+    if (composing) return "Finish editing before sending."
+    if (capture) return "Finish dictation and review your words."
+    if (pending(state)) return "Waiting for the host."
+    if (state.id != null && !task) return "This task is missing from the current host view. Your draft is still here."
+    if (task && state.draft.revision !== task.revision) return `Draft bound to r${state.draft.revision} · Now r${task.revision}. Compare before sending.`
+    if (task?.phase === "unknown") return "An outcome is unknown. Wait for the host to establish what happened."
+    if (task?.runs.some(run => run.flow === "apply")) return "Wait for the branch operation to settle."
+    if (task && task.runs.length >= 24) return "Earlier workers are still stopping. Wait for them to finish."
+    if (state.draft.text.length > limit || encoder.encode(state.draft.text).length > limit) return "The request exceeds 16 KiB. Shorten it before sending."
+    if (view.status === "unpaired") return state.awaitingDraft ?
+      "Connect to restore drafts saved in this browser and start work." :
+      "Connect to start work. After a reload, reconnect to see saved drafts."
+    if (view.status === "connecting") return "You can keep editing while the host connects."
+    if (view.status !== "online") return "Keep drafting. Reconnect to send your request."
+    if (state.warning) return state.warning
+    if (state.id == null && !view.repos.length) return "Add a repository on the host to start work."
+    if (!repo) return state.id == null ? "Choose a repository to start." : "This repository is unavailable on the host."
+    if (!repo.ready) return repo.reason || "The repository is unavailable. Check the host."
+    if (!route || !executable(route)) return view.routes.some(executable) ?
+      "Choose a model for this request." : "No implementation or interface route is configured on the host."
+    if (!route.ready) return route.reason || "Choose a ready model."
+    if (!state.draft.text.trim()) return "Enter a request before sending."
+    if (task && task.text === state.draft.text && task.plan.route.id === state.route &&
+        !["failed", "stopped"].includes(task.phase)) return "Edit the full request or choose a different model."
+    return ""
+  }
+
+  function submitDraft() {
+    if (!current.editing || obstacle()) return
+    const state = current
+    const task = tasks.get(state.id)
+    if (!task) {
+      const repo = repos.get(state.repo)
+      dispatch("task.start", {
+        text: state.draft.text, repo: repo.id, base: repo.base,
+        route: state.route, branch: "smithers/auto"
+      }, null)
+      return
+    }
+    const revision = task.revision
+    const version = state.version
+    const dialog = openSheet(`Replace request r${revision}?`)
+    dialog.body.append(
+      node("h3", "", "Current request"), node("div", "prose", task.text),
+      node("h3", "", "Complete replacement"), node("div", "prose", state.draft.text),
+      node("p", "", "This withdraws the current work and any open branch decision. A new worker receives the complete replacement."),
+      node("div", "meta", `${task.plan.repo} · ${routeLabel(routes.get(state.route))}`),
+      node("div", "meta", destination(routes.get(state.route)))
+    )
+    const confirm = button("Send correction", () => {
+      dialog.close()
+      const latest = tasks.get(state.id)
+      if (current !== state || version !== state.version || latest?.revision !== revision || obstacle()) {
+        state.error = "The request or destination changed. Review it again."
+        draw()
+        return
+      }
+      dispatch("task.revise", { text: state.draft.text, route: state.route }, latest)
+    }, "primary")
+    dialog.actions.append(button("Keep editing", dialog.close), confirm)
+  }
+
+  function stopWork() {
+    const task = tasks.get(current.id)
+    if (!task || !task.runs.length || task.stopRequested || pending(current, "task.stop")) return
+    dispatch("task.stop", {}, task)
+  }
+
+  function dispatch(tag, payload, task) {
+    const state = current
+    if (signal.aborted || view.status !== "online" || (task && tasks.get(state.id) !== task)) return
+    if (pending(state, tag) || (tag !== "task.stop" && pending(state))) return
+    const op = {
+      tag, state, task, version: state.version, navigation: navGeneration,
+      receipt: null, text: state.draft.text
+    }
+    operations.add(op)
+    state.error = ""
+    let request
+    try {
+      request = tag === "press" ? port.press(task.decision.id, task.decision.subject) :
+        port.submit(tag, payload, task ? { task: task.id, revision: task.revision } : undefined)
+    } catch (error) {
+      failed(op, error)
+      return
+    }
+    draw()
+    Promise.resolve(request).then(receipt => {
+      if (signal.aborted) return
+      op.receipt = receipt
+      settle()
+      draw()
+    }, error => failed(op, error))
+  }
+
+  function failed(op, error) {
+    if (signal.aborted) return
+    operations.delete(op)
+    op.state.error = `${op.tag === "task.stop" ? "Stop not confirmed. " :
+      op.tag === "press" ? "Branch creation not confirmed. " : ""}${reason(error)}`
+    if (op.state !== current) localError = `Work ${op.state.id ?? "draft"} · ${op.state.error}`
+    draw()
+    scheduleList()
+  }
+
+  function observed(op, row) {
+    if (!row) return false
+    const previous = op.task
+    switch (op.tag) {
+      case "task.start": return true
+      case "task.revise": return row.revision > previous.revision
+      case "task.stop": return row.stopRequested || !row.runs.length || row.revision > previous.revision
+      case "task.deny":
+      case "press": return row.decision?.id !== previous.decision.id
+      case "task.propose": return Boolean(row.decision) || row.rev > previous.rev
+      case "task.recheck": return row.rev > previous.rev
+      default: return false
+    }
+  }
+
+  function settle() {
+    if (composing) return
+    for (const op of [...operations]) {
+      if (!op.receipt) continue
+      const row = tasks.get(op.receipt.task)
+      if (!observed(op, row)) continue
+      operations.delete(op)
+      const state = op.state
+      if (op.tag === "task.start" || op.tag === "task.revise") {
+        const unchanged = state.version === op.version && state.draft.text === op.text &&
+          capture?.state !== state
+        if (unchanged) discard(state)
+        if (op.tag === "task.start") {
+          if (unchanged && state === current && op.navigation === navGeneration && !modal && !drawer) {
+            navigate(row.id)
+          } else state.accepted = row.id
+        }
+        announce(`Request accepted · r${row.revision}. ${row.workersUpdated ? "Workers updated." : "Worker acknowledgement pending."}`)
+      }
+      scheduleList()
+    }
+  }
+
+  function voiceSubject(state) {
+    const task = tasks.get(state.id)
+    return JSON.stringify([
+      state.key, state.draft.revision, state.repo, state.route,
+      fingerprint(repos.get(state.repo)), fingerprint(routes.get(state.route)),
+      task?.revision, task?.branch, task?.plan.base, task?.candidate?.digest,
+      task?.decision?.id, state.quote
+    ])
+  }
+
+  function showMicPermission() {
+    const dialog = openSheet("Dictation on this device")
+    dialog.body.append(node("p", "", "Audio stays on this device. Your words appear in the request for editing. Allowing the microphone does not start a recording."))
+    const allow = button("Allow microphone", async () => {
+      if (permissionPending) return
+      permissionPending = true
+      const state = current
+      dialog.close()
+      draw()
+      try { await port.allowMic() }
+      catch (error) { state.error = `Microphone unavailable. ${reason(error)} You can keep typing.` }
+      finally {
+        permissionPending = false
+        if (!signal.aborted) {
+          draw()
+          if (state === current && !modal && !drawer && state.editing &&
+              (document.activeElement === mic || document.activeElement === document.body)) field.focus()
+        }
+      }
+    }, "primary")
+    dialog.actions.append(button("Cancel", dialog.close), allow)
+  }
+
+  function toggleVoice() {
+    if (capture) {
+      finishVoice(false)
+      return
+    }
+    if (view.voice.state === "off") showMicPermission()
+    else if (view.voice.state === "ready") beginVoice("toggle")
+  }
+
+  function beginVoice(mode, pointerId = null) {
+    if (capture || composing || !current.editing || view.voice.state !== "ready" ||
+        document.hidden || root.querySelector("dialog[open]")) return
+    saveSelection()
+    const state = current
+    const task = tasks.get(state.id)
+    const session = {
+      state, mode, pointerId, subject: voiceSubject(state), version: state.version,
+      ...state.draft, changed: false, ending: false, partial: "",
+      origin: `${task ? `${task.plan.repo} · ${task.branch} · r${state.draft.revision}` :
+        `New work · ${repos.get(state.repo)?.name || "No repository selected"}`}`
+    }
+    capture = session
+    current.error = ""
+    let result
+    try { result = port.dictate() }
+    catch (error) {
+      completeVoice(session, "", error)
+      return
+    }
+    draw()
+    Promise.resolve(result).then(
+      text => completeVoice(session, text, null),
+      error => completeVoice(session, "", error)
+    )
+  }
+
+  function finishVoice(ambiguous) {
+    if (!capture) return
+    if (ambiguous) capture.changed = true
+    if (capture.ending) return
+    capture.ending = true
+    try { port.stopDictation() }
+    catch (error) { capture.state.error = `Microphone stop not confirmed. ${reason(error)}` }
+    if (!signal.aborted) draw()
+  }
+
+  function completeVoice(session, final, error) {
+    if (signal.aborted || capture !== session) return
+    capture = null
+    const state = session.state
+    const words = typeof final === "string" && final.trim() ? final : session.partial
+    const safe = !error && Boolean(final?.trim()) && !session.changed && !composing &&
+      current === state && state.editing && state.version === session.version &&
+      voiceSubject(state) === session.subject && field.value === session.text &&
+      sameSelection(session, selection(field)) && session.anchor === session.head &&
+      !document.hidden && !root.querySelector("dialog[open]")
+    if (error) state.error = `Dictation interrupted. ${reason(error)} You can keep typing.`
+    if (words?.trim()) {
+      if (safe) {
+        field.setRangeText(words, session.head, session.head, "end")
+        commitInput()
+        announce("Dictation finished. Review the request before sending.")
+      } else {
+        state.suggestions.push({ text: words, origin: session.origin, subject: session.subject, partial: Boolean(error || !final?.trim()) })
+        scheduleList()
+        if (state === current) announce("Transcript ready to review. Your text is unchanged.")
+        else {
+          localError = `Transcript waiting in ${session.origin}. Return to that draft to review it.`
+          announce(localError)
+        }
+      }
+    } else if (!error) state.error = "No words were received. Try dictation again or keep typing."
+    renderSuggestions()
+    draw()
+  }
+
+  function renderSuggestions() {
+    if (composing || !current) return
+    const state = current
+    const blocks = state.suggestions.map(suggestion => {
+      const remove = () => {
+        const index = state.suggestions.indexOf(suggestion)
+        if (index >= 0) state.suggestions.splice(index, 1)
+        renderSuggestions()
+        scheduleList()
+        draw()
+      }
+      const insert = button("Insert at caret", () => {
+        if (current !== state || composing || capture || !state.editing ||
+            voiceSubject(state) !== suggestion.subject) return
+        const at = selection(field).head
+        field.setRangeText(suggestion.text, at, at, "end")
+        commitInput()
+        remove()
+        field.focus()
+      }, "small")
+      const matching = state.editing && voiceSubject(state) === suggestion.subject
+      insert.disabled = !matching || Boolean(capture)
+      const text = node("div", "literal", suggestion.text)
+      text.tabIndex = 0
+      return node("section", "suggestion stack",
+        node("strong", "", suggestion.partial ? "Partial transcript" : "Transcript to review"),
+        node("div", "meta", suggestion.origin), text,
+        node("div", "row", insert, button("Dismiss", remove, "quiet small")),
+        node("div", "meta", matching ? "Insertion keeps the selected text." :
+          "The original subject changed. Select and copy the words you want to keep."))
+    })
+    suggestions.replaceChildren(...blocks)
+    lastSelection = `${state.key}/${state.suggestions.length}/${voiceSubject(state)}/${Boolean(capture)}/${state.editing}`
+  }
+
+  function drawVoice() {
+    const voice = view.voice
+    const active = capture?.state === current
+    const listening = voice.state === "listening"
+    const ending = voice.state === "ending" || capture?.ending
+    const ready = voice.state === "ready"
+    const repeated = voice.reason && current.error.includes(voice.reason)
+    const explain = !capture && voice.state === "unavailable" && Boolean(voice.reason) && !repeated
+    unavailable.hidden = !explain
+    if (!explain) unavailable.open = false
+    put(micReason, explain ? voice.reason : "")
+    mic.hidden = explain
+    put(mic.lastChild, explain ? "" : capture ? (ending ? "Finishing…" : "Finish dictation") :
+      voice.state === "off" ? "Turn on microphone" :
+      voice.state === "requesting" || permissionPending ? "Requesting access…" :
+      voice.state === "unavailable" ? "Mic unavailable" : "Dictate")
+    mic.disabled = Boolean(ending || permissionPending || (!capture && !ready && voice.state !== "off"))
+    mic.classList.toggle("listening", listening)
+    hold.hidden = !ready && capture?.mode !== "pointer" && capture?.mode !== "key"
+    hold.disabled = !capture && !ready
+    hold.setAttribute("aria-pressed", String(Boolean(capture && capture.mode !== "toggle")))
+    const seconds = voice.seconds
+    const clock = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`
+    const status = listening ? `Listening locally · ${clock}` :
+      ending ? "Ending dictation" : explain || repeated ? "" : voice.reason ||
+      (ready ? "On device · Alt+Space" : voice.state === "off" ? "Mic off" : "")
+    message(micStatus, status)
+    message(partial, active ? voice.partial : "")
+    const stamp = `${current.key}/${current.suggestions.length}/${voiceSubject(current)}/${Boolean(capture)}/${current.editing}`
+    if (lastSelection !== stamp) renderSuggestions()
+  }
+
+  function draw() {
+    if (!view || !current || signal.aborted || composing) return
+    const state = current
+    const restored = state.awaitingDraft && field.value === state.draft.text && restoreDraft(state)
+    syncDestinations()
+    const task = tasks.get(state.id)
+    if (task) state.last = task
+    const fresh = state.id == null
+    const repo = repos.get(state.repo)
+    const route = routes.get(state.route)
+    const op = pending(state)
+    const stale = Boolean(task && state.editing && state.draft.revision !== task.revision)
+    const connected = view.status === "online"
+    const missing = !fresh && !task
+    const known = task || state.last
+    const busyStop = pending(state, "task.stop")
+    const ready = view.routes.filter(r => r.ready).length
+    const title = fresh ? "New work" : short(known?.text || state.id)
+    if (title !== lastTitle) {
+      document.title = `${title} · Smithers Studio`
+      lastTitle = title
+    }
+    page.classList.toggle("fresh", fresh)
+    top.classList.toggle("opening", fresh && !view.tasks.length)
+    workspace.classList.toggle("alone", !view.tasks.length)
+    rail.hidden = !drawer && !view.tasks.length
+    workButton.hidden = !view.tasks.length && fresh
+    back.disabled = !history.length
+    next.disabled = !forward.length
+    back.hidden = next.hidden = back.disabled && next.disabled
+    message(crumb, fresh ? "" : `${repo?.name || known?.plan.repo || state.id} · ${known?.branch || ""}`)
+    put(models.lastChild, view.routes.length ? `Models · ${ready}/${view.routes.length} ready` :
+      connected ? "Models · Set up" : "Models")
+    online.hidden = !connected
+    if (fresh && connection.parentNode !== statusRow) statusRow.append(connection)
+    if (!fresh && connection.parentNode !== top) top.insertBefore(connection, stop)
+    connection.className = fresh ? "primary" : "quiet"
+    connection.hidden = connected
+    connection.disabled = connectionPending || view.status === "connecting"
+    put(connection.lastChild, view.status === "unpaired" ? "Connect host" :
+      view.status === "connecting" || connectionPending ? "Connecting…" : "Reconnect")
+    stop.hidden = !task?.runs.length && !busyStop
+    stop.disabled = !connected || !task || task.stopRequested || Boolean(busyStop)
+    put(stop.lastChild, busyStop || task?.stopRequested ? "Stopping…" : "Stop work")
+    put(banner, [
+      !connected && !fresh ? "Last known work · Updates and actions unavailable until connected." : "",
+      view.notice, localError,
+      capture && capture.state !== state ? `Finishing dictation for ${capture.origin}.` : ""
+    ].filter(Boolean).join(" "))
+    heading.hidden = !fresh
+    closed.hidden = fresh || state.editing
+    edit.disabled = !task || Boolean(op)
+    editorLabel.hidden = !state.editing
+    editorLabel.classList.toggle("sr", fresh)
+    put(editorLabel, fresh ? "Request" : `Full replacement · r${state.draft.revision}`)
+    editor.hidden = !state.editing
+    repoSelect.hidden = !fresh || !view.repos.length
+    routeSelect.hidden = !view.routes.some(executable)
+    start.hidden = fresh && !connected
+    controls.hidden = !state.editing || (start.hidden && repoSelect.hidden && routeSelect.hidden)
+    cancel.hidden = fresh
+    cancel.disabled = Boolean(capture || op)
+    routeSelect.disabled = repoSelect.disabled = Boolean(capture)
+    put(start.lastChild, fresh ? "Start" : "Review correction")
+    const obstruction = state.editing ? obstacle() : ""
+    start.disabled = Boolean(obstruction)
+    start.title = obstruction || "Command or Control + Enter"
+    recover.hidden = !state.accepted || !tasks.has(state.accepted)
+    reconcile.hidden = !stale || Boolean(op)
+    reconcile.disabled = Boolean(capture)
+    message(quoteHint, state.quote ? state.quote.split("\n", 1)[0] : "")
+    message(repoInfo, repo ? `${repoLabel(repo)} · Isolated copy${repo.excluded ?
+      ` · ${repo.excluded} local items excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
+    message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")
+    message(routeInfo, route ? `${roles[route.role]} · ${routeLabel(route)} · ${destination(route)}` : "")
+    context.hidden = !state.editing || (repoInfo.hidden && routeInfo.hidden && baseInfo.hidden)
+    let status = obstruction || (fresh ? "Ready to start · Command or Control + Enter" :
+      "Unsent correction · Replaces the full request")
+    if (op) status = op.receipt ? "Host accepted · Waiting for the updated work" :
+      connected ? (op.tag === "task.stop" ? "Stopping · Awaiting confirmation" : "Waiting for host acceptance") :
+      "Interrupted · Host acceptance unknown. Reconnect before taking further action."
+    if (missing) status = "This work is missing from the current host view. Earlier information may be stale."
+    message(stateLine, state.editing || op || missing ? status : "")
+    statusRow.hidden = stateLine.hidden && !(fresh && !connected)
+    stateLine.classList.toggle("stale", stale || missing)
+    message(problem, state.error)
+    drawVoice()
+    if (restored) {
+      loadEditor()
+      announce("Draft restored from this browser.")
+    }
+    review.update(known, repo, {
+      online: connected && !missing, busy: Boolean(op), dirty: !fresh && state.editing,
+      capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts
+    })
+  }
+
+  function receive(nextView) {
+    if (signal.aborted) return
+    const previous = view
+    view = nextView
+    if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
+    if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
+    if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
+    if (!current) current = session(null)
+    if (view.status === "online" && previous?.status !== "online") {
+      // The visible editor waits for composition or dictation to finish in draw().
+      for (const state of sessions.values()) if (state !== current) restoreDraft(state)
+    }
+    if (capture) {
+      if (view.voice.partial) capture.partial = view.voice.partial
+      if (voiceSubject(capture.state) !== capture.subject || view.voice.state === "unavailable") finishVoice(true)
+    }
+    if (previous?.voice.state !== view.voice.state) {
+      if (view.voice.state === "listening") announce("Listening on this device. Finish dictation to review your words.")
+      if (view.voice.state === "ending") announce("Ending dictation.")
+    }
+    if (composing) return
+    settle()
+    draw()
+    if (previous?.routes !== view.routes || previous?.status !== view.status) modal?.refresh?.()
+    if (previous?.tasks !== view.tasks || previous?.repos !== view.repos) scheduleList()
+    if (first) {
+      first = false
+      loadEditor(document.activeElement === document.body || document.activeElement === root)
+    }
+  }
+
+  on(search, "input", () => {
+    pageSize = 60
+    scheduleList()
+  })
+  on(search, "keydown", event => {
+    if (event.isComposing) return
+    if (event.key === "Enter" && !event.repeat) taskList.querySelector(".task-link")?.click()
+    if (event.key === "Escape" && search.value) {
+      event.preventDefault()
+      search.value = ""
+      scheduleList()
+    }
+  })
+  on(repoSelect, "change", () => {
+    if (capture) finishVoice(true)
+    current.repo = repoSelect.value
+    current.repoStamp = fingerprint(repos.get(current.repo))
+    current.warning = ""
+    current.version++
+    draw()
+  })
+  on(routeSelect, "change", () => selectRoute(routeSelect.value))
+  on(field, "compositionstart", () => {
+    composing = true
+    if (capture) capture.changed = true
+  })
+  on(field, "compositionend", () => {
+    composing = false
+    commitInput()
+    settle()
+    draw()
+    scheduleList()
+  })
+  on(field, "input", event => {
+    if (!event.isComposing && !composing) commitInput()
+  })
+  on(field, "select", saveSelection)
+  on(field, "selectionchange", saveSelection)
+  on(field, "blur", saveSelection)
+  on(field, "keyup", saveSelection)
+  on(field, "pointerup", saveSelection)
+  on(hold, "pointerdown", event => {
+    if (event.button !== 0 || !event.isPrimary || capture || composing) return
+    event.preventDefault()
+    hold.setPointerCapture(event.pointerId)
+    beginVoice("pointer", event.pointerId)
+  })
+  on(hold, "contextmenu", event => event.preventDefault())
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    on(hold, type, event => {
+      if (capture?.mode === "pointer" && capture.pointerId === event.pointerId && !capture.ending)
+        finishVoice(type !== "pointerup")
+    })
+  }
+  on(hold, "keydown", event => {
+    if (event.key !== " " && event.key !== "Enter") return
+    event.preventDefault()
+    if (!event.repeat && !event.isComposing) beginVoice("key")
+  })
+  on(document, "keydown", event => {
+    if (event.isComposing || composing || event.keyCode === 229 || event.defaultPrevented) return
+    if (root.querySelector("dialog[open]")) return
+    const command = (event.metaKey || event.ctrlKey) && !event.altKey
+    if (command && event.key.toLowerCase() === "k") {
+      event.preventDefault()
+      if (!event.repeat) openWork()
+    } else if (command && event.key === "Enter" && event.target === field && !event.shiftKey) {
+      event.preventDefault()
+      if (!event.repeat) submitDraft()
+    } else if (event.code === "Space" && event.altKey && !event.ctrlKey && !event.metaKey &&
+               !event.shiftKey && event.target === field && (capture || view.voice.state === "ready")) {
+      event.preventDefault()
+      if (!event.repeat) beginVoice("shortcut")
+    } else if (event.key === "Escape" && capture) {
+      event.preventDefault()
+      finishVoice(false)
+    } else if (event.key === "Escape" && event.target === field && current.id != null) {
+      event.preventDefault()
+      cancelEdit()
+    } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+               !["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName) &&
+               (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault()
+      if (!event.repeat) (event.key === "ArrowLeft" ? back : next).click()
+    }
+  })
+  on(document, "keyup", event => {
+    if (capture?.mode === "shortcut" && (event.code === "Space" || event.key === "Alt")) finishVoice(false)
+    if (capture?.mode === "key" && (event.key === " " || event.key === "Enter")) finishVoice(false)
+  }, { capture: true })
+  on(document, "focusin", event => {
+    if (capture && ![field, mic, hold].includes(event.target) && event.target !== previouslyFocused)
+      finishVoice(true)
+    previouslyFocused = event.target
+  })
+  on(window, "blur", () => finishVoice(true))
+  on(window, "pagehide", () => {
+    finishVoice(true)
+    savePlace()
+  })
+  on(document, "visibilitychange", () => {
+    if (document.hidden) finishVoice(true)
+  })
+  on(narrow, "change", () => {
+    if (!narrow.matches) closeDrawer()
+    sizeEditor()
+  })
+  on(window, "resize", sizeEditor)
+
+  const unsubscribe = port.subscribe(receive)
+  return () => {
+    if (signal.aborted) return
+    savePlace()
+    lifetime.abort()
+    unsubscribe()
+    if (listFrame) cancelAnimationFrame(listFrame)
+    if (capture) {
+      capture = null
+      try { port.stopDictation() } catch {}
+    }
+    modal?.close()
+    closeDrawer()
+    review.dispose()
+    root.replaceChildren()
+    sessions.clear()
+    operations.clear()
+  }
+}

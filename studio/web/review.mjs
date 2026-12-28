@@ -1,0 +1,789 @@
+const paths = {
+  mic: "M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6",
+  hold: "M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4",
+  stop: "M6 5h12a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z",
+  arrow: "M4 12h15m-6-6 6 6-6 6",
+  back: "m15 5-7 7 7 7",
+  forward: "m9 5 7 7-7 7",
+  search: "M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0Zm-1.5 4.5 5 5",
+  plus: "M5 12h14M12 5v14",
+  menu: "M4 6h16M4 12h12M4 18h16",
+  close: "M6 6l12 12M18 6 6 18",
+  edit: "m5 15 11-11 4 4L9 19l-5 1Zm9-9 4 4",
+  branch: "M6 8v8M6 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 0c0 8-12 3-12 8"
+}
+
+export function icon(name) {
+  const ns = "http://www.w3.org/2000/svg"
+  const svg = document.createElementNS(ns, "svg")
+  const path = document.createElementNS(ns, "path")
+  for (const [key, value] of Object.entries({
+    viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.75",
+    "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", class: "icon"
+  })) svg.setAttribute(key, value)
+  path.setAttribute("d", paths[name])
+  svg.append(path)
+  return svg
+}
+
+export function node(tag, className = "", ...children) {
+  const element = document.createElement(tag)
+  if (className) element.className = className
+  element.append(...children)
+  return element
+}
+
+export function button(label, action, className = "", symbol) {
+  const element = node("button", className)
+  element.type = "button"
+  if (symbol) element.append(icon(symbol))
+  element.append(node("span", "", label))
+  element.addEventListener("click", action)
+  return element
+}
+
+export function put(element, value) {
+  const text = String(value ?? "")
+  if (element.textContent !== text) element.textContent = text
+}
+
+export function message(element, text) {
+  put(element, text)
+  element.hidden = !text
+}
+
+export function facts(entries) {
+  const list = node("dl", "facts")
+  for (const [label, value] of entries) {
+    if (value == null) continue
+    list.append(node("dt", "", label), node("dd", "mono", String(value)))
+  }
+  return list
+}
+
+let dialogNumber = 0
+
+export function sheet(root, title, onClose) {
+  const previous = document.activeElement
+  const dialog = node("dialog")
+  const heading = node("h2", "", title)
+  heading.id = `studio-sheet-${++dialogNumber}`
+  heading.tabIndex = -1
+  heading.autofocus = true
+  dialog.setAttribute("aria-labelledby", heading.id)
+  const body = node("div", "sheet-body")
+  const actions = node("div", "sheet-actions")
+  let closed = false
+  function close() {
+    if (closed) return
+    closed = true
+    if (dialog.open) dialog.close()
+    onClose?.()
+    dialog.remove()
+    if (previous?.isConnected && !previous.disabled && !root.querySelector("dialog[open]"))
+      previous.focus({ preventScroll: true })
+  }
+  const dismiss = button("Close", close, "quiet square", "close")
+  dismiss.lastChild.className = "sr"
+  dialog.append(node("div", "sheet-head", heading, dismiss), body, actions)
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault()
+    close()
+  })
+  dialog.addEventListener("close", close, { once: true })
+  root.append(dialog)
+  dialog.showModal()
+  heading.focus({ preventScroll: true })
+  return { dialog, body, actions, heading, close }
+}
+
+const phases = {
+  starting: "Starting",
+  working: "Working",
+  checking: "Checking",
+  review: "Ready for review",
+  deciding: "Branch decision needed",
+  applying: "Creating local branch",
+  applied: "Local branch created",
+  stopping: "Stopping",
+  stopped: "Stopped",
+  failed: "Work interrupted",
+  unknown: "Outcome unknown"
+}
+
+export function phaseName(task) {
+  if (task.phase === "review" && task.blocked === "proof_failed") return "Evidence failed"
+  if (task.phase === "review" && task.blocked === "proof_missing") return "Evidence incomplete"
+  if (task.phase === "review" && task.blocked === "busy") return "Earlier work still running"
+  return phases[task.phase] || "Status unavailable"
+}
+
+function blocker(task) {
+  const explanations = {
+    outcome_unknown: "The host cannot confirm what happened. Wait for it to reconcile the outcome before continuing.",
+    busy: task.runs.some(run => run.withdrawn) ?
+      "Earlier workers have not confirmed they stopped. Branch creation is on hold." : "",
+    stopped: "Work was stopped. Edit the request to start a new revision.",
+    no_candidate: task.phase === "failed" ? "No sealed change was reported. Review the interruption and edit the request to continue." : "",
+    proof_failed: "Required evidence failed. Inspect the results and recheck or revise the request.",
+    proof_missing: "Required evidence is incomplete. Recheck the missing results.",
+    already_applied: ""
+  }
+  return explanations[task.blocked] ?? (task.blocked || "")
+}
+
+function evidenceText(task) {
+  const e = task.evidence
+  const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
+  return [
+    e.checks ? `${e.passed} of ${e.checks} required checks passed unchanged` : "Unchecked · No required checks",
+    e.consistent ? `${e.consistent} passed with changed definitions` : "",
+    requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
+      "No independent review required",
+    e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
+  ].filter(Boolean).join(" · ")
+}
+
+function time(at) {
+  const date = new Date(at)
+  return Number.isNaN(date.getTime()) ? String(at) : date.toLocaleString()
+}
+
+function artifact(port, label, digest, memory, isDiff, onQuote) {
+  const details = node("details", "artifact")
+  const summary = node("summary", "", label)
+  const status = node("div", "meta")
+  status.setAttribute("role", "status")
+  const retry = button("Try again", load, "small")
+  const previous = button("Previous lines", () => move(-1), "small", "back")
+  const next = button("Next lines", () => move(1), "small", "forward")
+  const range = node("span", "meta grow")
+  const tools = node("div", "row artifact-tools", range, previous, next)
+  const viewport = node("div", "code-view")
+  viewport.tabIndex = 0
+  viewport.setAttribute("role", "region")
+  viewport.setAttribute("aria-label", label)
+  const excerpt = node("code")
+  const include = button("Include line in request", () => {
+    if (selected) onQuote(selected.number, selected.text)
+  }, "small")
+  const clear = button("Clear selection", () => choose(null), "quiet small")
+  const quote = node("div", "quote stack bracket", excerpt, node("div", "row", include, clear))
+  const key = `${isDiff ? "diff" : "blob"}/${digest}`
+  const saved = memory.get(key) || { open: isDiff, page: 0, top: 0, left: 0, selected: null }
+  let content = null
+  let generation = 0
+  let loading = false
+  let disposed = false
+  let page = 0
+  let selected = saved.selected
+  let activeLine = null
+  let allowQuote = true
+  const pages = [{ offset: 0, number: 1 }]
+  details.append(summary, status, retry, tools, viewport, quote)
+  retry.hidden = tools.hidden = viewport.hidden = quote.hidden = true
+  details.open = saved.open
+
+  function remember() {
+    if (disposed) return
+    saved.open = details.open
+    if (content !== null) {
+      saved.page = page
+      saved.selected = selected
+      saved.top = viewport.scrollTop
+      saved.left = viewport.scrollLeft
+    }
+    memory.set(key, saved)
+    if (memory.size > 24) memory.delete(memory.keys().next().value)
+  }
+
+  function choose(item) {
+    selected = item
+    if (activeLine) {
+      activeLine.classList.remove("selected")
+      activeLine.firstChild.setAttribute("aria-pressed", "false")
+    }
+    activeLine = item ? viewport.querySelector(`[data-line="${item.number}"]`) : null
+    if (activeLine) {
+      activeLine.classList.add("selected")
+      activeLine.firstChild.setAttribute("aria-pressed", "true")
+    }
+    quote.hidden = !item
+    include.disabled = !allowQuote
+    if (item) put(excerpt, `Diff line ${item.number}\n${item.text}`)
+    remember()
+  }
+
+  function readPage(index) {
+    const start = pages[index]
+    let offset = start.offset
+    let number = start.number
+    const lines = []
+    while (offset < content.length && lines.length < 160 && offset - start.offset < 65536) {
+      const end = content.indexOf("\n", offset)
+      const stop = end < 0 ? content.length : end
+      lines.push({ number: number++, text: content.slice(offset, stop) })
+      offset = end < 0 ? content.length : end + 1
+    }
+    if (offset < content.length) pages[index + 1] = { offset, number }
+    return lines
+  }
+
+  function renderPage(restore = false) {
+    const lines = readPage(page)
+    const block = node("div", "lines")
+    activeLine = null
+    if (isDiff) {
+      const hasSelection = lines.some(item => item.number === selected?.number)
+      for (const item of lines) {
+        const line = item.text
+        const kind = line.startsWith("@@") || line.startsWith("diff --git ") ? "hunk" :
+          line.startsWith("+") && !line.startsWith("+++") ? "add" :
+          line.startsWith("-") && !line.startsWith("---") ? "remove" : ""
+        const gutter = button(String(item.number), () => {
+          choose(selected?.number === item.number ? null : item)
+        }, "gutter")
+        gutter.setAttribute("aria-label", `Select diff line ${item.number}`)
+        gutter.setAttribute("aria-pressed", "false")
+        gutter.tabIndex = (hasSelection ? selected.number === item.number : item === lines[0]) ? 0 : -1
+        const code = node("code", "", line)
+        const row = node("div", `line ${kind}`, gutter, code)
+        row.dataset.line = String(item.number)
+        gutter.onkeydown = event => {
+          const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0
+          if (!direction) return
+          event.preventDefault()
+          const adjacent = direction > 0 ? row.nextElementSibling : row.previousElementSibling
+          if (adjacent) {
+            gutter.tabIndex = -1
+            adjacent.firstChild.tabIndex = 0
+            adjacent.firstChild.focus()
+          }
+        }
+        gutter.onfocus = () => {
+          const other = block.querySelector(".gutter[tabindex='0']")
+          if (other && other !== gutter) other.tabIndex = -1
+          gutter.tabIndex = 0
+        }
+        block.append(row)
+      }
+    } else {
+      const start = pages[page].offset
+      const end = pages[page + 1]?.offset ?? content.length
+      block.append(node("pre", "", content.slice(start, end)))
+    }
+    viewport.replaceChildren(block)
+    viewport.hidden = !lines.length
+    tools.hidden = !lines.length
+    previous.hidden = next.hidden = !page && !pages[page + 1]
+    previous.disabled = page === 0
+    next.disabled = !pages[page + 1]
+    put(range, lines.length ? `Lines ${lines[0].number}–${lines.at(-1).number}${pages[page + 1] ? " · More available" : ""}` : "")
+    message(status, !lines.length ? "Empty file." : isDiff ? "Select a line number to quote it. Use the arrow keys to move between lines." : "")
+    const top = restore ? saved.top : 0
+    const left = restore ? saved.left : 0
+    viewport.scrollTop = top
+    viewport.scrollLeft = left
+    if (isDiff) choose(selected)
+  }
+
+  function move(delta) {
+    if (pages[page + delta] && content !== null) {
+      page += delta
+      renderPage()
+      viewport.focus({ preventScroll: true })
+    }
+  }
+
+  async function load() {
+    if (disposed || loading || content !== null || !details.open) return
+    loading = true
+    const request = ++generation
+    retry.hidden = true
+    message(status, "Loading…")
+    try {
+      const result = await port.blob(digest)
+      if (disposed || generation !== request) return
+      content = result
+      const wanted = saved.page
+      while (page < wanted) {
+        readPage(page)
+        if (!pages[page + 1]) break
+        page++
+      }
+      renderPage(true)
+    } catch (error) {
+      if (disposed || generation !== request) return
+      content = null
+      message(status, `Could not read ${label.toLocaleLowerCase()}. ${error?.message || "Reconnect and try again."}`)
+      retry.hidden = false
+    } finally {
+      if (request === generation) loading = false
+    }
+  }
+
+  details.ontoggle = () => {
+    if (details.open) load()
+    else remember()
+  }
+  if (details.open) queueMicrotask(load)
+  return {
+    element: details,
+    remember,
+    enable(value) {
+      allowQuote = value
+      include.disabled = !value
+    },
+    dispose() {
+      remember()
+      disposed = true
+      generation++
+      content = null
+      details.ontoggle = null
+    }
+  }
+}
+
+// A confirmation owns its listeners and its activation history. A press is
+// dispatched synchronously from a trusted event while the exact row is current.
+function confirmation(root, task, repo, valid, press) {
+  const lifetime = new AbortController()
+  const { signal } = lifetime
+  let timer
+  let armedAt = Infinity
+  let pointer = null
+  let key = null
+  let consumed = false
+  const modal = sheet(root, "Create local branch", () => {
+    clearTimeout(timer)
+    lifetime.abort()
+  })
+  const { dialog, body, actions, close } = modal
+  const guard = node("p", "meta")
+  guard.setAttribute("role", "status")
+  const approve = button("Create local branch", activate, "primary", "branch")
+  approve.disabled = true
+  const decision = task.decision
+  const candidate = task.candidate
+  body.append(
+    node("h3", "", `${repo.name} · ${repo.where}`),
+    node("p", "", "Create a new local branch from this sealed change. The current checkout stays untouched. Nothing is pushed."),
+    facts([
+      ["Repository", task.plan.repo], ["Branch", task.branch], ["Exact ref", `refs/heads/${task.branch}`],
+      ["Base", task.plan.base], ["Task", task.id], ["Revision", `r${task.revision}`]
+    ]),
+    node("div", "prose", task.text),
+    node("p", "", evidenceText(task)),
+    facts([
+      ["Candidate", candidate.digest], ["Tree", candidate.tree], ["Diff", candidate.diff],
+      ["Files", candidate.files], ["Decision", decision.id], ["Requested by", decision.by],
+      ["Subject SHA-256", decision.subject]
+    ]),
+    guard
+  )
+  actions.append(button("Cancel", close), approve)
+
+  const listen = (target, type, handler, capture = false) =>
+    target.addEventListener(type, handler, { signal, capture })
+
+  function visible() {
+    return dialog.open && dialog.isConnected && !document.hidden && document.hasFocus()
+  }
+
+  function reset() {
+    clearTimeout(timer)
+    pointer = key = null
+    approve.disabled = true
+    armedAt = Infinity
+    if (!visible() || consumed) {
+      put(guard, "Return to this window to confirm.")
+      return
+    }
+    put(guard, "Review the destination and change before confirming.")
+    armedAt = performance.now() + 400
+    const arm = () => {
+      if (signal.aborted || consumed || !visible() || !valid()) return
+      const remaining = armedAt - performance.now()
+      if (remaining > 0) {
+        timer = setTimeout(arm, Math.ceil(remaining))
+        return
+      }
+      approve.disabled = false
+      put(guard, "Ready for your confirmation.")
+    }
+    timer = setTimeout(arm, 400)
+  }
+
+  function fresh(event) {
+    return event.isTrusted && !consumed && !approve.disabled && visible() &&
+      performance.now() >= armedAt && event.timeStamp >= armedAt && valid()
+  }
+
+  function commit(event) {
+    if (!fresh(event)) return
+    consumed = true
+    approve.disabled = true
+    close()
+    press(task)
+  }
+
+  function activate(event) {
+    if (!fresh(event)) return
+    if (event.detail > 0 || event.pointerType) {
+      const gesture = pointer
+      pointer = null
+      if (!gesture?.released || (event.pointerId != null && event.pointerId !== gesture.id)) return
+      commit(event)
+      return
+    }
+    // Native assistive activation can arrive without pointer or key events.
+    if (!key && !pointer && event.detail === 0 && !event.sourceCapabilities?.firesTouchEvents)
+      commit(event)
+  }
+
+  listen(approve, "pointerdown", event => {
+    pointer = null
+    if (fresh(event) && event.isPrimary && event.button === 0)
+      pointer = { id: event.pointerId, released: false }
+  })
+  listen(document, "pointerup", event => {
+    if (!pointer) return
+    if (event.pointerId !== pointer.id || !approve.contains(event.target) || !fresh(event)) pointer = null
+    else pointer.released = true
+  }, true)
+  listen(document, "pointercancel", () => { pointer = null }, true)
+  listen(document, "keydown", event => {
+    if (event.key !== "Enter" && event.key !== " ") return
+    if (!approve.contains(event.target)) {
+      key = null
+      return
+    }
+    event.preventDefault()
+    if (event.repeat || event.isComposing || event.metaKey || event.ctrlKey || event.altKey ||
+        event.shiftKey || !fresh(event)) {
+      key = null
+      return
+    }
+    key = event.code || event.key
+  }, true)
+  listen(document, "keyup", event => {
+    if (event.key !== "Enter" && event.key !== " ") return
+    const matched = key && key === (event.code || event.key)
+    key = null
+    if (!approve.contains(event.target)) return
+    event.preventDefault()
+    if (matched && !event.isComposing && !event.repeat && !event.metaKey && !event.ctrlKey &&
+        !event.shiftKey && !event.altKey) commit(event)
+  }, true)
+  listen(approve, "blur", () => { key = null; pointer = null })
+  listen(window, "blur", reset)
+  listen(window, "focus", reset)
+  listen(window, "pageshow", reset)
+  listen(document, "visibilitychange", reset)
+  reset()
+  return { close, valid, dialog }
+}
+
+export function createReview(article, port, actions) {
+  let task = null
+  let repo = null
+  let flags = {}
+  let decision = null
+  let diff = null
+  let files = null
+  let proofStamp = ""
+  let runStamp = ""
+  let planStamp = ""
+  let branchStamp = ""
+  let lastStatus = ""
+  let paintDispose = null
+  let painted = null
+  const logs = new Map()
+
+  const stamp = node("div", "stamp")
+  const request = node("h1", "scope")
+  const scope = node("section", "section annotated", stamp, request)
+  const phase = node("strong")
+  const acknowledgement = node("span", "meta")
+  const progress = node("p", "prose")
+  progress.setAttribute("aria-live", "off")
+  const problem = node("p", "error")
+  const blocked = node("p", "meta")
+  const stale = node("p", "stale", "Last known state · Reconnect to refresh the evidence.")
+  const runList = node("div")
+  const activity = node("details", "", node("summary", "", "Activity and assignment"), runList)
+  const assignment = node("div", "stack")
+  activity.append(assignment)
+  const status = node("section", "section stack", stale, node("div", "status", phase, acknowledgement),
+    progress, problem, blocked, activity)
+  const snapshot = node("div", "stack")
+  const frame = node("div", "frame")
+  frame.inert = true
+  frame.setAttribute("aria-hidden", "true")
+  const paintStatus = node("p", "meta")
+  const flow = node("details", "", node("summary", "", "Visual flow"), paintStatus, frame)
+  flow.hidden = typeof port.paint !== "function"
+  const change = node("section", "section stack", node("h2", "", "Sealed change"), snapshot, flow)
+  const evidence = node("p")
+  const proofs = node("div")
+  const recheck = button("Recheck", () => {
+    if (task && canRecheck()) actions.command("task.recheck", { candidate: task.candidate.digest }, task)
+  })
+  const proofSection = node("section", "section stack", node("div", "row",
+    node("h2", "grow", "Evidence"), recheck), evidence, proofs)
+  const result = node("div", "stack")
+  const destination = node("div", "stack")
+  const create = button("Create branch…", requestBranch, "primary", "branch")
+  const deny = button("Deny request", () => {
+    if (task?.decision && flags.online && !flags.busy)
+      actions.command("task.deny", { decision: task.decision.id }, task)
+  }, "quiet")
+  const actionReason = node("p", "meta")
+  const branch = node("section", "section stack", result, destination,
+    node("div", "row", deny, create), actionReason)
+  article.append(scope, status, change, proofSection, branch)
+
+  function releasePaint() {
+    try { paintDispose?.() }
+    catch { message(paintStatus, "The visual frame could not close cleanly.") }
+    paintDispose = null
+    painted = null
+    frame.replaceChildren()
+  }
+
+  function showFlow() {
+    if (!flow.open || flow.hidden || !task?.candidate) {
+      releasePaint()
+      return
+    }
+    if (painted) return
+    painted = task
+    message(paintStatus, `Visual snapshot · r${task.revision} · ${time(task.at)}`)
+    try {
+      paintDispose = port.paint(frame, task)
+    } catch {
+      releasePaint()
+      message(paintStatus, "Visual rendering is unavailable. The change and evidence remain readable here.")
+    }
+  }
+  flow.ontoggle = showFlow
+
+  function remember() {
+    diff?.remember()
+    files?.remember()
+    for (const log of logs.values()) log.remember()
+  }
+
+  function releaseArtifacts() {
+    diff?.dispose()
+    files?.dispose()
+    diff = files = null
+    for (const log of logs.values()) log.dispose()
+    logs.clear()
+    snapshot.replaceChildren()
+    proofs.replaceChildren()
+    proofStamp = ""
+    flow.open = false
+    releasePaint()
+  }
+
+  function canRecheck() {
+    return Boolean(task?.candidate && !task.stopRequested && !task.runs.length &&
+      task.proofs.some(p => p.verdict === "failed" || p.verdict === null) &&
+      flags.online && !flags.busy)
+  }
+
+  function canCreate() {
+    return Boolean(task?.candidate && task.blocked === null && repo?.ready &&
+      flags.online && !flags.busy && !flags.dirty && !flags.capture)
+  }
+
+  function requestBranch() {
+    if (!canCreate() || decision?.dialog.open) return
+    if (!task.decision) {
+      actions.command("task.propose", { candidate: task.candidate.digest, branch: task.branch }, task)
+      return
+    }
+    const original = task
+    const location = JSON.stringify(repo)
+    const exact = JSON.stringify(original)
+    const valid = () => canCreate() && task?.id === original.id &&
+      task.decision?.id === original.decision.id && task.decision.subject === original.decision.subject &&
+      task.rev === original.rev && JSON.stringify(task) === exact && JSON.stringify(repo) === location
+    decision = confirmation(actions.root, original, repo, valid, actions.press)
+  }
+
+  function renderActivity() {
+    const signature = JSON.stringify(task.runs)
+    if (runStamp !== signature) {
+      runStamp = signature
+      const rows = task.runs.map(run => {
+        const state = run.status === "unknown" ? "Outcome unknown" :
+          run.withdrawn ? "Withdrawn · Awaiting stop confirmation" :
+          run.status === "acknowledged" ? "Acknowledged" : "Requested"
+        return node("div", `run stack${run.revision !== task.revision ? " stale" : ""}`,
+          node("strong", "", `${run.flow} · r${run.revision} · ${state}`),
+          facts([["Run", run.id], ["Reference", run.ref], ["Candidate", run.candidate], ["Requested", time(run.at)]]))
+      })
+      if (!rows.length) rows.push(node("p", "meta", "No outstanding runs."))
+      runList.replaceChildren(...rows)
+    }
+    const plan = JSON.stringify([task.id, task.plan, task.seed, task.branch])
+    if (planStamp !== plan) {
+      planStamp = plan
+      assignment.replaceChildren(facts([
+        ["Task", task.id], ["Repository", task.plan.repo], ["Base", task.plan.base],
+        ["Target", task.branch], ["Route", task.plan.route.id],
+        ["Provider", task.plan.route.provider], ["Seed", task.seed]
+      ]), node("p", "meta", "This is the assigned route. The served model is not reported in this view."))
+      if (!task.candidate && task.plan.requirements.length) {
+        assignment.append(node("p", "meta", `Required work · ${task.plan.requirements.map(r => r.id).join(", ")}`))
+      }
+    }
+  }
+
+  function renderProofs() {
+    const signature = JSON.stringify([task.proofs, task.plan.requirements])
+    if (signature === proofStamp) return
+    proofStamp = signature
+    const retained = new Map()
+    const rows = task.proofs.map((proof, index) => {
+      const requirement = task.plan.requirements[index]
+      const verdict = proof.verdict === "consistent" ? "Passed · Definition changed" :
+        proof.verdict === "passed" ? "Passed" : proof.verdict === "failed" ? "Failed" : "No verdict"
+      const kind = proof.kind === "review" ?
+        (proof.independent ? "Independent review" : "Review · Shared provider") : "Required check"
+      const record = node("section", "proof stack",
+        node("div", "row", node("strong", "grow", proof.id),
+          node("span", proof.verdict === "failed" ? "error" : proof.verdict === "passed" ? "good" : "", verdict)),
+        node("div", "meta", `${kind} · r${task.revision}${proof.failures ? ` · ${proof.failures} recorded failures` : ""}`))
+      const details = node("details", "", node("summary", "", "Definition and inputs"),
+        facts([["Definition", requirement.spec], ["Candidate", task.candidate.digest],
+          ["Route", requirement.route?.id], ["Provider", requirement.route?.provider], ["Log", proof.log]]))
+      record.append(details)
+      if (proof.log) {
+        const key = `${proof.id}/${proof.log}/${proof.verdict}`
+        const log = logs.get(key) || artifact(port,
+          proof.verdict === null ? "Earlier log" : "View log", proof.log, flags.memory, false)
+        retained.set(key, log)
+        record.append(log.element)
+      }
+      return record
+    })
+    for (const [key, log] of logs) if (!retained.has(key)) log.dispose()
+    logs.clear()
+    for (const [key, log] of retained) logs.set(key, log)
+    proofs.replaceChildren(...rows)
+  }
+
+  function renderBranch() {
+    const signature = JSON.stringify([task.applied, task.candidate?.digest, task.branch,
+      task.plan.base, task.plan.repo, task.revision, task.decision, repo?.where, repo?.name])
+    if (branchStamp !== signature) {
+      branchStamp = signature
+      result.replaceChildren()
+      if (task.applied) {
+        const applied = task.applied
+        const earlier = applied.revision !== task.revision || applied.candidate !== task.candidate?.digest
+        result.append(node("h2", "", earlier ? "Earlier local branch" : "Local branch created"),
+          facts([["Branch", applied.branch], ["Commit", applied.commit], ["Revision", `r${applied.revision}`],
+            ["Candidate", applied.candidate], ["Decision", applied.decision]]))
+      }
+      destination.replaceChildren()
+      if (task.candidate && task.blocked !== "already_applied") {
+        destination.append(node("h2", "", task.decision ? "Review the branch decision" : "Local branch"),
+          facts([["Destination", `${repo?.name || task.plan.repo}${repo ? ` · ${repo.where}` : ""}`],
+            ["Branch", task.branch], ["Base", task.plan.base], ["Candidate", task.candidate.digest],
+            ["Decision", task.decision?.id], ["Subject", task.decision?.subject]]),
+          node("p", "meta", "A new branch from the sealed snapshot. Your checkout stays untouched. No push."))
+      }
+    }
+    branch.hidden = !task.applied && !task.candidate
+    deny.hidden = !task.decision
+    deny.disabled = !flags.online || flags.busy
+    create.hidden = !task.candidate || task.blocked === "already_applied" ||
+      task.phase === "applying" || task.stopRequested
+    create.disabled = !canCreate()
+    put(create.lastChild, task.decision ? "Review decision…" : "Create branch…")
+    message(actionReason, create.hidden ? "" : flags.dirty ?
+      "Send or discard the unsent correction before creating a branch." :
+      flags.capture ? "Finish dictation before reviewing the decision." :
+      !repo?.ready ? repo?.reason || "The destination is unavailable." :
+      !flags.online ? "Reconnect to review this decision." :
+      task.blocked === "busy" ? "Wait for all outstanding work to finish." : "")
+  }
+
+  function update(next, nextRepo, nextFlags) {
+    const previous = task
+    const changed = previous?.id !== next?.id
+    const candidateChanged = changed || previous?.revision !== next?.revision ||
+      previous?.candidate?.digest !== next?.candidate?.digest ||
+      previous?.candidate?.diff !== next?.candidate?.diff ||
+      previous?.candidate?.files !== next?.candidate?.files
+    const sameFlags = Object.keys(nextFlags).every(key => flags[key] === nextFlags[key])
+    if (previous === next && repo === nextRepo && sameFlags) return
+    if (candidateChanged) releaseArtifacts()
+    task = next
+    repo = nextRepo
+    flags = nextFlags
+    if (decision?.dialog.open && !decision.valid()) {
+      decision.close()
+      actions.announce("The branch decision changed or became unavailable. Review the current state again.")
+    }
+    if (changed) {
+      activity.open = false
+      runStamp = planStamp = branchStamp = lastStatus = ""
+    }
+    article.hidden = !task
+    if (!task) return
+    put(stamp, `r${task.revision}`)
+    put(request, task.text)
+    put(phase, phaseName(task))
+    const ack = task.workersUpdated ? `Workers updated · r${task.revision}` :
+      task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :
+      `Worker acknowledgement pending · r${task.revision}`
+    put(acknowledgement, ack)
+    message(progress, task.note)
+    message(problem, task.problem ? `Host reported ${task.problem}.` : "")
+    message(blocked, blocker(task))
+    stale.hidden = !flags.stale
+    const state = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
+    if (lastStatus !== state && !flags.stale) {
+      lastStatus = state
+      actions.announce(`${phaseName(task)}. ${ack}. ${blocker(task)}`)
+    }
+    renderActivity()
+    change.hidden = proofSection.hidden = !task.candidate
+    if (task.candidate) {
+      if (candidateChanged) {
+        const owner = task
+        diff = artifact(port, "Diff", task.candidate.diff, flags.memory, true,
+          (line, text) => actions.quote(owner, line, text))
+        files = artifact(port, "Changed files", task.candidate.files, flags.memory, false)
+        snapshot.replaceChildren(node("div", "meta", `r${task.revision} · ${task.plan.repo} · ${task.branch}`),
+          diff.element, files.element,
+          node("details", "", node("summary", "", "Snapshot identifiers"),
+            facts([["Base", task.plan.base], ["Tree", task.candidate.tree],
+              ["Candidate", task.candidate.digest], ["Diff", task.candidate.diff], ["Files", task.candidate.files]])))
+      }
+      diff.enable(!flags.capture && !flags.busy && !flags.stale)
+      put(evidence, evidenceText(task))
+      renderProofs()
+      recheck.hidden = task.stopRequested || task.runs.length > 0 ||
+        !task.proofs.some(p => p.verdict === null || p.verdict === "failed")
+      recheck.disabled = !canRecheck()
+    }
+    renderBranch()
+  }
+
+  return {
+    update,
+    remember,
+    dispose() {
+      decision?.close()
+      flow.ontoggle = null
+      releaseArtifacts()
+      article.replaceChildren()
+    }
+  }
+}
