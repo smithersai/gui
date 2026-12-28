@@ -80,6 +80,54 @@ final class CommandPaletteWorkflowTests: XCTestCase {
         XCTAssertEqual(selectedWorkflow, workflow)
     }
 
+    private func file(_ path: String) -> CommandPaletteItem {
+        CommandPaletteItem(
+            id: path, title: path, subtitle: "", icon: "doc", section: "Files",
+            keywords: [], shortcut: nil, action: .openFile(path), isEnabled: true
+        )
+    }
+
+    func testImmediateSelectionAndTabUseCurrentQueryAndRejectStaleClicks() {
+        var results = CommandPaletteResults()
+        results.refresh(for: "old") { [file($0)] }
+        XCTAssertFalse(results.select(file("old"), at: 0, for: "new"))
+        XCTAssertEqual(results.selection(for: "new") { [file($0)] }?.action, .openFile("new"))
+        XCTAssertFalse(results.select(file("old"), at: 0, for: "new"))
+        XCTAssertEqual(results.completion(for: "newer") { [file($0)] }, "@newer")
+        XCTAssertNil(results.selection(for: "no matches") { _ in [] })
+    }
+
+    func testArrowsAndRefreshTrackTheSameScrollTargetAndAction() {
+        var results = CommandPaletteResults()
+        let items = (0..<50).map { file("file-\($0)") }
+        for _ in 0..<35 { XCTAssertTrue(results.move(by: 1, for: "@") { _ in items }) }
+        XCTAssertEqual(results.selectedItem?.id, "file-35")
+        for _ in 0..<15 { XCTAssertTrue(results.move(by: -1, for: "@") { _ in items }) }
+        results.refresh(for: "@") { _ in [file("first")] + items }
+        XCTAssertEqual(results.selectedItem?.id, "file-20")
+        XCTAssertEqual(results.selection(for: "@") { _ in items }?.action, .openFile("file-20"))
+        XCTAssertEqual(results.selection(for: "@other") { _ in [file("other")] }?.id, "other")
+    }
+
+    func testDismissedOrReplacedParserCannotPresentSuccessOrError() {
+        typealias State = ContentView.QuickLaunchState
+        let old = State(workflow: makeWorkflow(id: "a"), prompt: "one", phase: .parsing)
+        var current: State?
+        let phases: [State.Phase] = [.confirming(fields: [], inputs: [:], notes: "old"), .error("old")]
+        for phase in phases {
+            State.finish(&current, id: old.id, phase: phase)
+            XCTAssertNil(current)
+        }
+        let newer = State(workflow: makeWorkflow(id: "b"), prompt: "two", phase: .parsing)
+        current = newer
+        State.finish(&current, id: newer.id, phase: .confirming(fields: [], inputs: [:], notes: "new"))
+        for phase in phases {
+            State.finish(&current, id: old.id, phase: phase)
+            XCTAssertEqual(current?.id, newer.id)
+            guard case .confirming(_, _, "new") = current?.phase else { return XCTFail("Replaced the active confirmation") }
+        }
+    }
+
     private func makeWorkflow(
         id: String = "workflow:implement",
         name: String = "Implement",

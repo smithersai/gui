@@ -471,7 +471,7 @@ struct ContentView: View {
     @State private var commandPaletteItemsRevision = 0
     @State private var quickLaunchState: QuickLaunchState?
 
-    private struct QuickLaunchState: Identifiable {
+    struct QuickLaunchState: Identifiable {
         let id = UUID()
         let workflow: Workflow
         let prompt: String
@@ -480,6 +480,11 @@ struct ContentView: View {
             case parsing
             case confirming(fields: [WorkflowLaunchField], inputs: [String: JSONValue], notes: String)
             case error(String)
+        }
+
+        static func finish(_ current: inout Self?, id: UUID, phase: Phase) {
+            guard !Task.isCancelled, current?.id == id else { return }
+            current?.phase = phase
         }
     }
 
@@ -1071,6 +1076,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .padding(.top, 160)
             }
+            .task(id: state.id) { await parseQuickLaunch(state) }
         case .confirming(let fields, let inputs, let notes):
             QuickLaunchConfirmSheet(
                 smithers: smithers,
@@ -1117,23 +1123,19 @@ struct ContentView: View {
 
     private func startQuickLaunch(workflow: Workflow, prompt: String) {
         quickLaunchState = QuickLaunchState(workflow: workflow, prompt: prompt, phase: .parsing)
-        let client = smithers
-        Task { @MainActor in
-            do {
-                let result = try await client.runQuickLaunchParser(target: workflow, prompt: prompt)
-                let dag = try await client.getWorkflowDAG(workflow)
-                quickLaunchState = QuickLaunchState(
-                    workflow: workflow,
-                    prompt: prompt,
-                    phase: .confirming(fields: dag.launchFields, inputs: result.inputs, notes: result.notes)
-                )
-            } catch {
-                quickLaunchState = QuickLaunchState(
-                    workflow: workflow,
-                    prompt: prompt,
-                    phase: .error(error.localizedDescription)
-                )
-            }
+    }
+
+    @MainActor
+    private func parseQuickLaunch(_ state: QuickLaunchState) async {
+        do {
+            let result = try await smithers.runQuickLaunchParser(target: state.workflow, prompt: state.prompt)
+            guard !Task.isCancelled, quickLaunchState?.id == state.id else { return }
+            let dag = try await smithers.getWorkflowDAG(state.workflow)
+            QuickLaunchState.finish(&quickLaunchState, id: state.id, phase: .confirming(
+                fields: dag.launchFields, inputs: result.inputs, notes: result.notes
+            ))
+        } catch {
+            QuickLaunchState.finish(&quickLaunchState, id: state.id, phase: .error(error.localizedDescription))
         }
     }
 

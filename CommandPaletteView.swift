@@ -1,5 +1,65 @@
 import SwiftUI
 
+struct CommandPaletteResults: Equatable {
+    private(set) var query: String?
+    private(set) var items: [CommandPaletteItem] = []
+    private(set) var selectedIndex = 0
+
+    var selectedItem: CommandPaletteItem? {
+        items.indices.contains(selectedIndex) ? items[selectedIndex] : nil
+    }
+
+    mutating func refresh(for input: String, using provider: (String) -> [CommandPaletteItem]) {
+        let previous = query == input ? selectedItem : nil
+        items = provider(input)
+        query = input
+        if let previous {
+            selectedIndex = items.firstIndex { $0.id == previous.id } ?? max(0, min(selectedIndex, items.count - 1))
+        } else {
+            selectedIndex = ContentViewCommandPaletteModel.preferredSelectionIndex(for: input)
+        }
+    }
+
+    mutating func selection(for input: String, using provider: (String) -> [CommandPaletteItem]) -> CommandPaletteItem? {
+        if query != input { refresh(for: input, using: provider) }
+        return selectedItem
+    }
+
+    mutating func move(by offset: Int, for input: String, using provider: (String) -> [CommandPaletteItem]) -> Bool {
+        if query != input { refresh(for: input, using: provider) }
+        guard !items.isEmpty else { return false }
+        selectedIndex = max(0, min(selectedIndex + offset, items.count - 1))
+        return true
+    }
+
+    mutating func completion(for input: String, using provider: (String) -> [CommandPaletteItem]) -> String? {
+        guard let item = selection(for: input, using: provider) else { return nil }
+
+        switch item.action {
+        case .askAI:
+            return "?"
+        case .slashCommand(let name):
+            return "/\(name) "
+        case .runWorkflow:
+            return "\(item.title) "
+        case .openFile(let path):
+            return "@\(path)"
+        default:
+            if CommandPaletteQueryParser.parse(input).mode == .openAnything {
+                return ">\(item.title.lowercased())"
+            } else {
+                return item.title
+            }
+        }
+    }
+
+    mutating func select(_ item: CommandPaletteItem, at index: Int, for input: String) -> Bool {
+        guard query == input, items.indices.contains(index), items[index] == item else { return false }
+        selectedIndex = index
+        return true
+    }
+}
+
 struct CommandPaletteView: View {
     let initialQuery: String
     let itemsRevision: Int
@@ -9,8 +69,7 @@ struct CommandPaletteView: View {
     let onDismiss: () -> Void
 
     @State private var query: String
-    @State private var selectedIndex = 0
-    @State private var items: [CommandPaletteItem] = []
+    @State private var results = CommandPaletteResults()
     @State private var debounceTask: Task<Void, Never>? = nil
     @FocusState private var isInputFocused: Bool
 
@@ -35,11 +94,6 @@ struct CommandPaletteView: View {
 
     private var parsedQuery: ParsedCommandPaletteQuery {
         CommandPaletteQueryParser.parse(query)
-    }
-
-    private var selectedItem: CommandPaletteItem? {
-        guard items.indices.contains(selectedIndex) else { return nil }
-        return items[selectedIndex]
     }
 
     var body: some View {
@@ -71,7 +125,7 @@ struct CommandPaletteView: View {
             }
         }
         .onAppear {
-            refreshItems(for: query, resetSelection: true)
+            results.refresh(for: query, using: itemsProvider)
             DispatchQueue.main.async {
                 isInputFocused = true
             }
@@ -81,36 +135,31 @@ struct CommandPaletteView: View {
             debounceTask = nil
         }
         .onChange(of: query) { _, newQuery in
-            selectedIndex = ContentViewCommandPaletteModel.preferredSelectionIndex(for: newQuery)
             scheduleItemsRefresh(for: newQuery)
         }
         .onChange(of: initialQuery) { _, newQuery in
             query = newQuery
-            refreshItems(for: newQuery, resetSelection: true)
+            results.refresh(for: newQuery, using: itemsProvider)
         }
         .onChange(of: itemsRevision) { _, _ in
-            refreshItems(for: query, resetSelection: false)
+            results.refresh(for: query, using: itemsProvider)
         }
         .onKeyPress(.escape) {
             onDismiss()
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard !items.isEmpty else { return .ignored }
-            selectedIndex = min(selectedIndex + 1, items.count - 1)
-            return .handled
+            results.move(by: 1, for: query, using: itemsProvider) ? .handled : .ignored
         }
         .onKeyPress(.upArrow) {
-            guard !items.isEmpty else { return .ignored }
-            selectedIndex = max(selectedIndex - 1, 0)
-            return .handled
+            results.move(by: -1, for: query, using: itemsProvider) ? .handled : .ignored
         }
         .onKeyPress(.return) {
             executeSelectedItem()
             return .handled
         }
         .onKeyPress(.tab) {
-            applyTabCompletion()
+            if let completion = results.completion(for: query, using: itemsProvider) { query = completion }
             return .handled
         }
         .accessibilityElement(children: .contain)
@@ -162,6 +211,7 @@ struct CommandPaletteView: View {
 
     @ViewBuilder
     private var resultList: some View {
+        let items = results.items
         if items.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "sparkles")
@@ -172,6 +222,7 @@ struct CommandPaletteView: View {
                     .foregroundColor(Theme.textSecondary)
                 if !parsedQuery.searchText.isEmpty {
                     Button("Ask AI: \(parsedQuery.searchText)") {
+                        guard results.query == query, results.items.isEmpty else { return }
                         onExecute(
                             CommandPaletteItem(
                                 id: "commandPalette.empty.ask",
@@ -187,6 +238,7 @@ struct CommandPaletteView: View {
                             query
                         )
                     }
+                    .disabled(results.query != query)
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(Theme.accent)
@@ -196,22 +248,28 @@ struct CommandPaletteView: View {
             .background(Theme.surface1)
             .accessibilityIdentifier("commandPalette.empty")
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        if shouldShowSectionHeader(at: index, items: items) {
-                            Text(item.section.uppercased())
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(Theme.textTertiary)
-                                .padding(.horizontal, 14)
-                                .padding(.top, index == 0 ? 8 : 12)
-                                .padding(.bottom, 4)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if shouldShowSectionHeader(at: index, items: items) {
+                                Text(item.section.uppercased())
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(Theme.textTertiary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, index == 0 ? 8 : 12)
+                                    .padding(.bottom, 4)
+                            }
+                            row(item: item, index: index)
+                                .id(item.id)
                         }
-                        row(item: item, index: index)
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 16)
+                .onChange(of: results, initial: true) { _, updated in
+                    if let id = updated.selectedItem?.id { proxy.scrollTo(id) }
+                }
             }
             .frame(minHeight: 220, maxHeight: isInline ? .infinity : 460)
             .background(Theme.surface1)
@@ -219,9 +277,9 @@ struct CommandPaletteView: View {
     }
 
     private func row(item: CommandPaletteItem, index: Int) -> some View {
-        let selected = index == selectedIndex
+        let selected = results.query == query && index == results.selectedIndex
         return Button {
-            selectedIndex = index
+            guard results.select(item, at: index, for: query) else { return }
             execute(item)
         } label: {
             HStack(spacing: 10) {
@@ -267,7 +325,7 @@ struct CommandPaletteView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!item.isEnabled)
+        .disabled(!item.isEnabled || results.query != query)
         .padding(.horizontal, 8)
         .accessibilityIdentifier("commandPalette.item.\(safeID(item.id))")
     }
@@ -280,64 +338,22 @@ struct CommandPaletteView: View {
 
     private func scheduleItemsRefresh(for newQuery: String) {
         debounceTask?.cancel()
+        guard results.query != newQuery else { return }
         debounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: Self.debounceNanoseconds)
-            if Task.isCancelled { return }
-            refreshItems(for: newQuery, resetSelection: true)
-        }
-    }
-
-    private func refreshItems(for currentQuery: String, resetSelection: Bool) {
-        let refreshed = itemsProvider(currentQuery)
-        items = refreshed
-
-        let preferredIndex = ContentViewCommandPaletteModel.preferredSelectionIndex(for: currentQuery)
-        if refreshed.isEmpty {
-            selectedIndex = preferredIndex
-            return
-        }
-        if preferredIndex < 0 {
-            selectedIndex = preferredIndex
-            return
-        }
-        if resetSelection || selectedIndex < 0 {
-            selectedIndex = preferredIndex
-            return
-        }
-        if selectedIndex >= refreshed.count {
-            selectedIndex = max(0, refreshed.count - 1)
+            guard !Task.isCancelled, newQuery == query, results.query != newQuery else { return }
+            results.refresh(for: newQuery, using: itemsProvider)
         }
     }
 
     private func executeSelectedItem() {
-        guard let item = selectedItem else { return }
+        guard let item = results.selection(for: query, using: itemsProvider) else { return }
         execute(item)
     }
 
     private func execute(_ item: CommandPaletteItem) {
         guard item.isEnabled else { return }
         onExecute(item, query)
-    }
-
-    private func applyTabCompletion() {
-        guard let item = selectedItem else { return }
-
-        switch item.action {
-        case .askAI:
-            query = "?"
-        case .slashCommand(let name):
-            query = "/\(name) "
-        case .runWorkflow:
-            query = "\(item.title) "
-        case .openFile(let path):
-            query = "@\(path)"
-        default:
-            if parsedQuery.mode == .openAnything {
-                query = ">\(item.title.lowercased())"
-            } else {
-                query = item.title
-            }
-        }
     }
 
     private func safeID(_ value: String) -> String {
