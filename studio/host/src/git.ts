@@ -331,6 +331,14 @@ export class GitWorkspaces {
     }
   }
 
+  /** Lists every regular file of a commit. Reads objects only, so local edits have no effect. */
+  async tracked(project: string, commit: string): Promise<string[]> {
+    requireObjectId("commit", commit)
+    const gitDir = await this.#repository(project)
+    const entries = await this.#list(["ls-tree", "-r", "-z", "--full-tree", commit], { gitDir })
+    return entries.filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1))
+  }
+
   /** Creates the checkout, or returns the existing one for the same work and commit. */
   async prepare(work: Work, expectedCommit: string): Promise<Workspace> {
     requireObjectId("expected commit", expectedCommit)

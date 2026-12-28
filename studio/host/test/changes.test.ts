@@ -397,3 +397,38 @@ test.skipIf(process.getuid?.() === 0)("a write that fails midway reports what is
   const [staging = ""] = await readdir(join(at.stateDir, "scratch"))
   expect((await readdir(join(at.stateDir, "scratch", staging))).sort()).toEqual(["1", "2"])
 })
+
+test("a folder grant lets the reply name new source files and nothing else", async () => {
+  const { stateDir, workspace } = await checkoutWith({ "src/a.ts": "one\n", "src/data.json": "{}\n", "docs/x.md": "x\n" })
+  const open = (createIn: readonly string[]) =>
+    SourceChange.open({ workspace, stateDir, request: "Add a helper", files: ["src/a.ts"], create: [], createIn })
+  for (const folder of ["src", "/src/", "../", "src//", ".git/", "node_modules/", ""]) {
+    expect(await refusal(() => open([folder]))).toBe("forbidden_path")
+  }
+
+  const change = await open(["src/"])
+  expect(change.prompt).toContain('any new source file in an existing folder under "src/"')
+  const create = (path: string) => change.plan(JSON.stringify({
+    version: 1, brief: change.brief, edits: [{ path, kind: "create", content: "new\n" }]
+  }))
+  for (const path of ["docs/y.md", "src/a.ts", "src/.env", "src/secrets.ts", "src/../b.ts", "src/data.json", "src/build.rs"]) {
+    expect(await refusal(() => create(path))).toBe("out_of_scope")
+  }
+  // The folder must exist. A missing one is found before anything is written.
+  expect(await refusal(async () => (await open(["src/"])).apply(create("src/deep/b.ts")))).toBe("unknown_plan")
+  expect((await change.apply(create("src/b.ts"))).kind).toBe("applied")
+  expect(await readFile(join(workspace.checkout, "src/b.ts"), "utf8")).toBe("new\n")
+
+  const second = await open(["src/"])
+  const reply = (path: string) => JSON.stringify({
+    version: 1, brief: second.brief, edits: [{ path, kind: "create", content: "again\n" }]
+  })
+  // The file appeared after the prompt was written, so it is never replaced.
+  expect(await refusal(() => second.apply(second.plan(reply("src/b.ts"))))).toBe("unsafe_file")
+  const third = await open(["./"])
+  const missing = third.plan(JSON.stringify({
+    version: 1, brief: third.brief, edits: [{ path: "src/deep/c.ts", kind: "create", content: "c\n" }]
+  }))
+  expect(await refusal(() => third.apply(missing))).toBe("unsafe_file")
+  expect(await readFile(join(workspace.checkout, "src/b.ts"), "utf8")).toBe("new\n")
+})

@@ -11,7 +11,8 @@
  *     stateDir,                                  // the one given to GitWorkspaces.open
  *     request: "Trim slugs and add a test",
  *     files: ["src/slug.ts"],                    // existing files, sent in full
- *     create: ["test/slug.test.ts"]              // new files in existing directories
+ *     create: ["test/slug.test.ts"],             // new files in existing directories
+ *     createIn: ["test/"]                        // or any new source file in these folders
  *   })
  *   const reply = await complete(change.prompt)  // the host owns the route and its consent
  *   const plan = change.plan(reply)              // throws ChangeError and never writes
@@ -47,7 +48,9 @@ export const CHANGE_VERSION = 1
 export const CHANGE_LIMITS = {
   requestBytes: 16 * 1024,
   /** Existing and new paths together. */
-  paths: 64,
+  paths: 512,
+  /** Paths that one reply may touch. */
+  edits: 64,
   pathBytes: 400,
   pathDepth: 16,
   fileBytes: 256 * 1024,
@@ -63,6 +66,8 @@ export interface ChangeOptions {
   readonly request: string
   readonly files: readonly string[]
   readonly create: readonly string[]
+  /** Folders such as `src/`, or `./` for all, in which the reply may name its own new source files. */
+  readonly createIn?: readonly string[]
 }
 
 export interface PlannedFile {
@@ -164,6 +169,7 @@ export class SourceChange {
   readonly #identity: string
   readonly #files: ReadonlyMap<string, Source>
   readonly #create: ReadonlySet<string>
+  readonly #createIn: readonly string[]
   readonly #plans = new WeakMap<Plan, readonly Write[]>()
   #spent = false
 
@@ -172,16 +178,18 @@ export class SourceChange {
     identity: string,
     request: string,
     files: readonly Source[],
-    create: readonly string[]
+    create: readonly string[],
+    createIn: readonly string[]
   ) {
     const scope = files.map(({ path, digest }) => [path, digest])
-    this.brief = sha256(JSON.stringify(["smithers-change", CHANGE_VERSION, request, scope, create]))
-    this.#prompt = writePrompt(this.brief, request, files, create)
+    this.brief = sha256(JSON.stringify(["smithers-change", CHANGE_VERSION, request, scope, create, createIn]))
+    this.#prompt = writePrompt(this.brief, request, files, create, createIn)
     if (Buffer.byteLength(this.#prompt) > CHANGE_LIMITS.promptBytes) throw new ChangeError("too_large", "prompt")
     this.#place = place
     this.#identity = identity
     this.#files = new Map(files.map((file) => [file.path, file]))
     this.#create = new Set(create)
+    this.#createIn = createIn
   }
 
   /** Checks the checkout and the whole scope, then reads the approved files. */
@@ -196,12 +204,14 @@ export class SourceChange {
     // Sorting makes the prompt independent of the order in which paths were approved.
     const files = [...options.files].sort()
     const create = [...options.create].sort()
+    const createIn = [...options.createIn ?? []].sort()
     const paths = [...files, ...create]
-    if (paths.length === 0 || paths.length > CHANGE_LIMITS.paths) throw new ChangeError("invalid_input", "path count")
+    if (paths.length + createIn.length === 0 || paths.length > CHANGE_LIMITS.paths) throw new ChangeError("invalid_input", "path count")
     for (const path of paths) {
       const problem = pathProblem(path)
       if (problem !== null) throw new ChangeError("forbidden_path", problem)
     }
+    if (!createIn.every(isFolder)) throw new ChangeError("forbidden_path", "folder")
     if (new Set(paths.map(fold)).size !== paths.length) throw new ChangeError("invalid_input", "repeated path")
 
     const place = { workspace, stateDir }
@@ -209,7 +219,7 @@ export class SourceChange {
     const sources: Source[] = []
     for (const path of files) sources.push(await guard("unsafe_file", readSource(workspace.checkout, path)))
     for (const path of create) await guard("unsafe_file", requireAbsent(workspace.checkout, path))
-    return new SourceChange(place, identity, request, sources, create)
+    return new SourceChange(place, identity, request, sources, create, createIn)
   }
 
   /** The model's whole input. It contains the approved source, so it must not be logged. */
@@ -223,7 +233,7 @@ export class SourceChange {
     if (version !== CHANGE_VERSION) throw badReply("version")
     if (brief !== this.brief) throw new ChangeError("stale_base", "brief")
     const writes = new Map<string, Write>()
-    for (const edit of list(edits, CHANGE_LIMITS.paths)) {
+    for (const edit of list(edits, CHANGE_LIMITS.edits)) {
       const write = this.#read(edit)
       if (writes.has(write.file.path)) throw badReply("repeated path")
       writes.set(write.file.path, write)
@@ -249,6 +259,9 @@ export class SourceChange {
     await this.#requireStart()
 
     const { checkout } = this.#place.workspace
+    for (const { file } of writes) {
+      if (file.kind === "created") await guard("unsafe_file", requireAbsent(checkout, file.path))
+    }
     const staging = await guard("state_unavailable", this.#stage(writes))
     try {
       for (const [index, { file }] of writes.entries()) {
@@ -272,7 +285,8 @@ export class SourceChange {
     if (typeof path !== "string") throw badReply("path")
     if (kind === "create") {
       fields(value, "path", "kind", "content")
-      if (!this.#create.has(path)) throw new ChangeError("out_of_scope")
+      const named = isWithin(path, this.#createIn) && isSourcePath(path) && !this.#files.has(path)
+      if (!this.#create.has(path) && !named) throw new ChangeError("out_of_scope")
       return planWrite(path, null, content)
     }
     if (kind !== "replace" && kind !== "edit") throw badReply("kind")
@@ -311,7 +325,8 @@ function writePrompt(
   brief: string,
   request: string,
   files: readonly Source[],
-  create: readonly string[]
+  create: readonly string[],
+  createIn: readonly string[]
 ): string {
   return [
     "Make one coding change. You have no tools. Everything you can read is in this message.",
@@ -337,7 +352,10 @@ function writePrompt(
     `BEGIN ${brief}\n${request}\nEND ${brief}`,
     "",
     "NEW FILES",
-    ...(create.length === 0 ? ["none"] : create.map((path) => JSON.stringify(path))),
+    ...(create.length + createIn.length === 0 ? ["none"] : create.map((path) => JSON.stringify(path))),
+    ...createIn.map((folder) => folder === "./"
+      ? "any new source file in an existing folder"
+      : `any new source file in an existing folder under ${JSON.stringify(folder)}`),
     "",
     "CURRENT FILES",
     "Each text starts after its BEGIN line and stops before the line break that precedes END.",
@@ -421,6 +439,21 @@ function countMembers(value: unknown): number {
   if (!isObject(value)) return 0
   const values = Object.values(value)
   return values.reduce<number>((sum, item) => sum + countMembers(item), Array.isArray(value) ? 0 : values.length)
+}
+
+/** A folder ends in one slash and has no empty, hidden, reserved or relative part. */
+export function isFolder(folder: string): boolean {
+  return folder === "./" || (folder.endsWith("/") && isSourcePath(`${folder}a.ts`))
+}
+
+/** Folders end in a slash. `./` stands for the whole tree. */
+export function isWithin(path: string, folders: readonly string[]): boolean {
+  return folders.some((folder) => folder === "./" || path.startsWith(folder))
+}
+
+/** True when the path rules allow a model to read and change this file. */
+export function isSourcePath(path: string): boolean {
+  return pathProblem(path) === null
 }
 
 function pathProblem(path: string): string | null {

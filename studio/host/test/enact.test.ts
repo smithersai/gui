@@ -1,0 +1,720 @@
+import { Principal } from "@smthrs/app-core"
+import { Database } from "bun:sqlite"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { AUTO_BRANCH } from "../src/catalog.ts"
+import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
+import {
+  type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, reviewSpec
+} from "../src/enact.ts"
+import { type Apply, type Attempt, EvidenceStore } from "../src/evidence.ts"
+import type { TerminalReport } from "../src/flows.ts"
+import { GitError, GitWorkspaces } from "../src/git.ts"
+import type { SubmitCommand } from "../src/server.ts"
+import { StateStore } from "../src/store.ts"
+import type { Row } from "../src/wire.ts"
+import { type ServiceAnswer, type TextWorker, WorkerError, type WorkerRoute } from "../src/worker.ts"
+import { openWorkspace } from "../src/workspace.ts"
+
+setDefaultTimeout(120_000)
+
+const GIT = "/usr/bin/git"
+const ENV = {
+  PATH: "/usr/bin:/bin",
+  HOME: "/var/empty",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_AUTHOR_NAME: "Fixture",
+  GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+  GIT_COMMITTER_NAME: "Fixture",
+  GIT_COMMITTER_EMAIL: "fixture@example.invalid"
+}
+const OWNER = "owner"
+const PERSON = { session: "person-secret", actor: "person-1" }
+const AT = 1_700_000_000_000
+const SLUG = "export const slug = (text: string) => text.toLowerCase()\n"
+const UNAPPROVED = "this file was never approved"
+const TEXT = "append src/slug.ts export const limit = 40"
+const hex = (digit: string): string => digit.repeat(64)
+
+const BUILDER: WorkerRoute = {
+  id: "builder", provider: "anthropic", family: "opus", account: "work", payer: "plan",
+  destination: "anthropic", model: "fixture-build-1", effort: "xhigh"
+}
+const REVIEWER: WorkerRoute = {
+  id: "reviewer", provider: "openai", family: "astra", account: "work", payer: "plan",
+  destination: "openai", model: "fixture-review-1", effort: "high"
+}
+
+const cleanups: Array<() => unknown> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+/** An independent reader and writer of the fixture repository. */
+function git(cwd: string, args: readonly string[]): string {
+  return execFileSync(GIT, ["-c", "core.hooksPath=/dev/null", ...args], {
+    cwd, env: ENV, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]
+  }).trimEnd()
+}
+
+// Fake workers. Each reply is computed from the prompt alone.
+
+type Reply = (prompt: string, signal: AbortSignal) => string | Promise<string>
+interface Fake extends TextWorker {
+  readonly prompts: string[]
+  reply: Reply
+  served: Partial<ServiceAnswer>
+}
+
+function fake(route: WorkerRoute, reply: Reply): Fake {
+  const self: Fake = {
+    route,
+    prompts: [],
+    reply,
+    served: {},
+    inspect: async () => {},
+    answer: async (prompt, signal, admitted) => {
+      await admitted()
+      self.prompts.push(prompt)
+      const text = await self.reply(prompt, signal)
+      return { model: route.model, effort: route.effort, text, ...self.served }
+    }
+  }
+  return self
+}
+
+function capture(text: string, pattern: RegExp): string {
+  const found = pattern.exec(text)?.[1]
+  if (found === undefined) throw new Error("the prompt lacks an expected part")
+  return found
+}
+
+function between(text: string, from: string, to: string): string {
+  const start = text.indexOf(from) + from.length
+  const end = text.indexOf(to, start)
+  if (start < from.length || end === -1) throw new Error("the prompt lacks an expected part")
+  return text.slice(start, end)
+}
+
+const briefOf = (prompt: string): string => capture(prompt, /"brief":"([0-9a-f]{64})"/)
+
+/** Obeys lines such as "append PATH TEXT". After "keep" it repeats what the earlier diff added. */
+function build(prompt: string): string {
+  const brief = briefOf(prompt)
+  const request = between(prompt, `REQUEST\nBEGIN ${brief}\n`, `\nEND ${brief}`)
+  const [, earlier = ""] = prompt.split("\nEARLIER ATTEMPT\n")
+  const kept = request.startsWith("keep\n")
+    ? [...earlier.matchAll(/^\+(?!\+\+ )(.*\n)/gm)].map(([, line]) => line).join("")
+    : ""
+  const wanted = new Map<string, string>()
+  for (const [, path = "", line] of request.matchAll(/^append (\S+) (.*)$/gm)) {
+    wanted.set(path, `${wanted.get(path) ?? kept}${line}\n`)
+  }
+  const edits = [...wanted].map(([path, added]) => {
+    const start = prompt.indexOf(`FILE ${JSON.stringify(path)} base `)
+    if (start === -1) return { path, kind: "create", content: added }
+    const file = prompt.slice(start)
+    const current = between(file, `BEGIN ${brief}\n`, `\nEND ${brief}`)
+    return { path, kind: "replace", base: capture(file, / base ([0-9a-f]{64})\n/), content: current + added }
+  })
+  return JSON.stringify({ version: 1, brief, edits })
+}
+
+/** Fails any diff that adds the word it looks for. */
+function judge(prompt: string): string {
+  const candidate = capture(prompt, /^verdict passed ([0-9a-f]{64})$/m)
+  const verdict = prompt.includes("\n+export const bad") ? "failed" : "passed"
+  return `I read the diff.\nverdict ${verdict} ${candidate}\n`
+}
+
+// A private repository with local work that must survive every test
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-enact-")))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const project = join(root, "project")
+  const stateDir = join(root, "git-state")
+  mkdirSync(join(project, "src"), { recursive: true })
+  mkdirSync(stateDir, { mode: 0o700 })
+  git(project, ["init", "--quiet", "--initial-branch=main"])
+  writeFileSync(join(project, "src/slug.ts"), SLUG)
+  writeFileSync(join(project, "notes.txt"), `${UNAPPROVED}\n`)
+  git(project, ["add", "--all"])
+  git(project, ["commit", "--quiet", "--message", "fixture"])
+  const base = git(project, ["rev-parse", "HEAD"])
+  writeFileSync(join(project, "src/slug.ts"), "staged\n")
+  git(project, ["add", "src/slug.ts"])
+  writeFileSync(join(project, "src/slug.ts"), "staged and edited\n")
+  writeFileSync(join(project, "draft.txt"), "untracked\n")
+
+  const grant: Grant = {
+    repos: [{ id: "orchard", project, files: ["src/slug.ts"], create: ["src/slug.test.ts"] }],
+    routes: [{ role: "build", route: BUILDER }, { role: "review", route: REVIEWER }],
+    requirements: [
+      { kind: "check", id: "merge-markers", spec: MERGE_MARKERS.spec },
+      { kind: "review", id: "second-look", spec: reviewSpec(REVIEWER), route: "reviewer" }
+    ],
+    author: { name: "Test Person", email: "person@example.invalid" }
+  }
+  return {
+    root, project, stateDir, base, grant,
+    git: await GitWorkspaces.open({ git: GIT, stateDir }),
+    builder: fake(BUILDER, build),
+    reviewer: fake(REVIEWER, judge)
+  }
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>
+
+const refs = ({ project }: Fixture): string[] =>
+  git(project, ["for-each-ref", "--format=%(refname)"]).split("\n")
+const move = ({ project }: Fixture): string =>
+  git(project, ["commit", "--quiet", "--allow-empty", "--message", "later"])
+const restore = ({ base, project }: Fixture): string => git(project, ["update-ref", "refs/heads/main", base])
+const checkouts = ({ stateDir }: Fixture): string[] =>
+  readdirSync(join(stateDir, "checkouts")).map((name) => join(stateDir, "checkouts", name))
+
+/** Every working file plus the repository state that belongs to the person. */
+function fingerprint({ project }: Fixture): Record<string, string> {
+  const pinned = [".git/HEAD", ".git/config", ".git/index", ".git/refs/heads/main"]
+  const working = readdirSync(project, { recursive: true, encoding: "utf8" })
+    .filter((path) => path !== ".git" && !path.startsWith(".git/"))
+  return Object.fromEntries([...working, ...pinned].sort().map((path) => {
+    const full = join(project, path)
+    return [path, statSync(full).isFile() ? readFileSync(full, "hex") : "directory"]
+  }))
+}
+
+// The enactment alone, for refusals that need an exact launch
+
+let count = 0
+const fresh = (name: string): string => `${name}-${++count}`
+
+const attemptOf = ({ base }: Fixture, changes: Partial<Attempt> = {}): Attempt => ({
+  flow: "attempt", run: fresh("run"), task: fresh("task"), revision: 1, repo: "orchard", base,
+  route: "builder", text: TEXT, seed: null, ...changes
+})
+
+const candidateOf = (report: TerminalReport): Candidate => {
+  if (report.t !== "candidate") throw new Error(`expected a candidate and got ${JSON.stringify(report)}`)
+  return report.candidate
+}
+
+async function direct(f: Fixture, changes: Partial<EnactOptions> = {}) {
+  const db = new Database(":memory:")
+  cleanups.push(() => db.close())
+  const evidence = changes.evidence ?? new EvidenceStore(db)
+  const enactment = await openEnactment({
+    grant: f.grant, workers: [f.builder, f.reviewer], git: f.git, stateDir: f.stateDir, now: () => AT,
+    baseOf: () => f.base,
+    ...changes, evidence
+  })
+  const acknowledged: string[] = []
+  const accepted: string[] = []
+  const run = (launch: Launch, signal = new AbortController().signal, known = true): Promise<TerminalReport> =>
+    enactment.enact(launch, signal, (commit) => { accepted.push(commit) }, launch.flow !== "attempt" ? null : {
+      acknowledge: async () => {
+        if (!known) return { ok: false, code: "stale_run" }
+        acknowledged.push(launch.run)
+        return { ok: true, task: launch.task, seq: 1 }
+      },
+      progress: async () => ({ ok: true, task: launch.task, seq: 1 })
+    })
+  const seals = (): number => db.query("SELECT run FROM evidence_seal").all().length
+  return { enactment, evidence, acknowledged, accepted, run, seals }
+}
+
+// The whole workspace, from a submitted task to a branch
+
+async function openApp(f: Fixture) {
+  const directory = join(f.root, "state")
+  const store = StateStore.open({ directory, outside: [], workspace: "orchard", owner: OWNER })
+  cleanups.push(() => store.close())
+  const evidence = new EvidenceStore(store.db)
+  const { enact, resolve } = await openEnactment({
+    grant: f.grant, workers: [f.builder, f.reviewer], git: f.git, stateDir: f.stateDir, evidence, now: () => AT,
+    baseOf: () => git(f.project, ["rev-parse", "HEAD"])
+  })
+  const sessions: Record<string, Principal.Grant> = {
+    [PERSON.session]: { kind: "gui", door: "person", subject: OWNER, session: "window", capabilities: [] }
+  }
+  const rows: Row[] = [
+    {
+      table: "repo", id: "orchard", rev: 1,
+      row: {
+        id: "orchard", name: "Orchard", base: f.base, branch: "main", excluded: 3, where: "This Mac",
+        ready: true, reason: null
+      }
+    },
+    ...f.grant.routes.map(({ role, route }): Row => {
+      const { account, destination, effort, id, model, payer, provider } = route
+      return {
+        table: "route", id, rev: 1,
+        row: { id, name: id, provider, model, effort, account, payer, destination, role, ready: true, reason: null }
+      }
+    })
+  ]
+  const faults: string[] = []
+  const workspace = await openWorkspace({
+    store, directory, rows, resolve, enact,
+    credentials: Principal.make({ verify: Principal.sessions(sessions, {}) }),
+    person: PERSON,
+    readBlob: () => null,
+    onFault: (where, code) => faults.push(`${where}/${code}`)
+  })
+  cleanups.push(() => workspace.close())
+  workspace.start()
+  const shut = async (): Promise<void> => {
+    expect(await workspace.close()).toBe(true)
+    store.close()
+  }
+  return { ...workspace, evidence, faults, shut }
+}
+type App = Awaited<ReturnType<typeof openApp>>
+
+const taskAt = (app: App, index = 0): TaskRow => {
+  const found = app.service.view().rows.filter(({ table }) => table === "task")[index]
+  if (found === undefined) throw new Error("expected a task")
+  return found.row as unknown as TaskRow
+}
+const logOf = (app: App, { proofs }: TaskRow, id: string): string => {
+  const log = proofs.find((proof) => proof.id === id)?.log
+  return new TextDecoder().decode((log ? app.evidence.read(log) : null) ?? undefined)
+}
+
+const caller = (req: string) => ({ via: "web" as const, client: "window", req })
+const start = (f: Fixture, req: string, text: string): SubmitCommand => ({
+  ...caller(req), tag: "task.start",
+  payload: { text, repo: "orchard", base: f.base, route: "builder", branch: AUTO_BRANCH }
+})
+const revise = (req: string, { id, revision }: TaskRow, text: string): SubmitCommand => ({
+  ...caller(req), tag: "task.revise", payload: { text, route: "builder" }, expect: { task: id, revision }
+})
+const stop = (req: string, { id, revision }: TaskRow): SubmitCommand =>
+  ({ ...caller(req), tag: "task.stop", payload: {}, expect: { task: id, revision } })
+const propose = (req: string, { branch, candidate, id, revision }: TaskRow): SubmitCommand => ({
+  ...caller(req), tag: "task.propose", payload: { candidate: candidate?.digest ?? "", branch },
+  expect: { task: id, revision }
+})
+
+const aborted = (signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener("abort", () => resolve(), { once: true })
+  })
+
+test("a task runs from its request to a proven branch and leaves the dirty checkout alone", async () => {
+  const f = await fixture()
+  const before = fingerprint(f)
+  const app = await openApp(f)
+  const text = `${TEXT}\nappend src/slug.test.ts export const tested = true`
+  expect(await app.service.submit(start(f, "r1", text))).toMatchObject({ ok: true })
+  await app.idle()
+  const reviewed = taskAt(app)
+  expect(reviewed).toMatchObject({
+    phase: "review", blocked: null, workersUpdated: true,
+    evidence: { label: "verified", passed: 1, reviews: 1, independent: 1, failures: 0 }
+  })
+  expect(logOf(app, reviewed, "merge-markers")).toContain("result passed\n2 added lines read, 0 with a marker")
+  expect(logOf(app, reviewed, "second-look")).toContain("model fixture-review-1, effort high\n\nI read the diff.")
+  expect(refs(f)).toEqual(["refs/heads/main"])
+
+  expect(await app.service.submit(propose("r2", reviewed))).toMatchObject({ ok: true })
+  const { decision } = taskAt(app)
+  if (decision === null) throw new Error("expected a decision")
+  const { id, subject } = decision
+  expect(await app.service.press({ ...caller("r3"), decision: id, subject })).toMatchObject({ ok: true })
+  await app.idle()
+
+  const { applied, branch, phase } = taskAt(app)
+  expect(phase).toBe("applied")
+  const ref = `refs/heads/${branch}`
+  expect(refs(f)).toEqual(["refs/heads/main", ref])
+  expect(git(f.project, ["rev-parse", ref])).toBe(applied?.commit ?? "")
+  expect(git(f.project, ["show", "-s", "--format=%P %an %ae %at", ref]))
+    .toBe(`${f.base} Test Person person@example.invalid ${AT / 1000}`)
+  expect(git(f.project, ["diff", "--name-status", f.base, ref])).toBe("A\tsrc/slug.test.ts\nM\tsrc/slug.ts")
+  expect(git(f.project, ["cat-file", "blob", `${ref}:src/slug.ts`])).toBe(`${SLUG}export const limit = 40`)
+  expect(git(f.project, ["cat-file", "blob", `${ref}:src/slug.test.ts`])).toBe("export const tested = true")
+  expect(fingerprint(f)).toEqual(before)
+  for (const prompt of [...f.builder.prompts, ...f.reviewer.prompts]) expect(prompt).not.toContain(UNAPPROVED)
+  expect(app.faults).toEqual([])
+  await app.shut()
+
+  const again = await openApp(f)
+  await again.idle()
+  expect(taskAt(again).phase).toBe("applied")
+  expect([f.builder.prompts.length, f.reviewer.prompts.length]).toEqual([1, 1])
+})
+
+test("a revision starts from the base again and carries the earlier verified change", async () => {
+  const f = await fixture()
+  const app = await openApp(f)
+  await app.service.submit(start(f, "r1", "append src/slug.ts export const first = 1"))
+  await app.idle()
+  const first = taskAt(app)
+  const text = "keep\nappend src/slug.ts export const second = 2"
+  expect(await app.service.submit(revise("r2", first, text))).toMatchObject({ ok: true })
+  await app.idle()
+
+  const second = taskAt(app)
+  expect(second).toMatchObject({ phase: "review", revision: 2, updated: 2, seed: first.candidate?.digest })
+  expect(git(f.project, ["cat-file", "blob", `${second.candidate?.tree}:src/slug.ts`]))
+    .toBe(`${SLUG}export const first = 1\nexport const second = 2`)
+  expect(f.builder.prompts.map((prompt) => prompt.includes("\nEARLIER ATTEMPT\n"))).toEqual([false, true])
+  expect(checkouts(f)).toHaveLength(2)
+  expect(app.faults).toEqual([])
+})
+
+test("an unusable answer publishes nothing and says whether its outcome is known", async () => {
+  const f = await fixture()
+  const { acknowledged, run, seals } = await direct(f)
+  const { builder } = f
+  const honest = { answer: builder.answer, reply: builder.reply, served: {} }
+  const plant: Reply = (prompt) => {
+    for (const checkout of checkouts(f)) writeFileSync(join(checkout, "extra.txt"), "extra\n")
+    return build(prompt)
+  }
+  const cases: Array<[code: string, outcome: "ended" | "unknown", change: Partial<Fake>]> = [
+    ["model_mismatch", "ended", { served: { model: "fixture-build-2" } }],
+    ["effort_mismatch", "ended", { served: { effort: "high" } }],
+    ["stale_base", "ended", { reply: (prompt) => build(prompt).replace(briefOf(prompt), hex("0")) }],
+    ["no_change", "ended", { reply: (prompt) => JSON.stringify({ version: 1, brief: briefOf(prompt), edits: [] }) }],
+    ["out_of_scope", "ended", { reply: (prompt) => build(prompt).replace("src/slug.ts", "notes.txt") }],
+    ["bad_reply", "ended", { reply: () => "Done." }],
+    ["login_mismatch", "ended", { answer: async () => { throw new WorkerError("login_mismatch") } }],
+    ["admission_missing", "ended", { answer: async () => ({ model: BUILDER.model, effort: BUILDER.effort, text: "" }) }],
+    ["timeout", "unknown", { reply: () => { throw new WorkerError("timeout", "sent") } }],
+    ["worker_failed", "unknown", { reply: () => { throw new Error("private text") } }],
+    ["unexpected_files", "ended", { reply: plant }]
+  ]
+  for (const [code, outcome, change] of cases) {
+    Object.assign(builder, honest, change)
+    const launch = attemptOf(f)
+    expect(await run(launch)).toEqual({ t: "settled", task: launch.task, run: launch.run, outcome, code })
+    // Only the last reply was a valid answer to its brief.
+    expect(acknowledged).toEqual(code === "unexpected_files" ? [launch.run] : [])
+  }
+
+  Object.assign(builder, honest)
+  expect(await run(attemptOf(f), undefined, false)).toMatchObject({ outcome: "ended", code: "not_acknowledged" })
+  expect(await run(attemptOf(f), AbortSignal.abort())).toMatchObject({ outcome: "ended", code: "cancelled" })
+  const written = checkouts(f).filter((path) => readFileSync(join(path, "src/slug.ts"), "utf8") !== SLUG)
+  expect(written).toHaveLength(1)
+  expect(seals()).toBe(0)
+  expect(refs(f)).toEqual(["refs/heads/main"])
+})
+
+test("only the exact approved route, scope and base reach a model", async () => {
+  const f = await fixture()
+  const { acknowledged, enactment, run, seals } = await direct(f)
+  const request = { repo: "orchard", base: f.base, route: "builder" }
+  expect(enactment.resolve(request)).toEqual({
+    repo: "orchard", base: f.base, route: { id: "builder", provider: "anthropic" },
+    requirements: [
+      { kind: "check", id: "merge-markers", spec: MERGE_MARKERS.spec },
+      { kind: "review", id: "second-look", spec: reviewSpec(REVIEWER), route: { id: "reviewer", provider: "openai" } }
+    ]
+  })
+  for (const change of [{ route: "Builder" }, { route: "reviewer" }, { base: "0".repeat(40) }, { repo: "meadow" }]) {
+    expect(enactment.resolve({ ...request, ...change })).toBeNull()
+    expect(await run(attemptOf(f, change)))
+      .toMatchObject({ outcome: "ended", code: "base" in change ? "head_moved" : "not_granted" })
+  }
+
+  const other = fake({ ...BUILDER, effort: "high" }, build)
+  const drifted = await direct(f, { workers: [other, f.reviewer] })
+  expect(drifted.enactment.resolve(request)).toBeNull()
+  expect(await drifted.run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "route_unavailable" })
+  expect(other.prompts).toEqual([])
+  expect(checkouts(f)).toEqual([])
+
+  const moved = { outcome: "ended", code: "head_moved" }
+  move(f)
+  expect(await run(attemptOf(f))).toMatchObject(moved)
+  restore(f)
+  const { answer } = f.builder
+  f.builder.answer = (...call) => {
+    move(f)
+    return answer(...call)
+  }
+  expect(await run(attemptOf(f))).toMatchObject(moved)
+  expect(f.builder.prompts).toEqual([])
+  restore(f)
+
+  // The base can also move while the model works. The answer was read and is still not published.
+  f.builder.answer = answer
+  f.builder.reply = (prompt) => {
+    move(f)
+    return build(prompt)
+  }
+  expect(await run(attemptOf(f))).toMatchObject(moved)
+  expect(acknowledged).toHaveLength(1)
+  expect(seals()).toBe(0)
+})
+
+test("state and evidence made under one grant refuse every other grant", async () => {
+  const f = await fixture()
+  const first = await direct(f)
+  const launch = attemptOf(f)
+  const { digest, tree } = candidateOf(await first.run(launch))
+  const { evidence } = first
+  const { base, repo, revision, task } = launch
+  const check = (): Extract<Launch, { flow: "check" }> => ({
+    flow: "check", run: fresh("run"), task, revision, repo, base, candidate: digest, tree,
+    requirement: "merge-markers", spec: MERGE_MARKERS.spec
+  })
+
+  const again = await direct(f, { evidence, grant: { ...f.grant, routes: [...f.grant.routes].reverse() } })
+  expect(again.enactment.envelope).toBe(envelopeOf(f.grant))
+  expect(await again.run(check())).toMatchObject({ t: "proved", verdict: "passed", candidate: digest })
+  expect(await again.run({ ...check(), tree: base })).toMatchObject({ outcome: "ended", code: "candidate_mismatch" })
+
+  const grant: Grant = { ...f.grant, author: { name: "Someone Else", email: "other@example.invalid" } }
+  await expect(direct(f, { grant })).rejects.toThrow("envelope_changed")
+  const stateDir = join(f.root, "other-state")
+  mkdirSync(stateDir, { mode: 0o700 })
+  const other = await direct(f, {
+    grant, stateDir, evidence, git: await GitWorkspaces.open({ git: GIT, stateDir })
+  })
+  expect(await other.run(check())).toMatchObject({ outcome: "ended", code: "envelope_changed" })
+
+  // A revision never drops an earlier candidate that it cannot find.
+  expect(await again.run(attemptOf(f, { task, revision: 2, seed: hex("0") })))
+    .toMatchObject({ outcome: "ended", code: "candidate_missing" })
+  expect(f.builder.prompts).toHaveLength(1)
+
+  const broken: Array<Partial<Grant>> = [
+    { requirements: [{ kind: "check", id: "merge-markers", spec: hex("0") }] },
+    { requirements: [{ kind: "review", id: "second-look", spec: reviewSpec(BUILDER), route: "builder" }] },
+    { routes: [...f.grant.routes, ...f.grant.routes] },
+    { author: { name: "Test <Person>", email: "person@example.invalid" } }
+  ]
+  for (const change of broken) {
+    await expect(direct(f, { grant: { ...f.grant, ...change } })).rejects.toThrow("invalid_grant")
+  }
+})
+
+test("stop refuses a late answer and holds a lost one as unknown", async () => {
+  const f = await fixture()
+  const app = await openApp(f)
+  let sent = Promise.withResolvers<void>()
+  f.builder.reply = async (prompt, signal) => {
+    sent.resolve()
+    await aborted(signal)
+    return build(prompt)
+  }
+  await app.service.submit(start(f, "r1", TEXT))
+  await sent.promise
+  await app.service.submit(stop("r2", taskAt(app)))
+  await app.idle()
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [], workersUpdated: false })
+  expect(app.unresolved()).toEqual([])
+
+  sent = Promise.withResolvers<void>()
+  f.builder.reply = async (_prompt, signal) => {
+    sent.resolve()
+    await aborted(signal)
+    throw new WorkerError("cancelled", "sent")
+  }
+  await app.service.submit(start(f, "r3", TEXT))
+  await sent.promise
+  await app.service.submit(stop("r4", taskAt(app, 1)))
+  await app.idle()
+  expect(taskAt(app, 1)).toMatchObject({ phase: "unknown", candidate: null })
+  const [lost] = app.unresolved()
+  expect(lost).toMatchObject({ flow: "attempt", code: "cancelled", reconcilable: true })
+  expect(await app.service.submit(revise("r5", taskAt(app, 1), TEXT))).toEqual({ ok: false, code: "outcome_unknown" })
+
+  app.reconcile(lost?.run ?? "", { commit: null, evidence: "process-group-empty" })
+  await app.idle()
+  expect(taskAt(app, 1)).toMatchObject({ phase: "stopped", candidate: null, runs: [] })
+  expect(f.builder.prompts).toHaveLength(2)
+  expect(refs(f)).toEqual(["refs/heads/main"])
+})
+
+test("a failed or missing proof blocks the branch and keeps its evidence", async () => {
+  const f = await fixture()
+  const app = await openApp(f)
+  const marker = "<".repeat(7)
+  // The first added line looks like a file header inside the diff.
+  await app.service.submit(start(f, "r1", [
+    "append src/slug.ts ++ b/elsewhere.ts",
+    `append src/slug.ts ${marker} ours`,
+    "append src/slug.test.ts export const bad = true"
+  ].join("\n")))
+  await app.idle()
+  const failed = taskAt(app)
+  expect(failed).toMatchObject({
+    phase: "review", blocked: "proof_failed", evidence: { label: "failed", passed: 0, reviews: 0, failures: 2 }
+  })
+  expect(logOf(app, failed, "merge-markers"))
+    .toContain(`3 added lines read, 1 with a marker\nsrc/slug.ts line 3 starts with ${marker}\n`)
+  expect(logOf(app, failed, "second-look")).toContain("result failed")
+  expect(await app.service.submit(propose("r2", failed))).toEqual({ ok: false, code: "proof_failed" })
+
+  f.reviewer.reply = () => "Looks good."
+  await app.service.submit(start(f, "r3", TEXT))
+  await app.idle()
+  const unproven = taskAt(app, 1)
+  expect(unproven).toMatchObject({ blocked: "proof_missing", problem: "bad_review" })
+  expect(unproven.proofs.map(({ verdict }) => verdict)).toEqual(["passed", null])
+  expect(await app.service.submit(propose("r4", unproven))).toEqual({ ok: false, code: "proof_missing" })
+  expect(refs(f)).toEqual(["refs/heads/main"])
+})
+
+test("a review counts only with one final verdict for the exact candidate", async () => {
+  const f = await fixture()
+  const { run } = await direct(f)
+  const launch = attemptOf(f)
+  const { digest, tree } = candidateOf(await run(launch))
+  const { base, repo, revision, task, text } = launch
+  const review = (): Extract<Launch, { flow: "review" }> => ({
+    flow: "review", run: fresh("run"), task, revision, repo, base, candidate: digest, tree,
+    requirement: "second-look", spec: reviewSpec(REVIEWER), route: "reviewer", text
+  })
+  const refused = async (launched: Launch, code: string): Promise<void> => {
+    expect(await run(launched)).toEqual({ t: "settled", task, run: launched.run, outcome: "ended", code })
+  }
+  await refused({ ...review(), spec: hex("0") }, "not_granted")
+  await refused({ ...review(), route: "builder" }, "not_granted")
+  expect(f.reviewer.prompts).toEqual([])
+
+  const passed = `verdict passed ${digest}`
+  const malformed = [
+    "Fine.",
+    passed,
+    `Fine.\n${passed}\nThe rest was cut`,
+    `Fine.\nverdict passed ${hex("0")}`,
+    `Fine.\nverdict failed ${digest}\n${passed}`
+  ]
+  for (const reply of malformed) {
+    f.reviewer.reply = () => reply
+    await refused(review(), "bad_review")
+  }
+  f.reviewer.reply = judge
+  f.reviewer.served = { model: "fixture-review-2" }
+  await refused(review(), "model_mismatch")
+  f.reviewer.served = {}
+  expect(await run(review())).toMatchObject({ t: "proved", candidate: digest, verdict: "passed" })
+  const prompt = f.reviewer.prompts.at(-1) ?? ""
+  expect(prompt).toContain(`REQUEST\nBEGIN ${digest}\n${TEXT}\nEND ${digest}`)
+  expect(prompt).toContain("\n+export const limit = 40\n")
+})
+
+test("a branch is planned before it exists and an unclear result is never repeated", async () => {
+  const f = await fixture()
+  const { accepted, enactment, evidence, run } = await direct(f)
+  const launch = attemptOf(f)
+  const { digest, tree } = candidateOf(await run(launch))
+  const { base, repo, revision, task } = launch
+  const branch = `smithers/${task}-r1`
+  const ref = `refs/heads/${branch}`
+  const applyOf = (changes: Partial<Apply> = {}): Apply => ({
+    flow: "apply", run: fresh("run"), task, revision, repo, base, candidate: digest, tree, branch,
+    decision: fresh("decision"), subject: hex("a"), by: PERSON.actor, ...changes
+  })
+  const refused = async (code: string, apply = applyOf(), signal?: AbortSignal): Promise<void> => {
+    expect(await run(apply, signal)).toEqual({ t: "settled", task, run: apply.run, outcome: "ended", code })
+  }
+
+  await refused("cancelled", applyOf(), AbortSignal.abort())
+  await refused("candidate_mismatch", applyOf({ tree: base }))
+  await refused("wrong_branch", applyOf({ branch: "main" }))
+  move(f)
+  await refused("head_moved")
+  restore(f)
+  const file = join(checkouts(f)[0] ?? "", "src/slug.ts")
+  const reviewed = readFileSync(file, "utf8")
+  writeFileSync(file, "edited after the review\n")
+  await refused("candidate_changed")
+  writeFileSync(file, reviewed)
+  expect(accepted).toEqual([])
+  expect(refs(f)).toEqual(["refs/heads/main"])
+
+  git(f.project, ["update-ref", ref, base])
+  await refused("ref_conflict")
+  expect(git(f.project, ["rev-parse", ref])).toBe(base)
+  git(f.project, ["update-ref", "-d", ref])
+
+  const apply = applyOf()
+  const seen: unknown[] = []
+  const report = await enactment.enact(apply, new AbortController().signal, (commit) => {
+    seen.push(commit, evidence.planned(apply), refs(f).includes(ref))
+  }, null)
+  if (report.t !== "applied") throw new Error("expected a branch")
+  expect(seen).toEqual([report.commit, report.commit, false])
+  expect(git(f.project, ["rev-parse", ref])).toBe(report.commit)
+  git(f.project, ["update-ref", "-d", ref])
+
+  // Git finishes its work here and only the reply is lost.
+  const lossy: EnactOptions["git"] = {
+    inspect: (project) => f.git.inspect(project),
+    prepare: (work, commit) => f.git.prepare(work, commit),
+    tracked: (project, commit) => f.git.tracked(project, commit),
+    seal: (work) => f.git.seal(work),
+    commit: (work, candidate, details) => f.git.commit(work, candidate, details),
+    apply: async (work, target) => {
+      await f.git.apply(work, target)
+      throw new GitError("timed_out")
+    }
+  }
+  const lost = await direct(f, { evidence, git: lossy })
+  const unclear = applyOf()
+  expect(await lost.run(unclear)).toMatchObject({ outcome: "unknown", code: "timed_out" })
+  const planned = evidence.planned(unclear) ?? ""
+  expect(lost.accepted).toEqual([planned])
+  expect(git(f.project, ["rev-parse", ref])).toBe(planned)
+  expect(await lost.run(unclear)).toMatchObject({ outcome: "unknown", code: "already_entered" })
+  expect(await run(unclear)).toMatchObject({ outcome: "unknown", code: "already_planned" })
+  expect(lost.accepted).toHaveLength(1)
+  expect(git(f.project, ["rev-parse", ref])).toBe(planned)
+})
+
+test("a person's own commit keeps earlier work and offers the new base", async () => {
+  const f = await fixture()
+  const app = await openApp(f)
+  expect(await app.service.submit(start(f, "r1", TEXT))).toMatchObject({ ok: true })
+  await app.idle()
+  const reviewed = taskAt(app)
+  expect(reviewed.phase).toBe("review")
+
+  move(f)
+  // The old base is no longer offered, and the change that was reviewed on it cannot create a branch.
+  expect(await app.service.submit(start(f, "r2", TEXT))).toMatchObject({ ok: false, code: "plan_mismatch" })
+  expect(await app.service.submit(propose("r3", reviewed))).toMatchObject({ ok: true })
+  const { decision } = taskAt(app)
+  if (decision === null) throw new Error("expected a decision")
+  await app.service.press({ ...caller("r4"), decision: decision.id, subject: decision.subject })
+  await app.idle()
+  expect(taskAt(app)).toMatchObject({ applied: null, problem: "head_moved" })
+  expect(refs(f)).toEqual(["refs/heads/main"])
+
+  // The same permission opens the same state again, because the base is not part of it.
+  await app.shut()
+  const again = await openApp(f)
+  expect(taskAt(again).id).toBe(reviewed.id)
+  expect(again.evidence.read(reviewed.candidate?.diff ?? "")).not.toBeNull()
+})
+
+test("a folder grant covers tracked source files and new ones", async () => {
+  const f = await fixture()
+  const grant: Grant = { ...f.grant, repos: [{ id: "orchard", project: f.project, files: [], create: [], folders: ["src/"] }] }
+  expect(envelopeOf(grant)).not.toBe(envelopeOf(f.grant))
+  const { evidence, run } = await direct(f, { grant })
+  const text = `${TEXT}\nappend src/extra.ts export const extra = true`
+  const candidate = candidateOf(await run(attemptOf(f, { text })))
+  expect(f.builder.prompts[0]).toContain('FILE "src/slug.ts" base ')
+  expect(f.builder.prompts[0]).not.toContain(UNAPPROVED)
+  const files = new TextDecoder().decode(evidence.read(candidate.files) ?? undefined)
+  expect(files).toContain("src/extra.ts")
+  expect(files).toContain("src/slug.ts")
+
+  for (const folders of [["src"], ["../"], ["/"], [""]]) {
+    await expect(direct(f, { grant: { ...grant, repos: [{ id: "orchard", project: f.project, files: [], create: [], folders }] } }))
+      .rejects.toThrow("invalid_grant")
+  }
+})
