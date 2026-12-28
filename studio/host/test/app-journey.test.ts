@@ -259,7 +259,7 @@ test("an attached agent works through its own command and can never approve", as
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
   const { tools } = await call("tools/list", {})
   const names = tools.map(({ name }: { name: string }) => name).sort()
-  expect(names).toEqual(["task__propose", "task__start", "task__status", "task__stop"])
+  expect(names).toEqual(["task__propose", "task__start", "task__status", "task__stop", "task__wait"])
 
   const started = await tool("task__start", { key: "first-key-1", text: REQUEST })
   expect(started.outcome).toBe("accepted")
@@ -267,7 +267,8 @@ test("an attached agent works through its own command and can never approve", as
   const [id = ""] = String(started.task).split("@")
   const page = await Peer.web(studio.url, studio.tokens.web)
   await page.until(() => page.task(id).phase === "review")
-  const status = await tool("task__status", { task: started.task })
+  const status = await tool("task__wait", { task: started.task })
+  expect(status.tasks[0].phase).toBe("review")
   const proposed = await tool("task__propose", { key: "second-key-1", task: started.task, candidate: status.tasks[0].candidate })
   expect(proposed.outcome).toBe("accepted")
   await page.until(() => page.task(id).decision !== null)

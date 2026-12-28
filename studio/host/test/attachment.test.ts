@@ -212,7 +212,7 @@ test("a started task is visible to the person and a lost reply never runs twice"
   expect(await link.call("task__status")).toEqual({
     repo: "orchard", base: BASE, route: "opus", next: null,
     tasks: [{
-      task, phase: "review", blocked: null, problem: null, candidate: CANDIDATE.digest,
+      task, phase: "review", nextStep: expect.stringContaining("call task__propose"), blocked: null, problem: null, candidate: CANDIDATE.digest,
       checks: { required: 1, passed: 1, definitionsChanged: 0 }, reviews: { passed: 0, independent: 0 },
       failures: 0, created: null,
     }],
@@ -342,6 +342,48 @@ test("a harness can ask for a branch and only the person can confirm it", async 
   expect(await link.call("task__status")).toMatchObject({ tasks: [], next: null });
 });
 
+test("a wait ends when somebody else has to act, when time is up or when nobody listens", async () => {
+  const app = await open(held);
+  app.start();
+  const link = await attach(app, { may: ["start"] }, { waitMs: 250 });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  const long = await attach(app, { may: ["start"] });
+  const waited = long.call("task__wait", { task });
+  // Time is up first, and the answer still says what to do.
+  const working = await link.call("task__wait", { task });
+  expect(working.tasks[0].phase).toMatch(/starting|working/);
+  expect(working.tasks[0].nextStep).toContain("Call task__wait");
+  expect(await link.call("task__wait", { task: "elsewhere@1" })).toMatchObject({ code: "not_found", operation: "wait" });
+
+  const gone = connect(app);
+  const [input, output] = [new PassThrough(), new PassThrough()];
+  const served = gone.attachment.serve(input, output);
+  input.write([INITIALIZE, INITIALIZED, toolCall(2, "task__wait", { task })].map(line).join(""));
+  await new Promise((done) => setTimeout(done, 50));
+  const asked = performance.now();
+  gone.revocation.abort();
+  expect(await served).toBe("revoked");
+  expect(performance.now() - asked).toBeLessThan(2_000);
+
+  const [row] = app.tasks();
+  await app.person("stop-1", "task.stop", {}, { task: row?.id ?? "", revision: 1 });
+  expect(await waited).toMatchObject({
+    tasks: [{ phase: "stopped", nextStep: "The task was stopped. The person can change the request in Studio." }],
+  });
+});
+
+test("the next step names only what this harness may do", async () => {
+  const app = await open(work(() => "failed"));
+  app.start();
+  const starter = await attach(app, { may: ["start"] });
+  const { task } = await starter.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  const next = async (link: typeof starter): Promise<string> => (await link.call("task__wait", { task })).tasks[0].nextStep;
+  expect(await next(starter)).toBe(
+    "A required check failed or has no result, so no branch is possible yet. The person can change the request in Studio.",
+  );
+  expect(await next(await attach(app))).toEndWith("Call task__revise to try again.");
+});
+
 test("nothing runs before the handshake, from a notification or from malformed input", async () => {
   const app = await open();
   const link = connect(app);
@@ -389,7 +431,10 @@ test("only the approved tools exist", async () => {
     (await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
 
   const reader = await attach(app, { may: [] });
-  expect(await listed(reader)).toMatchObject([{ name: "task__status", annotations: { readOnlyHint: true } }]);
+  expect(await listed(reader)).toMatchObject([
+    { name: "task__status", annotations: { readOnlyHint: true } },
+    { name: "task__wait", annotations: { readOnlyHint: true }, inputSchema: { required: ["task"] } },
+  ]);
   for (const name of ["task__text", "task__start", "task__revise", "task__stop", "task__recheck", "task__propose"]) {
     expect(await reader.code(toolCall(5, name, { key: "start-0001", text: "Not allowed" }))).toBe(-32602);
   }
@@ -397,9 +442,9 @@ test("only the approved tools exist", async () => {
 
   const starter = await attach(app, { may: ["start"] });
   const tools = await listed(starter);
-  expect(tools.map(({ name }) => name)).toEqual(["task__status", "task__start"]);
-  expect(tools[1]).toMatchObject({ inputSchema: { required: ["key", "text"], additionalProperties: false } });
-  expect(tools[1].description).toContain("same key");
+  expect(tools.map(({ name }) => name)).toEqual(["task__status", "task__wait", "task__start"]);
+  expect(tools[2]).toMatchObject({ inputSchema: { required: ["key", "text"], additionalProperties: false } });
+  expect(tools[2].description).toContain("same key");
   expect(await starter.call("task__start", { key: "start-0001", text: "Allowed" })).toMatchObject({ outcome: "accepted" });
 
   for (const changes of [{ base: "main" }, { id: "" }, { caller: "two words" }, { expiresAt: Number.NaN }]) {

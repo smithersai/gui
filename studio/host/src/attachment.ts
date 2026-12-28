@@ -43,7 +43,7 @@ import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import {
-  isCommand, isTask, LIMITS, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
+  isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { StoreError } from "./store.ts";
 import type { JsonObject, Subject } from "./wire.ts";
@@ -51,6 +51,8 @@ import type { JsonObject, Subject } from "./wire.ts";
 /** Leaves room for the largest task text with every byte escaped. */
 export const MAX_MESSAGE_BYTES = 128 * 1024;
 export const PAGE_SIZE = 20;
+/** The longest answer to one wait. It stays below the time after which common harnesses give up. */
+export const WAIT_MS = 25_000;
 /** What a person may allow in addition to reading status. */
 export const PERMISSIONS = ["text", "start", "revise", "stop", "recheck", "propose"] as const;
 export type Permission = (typeof PERMISSIONS)[number];
@@ -86,6 +88,7 @@ export interface AttachmentOptions {
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
+  readonly waitMs?: number;
   /** Receives a fixed place and never private text. It must not throw. */
   readonly onFault?: (where: string) => void;
 }
@@ -109,7 +112,7 @@ interface Answer {
   readonly body: JsonObject;
 }
 interface Tool {
-  readonly name: "status" | Permission;
+  readonly name: "status" | "wait" | Permission;
   readonly title: string;
   readonly description: string;
   readonly required: readonly Argument[];
@@ -131,7 +134,8 @@ const INSTRUCTIONS = [
   "Studio runs coding tasks on one repository, base and route. A person sees every task, and only a person " +
   "can confirm a branch.",
   "A task is named id@revision. Pass the name back exactly as you received it, so you act on what you saw.",
-  "Outcome accepted means that the request is recorded, not that the work is done. Read task__status to follow it.",
+  "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
+  "The nextStep of a task says what can happen now. Follow it.",
   "Outcome refused means that this call changed nothing.",
   "Outcome unknown means that the request may have been recorded. Send the same tool, arguments and key again. " +
   "A recorded request never runs twice.",
@@ -146,6 +150,13 @@ const TOOLS: readonly Tool[] = [
       "definitionsChanged counts checks that passed after the change edited their own definition.",
     required: [],
     optional: ["task", "after"],
+  },
+  {
+    name: "wait",
+    title: "Wait for a task",
+    description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
+      "returns its status. Call it again while nextStep says so. Use it and never poll task__status.",
+    required: ["task"],
   },
   {
     name: "text",
@@ -215,7 +226,7 @@ const tagOf = ({ name }: Tool): string => `task/${name}`;
 
 function entryOf(tool: Tool): Core.Entry {
   const { description, optional = [], required, title } = tool;
-  const readOnly = tool.name === "status" || tool.name === "text";
+  const readOnly = tool.name === "status" || tool.name === "wait" || tool.name === "text";
   return {
     kind: readOnly ? "query" : "flow",
     tag: tagOf(tool),
@@ -271,18 +282,57 @@ export function scopedTasks(view: () => PublicView, scope: Scope): () => TaskRow
 
 const nameOf = (task: string, revision: number): string => `${task}@${revision}`;
 
+/** Phases that end without the harness. */
+const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
+
+/** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
+function nextStep({ blocked, phase, problem }: TaskRow, may: readonly Permission[]): string {
+  const revise = may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.";
+  switch (phase) {
+    case "starting":
+    case "working":
+      return "The model is working. Call task__wait.";
+    case "checking":
+      return "The change is being checked. Call task__wait.";
+    case "applying":
+      return "Studio is creating the branch. Call task__wait.";
+    case "stopping":
+      return "The work is stopping. Call task__wait.";
+    case "review":
+      if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${revise}`;
+      if (problem !== null) return "The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.";
+      return may.includes("propose")
+        ? "The change is ready and nothing is running. To ask the person for its branch, call task__propose with this candidate."
+        : "The change is ready and nothing is running. The person can create its branch in Studio.";
+    case "deciding":
+      return "The person decides about the branch in Studio. You cannot. Call task__wait only if you need the decision.";
+    case "applied":
+      return "The branch exists. Nothing is left to do.";
+    case "stopped":
+      return `The task was stopped. ${revise}`;
+    case "failed":
+      return `There is no change. The problem says why. ${revise}`;
+    case "unknown":
+      return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio.";
+  }
+}
+
 /** Evidence stays in separate counts, because no single word may call a whole task verified. */
-const summary = ({ applied, blocked, candidate, evidence, id, phase, problem, revision }: TaskRow): JsonObject => ({
-  task: nameOf(id, revision),
-  phase,
-  blocked,
-  problem,
-  candidate: candidate?.digest ?? null,
-  checks: { required: evidence.checks, passed: evidence.passed, definitionsChanged: evidence.consistent },
-  reviews: { passed: evidence.reviews, independent: evidence.independent },
-  failures: evidence.failures,
-  created: applied === null ? null : { branch: applied.branch, commit: applied.commit },
-});
+const summary = (row: TaskRow, may: readonly Permission[]): JsonObject => {
+  const { applied, blocked, candidate, evidence, id, phase, problem, revision } = row;
+  return {
+    task: nameOf(id, revision),
+    phase,
+    nextStep: nextStep(row, may),
+    blocked,
+    problem,
+    candidate: candidate?.digest ?? null,
+    checks: { required: evidence.checks, passed: evidence.passed, definitionsChanged: evidence.consistent },
+    reviews: { passed: evidence.reviews, independent: evidence.independent },
+    failures: evidence.failures,
+    created: applied === null ? null : { branch: applied.branch, commit: applied.commit },
+  };
+};
 
 /** Opens one connection of an approved grant. Throws when the grant itself is not valid. */
 export function openAttachment(options: AttachmentOptions): Attachment {
@@ -290,10 +340,13 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const now = options.now ?? Date.now;
   const grant = checkedGrant(options.grant);
   const { base, repo, route } = grant;
-  const tools = TOOLS.filter(({ name }) => name === "status" || grant.may.includes(name));
+  const waitMs = options.waitMs ?? WAIT_MS;
+  const tools = TOOLS.filter(({ name }) => name === "status" || name === "wait" || grant.may.includes(name));
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
+  /** The peer is gone, so nobody reads the answer of a wait. */
+  let gone = false;
 
   /** A clock that returns no usable time counts as expired. */
   const lapse = (): End | null => {
@@ -321,14 +374,25 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (task !== "") {
       const found = locate(task);
       if (found === null) return missing("status");
-      return succeed({ repo, base, route, tasks: [summary(found.row)], next: null });
+      return succeed({ repo, base, route, tasks: [summary(found.row, grant.may)], next: null });
     }
     const rows = visible()
       .filter(({ id, phase }) => phase !== "applied" && id > after)
       .sort((left, right) => (left.id < right.id ? -1 : 1));
     const page = rows.slice(0, PAGE_SIZE);
     const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;
-    return succeed({ repo, base, route, tasks: page.map(summary), next });
+    return succeed({ repo, base, route, tasks: page.map((row) => summary(row, grant.may)), next });
+  }
+
+  /** Answers when the task needs somebody, or after `waitMs` with the state at that time. */
+  async function wait(task: string): Promise<Answer> {
+    const from = locate(task)?.row.phase;
+    for (const end = performance.now() + waitMs; performance.now() < end && lapse() === null && !gone;) {
+      const phase = locate(task)?.row.phase;
+      if (phase === undefined || (!MOVING.has(phase) && (phase !== "deciding" || from !== "deciding"))) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return locate(task) === null ? missing("wait") : status({ task });
   }
 
   /**
@@ -377,6 +441,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   async function run({ name }: Tool, args: Arguments): Promise<Answer> {
     try {
       if (name === "status") return status(args);
+      if (name === "wait") return await wait(args.task ?? "");
       if (name !== "text") return await change(name, args);
       const found = locate(args.task ?? "");
       if (found === null) return missing(name);
@@ -450,6 +515,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   async function serve(input: Readable, output: Writable): Promise<End> {
     const settle = (): End => (ended ??= signal.aborted ? "revoked" : "closed");
     const stop = (): void => {
+      gone = true;
       input.destroy();
       output.destroy();
     };

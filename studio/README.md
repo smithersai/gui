@@ -32,6 +32,20 @@ bun src/main.ts serve
 | `stop` | Ends the host and keeps all work |
 | `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |
 
+To let an agent such as Claude Code hand work to Studio, list it under `agents` and restart the host.
+
+```json
+"agents": [{ "id": "helper", "name": "Claude Code", "repository": "my-app", "model": "opus", "may": ["text", "start", "revise", "stop", "recheck", "propose"], "hours": 8 }]
+```
+
+```sh
+claude mcp add studio -- bun "$PWD/src/main.ts" mcp helper
+```
+
+- The agent sees and changes tasks only in that repository, on its current commit and with that model. `may` lists what it can do. Reading status is always allowed.
+- `task__wait` answers when a task needs somebody, so the agent does not poll. `nextStep` tells it what can happen now.
+- `propose` only asks for a branch. No tool can approve one. A person does that in Studio.
+
 To keep work moving when a model is unavailable, give it an ordered list of other `build` or `ui` models from the same file.
 
 ```json
