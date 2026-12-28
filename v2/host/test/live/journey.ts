@@ -19,6 +19,9 @@ try {
   console.log(at(), "ready"); await c.op("wake"); await Bun.sleep(2500)
   let shown = 0; const show = () => { const t = c.talk(); for (; shown < t.length && !c.scope(space)[shown]!.row.live; shown++) console.log(at(), t[shown]) }
   const say = async (text: string, via = "text") => { const from = c.scope(space).length, start = performance.now(); await c.op("say", { text, via }); await c.until(() => { show(); return c.scope(space).slice(from + 1).some((i) => i.text !== "" && (i.kind === "say" || i.kind === "note")) }, "the first word", 40_000); console.log(at(), `  first word after ${(performance.now() - start).toFixed()} ms`) }
+  // A question that nobody expects is a fault of ours. It is shown, and the answer is yes, so the rest can be seen.
+  const asked = new Set<string>()
+  setInterval(() => { for (const [id, a] of c.table("ask")) if (a.state === "open" && !asked.has(id)) { asked.add(id); console.log(at(), `QUESTION ${a.title}\n${a.body}`); void c.op("seen", { ask: id, subject: a.subject }).then(() => Bun.sleep(450)).then(() => c.op("answer", { ask: id, choice: a.choices[0]!.id, subject: a.subject })) } }, 100).unref()
   const quiet = (ms = 90_000) => c.until(() => { show(); return c.table("run").length > 0 && c.table("run").every(([, r]) => ["done", "failed", "stopped"].includes(r.state)) && shown === c.talk().length }, "the end", ms)
   await say("hi, what can you do?"); await say("The add function gives wrong answers. Fix it, and make sure bun test passes.", "voice"); await quiet()
   console.log("add.ts:", readFileSync(join(folder, "add.ts"), "utf8").trim()); console.log("bun test:", sh(folder, `${process.execPath} test 2>&1 | grep -E "pass|fail" | tr '\\n' ' '`))

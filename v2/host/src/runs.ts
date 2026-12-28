@@ -6,7 +6,6 @@
  * far a step got, so a step that was working when the host died continues from what the store says.
  */
 import { existsSync } from "node:fs"
-import { homedir } from "node:os"
 import { join } from "node:path"
 import { AgentFault, type AgentEvent, type Session, type TurnEnd } from "./agents/port.ts"
 import { Child } from "./agents/child.ts"
@@ -16,7 +15,7 @@ import { type FileChange, Repo } from "./git.ts"
 import { Log } from "./log.ts"
 import type { Meter } from "./meter.ts"
 import { movedBecause, type Router } from "./router.ts"
-import { type Fence, fence, fenced } from "./sandbox.ts"
+import { CACHES, type Fence, fence, fenced } from "./sandbox.ts"
 import { newId, type Store } from "./store.ts"
 import { type Actor, type Args, type Choice, type Fault, isOver, type Json, Refusal, type Run, type State, type Step, type StepKind, type Use } from "./wire.ts"
 
@@ -39,13 +38,14 @@ type Work = { ref?: string; use?: Use; folder?: string; base?: string; before?: 
 type End = { state: "done" | "failed" | "stopped"; note: string }
 
 const FIXES = 3, MERGES = 3, COMMAND_MS = 30 * 60_000
-const HOME = homedir()
-/** Build tools keep what they downloaded here. A check without them would download it all again. */
-const CACHES = [".cache", ".bun", ".npm", ".cargo", ".rustup", ".gradle", ".m2", ".zvm", ".pub-cache", "go", "Library/Caches", "Library/pnpm", ".local/share/pnpm", "Library/Developer"].map((p) => join(HOME, p))
-
 /** Commands that change something outside this computer. The sandbox cannot take them back, so a person decides. */
 const OUTWARD = /\bgit\s+(?:(?:-[cC]|--git-dir|--work-tree)\s+\S+\s+|-\S+\s+)*push\b|\bgh\s+(pr|release|repo|issue|workflow|secret|api)\b|\b(npm|pnpm|yarn|bun|cargo|gem|twine)\s+(publish|yank|unpublish)\b|\b(terraform|pulumi|tofu)\s+(apply|destroy|up)\b|\b(kubectl|helm|fly|flyctl|vercel|netlify|wrangler|heroku|aws|gcloud|az)\s|\bdocker\s+push\b|\bssh\s|\bscp\s|\brsync\s.*:|\bcurl\b.*(-X\s*(POST|PUT|PATCH|DELETE)|--data|-d\s|-F\s|--upload)/i
 export const outward = (command: string): boolean => OUTWARD.test(command)
+/** The whole command, because a title shows only its first line and the push may be on the second. */
+const wordsOf = ({ title, input }: { title: string; input: unknown }): string => {
+  const command = (input as { command?: unknown } | null)?.command
+  return typeof command === "string" && command.trim() !== "" ? command.trim() : Array.isArray(command) && command.length > 0 ? command.join(" ") : title
+}
 
 /** One holder at a time for each folder. */
 class Turns {
@@ -318,7 +318,8 @@ export class Runs {
   /** Asks a person before something that the sandbox cannot take back. */
   async #permit(id: string, step: string, title: string, subject: Json, signal: AbortSignal, why = "", final = false): Promise<boolean> {
     const { asks } = this.#o, run = this.#run(id)
-    const question = asks.open({ space: run.space, run: id, step, title: title.length > 120 ? `${title.slice(0, 117)}…` : title, body: [title.length > 120 ? title : "", why].filter(Boolean).join("\n\n"), subject, ...(final ? { choices: PRESS_NO } : {}) })
+    const line = title.split("\n", 1)[0]!, short = line.length > 120 ? `${line.slice(0, 117)}…` : line === title ? title : `${line} …`
+    const question = asks.open({ space: run.space, run: id, step, title: short, body: [short === title ? "" : title, why].filter(Boolean).join("\n\n"), subject, ...(final ? { choices: PRESS_NO } : {}) })
     this.#edit(id, step, { state: "waiting" })
     try { return await asks.wait(question, signal) === "yes" } finally { if (!this.#closing && !isOver(this.#step(id, step).state)) this.#edit(id, step, { state: "working" }) }
   }
@@ -394,8 +395,11 @@ export class Runs {
           const door = this.#o.door({ kind: "step", space: run.space, run: id, step: job.id })
           session = await port.open({
             cwd: folder, model: use.model, hands, system: STANDING, ...(use.effort ? { effort: use.effort } : {}), ...(work.ref ? { resume: work.ref } : {}), ...(door ? { mcp: door } : {}),
-            // An agent that runs inside our own sandbox may do what the sandbox allows, except reach outside.
-            approve: async (call, stop) => (port.fenced && this.#fence() !== "none" && !outward(call.title)) || this.#permit(id, job.id, call.title, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]), "", outward(call.title))
+            // Inside a sandbox an agent may do what the sandbox allows, except reach outside.
+            approve: async (call, stop) => {
+              const words = wordsOf(call), out = outward(words), held = call.held === true || this.#fence() === "machine" || (port.fenced && this.#fence() !== "none")
+              return (held && !out) || this.#permit(id, job.id, words, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]), "", out)
+            }
           })
           this.#sessions.set(key, session)
           end = await speak(words)

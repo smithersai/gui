@@ -1,12 +1,13 @@
 /** One behavior suite for every adapter. A vendor that cannot pass it cannot be a fallback for another. */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { cursor, gemini, opencode } from "../src/agents/acp.ts"
 import { claude } from "../src/agents/claude.ts"
 import { codex } from "../src/agents/codex.ts"
 import { type AgentEvent, type Open, faultOf, untilOf } from "../src/agents/port.ts"
+import { fence } from "../src/sandbox.ts"
 import { type Fakes, installFakes } from "./fake/install.ts"
 
 let fakes: Fakes
@@ -114,4 +115,18 @@ test("reads a fault and a reset time from words alone", () => {
   const noon = new Date(2026, 0, 5, 12, 0).getTime()
   expect(untilOf("resets 8pm", noon)).toBe(new Date(2026, 0, 5, 20, 0).getTime()); expect(untilOf("resets 8:30am", noon)).toBe(new Date(2026, 0, 6, 8, 30).getTime())
   expect(untilOf("try again in 20s", 1000)).toBe(21_000); expect(untilOf("limit reached|1798516800")).toBe(1798516800000); expect(untilOf("no idea")).toBeUndefined()
+})
+
+test("says which of Claude's questions its own sandbox already answers", async () => {
+  const cwd = folder(), seen: unknown[] = [], here = fence === "seatbelt" || (fence === "bubblewrap" && Bun.which("socat") !== null)
+  mkdirSync(join(cwd, ".claude")); writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ sandbox: { excludedCommands: ["docker compose *"] } }))
+  const s = await claude.open({ cwd, model: "claude-opus-5-6", hands: "write", approve: async (c) => { seen.push([c.title, c.held]); return true } })
+  const bash = (command: string, decision_reason_type?: string, more = {}) => ({ tool_name: "Bash", input: { command, ...more }, decision_reason_type })
+  const asks = [
+    bash("for i in 1 2; do echo $i; done", "other"), bash("npm test; echo $?", "subcommandResults"),
+    bash("touch ~/x", "sandboxOverride", { dangerouslyDisableSandbox: true }), bash("touch ~/x", "other", { dangerouslyDisableSandbox: true }), bash("make", "rule"), bash("make", "something new"), bash("docker compose up", "other"),
+    { tool_name: "SandboxNetworkAccess", input: { host: "example.com" } }, { tool_name: "Write", input: { file_path: "/etc/x" }, decision_reason_type: "workingDir" }
+  ]
+  try { await s.turn(asks.map((a) => `@permit ${JSON.stringify(a)}`).join("\n"), () => {}, never) } finally { s.close() }
+  expect(seen).toEqual([["for i in 1 2; do echo $i; done", here], ["npm test; echo $?", here], ["touch ~/x", false], ["touch ~/x", false], ["make", false], ["make", false], ["docker compose up", false], ["Connect to example.com", false], ["Write /etc/x", false]])
 })

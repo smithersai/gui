@@ -1,16 +1,40 @@
 /** Claude Code, through its stream-json mode. One warm program serves all turns of a session. */
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { type AgentEvent, type AgentPort, type Open, type Session, type TurnEnd, faultOf, titleOf, untilOf } from "./port.ts"
 import { Child, childEnv, jsonLines, run, which } from "./child.ts"
 import type { Fault } from "../wire.ts"
+import { CACHES, SECRETS, fence } from "../sandbox.ts"
 
 const READ_TOOLS = "Bash,Read,Glob,Grep,WebFetch,WebSearch"
+/** Where build tools fetch packages. Any other host asks a person. */
+const REGISTRIES = ["npmjs.org", "npmjs.com", "yarnpkg.com", "jsr.io", "pypi.org", "pythonhosted.org", "crates.io", "static.rust-lang.org", "rubygems.org", "proxy.golang.org", "sum.golang.org", "repo.maven.apache.org", "repo1.maven.org", "gradle.org", "packagist.org", "hex.pm", "ziglang.org", "nodejs.org", "github.com", "codeload.github.com", "githubusercontent.com"].flatMap((d) => [d, `*.${d}`])
+/** Claude's own sandbox works here. On Linux it needs socat besides bubblewrap. */
+const holds = (): boolean => fence === "seatbelt" || (fence === "bubblewrap" && which("socat") !== null)
 /** Claude's own sandbox keeps a shell command inside the folder. A command that needs more asks a person. */
 const sandbox = (hands: Open["hands"]) => JSON.stringify({
-  sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: hands === "write", ...(hands === "read" ? { filesystem: { denyWrite: ["/"] } } : {}) }
+  sandbox: {
+    // Without `failIfUnavailable` Claude would run each command with no sandbox when the sandbox cannot start.
+    enabled: true, failIfUnavailable: holds(), autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: hands === "write",
+    filesystem: { denyRead: SECRETS, ...(hands === "read" ? { denyWrite: ["/"] } : { allowWrite: CACHES.filter(existsSync) }) },
+    network: { allowLocalBinding: true, allowedDomains: REGISTRIES }
+  }
 })
+
+/** Commands that the person or the project lets out of Claude's sandbox. They always ask. */
+function excluded(cwd: string): string[] {
+  const home = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")
+  return [join(home, "settings.json"), join(home, "settings.local.json"), join(cwd, ".claude", "settings.json"), join(cwd, ".claude", "settings.local.json")].flatMap((file) => {
+    try { const list = JSON.parse(readFileSync(file, "utf8"))?.sandbox?.excludedCommands; return Array.isArray(list) ? list.filter((x) => typeof x === "string") : [] } catch { return [] }
+  }).map((pattern) => pattern.split("*", 1)[0]!.trim())
+}
+/** Why Claude asks when it only cannot read a command ahead. Any other reason, such as a rule of the person, reaches the person. */
+const HARMLESS: ReadonlySet<unknown> = new Set([undefined, "other", "subcommandResults", "workingDir"])
+/** True when Claude asks about a command that its sandbox holds anyway, such as one with a variable that it cannot read ahead. */
+const isHeld = (r: any, out: readonly string[]): boolean =>
+  holds() && r.tool_name === "Bash" && typeof r.input?.command === "string" && r.input.dangerouslyDisableSandbox !== true &&
+  HARMLESS.has(r.decision_reason_type) && !out.some((word) => r.input.command.includes(word))
 
 export function claudeArgs(o: Open, mcpFile?: string): string[] {
   return [
@@ -41,9 +65,11 @@ class ClaudeSession implements Session {
   #limit: number | undefined
   #steers = 0
   readonly #dir: string | undefined
+  readonly #excluded: readonly string[]
 
   constructor(program: string, readonly options: Open) {
     let file: string | undefined
+    this.#excluded = excluded(options.cwd)
     if (options.mcp) {
       // The token goes in a private file, because every user of the computer can read a command line.
       this.#dir = mkdtempSync(join(tmpdir(), "smithers-mcp-")); chmodSync(this.#dir, 0o700)
@@ -109,7 +135,7 @@ class ClaudeSession implements Session {
     const r = m.request ?? {}, reply = (response: unknown) => this.#send({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response } })
     if (r.subtype !== "can_use_tool") { this.#send({ type: "control_response", response: { subtype: "error", request_id: m.request_id, error: `no ${r.subtype}` } }); return }
     const signal = this.#turn?.signal ?? AbortSignal.abort()
-    const yes = !signal.aborted && await this.options.approve({ tool: r.tool_name, title: titleOf(r.tool_name, r.input), input: r.input }, signal).catch(() => false)
+    const yes = !signal.aborted && await this.options.approve({ tool: r.tool_name, title: titleOf(r.tool_name, r.input), input: r.input, held: isHeld(r, this.#excluded) }, signal).catch(() => false)
     reply(yes ? { behavior: "allow", updatedInput: r.input } : { behavior: "deny", message: "The person did not allow this. Do not try it another way. Continue without it, or say what you need." })
   }
 

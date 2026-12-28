@@ -91,7 +91,7 @@ if (vendor === "claude") {
     think: (s) => send({ type: "stream_event", parent_tool_use_id: null, session_id: id, event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: s } } }),
     tool: (t, name, input) => { send({ type: "assistant", parent_tool_use_id: null, session_id: id, message: { content: [{ type: "tool_use", id: t, name, input }] } }) },
     end: (t, ok, s) => send({ type: "user", parent_tool_use_id: null, session_id: id, message: { role: "user", content: [{ type: "tool_result", tool_use_id: t, content: s, is_error: !ok }] } }),
-    permit: (what) => new Promise((r) => { const q = crypto.randomUUID(); asks.set(q, r); send({ type: "control_request", request_id: q, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: what } } }) }),
+    permit: (what) => new Promise((r) => { const q = crypto.randomUUID(); asks.set(q, r); send({ type: "control_request", request_id: q, request: { subtype: "can_use_tool", tool_name: "Bash", ...(what.startsWith("{") ? JSON.parse(what) : { input: { command: what } }) } }) }),
     done: (text) => result({ subtype: "success", is_error: false, stop_reason: "end_turn", result: text }),
     fault: (kind) => { if (kind === "limit") send({ type: "rate_limit_event", session_id: id, rate_limit_info: { status: "rejected", resetsAt: Math.floor(Date.now() / 1000) + 90, utilization: 1 } }); result({ subtype: "success", is_error: true, stop_reason: kind === "refused" ? "refusal" : null, result: WORDS[kind] ?? kind }) },
     stopped: () => result({ subtype: "error_during_execution", is_error: true, stop_reason: null })
@@ -159,4 +159,3 @@ if (vendor === "claude") {
     }
   })
 }
-process.exit(0)

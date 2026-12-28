@@ -18,8 +18,8 @@ export type TurnEnd =
   | { ok: true; text: string }
   | { ok: false; fault: Fault; text: string; until?: number }
 
-/** A tool call that the agent may not make alone. `true` lets it run once. */
-export type Approve = (call: { tool: string; title: string; input: unknown }, signal: AbortSignal) => Promise<boolean>
+/** A tool call that the agent may not make alone. `true` lets it run once. `held` says that the agent's own sandbox holds the call. */
+export type Approve = (call: { tool: string; title: string; input: unknown; held?: boolean }, signal: AbortSignal) => Promise<boolean>
 
 export type Open = {
   cwd: string
@@ -99,6 +99,7 @@ export function titleOf(tool: string, input: unknown): string {
   const name = tool.replace(/^mcp__([^_]+(?:_[^_]+)*)__/, "$1 ")
   if (/^(bash|shell|exec|execute|terminal|run_shell)/i.test(tool)) return pick("command", "cmd") ?? name
   if (file !== undefined) return `${/^(read|view)/i.test(tool) ? "Read" : /^(write|create)/i.test(tool) ? "Write" : /^(edit|multiedit|notebookedit|patch|update)/i.test(tool) ? "Edit" : name} ${file}`
+  if (tool === "SandboxNetworkAccess") return `Connect to ${pick("host") ?? "another computer"}`
   const about = pick("pattern", "query", "url", "description", "title", "goal", "text")
   return about === undefined ? name : `${name} ${about}`.slice(0, 200)
 }

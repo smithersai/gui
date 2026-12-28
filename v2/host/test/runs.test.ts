@@ -40,6 +40,13 @@ describe.concurrent("one agent", () => {
   test("later work continues the same session", withRig(async (r) => {
     const one = r.start(agent("fix", "the word is plum")); await r.over(one); const two = r.start(agent("more", "@recall", { continues: `${one}/fix` })); await r.over(two); expect(r.runs.report(two, "more")).toContain("plum")
   }))
+  test("a command that a sandbox holds does not interrupt anyone", withRig(async (r) => {
+    const id = r.start(agent("fix", `@permit ${JSON.stringify({ input: { command: "npm test; echo $?" }, decision_reason_type: "subcommandResults" })}`)); expect((await r.over(id)).state).toBe("done"); expect(r.runs.report(id, "fix")).toBe("allowed"); expect(r.store.all("ask")).toEqual([])
+  }, { fence: "machine" }))
+  test("a push on the second line of a command still needs a press", withRig(async (r) => {
+    const id = r.start(agent("fix", `@permit ${JSON.stringify({ input: { command: "npm test\ngit push" }, decision_reason_type: "other" })}`)), [ask, row] = await r.question()
+    expect(row).toMatchObject({ title: "npm test …", body: "npm test\ngit push" }); expect(row.choices.map((c) => c.style)).toEqual(["danger", "plain"]); r.answer(ask, "no"); await r.over(id); expect(r.runs.report(id, "fix")).toBe("denied")
+  }))
   test("a risky call waits for a person", withRig(async (r) => {
     const id = r.start(agent("fix", "@permit git push")), [ask, row] = await r.question(); expect(row).toMatchObject({ title: "git push", run: id, step: "fix" }); expect(r.store.get("run", id)!.state).toBe("waiting")
     r.answer(ask, "yes"); expect((await r.over(id)).state).toBe("done"); expect(r.runs.report(id, "fix")).toBe("allowed")
