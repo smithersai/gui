@@ -93,10 +93,14 @@ public final class Core {
   }
   func item(_ item: UInt32) -> Item? { let s = sm_item_json(core, item); return s.len == 0 ? nil : try? decoder.decode(Item.self, from: data(s)) }
   func spans(_ row: Row) -> [Span] {
-    withUnsafeTemporaryAllocation(of: sm_span.self, capacity: 512) { out in
-      let n = min(Int(sm_spans(core, row.item, row.off, row.len, out.baseAddress!, 512)), 512)
+    // Few rows have more than 512 styles. One that has gets more room.
+    func read(_ room: Int) -> [Span]? { withUnsafeTemporaryAllocation(of: sm_span.self, capacity: room) { out in
+      let n = Int(sm_spans(core, row.item, row.off, row.len, out.baseAddress!, UInt32(room)))
+      guard n < room else { return nil }
       return (0 ..< n).map { i in let s = out[i]; return Span(text: text(row.item, s.off, s.len), style: SpanStyle(rawValue: s.style), url: s.url_len > 0 ? text(row.item, s.url_off, s.url_len) : nil) }
-    }
+    } }
+    var room = 512
+    while true { if let spans = read(room) { return spans }; room *= 4 }
   }
 
   // MARK: Bytes

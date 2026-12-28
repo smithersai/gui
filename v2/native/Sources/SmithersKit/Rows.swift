@@ -66,7 +66,7 @@ public struct Step: Codable, Sendable, Equatable, Identifiable {
   public let id: String, title: String, kind: StepKind, state: WorkState, needs: [String]
   public let role: String?, agent: String?, model: String?, effort: String?, note: String?, add: Int?, del: Int?, at: Stamp?, end: Stamp?
 }
-public struct Run: Codable, Sendable, Equatable { public let space: String, item: String, title: String, state: WorkState, at: Stamp, end: Stamp?, steps: [Step], note: String? }
+public struct Run: Codable, Sendable, Equatable { public let space: String, item: String, title: String, state: WorkState, at: Stamp, end: Stamp?, steps: [Step], note: String?, /** Its changes to the folder can be taken back. */ undo: Bool? }
 public struct Surface: Codable, Sendable, Equatable { public let space: String, kind: ViewKind, title: String, key: String, place: Place, rev: Int, at: Stamp, data: [String: Json] }
 public struct Choice: Codable, Sendable, Equatable, Identifiable { public let id: String, label: String, style: ChoiceStyle? }
 public struct Ask: Codable, Sendable, Equatable { public let space: String, run: String?, step: String?, title: String, body: String, choices: [Choice], subject: String, state: AskState, answer: String?, note: String?, seen: Stamp?, done: Stamp?, at: Stamp }
@@ -78,7 +78,7 @@ public struct Plugin: Codable, Sendable, Equatable {
   public struct Operation: Codable, Sendable, Equatable { public let name: String, title: String }
   public let name: String, at: Stamp, version: String, state: PluginState, about: String, ops: [Operation], why: String?
 }
-public struct Item: Codable, Sendable, Equatable { public let scope: String, kind: ItemKind, n: Int?, len: Int?, live: Bool?, at: Stamp?, ref: String?, via: String?, cid: String?, meta: [String: Json]? }
+public struct Item: Codable, Sendable, Equatable { public let scope: String, kind: ItemKind, n: Int?, len: Int?, live: Bool?, at: Stamp?, ref: String?, via: String?, cid: String?, meta: [String: Json]?, /** Only on words that wait or were refused. See `Client.failure`. */ op: UInt32? }
 public struct Welcome: Codable, Sendable {
   public struct Host: Codable, Sendable, Equatable { public let name: String, version: String, cloud: Bool }
   public struct Operation: Codable, Sendable, Identifiable { public let name: String, title: String, about: String, args: Json, reads: Bool?; public var id: String { name } }

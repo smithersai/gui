@@ -19,6 +19,8 @@ public struct Heard: Sendable { public let text: String, final: Bool; public ini
   func capture(_ frame: @escaping (Data) -> Void) async throws
   func stop()
   func play(item: UInt32, offset: UInt32, _ pcm: Data)
+  /// Set by `Voice`. Call it often while an item plays, and at the end of what came: how many of its samples were heard.
+  var heard: ((_ item: UInt32, _ samples: UInt32) -> Void)? { get set }
   /// Silence at once. Returns the item and how many of its samples were really heard.
   func hush() -> (item: UInt32, samples: UInt32)?
 }

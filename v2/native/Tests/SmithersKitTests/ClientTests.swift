@@ -7,7 +7,7 @@ import Testing
 /// its project. `native/test.sh` sets both.
 @MainActor struct ClientTests {
   final class Screen: TerminalSink { var text = "", resets = 0; func write(_ b: Data) { text += String(decoding: b, as: UTF8.self) }; func reset() { resets += 1; text = "" } }
-  static func until<T>(_ what: String, _ f: () -> T?) async throws -> T {
+  @discardableResult static func until<T>(_ what: String, _ f: () -> T?) async throws -> T {
     for _ in 0 ..< 1500 { if let x = f() { return x }; try await Task.sleep(for: .milliseconds(6)) }
     throw Refused(code: "late", text: "waited for \(what)")
   }

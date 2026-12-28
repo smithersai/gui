@@ -8,7 +8,8 @@ final class Link {
   private let url: URL, token: String, core: Core
   var changed: () -> Void = {}
   var bytes: (_ terminal: UInt32, _ offset: UInt64, _ data: Data) -> Void = { _, _, _ in }
-  var other: (Data) -> Void = { _ in }
+  /// A frame of voice, or its sound. They belong to this moment and this socket, so the core never sees them.
+  var voice: (Json) -> Void = { _ in }, sound: (Data) -> Void = { _ in }
   var refused: (Refusal) -> Void = { _ in }
 
   private var task: URLSessionWebSocketTask?
@@ -52,10 +53,11 @@ final class Link {
     heard = .now
     switch m {
     case .string(let s):
+      if s.hasPrefix(#"{"t":"voice""#) || s.hasPrefix(#"{"t":"speak""#) { if let f = try? JSONDecoder().decode(Json.self, from: Data(s.utf8)) { voice(f) }; return }
       do { try core.ingest(s) } catch { task.cancel(with: .protocolError, reason: nil); lost(task); return }
       flush(); changed()
     case .data(let d):
-      guard d.first == 2, d.count >= 13 else { return other(d) }
+      guard d.first == 2, d.count >= 13 else { return sound(d) }
       let at = d.startIndex
       func word<T: FixedWidthInteger>(_ off: Int, _: T.Type) -> T { d[(at + off) ..< (at + off + MemoryLayout<T>.size)].enumerated().reduce(0) { $0 | T($1.element) << T(8 * $1.offset) } }
       bytes(word(1, UInt32.self), word(5, UInt64.self), d[(at + 13)...])
@@ -73,7 +75,7 @@ final class Link {
   }
   /// Sends everything that the core has ready.
   func flush() { while let f = core.next() { send(f) } }
-  private func send(_ s: String) { task?.send(.string(s)) { _ in } }
+  func send(_ s: String) { task?.send(.string(s)) { _ in } }
   func send(_ d: Data) { task?.send(.data(d)) { _ in } }
   func now() { if task == nil { open() } else if ContinuousClock.now - heard > Link.ping * 2 { task?.cancel(with: .goingAway, reason: nil); lost(task!) } }
   func close() { over = true; retry?.cancel(); beat?.cancel(); reading?.cancel(); path.cancel(); task?.cancel(with: .goingAway, reason: nil); task = nil }

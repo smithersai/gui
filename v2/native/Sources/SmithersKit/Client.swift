@@ -32,8 +32,10 @@ public final class Client {
   @ObservationIgnored private var attached: [String: Attachment] = [:]
   @ObservationIgnored private var shells: [UInt32: Attachment] = [:]
   @ObservationIgnored private var lastRev: UInt64 = .max
-  /// Frames that are not for the core: sound.
-  @ObservationIgnored public var onSound: (Data) -> Void = { _ in }
+  /// The microphone and the spoken answer.
+  @ObservationIgnored public private(set) lazy var voice = Voice(client: self)
+  /// Operations whose words are on the screen. A failed one keeps its row until `dismiss`.
+  @ObservationIgnored private var said: Set<UInt32> = []
 
   final class Attachment {
     weak var sink: (any TerminalSink)?
@@ -49,7 +51,8 @@ public final class Client {
     link = Link(url: url, token: token, core: core)
     link.changed = { [weak self] in self?.changed() }
     link.bytes = { [weak self] in self?.bytes($0, $1, $2) }
-    link.other = { [weak self] in self?.onSound($0) }
+    link.voice = { [weak self] in self?.voice.frame($0) }
+    link.sound = { [weak self] in self?.voice.sound($0) }
     link.refused = { [weak self] why in self?.refused = why == .token ? "The host does not know this app." : "The host and this app are from different versions." }
     link.open()
   }
@@ -60,11 +63,12 @@ public final class Client {
   private func changed() {
     for (op, w) in waiting {
       guard let r = core.result(op) else { continue }
-      waiting[op] = nil; core.forget(op)
-      if r["ok"]?.bool == true { w.resume(returning: r["value"] ?? .null) } else { w.resume(throwing: Refused(code: r["code"]?.string ?? "", text: r["text"]?.string ?? "The host refused.")) }
+      waiting[op] = nil; let ok = r["ok"]?.bool == true
+      if said.remove(op) == nil || ok { core.forget(op) }
+      if ok { w.resume(returning: r["value"] ?? .null) } else { w.resume(throwing: Refused(code: r["code"]?.string ?? "", text: r["text"]?.string ?? "The host refused.")) }
     }
     let live = core.connection
-    if live != connection { connection = live; if live == .live { welcome = core.welcome; for a in attached.values { attach(a) } } }
+    if live != connection { connection = live; if live == .live { welcome = core.welcome; for a in attached.values { attach(a) }; voice.again() } }
     guard core.rev != lastRev else { return }
     lastRev = core.rev
     // Each table is its own property, so a change of one redraws only what reads that one.
@@ -110,8 +114,13 @@ public final class Client {
   public func say(_ words: String, in scope: String, spoken: Bool = false) async throws -> Json {
     let op = core.say(timeline(scope).handle, words, via: spoken ? "voice" : "text"); link.flush(); changed()
     guard op != 0 else { throw Refused(code: "full", text: "Too many messages are waiting.") }
+    said.insert(op)
     return try await withCheckedThrowingContinuation { waiting[op] = $0 }
   }
+  /// Why a message was not taken. Its row stays, and `item.op` is the number to give here.
+  public func failure(_ op: UInt32) -> String? { guard let r = core.result(op), r["ok"]?.bool == false else { return nil }; return r["text"]?.string }
+  /// Removes the row of a message that was not taken. To try again, `say` its words after this.
+  public func dismiss(_ op: UInt32) { core.forget(op); changed() }
   public func answer(_ id: String, _ choice: String) async throws { guard let a = ask(id) else { return }; try await op("answer", ["ask": .string(id), "choice": .string(choice), "subject": .string(a.subject)]) }
   /// Call it when a question is on screen for the first time.
   public func seen(_ id: String) { guard let a = ask(id), a.state == .open, a.seen == nil else { return }; Task { try? await op("seen", ["ask": .string(id), "subject": .string(a.subject)]) } }
@@ -140,7 +149,8 @@ public final class Client {
   }
   public func type(_ view: String, _ bytes: some Sequence<UInt8>) { guard let t = attached[view]?.terminal else { return }; var f = Data([1]); withUnsafeBytes(of: t.littleEndian) { f.append(contentsOf: $0) }; f.append(contentsOf: bytes); link.send(f) }
   public func resize(_ view: String, cols: Int, rows: Int) { guard let a = attached[view], a.cols != cols || a.rows != rows else { return }; a.cols = cols; a.rows = rows; Task { try? await op("term.resize", ["view": .string(view), "cols": .number(Double(cols)), "rows": .number(Double(rows))]) } }
-  public func sound(_ frame: Data) { link.send(frame) }
+  func sound(_ frame: Data) { link.send(frame) }
+  func played(_ item: UInt32, _ at: UInt32, cut: Bool) { link.send(#"{"t":"played","item":\#(item),"at":\#(at),"cut":\#(cut)}"#) }
 }
 
 /// One scope: a conversation or the log of a step. The core knows where each row is, also when it was never drawn.

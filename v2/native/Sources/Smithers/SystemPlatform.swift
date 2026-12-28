@@ -74,7 +74,9 @@ import UIKit
 
 @MainActor final class DeviceSound: SmithersKit.Sound {
   private let engine = AVAudioEngine(), player = AVAudioPlayerNode()
-  private var item: UInt32 = 0, start: UInt32 = 0
+  var heard: ((_ item: UInt32, _ samples: UInt32) -> Void)?
+  /// What was scheduled since the player started. The player's own clock says how much of it was heard.
+  private var scheduled: [(item: UInt32, at: UInt32, from: Int64, count: Int64)] = [], end: Int64 = 0, timer: Task<Void, Never>?
   private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
   private var capturing = false
   init() { engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: format) }
@@ -100,16 +102,32 @@ import UIKit
   func stop() { if capturing { engine.inputNode.removeTap(onBus: 0); capturing = false }; if !player.isPlaying { engine.stop() } }
   func play(item: UInt32, offset: UInt32, _ pcm: Data) {
     guard pcm.count % 2 == 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(pcm.count / 2)), let samples = buffer.floatChannelData?[0] else { return }
-    if self.item != item { _ = hush(); self.item = item; start = offset }
     buffer.frameLength = buffer.frameCapacity
     for i in 0..<Int(buffer.frameLength) { samples[i] = Float(Int16(bitPattern: UInt16(pcm[i * 2]) | UInt16(pcm[i * 2 + 1]) << 8)) / 32768 }
-    if !engine.isRunning { try? engine.start() }; player.scheduleBuffer(buffer); if !player.isPlaying { player.play() }
+    if !engine.isRunning { do { try engine.start() } catch { return } }
+    // After a silence the clock is past the last buffer, and this one starts now.
+    end = max(end, clock); scheduled.append((item, offset, end, Int64(buffer.frameLength))); end += Int64(buffer.frameLength)
+    player.scheduleBuffer(buffer); if !player.isPlaying { player.play() }
+    timer = timer ?? Task { [weak self] in while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(40)); guard let self else { return }; report() } }
   }
-  func hush() -> (item: UInt32, samples: UInt32)? {
-    guard player.isPlaying else { return nil }
-    let heard = player.lastRenderTime.flatMap { player.playerTime(forNodeTime: $0) }?.sampleTime ?? 0
-    let result = (item, start &+ UInt32(clamping: heard)); player.stop(); return result
+  private var clock: Int64 { player.isPlaying ? player.lastRenderTime.flatMap { player.playerTime(forNodeTime: $0) }?.sampleTime ?? 0 : 0 }
+  /// The place that is heard now.
+  private var place: (item: UInt32, samples: UInt32)? {
+    let now = clock
+    guard let p = scheduled.first(where: { now < $0.from + $0.count }) ?? scheduled.last else { return nil }
+    return (p.item, p.at + UInt32(min(max(now - p.from, 0), p.count)))
   }
+  private func report() {
+    let now = clock
+    guard let p = place else { return }
+    // An item that ended between two looks still gets its last report.
+    for old in scheduled where old.item != p.item { if let last = scheduled.last(where: { $0.item == old.item }), now >= last.from + last.count { heard?(old.item, last.at + UInt32(last.count)) } }
+    scheduled.removeAll { now >= $0.from + $0.count }
+    if now >= end { silence() }
+    heard?(p.item, p.samples)
+  }
+  private func silence() { player.stop(); scheduled = []; end = 0; timer?.cancel(); timer = nil }
+  func hush() -> (item: UInt32, samples: UInt32)? { guard player.isPlaying else { return nil }; defer { silence() }; return place }
 }
 struct DeviceFailure: LocalizedError { let message: String; init(_ message: String) { self.message = message }; var errorDescription: String? { message } }
 
