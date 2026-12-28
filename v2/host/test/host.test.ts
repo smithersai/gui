@@ -44,6 +44,12 @@ describe.concurrent("a host", () => {
     expect((await c.op("usage", {})).map((u: any) => u.role).sort()).toEqual(["build", "talk"])
   }), 25_000)
 
+  test("words said before the first agent is found get an answer", async () => {
+    const h = await up(), c = await new TestClient(h.url, h.token).open()
+    try { c.send({ t: "watch", scope: c.table("space")[0]![0], limit: 200 }); await c.op("say", { text: "hello" }); await c.until(() => c.talk().includes("say: ok: hello"), "the answer"); expect(c.talk()).toEqual(["you: hello", "say: ok: hello"]) }
+    finally { c.close(); h.process.kill("SIGTERM"); await h.process.exited; for (const d of [h.data, h.folder]) rmSync(d, { recursive: true, force: true }) }
+  }, 25_000)
+
   test("a plan with a decision ends in one answer", () => scene(async (c) => {
     const { run } = await c.op("plan", { title: "Two parts", steps: [{ id: "a", title: "A", task: "@write a.txt A\n@say A is done." }, { id: "b", title: "B", task: "@write new.txt B\n@say B is done." }, { id: "ok", title: "Go on?", question: "Both parts are ready.", needs: ["a", "b"] }, { id: "r", title: "Review", role: "review", task: "@recall", needs: ["ok"] }] })
     const [ask, q] = await c.until(() => c.table("ask").find(([, a]) => a.state === "open"), "the question"); expect(q.does).toBeUndefined()

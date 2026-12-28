@@ -105,9 +105,10 @@ export async function openHost(o: HostOptions): Promise<Host> {
   // Apps on this computer find the host here.
   writeFileSync(join(o.data, "host.json"), JSON.stringify({ url: server.url, pid: process.pid, version: VERSION }), { mode: 0o600 })
 
+  // The look for agents begins first, so that work which continues can wait for it.
+  void router.detect().catch((e) => log(`agents: ${e}`))
   runs.resume(); coordinator.resume()
   void plugins.load().catch((e) => log(`plugins: ${e}`))
-  void router.detect().catch((e) => log(`agents: ${e}`))
   const ready = performance.now() - at
 
   let closing: Promise<void> | undefined

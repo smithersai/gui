@@ -24,7 +24,8 @@ export function childEnv(extra: Record<string, string> = {}): Record<string, str
 export const which = (name: string): string | null => Bun.which(name, { PATH: childEnv().PATH! })
 
 let list: string | undefined
-const startOf = (pid: number): string => Bun.spawnSync(["/bin/ps", "-o", "lstart=", "-p", String(pid)]).stdout.toString().trim()
+/** Empty when it is not known, as in a container without `ps`. */
+const startOf = (pid: number): string => { try { return Bun.spawnSync(["/bin/ps", "-o", "lstart=", "-p", String(pid)]).stdout.toString().trim() } catch { return "" } }
 
 /** Ends the children of a host that was killed, then keeps the list for this one. Returns how many it ended. */
 export function adopt(folder: string): number {

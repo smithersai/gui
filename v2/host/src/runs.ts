@@ -378,7 +378,8 @@ export class Runs {
       for (;;) {
         if (signal.aborted) return STOPPED
         const author = role === "review" ? this.#author(id, job) : undefined
-        const pick = router.pick(role, { tried, ...(author ? { not: author } : {}), ...(work.use ?? job.use ? { want: (work.use ?? job.use)! } : {}) })
+        const pick = await router.find(role, { tried, ...(author ? { not: author } : {}), ...(work.use ?? job.use ? { want: (work.use ?? job.use)! } : {}) })
+        if (signal.aborted) return STOPPED
         if ("why" in pick) {
           if (pick.spent && last) { await this.#finish(id, job, work, main); return { state: "failed", note: firstSentence(last) } }
           if (await this.#noModel(id, job, pick, signal)) { for (const t of tried) if (!dead.has(t)) tried.delete(t); continue }

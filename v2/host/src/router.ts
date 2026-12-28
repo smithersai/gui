@@ -32,6 +32,7 @@ export type NoPick = { why: string; /** When the first provider can work again. 
 export class Router {
   readonly #ports: Map<string, AgentPort>
   readonly #timers = new Map<string, Timer>()
+  readonly #looks = new Set<Promise<void>>()
   constructor(readonly store: Store, ports: readonly AgentPort[], readonly now: () => number = Date.now) {
     this.#ports = new Map(ports.map((p) => [p.id, p]))
     store.change((tx) => {
@@ -43,13 +44,27 @@ export class Router {
 
   /** Asks every installed agent what it has. Each row is written as soon as it is known. */
   async detect(only?: string): Promise<void> {
-    await Promise.all([...this.#ports.values()].filter((p) => only === undefined || p.id === only).map(async (p) => {
-      const found = await p.detect().catch((e): Omit<AgentRow, "at"> => ({ name: p.name, state: "missing", models: [], why: String(e?.message ?? e) }))
-      const before = this.store.get("agent", p.id), cooling = found.state === "ready" && before?.state === "cooling" && (before.until ?? 0) > this.now()
-      const row: AgentRow = { ...found, at: this.now(), ...(cooling ? { state: "cooling" as const, ...(before!.until ? { until: before!.until } : {}), ...(before!.why ? { why: before!.why } : {}) } : {}) }
-      const { at: _, ...a } = row, { at: __, ...b } = before ?? row
-      if (!before || !Bun.deepEquals(a, b)) this.store.change((tx) => tx.put("agent", p.id, row))
+    await Promise.all([...this.#ports.values()].filter((p) => only === undefined || p.id === only).map((p) => {
+      const look: Promise<void> = this.#look(p).finally(() => { this.#looks.delete(look) })
+      this.#looks.add(look)
+      return look
     }))
+  }
+  async #look(p: AgentPort): Promise<void> {
+    const found = await p.detect().catch((e): Omit<AgentRow, "at"> => ({ name: p.name, state: "missing", models: [], why: String(e?.message ?? e) }))
+    const before = this.store.get("agent", p.id), cooling = found.state === "ready" && before?.state === "cooling" && (before.until ?? 0) > this.now()
+    const row: AgentRow = { ...found, at: this.now(), ...(cooling ? { state: "cooling" as const, ...(before!.until ? { until: before!.until } : {}), ...(before!.why ? { why: before!.why } : {}) } : {}) }
+    const { at: _, ...a } = row, { at: __, ...b } = before ?? row
+    if (!before || !Bun.deepEquals(a, b)) this.store.change((tx) => tx.put("agent", p.id, row))
+  }
+
+  /** Like `pick`. While agents are still being looked for, it waits for them before it says that nobody can work. */
+  async find(role: string, options: Parameters<Router["pick"]>[1]): Promise<Pick | NoPick> {
+    for (;;) {
+      const found = this.pick(role, options)
+      if ("port" in found || this.#looks.size === 0) return found
+      await Promise.race(this.#looks)
+    }
   }
 
   route(role: string): Route { return this.store.get("route", role) ?? this.store.get("route", "build")! }

@@ -149,7 +149,7 @@ export class Coordinator {
     if (!row) throw new Refusal("missing", "That space does not exist.")
     if (talk.session?.alive) return talk.session
     return talk.opening ??= (async () => {
-      const pick = this.#o.router.pick("talk", { tried })
+      const pick = await this.#o.router.find("talk", { tried })
       if ("why" in pick) { delete talk.use; throw new AgentFault("missing", pick.why, pick.until) }
       talk.use = pick.use; talk.turns = 0
       const door = this.#o.door({ kind: "talk", space })

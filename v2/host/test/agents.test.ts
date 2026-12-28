@@ -8,6 +8,8 @@ import { claude } from "../src/agents/claude.ts"
 import { codex } from "../src/agents/codex.ts"
 import { type AgentEvent, type Open, faultOf, untilOf } from "../src/agents/port.ts"
 import { fence } from "../src/sandbox.ts"
+import { Router } from "../src/router.ts"
+import { Store } from "../src/store.ts"
 import { type Fakes, installFakes } from "./fake/install.ts"
 
 let fakes: Fakes
@@ -129,4 +131,12 @@ test("says which of Claude's questions its own sandbox already answers", async (
   ]
   try { await s.turn(asks.map((a) => `@permit ${JSON.stringify(a)}`).join("\n"), () => {}, never) } finally { s.close() }
   expect(seen).toEqual([["for i in 1 2; do echo $i; done", here], ["npm test; echo $?", here], ["touch ~/x", false], ["touch ~/x", false], ["make", false], ["make", false], ["docker compose up", false], ["Connect to example.com", false], ["Write /etc/x", false]])
+})
+
+test("work that comes during the first look for agents waits for the first one that can do it", async () => {
+  const gates = [claude, codex].map(() => Promise.withResolvers<void>()), row = { name: "x", state: "ready" as const, models: [{ id: "claude-opus-5-6", name: "Opus", efforts: [] }, { id: "gpt-6.3-astra", name: "Astra", efforts: [] }] }
+  const ports = [claude, codex].map((p, i) => ({ ...p, detect: async () => { await gates[i]!.promise; return row } })), router = new Router(new Store(":memory:"), ports)
+  void router.detect(); const found = router.find("think", {}); expect(await Promise.race([found, Bun.sleep(30).then(() => "waits")])).toBe("waits")
+  gates[1]!.resolve(); expect(await found).toMatchObject({ port: { id: "codex" } }); gates[0]!.resolve(); router.close()
+  const none = new Router(new Store(":memory:"), ports.map((p) => ({ ...p, detect: async () => ({ name: "x", state: "missing" as const, models: [] }) }))); void none.detect(); expect(await none.find("talk", {})).toHaveProperty("why"); none.close()
 })
