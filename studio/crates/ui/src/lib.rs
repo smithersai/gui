@@ -114,6 +114,7 @@ pub enum Event<T> {
         id: u64,
         event: Speech,
     },
+    /// One sentence for the person. The words after `Run: ` are a command, which the page can copy.
     Notice(String),
 }
 

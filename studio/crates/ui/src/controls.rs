@@ -3,8 +3,8 @@ use std::panic::Location;
 
 use super::*;
 use gpui::{
-    ClickEvent, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria, ScrollStrategy,
-    Stateful, Text, div, img, px, rgb, svg, uniform_list,
+    ClickEvent, ClipboardItem, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria,
+    ScrollStrategy, Stateful, Text, div, img, px, rgb, svg, uniform_list,
 };
 use studio_model::{Problem, Repo, Status};
 
@@ -257,6 +257,13 @@ impl<P: Port> Render for WorkingPage<P> {
                 row()
                     .px(px(20.))
                     .child(note(message).min_w_0().flex_1().text_color(rgb(RED)))
+                    .children(message.split_once("Run: ").map(|(_, command)| {
+                        let command = command.to_owned();
+                        button("copy", "Copy command", true, move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                        })
+                        .flex_none()
+                    }))
                     .child(
                         button(
                             "dismiss",

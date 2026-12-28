@@ -62,8 +62,8 @@ impl Host {
         if !self.home.join("settings.json").exists() {
             return Err(format!(
                 "Choose a repository first. Run: {} {} init --repo PATH",
-                program.bun.display(),
-                program.entry.display()
+                quoted(&program.bun),
+                quoted(&program.entry)
             ));
         }
         let started = self.start(program);
@@ -158,6 +158,16 @@ fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
         .read_to_string(&mut text)
         .ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// One word of a command that a person pastes into a shell.
+fn quoted(path: &Path) -> String {
+    let path = path.display().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+".contains(c);
+    if path.chars().all(plain) {
+        return path;
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
 }
 
 /// The host explains a refused start in one sentence.

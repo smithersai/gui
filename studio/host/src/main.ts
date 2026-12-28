@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { homedir } from "node:os"
-import { basename, join, resolve } from "node:path"
+import { basename, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
@@ -24,7 +24,14 @@ import { loadBrowser } from "./assets.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
 
 const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
-const USAGE = `Usage: studio <init|check|serve|pair|mcp|status|stop> [--home PATH]
+/** Studio installs no command of its own, so a next step repeats the way that the person started this one. */
+const quoted = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
+const near = relative(process.cwd(), process.argv[1] ?? "")
+const PROGRAM = [process.argv0, near.startsWith("..") ? process.argv[1] ?? "" : near].map(quoted).join(" ")
+const HOME = join(homedir(), "Library", "Application Support", "Smithers Studio")
+const next = (home: string, command: string): string =>
+  `${PROGRAM} ${command}${home === HOME ? "" : ` --home ${quoted(home)}`}`
+const USAGE = `Usage: ${PROGRAM} <init|check|serve|pair|mcp|status|stop> [--home PATH]
   init --repo PATH   write a settings file for one repository, then review it
   check              explain the settings and test every account
   serve              run the host until it is stopped
@@ -65,7 +72,7 @@ async function readSession(home: string): Promise<Session | null> {
 
 async function requireSession(home: string): Promise<Session> {
   const session = await readSession(home)
-  if (session === null) throw new Stop("Studio is not running. Start it with: studio serve")
+  if (session === null) throw new Stop(`Studio is not running. Start it with: ${next(home, "serve")}`)
   return session
 }
 
@@ -103,10 +110,11 @@ async function mcp(home: string, agent: string): Promise<void> {
   await done.promise
 }
 
+/** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
 function find(name: string): string | null {
   for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
     const path = join(folder, name)
-    if (folder !== "" && existsSync(path)) return realpathSync(path)
+    if (folder !== "" && existsSync(path)) return path
   }
   return null
 }
@@ -125,10 +133,11 @@ function init(home: string, repo: string | undefined): void {
   }
   const folders = ["src/", "lib/", "app/", "test/", "tests/", "docs/"].filter((name) => existsSync(join(path, name)))
   const claude = find("claude")
+  const [name, email] = [gitConfig(path, "user.name"), gitConfig(path, "user.email")]
   const id = basename(path).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "repository"
   const settings = {
     version: 1,
-    author: { name: gitConfig(path, "user.name") || "Your name", email: gitConfig(path, "user.email") || "you@example.com" },
+    author: { name: name || "Your name", email: email || "you@example.com" },
     repositories: [{ id, name: basename(path), path, folders: folders.length > 0 ? folders : ["./"] }],
     models: [{
       id: "opus", name: "Claude Opus", role: "build", family: "opus", model: "claude-opus-5-6", effort: "xhigh",
@@ -141,10 +150,15 @@ function init(home: string, repo: string | undefined): void {
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" })
   say(`Wrote ${file}`)
   say("Review it before you start.")
-  say(`1. ${settings.repositories[0]?.folders.join(" ")} in ${id} may be sent to the model and changed in private copies.`)
-  say("2. Set client.login to the address that is signed in to Claude Code.")
-  say(`3. Add these words to "confirmed" once each one is true. ${CONFIRMATIONS["claude-max"].join(", ")}`)
-  say("Then run: studio check")
+  const steps = [
+    `${settings.repositories[0]?.folders.join(" ")} in ${id} may be sent to the model and changed in private copies.`,
+    name === "" || email === "" ? "Set author to your name and address, because the commits carry them." : "",
+    claude === null ? "Set client.program to the path of Claude Code. It was not found." : "",
+    "Set client.login to the address that is signed in to Claude Code.",
+    `Add these words to "confirmed" once each one is true. ${CONFIRMATIONS["claude-max"].join(", ")}`
+  ].filter((step) => step !== "")
+  for (const [index, step] of steps.entries()) say(`${index + 1}. ${step}`)
+  say(`Then run: ${next(home, "check")}`)
 }
 
 async function check(home: string): Promise<void> {
@@ -205,7 +219,7 @@ async function main(): Promise<number> {
     return 2
   }
   const [command, name] = words
-  const home = resolve(values.home ?? join(homedir(), "Library", "Application Support", "Smithers Studio"))
+  const home = resolve(values.home ?? HOME)
   if (words.length !== (command === "mcp" ? 2 : 1) || (values.repo !== undefined && command !== "init")) {
     process.stderr.write(`${USAGE}\n`)
     return 2

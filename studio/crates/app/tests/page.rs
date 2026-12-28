@@ -337,6 +337,21 @@ fn a_crashed_host_comes_back_and_never_repeats_the_prompt(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_first_start_without_settings_offers_the_command_to_copy(cx: &mut TestAppContext) {
+    let place = Place::new("first");
+    let host = place.host(0);
+    fs::remove_file(place.home.join("settings.json")).unwrap();
+    let mut app = App::open(host, cx);
+    app.cx.run_until_parked();
+    assert!(app.page().contains("Choose a repository first. Run: "));
+    app.choose("Copy command");
+    let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap();
+    assert!(copied.starts_with('/') && copied.ends_with("entry.ts init --repo PATH"));
+    assert!(place.pid().is_none());
+}
+
+#[gpui::test]
 fn a_host_that_a_person_stops_stays_stopped_until_they_reconnect(cx: &mut TestAppContext) {
     let place = Place::new("stop");
     let mut app = App::open(place.host(0), cx);

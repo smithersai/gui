@@ -108,9 +108,18 @@ fn without_settings_or_a_program_the_person_learns_what_to_do() {
     let mut host = host(&folder, "touch \"$5/started\"");
     fs::remove_file(host.home.join("settings.json")).unwrap();
     let said = problem(&host);
-    assert!(
-        said.starts_with("Choose a repository first. Run: ") && said.ends_with("init --repo PATH"),
-        "{said}"
+    let bun = &host.program.as_ref().unwrap().bun;
+    assert_eq!(
+        said,
+        format!(
+            "Choose a repository first. Run: {} /entry.ts init --repo PATH",
+            bun.display()
+        )
+    );
+    // The app bundle has a space in its name, and a name can have a quote.
+    assert_eq!(
+        quoted(Path::new("/Ada's/Smithers Studio.app/bun")),
+        r"'/Ada'\''s/Smithers Studio.app/bun'"
     );
     assert!(!host.home.join("started").exists() && !host.crashed());
     host.program = None;

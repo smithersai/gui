@@ -1,9 +1,9 @@
 /** Runs the real command line in its own process, the way a person and the native app do. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
-import { type ChildProcess, spawn } from "node:child_process"
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { fingerprint, makeProject, Peer } from "./support/scripted.ts"
+import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
 
@@ -43,6 +43,13 @@ const studio = (home: string, ...words: string[]): Promise<Result> => {
   child.stdin?.end()
   return result
 }
+/** Runs a command that the program printed exactly as a person would paste it. */
+const paste = (home: string, text: string): Result => {
+  const command = /(?:Then run|Start it with): (.+)\n$/.exec(text)?.[1] ?? "false"
+  const env = { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
+  const { status, stderr, stdout } = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8", env })
+  return { code: status, out: stdout, err: stderr }
+}
 async function until(holds: () => boolean): Promise<void> {
   for (let waited = 0; !holds(); waited += 10) {
     if (waited > 20_000) throw new Error("waited too long")
@@ -78,6 +85,31 @@ test("init writes private settings that allow nothing until a person confirms it
   expect(again.err).toStartWith("Settings already exist at ")
   expect(readFileSync(file, "utf8")).toBe(text)
   expect(fingerprint(project)).toEqual(before)
+})
+
+test("init names what is missing, and the next command works as it is printed", async () => {
+  const { home, project } = place()
+  // Claude Code keeps a link that every update moves, and it removes old versions.
+  const [link, version] = [join(dirname(home), ".local/bin/claude"), join(dirname(home), "claude-1")]
+  mkdirSync(dirname(link), { recursive: true })
+  writeFileSync(version, "")
+  symlinkSync(version, link)
+  // A space is in the path of every app bundle and of the usual home folder.
+  const spaced = join(dirname(home), "Smithers Studio")
+  const { out } = await studio(spaced, "init", "--repo", project)
+  const { author, models } = JSON.parse(readFileSync(join(spaced, "settings.json"), "utf8"))
+  expect(models[0].client.program).toBe(link)
+  expect(author).toEqual({ name: "Your name", email: "you@example.com" })
+  expect(out).toContain("Set author to your name and address, because the commits carry them.")
+  expect(paste(home, out)).toMatchObject({ code: 1, err: "No model is ready yet, so tasks cannot start. Everything else works.\n" })
+
+  // The names that Git knows need no step, and a missing client does.
+  rmSync(link)
+  rmSync(spaced, { recursive: true })
+  for (const [key, value] of [["user.name", "Ada"], ["user.email", "ada@example.com"]] as const) git(project, "config", key, value)
+  const again = await studio(spaced, "init", "--repo", project)
+  expect(again.out).not.toContain("Set author")
+  expect(again.out).toContain("Set client.program to the path of Claude Code. It was not found.")
 })
 
 test("serve prints one line, serves both surfaces and ends on request", async () => {
@@ -126,7 +158,10 @@ test("serve prints one line, serves both surfaces and ends on request", async ()
   expect(await studio(home, "stop")).toMatchObject({ code: 0, err: "" })
   // Nothing but the ready line was ever printed, so the native app can read it safely.
   expect(await host.result).toEqual({ code: 0, out: `${JSON.stringify(ready)}\n`, err: "" })
-  expect((await studio(home, "status")).err).toBe("Studio is not running. Start it with: studio serve\n")
+  const { err } = await studio(home, "status")
+  expect(err).toStartWith("Studio is not running. Start it with: ")
+  rmSync(join(home, "settings.json"))
+  expect(paste(home, err).err).toBe(`There is no settings file at ${join(home, "settings.json")}\n`)
 })
 
 test("stop never ends a program that got the process id of a dead host", async () => {
@@ -143,7 +178,8 @@ test("stop never ends a program that got the process id of a dead host", async (
   cleanups.push(() => bystander.kill("SIGKILL"))
   writeFileSync(session, JSON.stringify({ ...JSON.parse(readFileSync(session, "utf8")), pid: bystander.pid }))
   for (const command of ["stop", "status", "pair"]) {
-    expect(await studio(home, command)).toEqual({ code: 1, out: "", err: "Studio is not running. Start it with: studio serve\n" })
+    const { code, err, out } = await studio(home, command)
+    expect([code, out, err.startsWith("Studio is not running. ")]).toEqual([1, "", true])
   }
   expect([bystander.exitCode, bystander.signalCode]).toEqual([null, null])
   // The next host starts over the remains.
@@ -156,7 +192,7 @@ test("a wrong command explains itself and starts nothing", async () => {
   const { home } = place()
   for (const words of [[], ["fly"], ["serve", "now"], ["mcp"], ["stop", "--repo", "/tmp"], ["serve", "--force"]]) {
     const found = await studio(home, ...words)
-    expect([found.code, found.out, found.err.startsWith("Usage: studio ")]).toEqual([2, "", true])
+    expect([found.code, found.out, found.err.startsWith("Usage: ")]).toEqual([2, "", true])
   }
   expect((await studio(home, "serve")).err).toBe(`There is no settings file at ${join(home, "settings.json")}\n`)
   expect((await studio(home, "init")).err).toBe("Name the repository with --repo PATH.\n")
