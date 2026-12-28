@@ -81,6 +81,19 @@ test("a person takes a task from the browser to a branch", async () => {
   expect(await tab.read("JSON.stringify(localStorage) + location.href + document.cookie")).not.toContain(host.tokens.web)
 })
 
+test("a short task fills the window, with the request row at the bottom", async () => {
+  const { chrome, host } = await open(60_000)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  await request(tab)
+  await tab.shows("Edit request")
+  // No banner shows here. The rail and the request row still end where the window ends.
+  const ends = await tab.read<Array<number>>(`[".rail", ".composer"].map((name) => Math.round(innerHeight - document.querySelector(name).getBoundingClientRect().bottom))`)
+  await picture(tab, "short-task")
+  expect(ends).toEqual([0, 0])
+  expect(tab.problems).toEqual([])
+})
+
 test("the native app starts, the browser continues and a reload keeps the draft", async () => {
   const { base, chrome, host } = await open(1_000)
   const native = await Peer.native(host.socket, host.tokens.native)

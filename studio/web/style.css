@@ -169,7 +169,7 @@ small, .meta { font-size: 13px; line-height: 1.5; color: var(--muted) }
 .connection { color: var(--muted); font-size: 13px }
 .banner { padding: 8px var(--inset); border-bottom: 1px solid var(--line); background: var(--wash) }
 .banner:empty { display: none }
-.workspace { display: grid; grid-template-columns: 224px minmax(0, 1fr); min-height: 0 }
+.workspace { grid-row: 3; display: grid; grid-template-columns: 224px minmax(0, 1fr); min-height: 0 }
 .workspace.alone { grid-template-columns: minmax(0, 1fr) }
 .rail {
   min-width: 0;
