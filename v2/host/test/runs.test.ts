@@ -41,7 +41,7 @@ describe.concurrent("one agent", () => {
   }))
   test("a risky call waits for a person", withRig(async (r) => {
     const id = r.start(agent("fix", "@permit git push")), [ask, row] = await r.question(); expect(row).toMatchObject({ title: "git push", run: id, step: "fix" }); expect(r.store.get("run", id)!.state).toBe("waiting")
-    r.asks.answer(ask, "yes", row.subject); expect((await r.over(id)).state).toBe("done"); expect(r.runs.report(id, "fix")).toBe("allowed")
+    r.answer(ask, "yes"); expect((await r.over(id)).state).toBe("done"); expect(r.runs.report(id, "fix")).toBe("allowed")
   }))
 })
 
@@ -66,7 +66,7 @@ describe.concurrent("several steps", () => {
   test("a review comes from another provider than the work", withRig(async (r) => { const run = await r.over(r.start(agent("build", "@write c.txt x", { use: { agent: "codex", model: "sol" } }), agent("review", "@say fine", { role: "review", hands: "read", needs: ["build"] }))); expect(run.steps[0]!.agent).not.toBe(run.steps[1]!.agent) }))
   test("operations and questions are steps too", withRig(async (r) => {
     const id = r.start({ id: "q", title: "Ship it?", kind: "ask" }, { id: "o", title: "o", kind: "op", op: "thing", args: { x: 1 }, needs: ["q"] }, { id: "bad", title: "bad", kind: "op", op: "boom" }), [ask, row] = await r.question()
-    expect(() => r.asks.answer(ask, "yes", "other")).toThrow("changed after you read it"); r.asks.answer(ask, "yes", row.subject); r.asks.answer(ask, "yes", row.subject); expect(() => r.asks.answer(ask, "no", row.subject)).toThrow("already Allow")
+    expect(() => r.asks.answer(ask, "yes", row.subject)).toThrow("just appeared"); expect(() => r.asks.answer(ask, "yes", "other")).toThrow("changed after you read it"); r.answer(ask, "yes"); r.answer(ask, "yes"); expect(() => r.answer(ask, "no")).toThrow("already Allow")
     expect(states(await r.over(id))).toEqual({ q: "done", o: "done", bad: "failed" }); expect(JSON.parse(r.runs.report(id, "o"))).toEqual({ op: "thing", args: { x: 1 } })
   }))
   test("a command cannot write outside the folder", withRig(async (r) => {

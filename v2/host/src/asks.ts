@@ -13,6 +13,7 @@ const sorted = (x: Json | undefined): string =>
 /** The digest of a value. The order of keys does not change it. */
 export const digest = (x: Json): string => createHash("sha256").update(sorted(x)).digest("hex").slice(0, 32)
 
+export const SOON = 400
 export const YES_NO: Choice[] = [{ id: "yes", label: "Allow", style: "main" }, { id: "no", label: "Don't allow", style: "plain" }]
 export type Question = { id?: string; space: string; run?: string; step?: string; title: string; body?: string; choices?: Choice[]; subject: Json; does?: Ask["does"]; /** The scope that shows it. */ scope?: string }
 
@@ -58,6 +59,11 @@ export class Asks {
     this.#tell(id, "")
   }
 
+  /** A client drew this version of the question. */
+  seen(id: string, subject: string): void {
+    const ask = this.store.get("ask", id)
+    if (ask?.state === "open" && ask.subject === subject && ask.seen === undefined) this.store.change((tx) => tx.edit("ask", id, { seen: Date.now() }))
+  }
   /** Records one answer. The first one counts. The caller performs `does` when the answer allows it. */
   answer(id: string, choice: string, subject: string): Ask {
     const ask = this.store.get("ask", id)
@@ -66,6 +72,8 @@ export class Asks {
     if (ask.state === "stale") throw new Refusal("stale", ask.note ?? "That question is no longer open.")
     if (ask.subject !== subject) throw new Refusal("stale", "The question changed after you read it. Read it again.")
     if (!ask.choices.some((c) => c.id === choice)) throw new Refusal("args", "That is not one of the choices.")
+    // A press that lands within this time was meant for what was under the pointer before.
+    if (ask.seen === undefined || Date.now() - ask.seen < SOON) throw new Refusal("soon", "The question just appeared. Read it, then answer.")
     const next: Ask = { ...ask, state: "answered", answer: choice }
     this.store.change((tx) => tx.put("ask", id, next))
     this.#tell(id, choice)

@@ -75,6 +75,6 @@ describe.concurrent("git", () => {
     const d = project(), out = temp("out-"); put(out, "t.txt", "safe\n"); const repo = await Repo.open(d, temp("data-"))
     mkdirSync(join(d, "in")); put(join(d, "in"), "t.txt", "safe\n"); const a = await repo.snapshot("a"); put(join(d, "in"), "t.txt", "bad\n"); const b = await repo.snapshot("b")
     rmSync(join(d, "in"), { recursive: true }); symlinkSync(out, join(d, "in"))
-    await expect(repo.apply(a, b)).rejects.toThrow(); expect(read(out, "t.txt")).toBe("safe\n")
+    expect(await repo.apply(a, b).then(() => "fine", () => "refused")).toBe("refused"); expect(read(out, "t.txt")).toBe("safe\n")
   })
 })

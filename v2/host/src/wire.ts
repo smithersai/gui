@@ -35,6 +35,8 @@ export type Ask = {
   /** A digest of exactly what a choice will do. An answer must repeat it. */
   subject: string
   state: "open" | "answered" | "stale"; answer?: string; note?: string; at: number
+  /** When a client drew it. An answer counts only some time after this. */
+  seen?: number
   /** The operation that the first choice performs. The host reads it. Clients do not send it. */
   does?: { op: string; args: Args }
 }

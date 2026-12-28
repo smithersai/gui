@@ -29,7 +29,7 @@ export function project(files: Record<string, string> = { "a.txt": "1\n2\n3\n4\n
   sh(d, "git add -A; git commit -qm one")
   return d
 }
-export type Rig = { store: Store; asks: Asks; router: Router; runs: Runs; meter: Meter; folder: string; data: string; space: string; ended: string[]; warnings: string[]; over(run: string, ms?: number): Promise<Run>; question(ms?: number): Promise<[string, Ask]>; read(file: string): string; notes(scope: string): string[]; start(...steps: Job[]): string; until<T>(f: () => T | undefined | false, ms?: number): Promise<T>; close(): Promise<void> }
+export type Rig = { store: Store; asks: Asks; router: Router; runs: Runs; meter: Meter; folder: string; data: string; space: string; ended: string[]; warnings: string[]; over(run: string, ms?: number): Promise<Run>; answer(ask: string, choice: string): void; question(ms?: number): Promise<[string, Ask]>; read(file: string): string; notes(scope: string): string[]; start(...steps: Job[]): string; until<T>(f: () => T | undefined | false, ms?: number): Promise<T>; close(): Promise<void> }
 
 export const agent = (id: string, brief: string, more: Partial<Job> = {}): Job => ({ id, title: id, kind: "agent", brief, ...more })
 export const states = (run: { steps: { id: string; state: string }[] }) => Object.fromEntries(run.steps.map((s) => [s.id, s.state]))
@@ -57,6 +57,7 @@ export async function rig(more: Partial<RunsOptions> & { folder?: string; data?:
     over: (id, ms) => until(() => { const r = store.get("run", id)!; return isOver(r.state) && ended.includes(id) && r }, ms),
     read: (f) => readFileSync(join(folder, f), "utf8"), start: (...steps) => runs.start({ space, title: "T", steps }),
     notes: (scope) => store.page(scope).items.filter((i) => i[2].kind === "note").map((i) => i[3]),
+    answer: (id, choice) => { const a = store.get("ask", id)!; if (a.state === "open") store.change((tx) => tx.edit("ask", id, { seen: 1 })); asks.answer(id, choice, a.subject) },
     question: (ms) => until(() => store.all("ask").find(([, a]) => a.state === "open"), ms),
     close: async () => { const over = runs.close(); router.close(); await (await engine)?.close(); await over; store.close(); if (!more.data) rmSync(data, { recursive: true, force: true }) }
   }

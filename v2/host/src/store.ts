@@ -12,6 +12,8 @@ import { dirname } from "node:path"
 import { type Del, type Item, type Json, type Put, type Table, type Tables, PAGE } from "./wire.ts"
 
 const FLUSH_MS = 100
+/** A page ends early when its text is longer than this, so that one frame never blocks a slow line for long. */
+const PAGE_BYTES = 512 * 1024
 /** How many batches a client can miss and still resume without a full copy. */
 const KEPT_BATCHES = 2048
 /** The rows of these tables fit in memory. Items do not, so they are read by page. */
@@ -46,7 +48,7 @@ export class Store {
   readonly #batches: Batch[] = []
   readonly #listeners = new Set<Listener>()
   #flush: Timer | undefined
-  #open: { put: Put[]; del: Del[] } | undefined
+  #open: { put: Put[]; del: Del[]; text: { id: string; scope: string; s: string }[] } | undefined
   readonly #n = new Map<string, number>()
 
   constructor(readonly path: string) {
@@ -103,7 +105,7 @@ export class Store {
   /** Runs `work` as one transaction and one published batch. A nested call joins the outer one. */
   change<R>(work: (tx: Tx) => R): R {
     if (this.#open) return work(this.#tx)
-    const open = this.#open = { put: [] as Put[], del: [] as Del[] }
+    const open = this.#open = { put: [] as Put[], del: [] as Del[], text: [] as { id: string; scope: string; s: string }[] }
     const undo: [Table, string, Held | undefined][] = []
     this.#undo = undo
     let result: R
@@ -123,6 +125,8 @@ export class Store {
       this.#batches.push(batch)
       if (this.#batches.length > KEPT_BATCHES) this.#batches.shift()
       for (const l of this.#listeners) l.batch(batch)
+      // A row says how long its text is. The words follow it.
+      for (const t of open.text) for (const l of this.#listeners) l.text(t.id, t.scope, 0, t.s)
     }
     return result
   }
@@ -161,10 +165,10 @@ export class Store {
   }
 
   /** Adds an item at the end of a scope. Text given here is complete unless `live` is true. */
-  add(tx: Tx, item: Omit<Item, "n" | "len" | "live" | "at"> & { live?: boolean }, text = ""): string {
-    const id = newId("i"), len = Buffer.byteLength(text), live = item.live === true
+  add(tx: Tx, item: Omit<Item, "n" | "len" | "live" | "at"> & { live?: boolean }, words = ""): string {
+    const id = newId("i"), text = words.toWellFormed(), len = Buffer.byteLength(text), live = item.live === true
     tx.put("item", id, { ...item, n: this.next(item.scope), len, live, at: Date.now() })
-    if (len > 0) this.db.query("INSERT INTO body (item, at, s) VALUES (?, 0, ?)").run(id, text)
+    if (len > 0) { this.db.query("INSERT INTO body (item, at, s) VALUES (?, 0, ?)").run(id, text); this.#open!.text.push({ id, scope: item.scope, s: text }) }
     if (live) this.#live.set(id, { scope: item.scope, len, saved: len, tail: "", surrogate: "" })
     return id
   }
@@ -219,11 +223,14 @@ export class Store {
   page(scope: string, before = Number.MAX_SAFE_INTEGER, limit = PAGE): { items: (readonly [string, number, Item, string])[]; more: boolean } {
     const rows = this.db.query<{ id: string; rev: number; json: string }, [string, number, number]>(
       "SELECT id, rev, json FROM item WHERE scope = ? AND n < ? ORDER BY n DESC LIMIT ?").all(scope, before, limit + 1)
-    const items = rows.slice(0, limit).reverse().map(({ id, rev, json }) => {
-      const s = this.text(id)
-      return [id, rev, { ...(JSON.parse(json) as Item), len: Buffer.byteLength(s) }, s] as const
-    })
-    return { items, more: rows.length > limit }
+    const items: (readonly [string, number, Item, string])[] = []
+    let room = PAGE_BYTES
+    for (const { id, rev, json } of rows.slice(0, limit)) {
+      const s = this.text(id), len = Buffer.byteLength(s)
+      if (items.length > 0 && (room -= len) < 0) break
+      items.push([id, rev, { ...(JSON.parse(json) as Item), len }, s])
+    }
+    return { items: items.reverse(), more: rows.length > items.length }
   }
 
   /** Every row that a new client needs. Old settled rows are left out and can be read by id. */
