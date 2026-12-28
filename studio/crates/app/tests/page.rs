@@ -162,12 +162,9 @@ fn bun() -> PathBuf {
 }
 
 impl App {
+    /// The place has one repository and one model, so nothing needs a choice.
     fn start(&mut self, request: &str) {
         self.cx.simulate_input(request);
-        self.choose("Choose repository");
-        self.choose("Use repository");
-        self.choose("Models");
-        self.choose("Use this model");
         self.choose("Start");
     }
 
@@ -272,6 +269,48 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
         place.base
     );
     assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn one_repository_and_one_model_need_no_choice_until_one_changes_under_a_request(
+    cx: &mut TestAppContext,
+) {
+    let place = Place::new("only");
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    assert!(app.page().contains("Orchard / main"), "{}", app.page());
+    let commit = |app: &mut App| {
+        let words = ["commit", "-q", "--allow-empty", "-m", "Someone else's work"];
+        git(&place.project, &words);
+        let head = git(&place.project, &["rev-parse", "HEAD"]);
+        app.until("the host reads the commit", |live| {
+            live.model().repos()[0].base == head
+        });
+        head
+    };
+    // Nobody wrote anything yet, so the empty request follows the repository.
+    let base = commit(&mut app);
+    assert!(
+        app.page().contains(&format!("Base {base}")),
+        "{}",
+        app.page()
+    );
+    app.start(REQUEST);
+    assert_eq!(app.arrive(Phase::Review).plan.base, base);
+
+    // A person who already wrote something looks at the new commit first.
+    app.choose("+   New work");
+    app.cx.simulate_input("the next idea");
+    let base = commit(&mut app);
+    let review = "Review the repository and choose its current base.";
+    assert!(app.page().contains(review), "{}", app.page());
+    app.choose("Orchard / main");
+    app.choose("Use repository");
+    app.choose("Models");
+    app.choose("Selected");
+    assert!(!app.page().contains(review));
+    assert!(app.page().contains(&format!("Base {base}")));
+    assert_eq!(app.text(), "the next idea");
 }
 
 #[gpui::test]

@@ -1,4 +1,4 @@
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 
 use super::*;
 use crate::testing::{Folder, mode, until};
@@ -65,6 +65,10 @@ fn a_dead_host_is_replaced_by_one_that_outlives_this_app() {
     let socket = leave_files(&host.home);
     assert!(host.crashed());
     drop(UnixListener::bind(&socket).unwrap());
+    // A program that another test starts at this moment holds a copy of the listener for a while.
+    until("the socket is dead", || {
+        UnixStream::connect(&socket).is_err()
+    });
     assert_eq!(
         problem(&host),
         "The Studio host ended right after its start."

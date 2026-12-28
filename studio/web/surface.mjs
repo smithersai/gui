@@ -737,6 +737,15 @@ export function mount(root, port) {
     draw()
   }
 
+  /** With one repository or one model there is nothing to choose. After a change the person looks again,
+   * unless the request is still empty. */
+  function chooseOnly(state) {
+    if (state.id != null || state.warning && state.draft.text) return
+    const models = view.routes.filter(executable)
+    if (!state.repo && view.repos.length === 1) Object.assign(state, { repo: view.repos[0].id, warning: "" })
+    if (!state.route && models.length === 1) Object.assign(state, { route: models[0].id, warning: "" })
+  }
+
   function syncDestinations() {
     const state = current
     const repo = repos.get(state.repo)
@@ -753,8 +762,9 @@ export function mount(root, port) {
       state.warning = "The model route changed. Review the account and destination again."
       state.version++
     }
-    if (state.repo && !state.repoStamp) state.repoStamp = choiceOf(repo)
-    if (state.route && !state.routeStamp) state.routeStamp = choiceOf(route)
+    chooseOnly(state)
+    if (state.repo && !state.repoStamp) state.repoStamp = choiceOf(repos.get(state.repo))
+    if (state.route && !state.routeStamp) state.routeStamp = choiceOf(routes.get(state.route))
     if (view.repos !== lastRepoRows) {
       options(repoSelect, "Choose repository", view.repos, repoLabel, state.repo)
       lastRepoRows = view.repos

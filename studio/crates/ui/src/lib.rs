@@ -159,6 +159,26 @@ impl Place {
         self.given = given;
     }
 
+    /// With one repository or one model there is nothing to choose. After a change the person looks
+    /// again, unless the request is still empty.
+    fn choose_only(&mut self, model: &Model) {
+        let draft = &mut self.draft;
+        let empty = draft.text.is_empty();
+        if let [repo] = model.repos()
+            && repo.ready
+            && (empty || draft.target.is_none())
+        {
+            draft.target = Some((repo.id.clone(), repo.base.clone()));
+        }
+        let mut models = model.routes().iter().filter(|route| works(route));
+        if let (Some(route), None) = (models.next(), models.next())
+            && route.ready
+            && (empty || draft.route.is_none())
+        {
+            draft.route = Some(route.clone());
+        }
+    }
+
     /// Whether the person has changed anything. Moving the caret changes nothing.
     fn edited(&self) -> bool {
         let (now, given) = (&self.draft, &self.given);
@@ -206,8 +226,12 @@ impl Draft {
     }
 }
 
+fn works(route: &Route) -> bool {
+    matches!(route.role, Role::Build | Role::Ui)
+}
+
 fn runnable(route: &Route) -> bool {
-    route.ready && matches!(route.role, Role::Build | Role::Ui)
+    route.ready && works(route)
 }
 
 enum Sheet {
@@ -529,6 +553,9 @@ impl<P: Port> WorkingPage<P> {
         let next = {
             let live = self.port.borrow();
             let model = live.model();
+            if self.key.is_none() && model.is_live() {
+                self.here.choose_only(model);
+            }
             self.current(model)
                 .filter(|task| !self.here.draft.bound_to(task) && !self.here.edited())
                 .map(|task| Draft::for_task(task, model))

@@ -167,6 +167,28 @@ test("a choice stays when only its status changes", async () => {
   expect(git(project, "rev-parse", "HEAD")).not.toBe(base)
 })
 
+test("one repository and one model need no choice, until one of them changes under a request", async () => {
+  const { chrome, host, project } = await open(0)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  const chosen = (row: string) => tab.until(`${row} is chosen`, `[...document.querySelectorAll("select")].some((item) => item.checkVisibility() && item.selectedOptions[0].innerText.includes(${JSON.stringify(row)}))`)
+  await chosen("Orchard / main")
+  await chosen("builder-1")
+  // Nobody wrote anything yet, so the empty request follows the repository.
+  git(project, "commit", "-q", "--allow-empty", "-m", "Work before the request")
+  const base = git(project, "rev-parse", "HEAD")
+  await tab.until("the request follows the repository", `document.body.innerText.includes(${JSON.stringify(base)})`)
+  await chosen("Orchard / main")
+  await tab.type("#request", REQUEST)
+  await tab.click("Start")
+  await tab.shows("+export const limit = 40")
+  await tab.click("Create branch…")
+  await tab.click("Review decision…")
+  await tab.shows("Nothing is pushed.")
+  await tab.read(`document.querySelector("dialog[open] summary").click()`)
+  await tab.shows(base)
+})
+
 test("a crashed host is found again and the prompt is not repeated", async () => {
   const { chrome, home, host, project, prompts } = await open(60_000)
   const tab = await chrome.visit(host.url)
