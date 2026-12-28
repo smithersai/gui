@@ -26,6 +26,7 @@ Smithers 1.0 incremental CI and software factory for `smithersai/gui`.
 | `//libsmithers:test-build-script` | test | all | `zig test libsmithers/build.zig` (macOS SDK libsqlite3 slice selection) |
 | `//libsmithers:fmt` | test | all | `zig fmt --check` on libsmithers sources |
 | `//.smithers:hygiene` | test | all | Zig pin agreement, shell script syntax, factory JSON (`checks/repo-hygiene.mjs`) |
+| `//.smithers:release-test` | test | all | `bun test ./scripts/release.test.ts` with staged release fixtures and no external services |
 | `//.smithers:workflows-test` | test | all | `bun test` for the dependency-free workflow helpers (`parsing.ts`, `routing.ts`) |
 | `//.smithers:factory-check` | build, lint | all | `factory.json` and `home.json` match `FACTORY.ts` and the discovered flows |
 | `//.smithers:factory-write` | build, lint | all | regenerates `factory.json` and `home.json` with `--write` |
