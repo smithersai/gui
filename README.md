@@ -158,7 +158,7 @@ The project uses `build.zig` as a Makefile-style entrypoint. All common tasks go
 | Command | What it does |
 |---|---|
 | `zig build` | Build everything needed to run the macOS app (`libsmithers` + `swift build`). Default step. |
-| `zig build run` | Build then launch `.build/debug/SmithersGUI`. |
+| `zig build run` | Build and launch `.build/debug/SmithersGUI` by default. Use `zig build run -Drelease=true` for `.build/release/SmithersGUI`. |
 | `zig build libsmithers` | Just the Zig core static library (`libsmithers/zig-out/lib/libsmithers.a`) and session helpers. |
 | `zig build libsmithers-ios` | Build `libsmithers-ios.xcframework` (iOS device + simulator slices). |
 | `zig build swift` | Just the Swift app via `swift build`. |
@@ -170,7 +170,7 @@ The project uses `build.zig` as a Makefile-style entrypoint. All common tasks go
 | `zig build everything-up` | Bring up the local Plue backend stack and launch `SmithersiOS` signed in on an iOS simulator. |
 | `zig build clean` | Run `swift package clean`. |
 
-Pass `-Drelease=true` to any build step for release-mode compilation.
+Pass `-Drelease=true` to `swift`, `run` or `xcode` for release-mode compilation. Run `sh scripts/test-build-run.sh` to check both launch paths using a stub Swift builder without opening the app.
 
 For incremental CI checks across `libsmithers`, `.smithers` hygiene/workflows, and the hermetic `Shared` SwiftPM package:
 

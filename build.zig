@@ -9,7 +9,7 @@
 //!   zig build libsmithers build the libsmithers static archive
 //!   zig build xcodegen  regenerate SmithersGUI.xcodeproj from project.yml
 //!   zig build clean     remove build artifacts
-//!   zig build run       build then launch .build/debug/SmithersGUI
+//!   zig build run       build and launch SmithersGUI (-Drelease=true for release)
 //!   zig build everything-up
 //!                       bring up the full dev stack: plue docker-compose
 //!                       backend, seed a test user/token, build SmithersiOS,
@@ -99,8 +99,8 @@ pub fn build(b: *std.Build) void {
     // Swift links -lghostty-fat from the xcframework. It's a ~200 MB build
     // output not shipped in the ghostty submodule, so fail loudly up front if
     // it's missing rather than dying inside the Swift linker.
-    const swift_build = b.addSystemCommand(&.{ "swift", "build" });
-    if (release) swift_build.addArgs(&.{ "-c", "release" });
+    const configuration = if (release) "release" else "debug";
+    const swift_build = b.addSystemCommand(&.{ "swift", "build", "-c", configuration });
     swift_build.step.dependOn(check_ghostty);
     swift_build.step.dependOn(libsmithers_step);
     const swift_step = b.step("swift", "Build SmithersGUI via `swift build`");
@@ -152,9 +152,10 @@ pub fn build(b: *std.Build) void {
     ghostty_step.dependOn(&ghostty_build.step);
 
     // ---- run ----------------------------------------------------------------
-    const run_cmd = b.addSystemCommand(&.{".build/debug/SmithersGUI"});
+    const executable = b.pathJoin(&.{ ".build", configuration, "SmithersGUI" });
+    const run_cmd = b.addSystemCommand(&.{executable});
     run_cmd.step.dependOn(&swift_build.step);
-    const run_step = b.step("run", "Build and run SmithersGUI (debug)");
+    const run_step = b.step("run", "Build and run SmithersGUI (-Drelease=true for release)");
     run_step.dependOn(&run_cmd.step);
 
     // ---- gtk (Linux shell) --------------------------------------------------
