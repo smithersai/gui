@@ -1,0 +1,509 @@
+/**
+ * One local harness attached to one open workspace. It speaks the Model Context Protocol as JSON-RPC 2.0
+ * over UTF-8 lines and offers a few plain tools on one repository, one base and one route.
+ *
+ *   const grant: Grant = {
+ *     id: "grant-7", caller: "harness-1", repo: "orchard", base, route: "opus",
+ *     may: ["start", "stop"], expiresAt: Date.now() + 3_600_000,
+ *   };
+ *   const revocation = new AbortController();
+ *   const attachment = openAttachment({
+ *     grant,
+ *     client: workspace.frame(credential, grant.id),
+ *     tasks: scopedTasks(() => workspace.service.view(), grant),
+ *     signal: revocation.signal,
+ *   });
+ *   const reason = await attachment.serve(input, output);
+ *
+ * A harness then sends lines such as these.
+ *
+ *   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"harness","version":"1"}}}
+ *   {"jsonrpc":"2.0","method":"notifications/initialized"}
+ *   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task__start","arguments":{"key":"unique-slugs-1","text":"Make project slugs unique"}}}
+ *   {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task__status","arguments":{}}}
+ *
+ * What the caller guarantees
+ * - The peer is authenticated and a person approved this exact grant before the attachment is opened.
+ * - Each connection gets its own attachment. A reconnect repeats the grant id, the caller, the frame
+ *   credential and the client name, so a repeated key finds its first answer. A grant id is never reused.
+ * - `input` and `output` are raw byte streams. `serve` owns them and closes both.
+ *
+ * What the harness can and cannot do
+ * - It sees every task in its scope, including those a person started there. A task that a person moves
+ *   to another route is out of reach at once.
+ * - It cannot confirm or decline a branch, choose a repository, base, route or branch name, or reach
+ *   settings, accounts, files or logs. Those tools do not exist here.
+ * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
+ *
+ * Revocation closes the connection and stops new work. Work that the host already accepted continues, and
+ * the person can stop it in Studio. An idle connection notices expiry at its next message.
+ */
+import { type Core, McpAdapter } from "@smthrs/app-core";
+import { createHash } from "node:crypto";
+import type { Readable, Writable } from "node:stream";
+import { AUTO_BRANCH, type FrameClient, type Reply, taskBranch } from "./catalog.ts";
+import {
+  isCommand, isTask, LIMITS, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
+} from "./domain.ts";
+import { StoreError } from "./store.ts";
+import type { JsonObject, Subject } from "./wire.ts";
+
+/** Leaves room for the largest task text with every byte escaped. */
+export const MAX_MESSAGE_BYTES = 128 * 1024;
+export const PAGE_SIZE = 20;
+/** What a person may allow in addition to reading status. */
+export const PERMISSIONS = ["text", "start", "revise", "stop", "recheck", "propose"] as const;
+export type Permission = (typeof PERMISSIONS)[number];
+
+export interface Grant {
+  /** Scopes the keys of all changes, across every connection of this grant. */
+  readonly id: string;
+  /** The authenticated identity of the harness. It never comes from a message. */
+  readonly caller: string;
+  readonly repo: string;
+  readonly base: string;
+  readonly route: string;
+  readonly may: readonly Permission[];
+  /** Host time in milliseconds from which nothing is allowed. */
+  readonly expiresAt: number;
+}
+
+export type Scope = Pick<Grant, "base" | "repo" | "route">;
+/** The part of the public projection that `scopedTasks` reads. */
+export interface PublicView {
+  readonly rows: readonly { readonly table: string; readonly row: unknown }[];
+}
+
+/** Why a connection ended. `closed` means that the peer left or the pipe broke. */
+export type End = "closed" | "revoked" | "expired" | "too_large";
+
+export interface AttachmentOptions {
+  readonly grant: Grant;
+  /** From `Workspace.frame`. It has no way to press. */
+  readonly client: FrameClient;
+  /** From `scopedTasks`. */
+  readonly tasks: () => readonly TaskRow[];
+  /** Aborting it revokes the grant. */
+  readonly signal: AbortSignal;
+  readonly now?: () => number;
+  /** Receives a fixed place and never private text. It must not throw. */
+  readonly onFault?: (where: string) => void;
+}
+
+export interface Attachment {
+  /** Answers one message, or null when nothing must be sent. Await each answer before the next message. */
+  readonly handle: (message: string | Uint8Array) => Promise<string | null>;
+  /** Not null once the connection must end. Every later message is ignored. */
+  readonly ended: () => End | null;
+  /** Serves one pair of pipes and resolves when the connection has ended and no call is in progress. */
+  readonly serve: (input: Readable, output: Writable) => Promise<End>;
+}
+
+type Id = string | number;
+type Change = Exclude<Permission, "text">;
+type Argument = "after" | "candidate" | "key" | "task" | "text";
+type Arguments = { readonly [name in Argument]?: string };
+type Outcome = "accepted" | "refused" | "unknown";
+interface Answer {
+  readonly isError: boolean;
+  readonly body: JsonObject;
+}
+interface Tool {
+  readonly name: "status" | Permission;
+  readonly title: string;
+  readonly description: string;
+  readonly required: readonly Argument[];
+  readonly optional?: readonly Argument[];
+}
+
+const NEWLINE = 0x0a;
+const MIN_KEY_LENGTH = 8;
+const KEY = /^[A-Za-z0-9._:-]{8,64}$/;
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const TASK_NAME = /^([^@]+)@([1-9][0-9]{0,14})$/;
+const RPC = {
+  parse: -32700, request: -32600, method: -32601, params: -32602, notReady: -32000, ended: -32001,
+} as const;
+
+const REPEAT = "Choose a new key for each new action. After a lost reply or an unknown outcome, " +
+  "send the same arguments with the same key.";
+const INSTRUCTIONS = [
+  "Studio runs coding tasks on one repository, base and route. A person sees every task, and only a person " +
+  "can confirm a branch.",
+  "A task is named id@revision. Pass the name back exactly as you received it, so you act on what you saw.",
+  "Outcome accepted means that the request is recorded, not that the work is done. Read task__status to follow it.",
+  "Outcome refused means that this call changed nothing.",
+  "Outcome unknown means that the request may have been recorded. Send the same tool, arguments and key again. " +
+  "A recorded request never runs twice.",
+].join("\n");
+
+const TOOLS: readonly Tool[] = [
+  {
+    name: "status",
+    title: "Read task status",
+    description: "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of " +
+      "next as after to read the next page. A task whose branch exists is only shown when you name it. " +
+      "definitionsChanged counts checks that passed after the change edited their own definition.",
+    required: [],
+    optional: ["task", "after"],
+  },
+  {
+    name: "text",
+    title: "Read task text",
+    description: "Returns the current scope of one task and its latest progress note.",
+    required: ["task"],
+  },
+  {
+    name: "start",
+    title: "Start a task",
+    description: "Starts a task from the complete description in text.",
+    required: ["key", "text"],
+  },
+  {
+    name: "revise",
+    title: "Revise a task",
+    description: "Replaces the whole scope of a task with text and starts its work again on the same route.",
+    required: ["key", "task", "text"],
+  },
+  {
+    name: "stop",
+    title: "Stop a task",
+    description: "Asks the running work of a task to stop. Read the status to see when it has ended.",
+    required: ["key", "task"],
+  },
+  {
+    name: "recheck",
+    title: "Run open checks again",
+    description: "Runs the checks and reviews again that failed or have no result. Take candidate from the status.",
+    required: ["key", "task", "candidate"],
+  },
+  {
+    name: "propose",
+    title: "Ask for a branch",
+    description: "Asks the person to create a local branch from candidate. Nothing is created until the person " +
+      "confirms it in Studio.",
+    required: ["key", "task", "candidate"],
+  },
+];
+
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isId = (value: unknown): value is Id => typeof value === "string" || Number.isSafeInteger(value);
+
+const result = (id: Id | null, value: object): string => JSON.stringify({ jsonrpc: "2.0", id, result: value });
+const failure = (id: Id | null, code: number, message: string): string =>
+  JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
+
+const succeed = (body: JsonObject): Answer => ({ isError: false, body });
+const refuse = (operation: string, code: string, detail: string, outcome: Outcome = "refused"): Answer =>
+  ({ isError: true, body: { code, operation, outcome, detail } });
+/** The same answer for a task that does not exist and for one outside the grant. */
+const missing = (operation: string): Answer => refuse(operation, "not_found", "That task does not exist here.");
+
+/** Undefined when the message is not JSON in UTF-8. The engine's error can quote input, so it is dropped. */
+function parse(message: string | Uint8Array): unknown {
+  try {
+    return JSON.parse(typeof message === "string" ? message : decoder.decode(message));
+  } catch {
+    return undefined;
+  }
+}
+
+const tagOf = ({ name }: Tool): string => `task/${name}`;
+
+function entryOf(tool: Tool): Core.Entry {
+  const { description, optional = [], required, title } = tool;
+  const readOnly = tool.name === "status" || tool.name === "text";
+  return {
+    kind: readOnly ? "query" : "flow",
+    tag: tagOf(tool),
+    title,
+    description: readOnly ? description : `${description} ${REPEAT}`,
+    payload: {
+      type: "object",
+      properties: Object.fromEntries([...required, ...optional].map((name) =>
+        [name, { type: "string" as const, minLength: name === "key" ? MIN_KEY_LENGTH : 1 }])),
+      required: [...required],
+      additionalProperties: false,
+    },
+    capabilities: [],
+    protected: false,
+    readOnly,
+  };
+}
+
+/** Exactly the listed arguments, each a string that is not empty. */
+function accepts({ optional = [], required }: Tool, value: unknown): value is Arguments {
+  const allowed: readonly string[] = [...required, ...optional];
+  return isObject(value) && required.every((name) => Object.hasOwn(value, name)) &&
+    Object.entries(value).every(([name, item]) => allowed.includes(name) && typeof item === "string" && item !== "");
+}
+
+function checkedGrant({ base, caller, expiresAt, id, may, repo, route }: Grant): Grant {
+  const valid = IDENTIFIER.test(id) && IDENTIFIER.test(caller) && Number.isSafeInteger(expiresAt) &&
+    may.every((name) => PERMISSIONS.includes(name)) &&
+    isCommand({ t: "start", text: "scope", repo, base, route, branch: AUTO_BRANCH });
+  if (!valid) throw new StoreError("invalid_input", "grant");
+  return { base, caller, expiresAt, id, may: [...may], repo, route };
+}
+
+const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
+  plan.repo === repo && plan.base === base && plan.route.id === route;
+
+/** Checks a public row with the domain's own validator and derives its status again. */
+function readRow(row: unknown): TaskRow | null {
+  if (!isObject(row)) return null;
+  const { blocked, evidence, phase, workersUpdated, ...task } = row;
+  return isTask(task) ? taskRow(task) : null;
+}
+
+/** Narrows the public projection to the tasks of one scope. Everything else stays behind it. */
+export function scopedTasks(view: () => PublicView, scope: Scope): () => TaskRow[] {
+  const { base, repo, route } = scope;
+  return () =>
+    view().rows.flatMap(({ row, table }) => {
+      const task = table === TASK_TABLE ? readRow(row) : null;
+      return task !== null && inScope(task, { base, repo, route }) ? [task] : [];
+    });
+}
+
+const nameOf = (task: string, revision: number): string => `${task}@${revision}`;
+
+/** Evidence stays in separate counts, because no single word may call a whole task verified. */
+const summary = ({ applied, blocked, candidate, evidence, id, phase, problem, revision }: TaskRow): JsonObject => ({
+  task: nameOf(id, revision),
+  phase,
+  blocked,
+  problem,
+  candidate: candidate?.digest ?? null,
+  checks: { required: evidence.checks, passed: evidence.passed, definitionsChanged: evidence.consistent },
+  reviews: { passed: evidence.reviews, independent: evidence.independent },
+  failures: evidence.failures,
+  created: applied === null ? null : { branch: applied.branch, commit: applied.commit },
+});
+
+/** Opens one connection of an approved grant. Throws when the grant itself is not valid. */
+export function openAttachment(options: AttachmentOptions): Attachment {
+  const { client, onFault, signal } = options;
+  const now = options.now ?? Date.now;
+  const grant = checkedGrant(options.grant);
+  const { base, repo, route } = grant;
+  const tools = TOOLS.filter(({ name }) => name === "status" || grant.may.includes(name));
+  const offered = McpAdapter.project(tools.map(entryOf));
+  let stage: "new" | "greeted" | "ready" = "new";
+  let ended: End | null = null;
+
+  /** A clock that returns no usable time counts as expired. */
+  const lapse = (): End | null => {
+    if (signal.aborted) return "revoked";
+    return now() < grant.expiresAt ? null : "expired";
+  };
+
+  const overflow = (): string => {
+    ended = "too_large";
+    return failure(null, RPC.request, `A message may hold at most ${MAX_MESSAGE_BYTES} bytes`);
+  };
+
+  const visible = (): TaskRow[] => options.tasks().filter((task) => inScope(task, grant));
+
+  /** Finds a task by its name. The revision is what the harness saw and may be old. */
+  function locate(name: string): { row: TaskRow; expect: Subject } | null {
+    const [, id, revision] = TASK_NAME.exec(name) ?? [];
+    const row = visible().find((task) => task.id === id);
+    return row === undefined ? null : { row, expect: { task: row.id, revision: Number(revision) } };
+  }
+
+  /** Pages follow the task id, so a change to one task never moves another between pages. */
+  function status({ after = "", task = "" }: Arguments): Answer {
+    if (after !== "" && task !== "") return refuse("status", "invalid_payload", "Pass task or after, not both.");
+    if (task !== "") {
+      const found = locate(task);
+      if (found === null) return missing("status");
+      return succeed({ repo, base, route, tasks: [summary(found.row)], next: null });
+    }
+    const rows = visible()
+      .filter(({ id, phase }) => phase !== "applied" && id > after)
+      .sort((left, right) => (left.id < right.id ? -1 : 1));
+    const page = rows.slice(0, PAGE_SIZE);
+    const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;
+    return succeed({ repo, base, route, tasks: page.map(summary), next });
+  }
+
+  /**
+   * Submits one command. Everything in it comes from the grant or from the arguments and never from newer
+   * state, so a repeat has the same content and the store returns its first answer.
+   */
+  async function change(name: Change, args: Arguments): Promise<Answer> {
+    const { candidate = "", key = "", task = "", text = "" } = args;
+    if (!KEY.test(key)) {
+      return refuse(name, "invalid_payload", "key must hold 8 to 64 letters, digits, dots, colons, dashes or underscores.");
+    }
+    const expect = name === "start" ? undefined : locate(task)?.expect;
+    if (name !== "start" && expect === undefined) return missing(name);
+    const branch = expect === undefined ? AUTO_BRANCH : taskBranch(expect.task, expect.revision);
+    const payloads: Record<Change, JsonObject> = {
+      start: { text, repo, base, route, branch },
+      revise: { text, route },
+      stop: {},
+      recheck: { candidate },
+      propose: { candidate, branch },
+    };
+    const payload = payloads[name];
+    const tag = `${TAG_PREFIX}${name}`;
+    if (readCommand(tag, payload, expect) === null) {
+      return refuse(name, "invalid_payload",
+        `text must hold 1 to ${LIMITS.textBytes} bytes and candidate must be the digest from the status.`);
+    }
+    // The tool is not part of the identity, so one key cannot name two different actions.
+    const identity = createHash("sha256").update(JSON.stringify([grant.id, grant.caller, key])).digest("hex");
+    let reply: Reply;
+    try {
+      reply = await client.submit({ t: "submit", req: `mcp-${identity}`, tag, payload, expect });
+    } catch {
+      onFault?.("attachment/submit");
+      return refuse(name, "unavailable", "The outcome is not known. Repeat this call with the same key.", "unknown");
+    }
+    if (reply.t === "accepted") {
+      const revision = (expect?.revision ?? 0) + (name === "start" || name === "revise" ? 1 : 0);
+      return succeed({ outcome: "accepted", task: nameOf(reply.run, revision) });
+    }
+    let outcome: Outcome = "refused";
+    if (reply.code === "unavailable") outcome = "unknown";
+    if (reply.code === "reply_expired") outcome = "accepted";
+    return refuse(name, reply.code, reply.detail, outcome);
+  }
+
+  async function run({ name }: Tool, args: Arguments): Promise<Answer> {
+    try {
+      if (name === "status") return status(args);
+      if (name !== "text") return await change(name, args);
+      const found = locate(args.task ?? "");
+      if (found === null) return missing(name);
+      const { id, note, revision, text } = found.row;
+      return succeed({ task: nameOf(id, revision), text, note });
+    } catch {
+      // `change` handles a failed submit itself, so only a read before it can end here.
+      onFault?.("attachment/read");
+      return refuse(name, "unavailable", "The workspace could not be read. This call changed nothing.");
+    }
+  }
+
+  async function callTool(id: Id | null, params: unknown): Promise<string> {
+    const { arguments: args = {}, name } = isObject(params) ? params : {};
+    const tag = typeof name === "string" ? offered.byName.get(name)?.tag : undefined;
+    const tool = tools.find((item) => tagOf(item) === tag);
+    if (tool === undefined) return failure(id, RPC.params, "Unknown tool");
+    const { body, isError } = accepts(tool, args)
+      ? await run(tool, args)
+      : refuse(tool.name, "invalid_payload", "The arguments must match the input schema exactly.");
+    return result(id, { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError });
+  }
+
+  async function handle(message: string | Uint8Array): Promise<string | null> {
+    if (ended !== null) return null;
+    if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) return overflow();
+    const lapsed = lapse();
+    const root = parse(message);
+    const request = isObject(root) ? root : {};
+    const id = isId(request.id) ? request.id : null;
+    const isNotification = isObject(root) && !Object.hasOwn(root, "id");
+    if (lapsed !== null) {
+      ended = lapsed;
+      if (isNotification) return null;
+      return failure(id, RPC.ended, "Access has ended. Work that was already accepted is not cancelled.");
+    }
+    if (root === undefined) return failure(null, RPC.parse, "Parse error");
+    const { method, params } = request;
+    // A batch is an array, so it ends here as well.
+    if (request.jsonrpc !== "2.0" || typeof method !== "string" || (id === null && !isNotification)) {
+      return failure(id, RPC.request, "Invalid request");
+    }
+    if (isNotification) {
+      if (method === "notifications/initialized" && stage === "greeted") stage = "ready";
+      return null;
+    }
+    switch (method) {
+      case "ping":
+        return result(id, {});
+      case "initialize":
+        if (stage !== "new") return failure(id, RPC.request, "Already initialized");
+        if (!isObject(params) || typeof params.protocolVersion !== "string") {
+          return failure(id, RPC.params, "Invalid params");
+        }
+        stage = "greeted";
+        return result(id, {
+          protocolVersion: McpAdapter.protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "smithers-studio", version: "1.0.0" },
+          instructions: INSTRUCTIONS,
+        });
+      case "tools/list":
+        return stage === "ready" ? result(id, { tools: offered.tools }) : failure(id, RPC.notReady, "Not initialized");
+      case "tools/call":
+        return stage === "ready" ? callTool(id, params) : failure(id, RPC.notReady, "Not initialized");
+      default:
+        return failure(id, RPC.method, "Method not found");
+    }
+  }
+
+  async function serve(input: Readable, output: Writable): Promise<End> {
+    const settle = (): End => (ended ??= signal.aborted ? "revoked" : "closed");
+    const stop = (): void => {
+      input.destroy();
+      output.destroy();
+    };
+    // These stay attached, because a broken pipe can still report an error after the end.
+    input.on("error", stop);
+    output.on("error", stop);
+    output.on("close", stop);
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+
+    /** Waits until the pipe took the reply, so at most one reply is ever held in memory. */
+    const send = (reply: string): Promise<void> =>
+      new Promise((resolve) => {
+        const done = (): void => {
+          output.off("close", done);
+          resolve();
+        };
+        output.once("close", done);
+        output.write(`${reply}\n`, done);
+      });
+
+    const frame = new Uint8Array(MAX_MESSAGE_BYTES);
+    let size = 0;
+    try {
+      for await (const chunk of input) {
+        const bytes: Uint8Array = chunk;
+        for (let from = 0; from < bytes.length;) {
+          const newline = bytes.indexOf(NEWLINE, from);
+          const part = bytes.subarray(from, newline === -1 ? bytes.length : newline);
+          if (size + part.length > frame.length) {
+            await send(overflow());
+            return settle();
+          }
+          frame.set(part, size);
+          size += part.length;
+          // Without its newline a message is not complete, so it never runs if the input ends here.
+          if (newline === -1) break;
+          from = newline + 1;
+          const reply = size === 0 ? null : await handle(frame.subarray(0, size));
+          size = 0;
+          if (reply !== null) await send(reply);
+          // The input may already be closed by a normal end, so only the output tells whether to go on.
+          if (ended !== null || output.destroyed) return settle();
+        }
+      }
+    } catch {
+      // The pipe broke or the grant was revoked. Both end the connection below.
+    } finally {
+      signal.removeEventListener("abort", stop);
+      output.end();
+    }
+    return settle();
+  }
+
+  return { handle, ended: () => ended, serve };
+}

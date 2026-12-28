@@ -1,0 +1,501 @@
+import { Principal } from "@smthrs/app-core";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough, Readable, Writable } from "node:stream";
+import {
+  type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, scopedTasks,
+} from "../src/attachment.ts";
+import { AUTO_BRANCH } from "../src/catalog.ts";
+import type { Candidate, TaskRow } from "../src/domain.ts";
+import { StateStore } from "../src/store.ts";
+import type { JsonObject, Row, Subject } from "../src/wire.ts";
+import { openWorkspace, type WorkspaceEnact } from "../src/workspace.ts";
+
+setDefaultTimeout(60_000);
+
+const OWNER = "owner";
+const PLUGIN = "harness";
+const PERSON = { session: "person-secret", actor: "person-1" };
+const FRAME = { session: "frame-secret", plugin: PLUGIN, actor: PLUGIN };
+const BASE = "0123456789abcdef0123456789abcdef01234567";
+const OTHER_BASE = "76543210fedcba9876543210fedcba9876543210";
+const COMMIT = "89abcdef0123456789abcdef0123456789abcdef";
+const NOW = 1_767_000_000_000;
+const hex = (digit: string): string => digit.repeat(64);
+const CANDIDATE: Candidate = { digest: hex("b"), tree: COMMIT, diff: hex("c"), files: hex("d") };
+const GRANT: Grant = {
+  id: "grant-1", caller: "harness-1", repo: "orchard", base: BASE, route: "opus",
+  may: ["text", "start", "revise", "stop", "recheck", "propose"], expiresAt: NOW + 60_000,
+};
+
+const sessions: Record<string, Principal.Grant> = {
+  [PERSON.session]: { kind: "gui", door: "person", subject: OWNER, session: "window", capabilities: [] },
+  [FRAME.session]: {
+    kind: "gui", door: "frame", plugin: PLUGIN, subject: OWNER, session: "frame", capabilities: [],
+  },
+};
+
+const route = (id: string): Row => ({
+  table: "route", id, rev: 1,
+  row: {
+    id, name: id, provider: "anthropic", model: id, effort: "high", account: "Work", payer: "Plan",
+    destination: "Anthropic", role: "build", ready: true, reason: null,
+  },
+});
+const ROWS: Row[] = [
+  {
+    table: "repo", id: "orchard", rev: 1,
+    row: {
+      id: "orchard", name: "Orchard", base: BASE, branch: "main", excluded: 0, where: "This Mac", ready: true,
+      reason: null,
+    },
+  },
+  route("opus"),
+  route("other"),
+];
+
+/** Every launch ends normally. Only the verdict of a check can be chosen. */
+const work = (verdict: () => "passed" | "failed" = () => "passed"): WorkspaceEnact =>
+  async (launch, _signal, accept, channel) => {
+    const { run, task } = launch;
+    switch (launch.flow) {
+      case "attempt":
+        await channel?.acknowledge();
+        return { t: "candidate", task, revision: launch.revision, run, candidate: CANDIDATE };
+      case "check":
+      case "review":
+        return { t: "proved", task, run, candidate: launch.candidate, verdict: verdict(), log: hex("e") };
+      case "apply":
+        accept(COMMIT);
+        return { t: "applied", task, run, commit: COMMIT };
+    }
+  };
+
+/** Works until it is told to stop. */
+const held: WorkspaceEnact = async ({ run, task }, signal) => {
+  await new Promise<void>((resolve) => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  return { t: "settled", task, run, outcome: "ended", code: "stopped" };
+};
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+const open = async (enact: WorkspaceEnact = work()) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-attachment-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, "state");
+  const store = StateStore.open({ directory, outside: [], workspace: "orchard", owner: OWNER });
+  cleanups.push(() => store.close());
+  const flows: string[] = [];
+  const workspace = await openWorkspace({
+    store,
+    directory,
+    credentials: Principal.make({ verify: Principal.sessions(sessions, { [PLUGIN]: [] }) }),
+    person: PERSON,
+    resolve: ({ base, repo, route: id }) => ({
+      repo, base, route: { id, provider: "anthropic" },
+      requirements: [{ kind: "check", id: "unit", spec: hex("a") }],
+    }),
+    rows: ROWS,
+    readBlob: () => null,
+    enact: (launch, ...rest) => {
+      flows.push(launch.flow);
+      return enact(launch, ...rest);
+    },
+    now: () => NOW,
+  });
+  cleanups.push(() => workspace.close());
+  const tasks = (): TaskRow[] =>
+    workspace.service.view().rows.filter(({ table }) => table === "task").map(({ row }) => row as unknown as TaskRow);
+  /** Sends a command from the person's own window. */
+  const person = async (req: string, tag: string, payload: JsonObject, expected?: Subject): Promise<void> => {
+    const subject = expected === undefined ? {} : { expect: expected };
+    const answer = await workspace.service.submit({ via: "web", client: "window", req, tag, payload, ...subject });
+    expect(answer).toMatchObject({ ok: true });
+  };
+  return { ...workspace, flows, person, tasks };
+};
+type App = Awaited<ReturnType<typeof open>>;
+
+interface RpcReply {
+  id: string | number | null;
+  result?: any;
+  error?: { code: number; message: string };
+}
+
+const INITIALIZE = {
+  jsonrpc: "2.0", id: 1, method: "initialize",
+  params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+};
+const INITIALIZED = { jsonrpc: "2.0", method: "notifications/initialized" };
+const PING = { jsonrpc: "2.0", id: "ping", method: "ping" };
+const toolCall = (id: number, name: string, args: unknown) =>
+  ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const line = (message: object): string => `${JSON.stringify(message)}\n`;
+
+/** One connection that has not said anything yet. */
+const connect = (app: App, changes: Partial<Grant> = {}, options: Partial<AttachmentOptions> = {}) => {
+  const grant: Grant = { ...GRANT, ...changes };
+  const revocation = new AbortController();
+  const clock = { now: NOW };
+  const attachment = openAttachment({
+    grant,
+    client: app.frame(FRAME, grant.id),
+    tasks: scopedTasks(() => app.service.view(), grant),
+    signal: revocation.signal,
+    now: () => clock.now,
+    ...options,
+  });
+  const send = async (message: string | Uint8Array | object): Promise<RpcReply | null> => {
+    const raw = typeof message === "string" || message instanceof Uint8Array ? message : JSON.stringify(message);
+    const reply = await attachment.handle(raw);
+    return reply === null ? null : JSON.parse(reply);
+  };
+  const code = async (message: string | Uint8Array | object) => (await send(message))?.error?.code;
+  const call = async (name: string, args: unknown = {}): Promise<any> =>
+    (await send(toolCall(7, name, args)))?.result?.structuredContent;
+  return { attachment, call, clock, code, revocation, send };
+};
+
+/** One connection after a normal handshake. */
+const attach = async (...options: Parameters<typeof connect>) => {
+  const link = connect(...options);
+  expect((await link.send(INITIALIZE))?.result.protocolVersion).toBe("2025-06-18");
+  expect(await link.send(INITIALIZED)).toBeNull();
+  return link;
+};
+
+const collect = async (stream: Readable): Promise<RpcReply[]> => {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks).toString().split("\n").filter((text) => text !== "").map((text) => JSON.parse(text));
+};
+
+test("a started task is visible to the person and a lost reply never runs twice", async () => {
+  const app = await open();
+  app.start();
+  const real = app.frame(FRAME, GRANT.id);
+  const faults: string[] = [];
+  const lossy = await attach(app, {}, {
+    client: {
+      submit: async (frame) => {
+        await real.submit(frame);
+        throw new Error("lost at /private/place");
+      },
+    },
+    onFault: (where) => faults.push(where),
+  });
+  const args = { key: "slugs-0001", text: "Make slugs unique" };
+  const lost = await lossy.call("task__start", args);
+  expect(lost).toMatchObject({ code: "unavailable", outcome: "unknown" });
+  expect(JSON.stringify(lost)).not.toContain("private");
+  expect(faults).toEqual(["attachment/submit"]);
+  await app.idle();
+
+  // The harness reconnects and repeats the call with a different JSON-RPC id.
+  const link = await attach(app);
+  const accepted = await link.call("task__start", args);
+  expect(app.tasks()).toMatchObject([{
+    text: args.text, phase: "review", plan: { repo: "orchard", base: BASE, route: { id: "opus" } },
+  }]);
+  const task = `${app.tasks()[0]?.id}@1`;
+  expect(accepted).toEqual({ outcome: "accepted", task });
+  expect(app.flows).toEqual(["attempt", "check"]);
+  expect(await link.call("task__status")).toEqual({
+    repo: "orchard", base: BASE, route: "opus", next: null,
+    tasks: [{
+      task, phase: "review", blocked: null, problem: null, candidate: CANDIDATE.digest,
+      checks: { required: 1, passed: 1, definitionsChanged: 0 }, reviews: { passed: 0, independent: 0 },
+      failures: 0, created: null,
+    }],
+  });
+  expect(await link.call("task__start", { ...args, text: "Something else" }))
+    .toMatchObject({ code: "identity_conflict", outcome: "refused" });
+  expect(await link.call("task__stop", { key: args.key, task })).toMatchObject({ code: "identity_conflict" });
+  expect(app.tasks()).toHaveLength(1);
+
+  // Another grant can use the same key for its own work.
+  const second = await attach(app, { id: "grant-2" });
+  const separate = await second.call("task__start", args);
+  expect(separate.outcome).toBe("accepted");
+  expect(separate.task).not.toBe(task);
+  expect(app.tasks()).toHaveLength(2);
+  await app.idle();
+});
+
+test("pages are stable and hold only this repository, base and route", async () => {
+  const app = await open();
+  const scope = { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH };
+  for (let index = 0; index <= PAGE_SIZE; index++) await app.person(`r${index}`, "task.start", scope);
+  await app.person("other-route", "task.start", { ...scope, route: "other" });
+  await app.person("other-base", "task.start", { ...scope, base: OTHER_BASE });
+
+  const link = await attach(app);
+  const first = await link.call("task__status");
+  expect(first.tasks).toHaveLength(PAGE_SIZE);
+  expect(await link.call("task__status")).toEqual(first);
+  const last = await link.call("task__status", { after: first.next });
+  expect(last).toMatchObject({ next: null, tasks: [{ phase: "starting" }] });
+  const names = [...first.tasks, ...last.tasks].map(({ task }: { task: string }) => task);
+  const inside = app.tasks().filter(({ plan }) => plan.base === BASE && plan.route.id === "opus");
+  expect(names).toEqual(inside.map(({ id }) => `${id}@1`).sort());
+  for (const secret of [scope.text, PERSON.session, FRAME.session, "Work", "person-1"]) {
+    expect(JSON.stringify([first, last])).not.toContain(secret);
+  }
+
+  const outside = app.tasks().filter((task) => !inside.includes(task));
+  expect(outside).toHaveLength(2);
+  for (const { id } of outside) {
+    const task = `${id}@1`;
+    expect(await link.call("task__status", { task })).toMatchObject({ code: "not_found" });
+    expect(await link.call("task__text", { task })).toMatchObject({ code: "not_found" });
+    expect(await link.call("task__stop", { key: "stop-0001", task })).toMatchObject({ code: "not_found" });
+  }
+  expect(await link.call("task__status", { task: names[0], after: "a" })).toMatchObject({ code: "invalid_payload" });
+  expect(app.tasks().some(({ stopRequested }) => stopRequested)).toBe(false);
+});
+
+test("a revision keeps its route and a task that moves away is out of reach", async () => {
+  const app = await open(held);
+  app.start();
+  const link = await attach(app);
+  const { task } = await link.call("task__start", { key: "start-0001", text: "First" });
+  const id = app.tasks()[0]?.id ?? "";
+  const change = { key: "revise-0001", task, text: "Second" };
+  const revised = await link.call("task__revise", change);
+  expect(revised).toEqual({ outcome: "accepted", task: `${id}@2` });
+  expect(await link.call("task__revise", change)).toEqual(revised);
+  expect(await link.call("task__revise", { ...change, key: "revise-0002" }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  expect(await link.call("task__revise", { ...change, key: "revise-0003", route: "other" }))
+    .toMatchObject({ code: "invalid_payload" });
+  expect(await link.call("task__text", { task })).toEqual({ task: revised.task, text: "Second", note: null });
+  expect(app.tasks()).toMatchObject([{ revision: 2, plan: { route: { id: "opus" } } }]);
+
+  expect(await link.call("task__stop", { key: "stop-0001", task: revised.task }))
+    .toEqual({ outcome: "accepted", task: revised.task });
+  await app.idle();
+  expect(await link.call("task__status", { task })).toMatchObject({ tasks: [{ task: revised.task, phase: "stopped" }] });
+  expect(await link.call("task__stop", { key: "stop-0002", task: revised.task }))
+    .toMatchObject({ code: "nothing_running", outcome: "refused" });
+
+  await app.person("move", "task.revise", { text: "Third", route: "other" }, { task: id, revision: 2 });
+  const moved = `${id}@3`;
+  expect(await link.call("task__status")).toMatchObject({ tasks: [] });
+  expect(await link.call("task__stop", { key: "stop-0003", task: moved })).toMatchObject({ code: "not_found" });
+  expect(await link.call("task__revise", { key: "revise-0004", task: moved, text: "Back" }))
+    .toMatchObject({ code: "not_found" });
+  expect(app.tasks()).toMatchObject([{ revision: 3, text: "Third", stopRequested: false }]);
+});
+
+test("a harness can ask for a branch and only the person can confirm it", async () => {
+  let verdict: "passed" | "failed" = "failed";
+  const app = await open(work(() => verdict));
+  app.start();
+  const link = await attach(app);
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await app.idle();
+  const candidate = CANDIDATE.digest;
+  expect(await link.call("task__status", { task })).toMatchObject({
+    tasks: [{ phase: "review", blocked: "proof_failed", candidate, checks: { passed: 0 }, failures: 1 }],
+  });
+  expect(await link.call("task__propose", { key: "propose-01", task, candidate }))
+    .toMatchObject({ code: "proof_failed", outcome: "refused" });
+
+  verdict = "passed";
+  expect(await link.call("task__recheck", { key: "recheck-01", task, candidate: hex("0") }))
+    .toMatchObject({ code: "stale_subject" });
+  expect(await link.call("task__recheck", { key: "recheck-02", task, candidate })).toEqual({ outcome: "accepted", task });
+  await app.idle();
+  expect(await link.call("task__status", { task })).toMatchObject({
+    tasks: [{ blocked: null, checks: { required: 1, passed: 1 }, failures: 1, created: null }],
+  });
+
+  expect(await link.call("task__propose", { key: "propose-02", task, candidate, branch: "main" }))
+    .toMatchObject({ code: "invalid_payload" });
+  expect(await link.call("task__propose", { key: "propose-03", task, candidate })).toEqual({ outcome: "accepted", task });
+  const decision = app.tasks()[0]?.decision;
+  if (!decision) throw new Error("expected a decision");
+  for (const name of ["task__press", "task__deny", "task__confirm", "task.press", "press"]) {
+    expect(await link.code(toolCall(8, name, { decision: decision.id, subject: decision.subject }))).toBe(-32602);
+  }
+  await app.idle();
+  expect(app.tasks()).toMatchObject([{ phase: "deciding", decision: { id: decision.id, by: PLUGIN } }]);
+  expect(app.flows).toEqual(["attempt", "check", "check"]);
+
+  const { id: opened, subject } = decision;
+  expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: opened, subject }))
+    .toMatchObject({ ok: true });
+  await app.idle();
+  const branch = `smithers/${app.tasks()[0]?.id}-r1`;
+  expect(await link.call("task__status", { task }))
+    .toMatchObject({ tasks: [{ phase: "applied", created: { branch, commit: COMMIT } }] });
+  expect(await link.call("task__status")).toMatchObject({ tasks: [], next: null });
+});
+
+test("nothing runs before the handshake, from a notification or from malformed input", async () => {
+  const app = await open();
+  const link = connect(app);
+  const start = toolCall(2, "task__start", { key: "start-0001", text: "Too early" });
+  expect(await link.code(start)).toBe(-32000);
+  expect(await link.send(INITIALIZED)).toBeNull();
+  expect(await link.code(start)).toBe(-32000);
+  expect(await link.send(PING)).toMatchObject({ id: "ping", result: {} });
+  expect(await link.code({ ...INITIALIZE, params: {} })).toBe(-32602);
+  expect(await link.send(INITIALIZE)).toMatchObject({ id: 1, result: { capabilities: { tools: {} } } });
+  expect(await link.code(start)).toBe(-32000);
+  expect(await link.send(INITIALIZED)).toBeNull();
+
+  const { id: _id, ...notification } = start;
+  expect(await link.send(notification)).toBeNull();
+  expect(await link.code([start])).toBe(-32600);
+  expect(await link.code({ ...start, id: null })).toBe(-32600);
+  expect(await link.code({ ...start, jsonrpc: "1.0" })).toBe(-32600);
+  expect(await link.code(INITIALIZE)).toBe(-32600);
+  expect(await link.code({ ...start, method: "task/start" })).toBe(-32601);
+  expect(await link.code("{")).toBe(-32700);
+  expect(await link.code(new Uint8Array([0x22, 0xff, 0x22]))).toBe(-32700);
+
+  const key = "start-0001";
+  const broken: unknown[] = [
+    null, [], {}, { text: "No key" }, { key: "short", text: "x" }, { key, text: 7 }, { key, text: " " },
+    { key, text: "x", route: "other" }, { key, text: "x", repo: "orchard" }, { key, text: "x".repeat(16_385) },
+  ];
+  for (const args of broken) {
+    const reply = await link.send(toolCall(3, "task__start", args));
+    expect(reply?.result).toMatchObject({ isError: true, structuredContent: { code: "invalid_payload" } });
+  }
+  expect(app.tasks()).toEqual([]);
+
+  // The limit counts the whole message, and the first message above it is the last one.
+  expect(await link.send(JSON.stringify(PING).padEnd(MAX_MESSAGE_BYTES))).toMatchObject({ id: "ping" });
+  expect(await link.code(JSON.stringify(PING).padEnd(MAX_MESSAGE_BYTES + 1))).toBe(-32600);
+  expect(link.attachment.ended()).toBe("too_large");
+  expect(await link.send(PING)).toBeNull();
+});
+
+test("only the approved tools exist", async () => {
+  const app = await open();
+  const listed = async (link: Awaited<ReturnType<typeof attach>>): Promise<any[]> =>
+    (await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
+
+  const reader = await attach(app, { may: [] });
+  expect(await listed(reader)).toMatchObject([{ name: "task__status", annotations: { readOnlyHint: true } }]);
+  for (const name of ["task__text", "task__start", "task__revise", "task__stop", "task__recheck", "task__propose"]) {
+    expect(await reader.code(toolCall(5, name, { key: "start-0001", text: "Not allowed" }))).toBe(-32602);
+  }
+  expect(app.tasks()).toEqual([]);
+
+  const starter = await attach(app, { may: ["start"] });
+  const tools = await listed(starter);
+  expect(tools.map(({ name }) => name)).toEqual(["task__status", "task__start"]);
+  expect(tools[1]).toMatchObject({ inputSchema: { required: ["key", "text"], additionalProperties: false } });
+  expect(tools[1].description).toContain("same key");
+  expect(await starter.call("task__start", { key: "start-0001", text: "Allowed" })).toMatchObject({ outcome: "accepted" });
+
+  for (const changes of [{ base: "main" }, { id: "" }, { caller: "two words" }, { expiresAt: Number.NaN }]) {
+    expect(() => connect(app, changes)).toThrow("invalid_input");
+  }
+});
+
+test("expiry and revocation end access and leave accepted work alone", async () => {
+  const app = await open(held);
+  app.start();
+  const link = await attach(app);
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Keep going" });
+  link.clock.now = GRANT.expiresAt - 1;
+  expect(await link.call("task__status")).toMatchObject({ tasks: [{ task }] });
+  link.clock.now = GRANT.expiresAt;
+  const stop = toolCall(9, "task__stop", { key: "stop-0001", task });
+  expect(await link.send(stop)).toMatchObject({ id: 9, error: { code: -32001 } });
+  link.clock.now = NOW;
+  expect(await link.send(stop)).toBeNull();
+  expect(link.attachment.ended()).toBe("expired");
+
+  const other = await attach(app);
+  other.revocation.abort();
+  expect(await other.code(stop)).toBe(-32001);
+  expect(await other.send(PING)).toBeNull();
+  expect(other.attachment.ended()).toBe("revoked");
+  expect(app.tasks()).toMatchObject([{ stopRequested: false, runs: [{ withdrawn: false }] }]);
+});
+
+test("framed bytes survive any split and an unfinished message never runs", async () => {
+  const app = await open();
+  const text = "Größe prüfen 🍏";
+  const start = (id: number, key: string) => toolCall(id, "task__start", { key, text });
+  const complete = [INITIALIZE, INITIALIZED, start(2, "start-0001")].map(line).join("");
+  const bytes = Buffer.from(`${complete}\n${JSON.stringify(start(3, "start-0002"))}`);
+  const pieces = Array.from({ length: Math.ceil(bytes.length / 3) }, (_, at) => bytes.subarray(at * 3, at * 3 + 3));
+  const output = new PassThrough();
+  const received = collect(output);
+  expect(await connect(app).attachment.serve(Readable.from(pieces), output)).toBe("closed");
+  expect(await received).toMatchObject([{ id: 1 }, { id: 2, result: { isError: false } }]);
+  expect(app.tasks()).toMatchObject([{ text }]);
+
+  const flooded = connect(app);
+  const drain = new PassThrough();
+  const answers = collect(drain);
+  const flood = Readable.from([Buffer.alloc(MAX_MESSAGE_BYTES), Buffer.alloc(1), Buffer.from(line(PING))]);
+  expect(await flooded.attachment.serve(flood, drain)).toBe("too_large");
+  expect(await answers).toMatchObject([{ id: null, error: { code: -32600 } }]);
+  expect(await flooded.send(PING)).toBeNull();
+});
+
+test("a slow reader holds back new work and revocation ends a blocked connection", async () => {
+  const app = await open();
+  const { attachment, revocation } = connect(app);
+  const written: string[] = [];
+  let release = (): void => {};
+  let arrived = Promise.withResolvers<void>();
+  const output = new Writable({
+    write: (chunk, _encoding, callback) => {
+      written.push(String(chunk));
+      release = () => callback();
+      arrived.resolve();
+    },
+  });
+  const input = new PassThrough();
+  const starts = [2, 3].map((id) => toolCall(id, "task__start", { key: `start-000${id}`, text: "Wait your turn" }));
+  input.write([INITIALIZE, INITIALIZED, ...starts].map(line).join(""));
+  const served = attachment.serve(input, output);
+  await arrived.promise;
+  expect(app.tasks()).toEqual([]);
+
+  arrived = Promise.withResolvers<void>();
+  release();
+  await arrived.promise;
+  await app.idle();
+  expect(app.tasks()).toHaveLength(1);
+
+  revocation.abort();
+  expect(await served).toBe("revoked");
+  expect(written).toHaveLength(2);
+  expect(app.tasks()).toMatchObject([{ stopRequested: false }]);
+  expect([input.destroyed, output.destroyed]).toEqual([true, true]);
+});
+
+test("real pipes carry a whole exchange", async () => {
+  const app = await open();
+  const up = spawn("cat");
+  const down = spawn("cat");
+  cleanups.push(() => {
+    up.kill();
+    down.kill();
+  });
+  const received = collect(down.stdout);
+  const served = connect(app).attachment.serve(up.stdout, down.stdin);
+  up.stdin.end([INITIALIZE, INITIALIZED, toolCall(2, "task__status", {})].map(line).join(""));
+  expect(await served).toBe("closed");
+  expect(await received).toMatchObject([
+    { id: 1 }, { id: 2, result: { structuredContent: { base: BASE, tasks: [], next: null } } },
+  ]);
+});
