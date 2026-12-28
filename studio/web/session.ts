@@ -2,9 +2,9 @@
 //
 // Assumptions for the paired local case. One origin serves one workspace for one person, so a new
 // pairing token on the same origin belongs to the same person. An accepted token stays in the storage
-// of its tab, so a reload connects again, and a refused one is removed. That storage ends with the tab,
-// and no other origin can read it. A cookie would reach every server on this computer, because cookies
-// ignore the port. Drafts are plain text in this browser profile's storage. Stored drafts stay hidden
+// of its tab, so a reload connects again, and a refused one is removed. A new tab starts without it, and
+// no other origin can read it. The browser may keep it on disk to restore a closed tab. A cookie would
+// reach every server on this computer, because cookies ignore the port. Drafts are plain text in this browser profile's storage. Stored drafts stay hidden
 // until the host accepts a person session, so the UI should read draft(key) again when status first
 // becomes "online".
 //
