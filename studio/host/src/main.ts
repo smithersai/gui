@@ -113,7 +113,7 @@ async function mcp(home: string, agent: string): Promise<void> {
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
 function find(name: string): string | null {
   for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
-    const path = join(folder, name)
+    const path = resolve(folder, name)
     if (folder !== "" && existsSync(path)) return path
   }
   return null

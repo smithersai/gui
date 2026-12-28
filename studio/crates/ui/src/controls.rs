@@ -1223,7 +1223,9 @@ impl<P: Port> WorkingPage<P> {
                 || draft.text.len() > MAX_TEXT_BYTES
                 || (model.is_live()
                     && !draft.text.trim().is_empty()
-                    && task.is_none_or(|t| draft.text != t.text));
+                    && task.is_none_or(|t| {
+                        draft.text != t.text || matches!(t.phase, Phase::Failed | Phase::Stopped)
+                    }));
             if needs_detail && self.here.message.as_deref() != Some(reason) {
                 notices.push(note(reason));
             }

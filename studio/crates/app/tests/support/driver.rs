@@ -150,6 +150,13 @@ impl App {
         }
     }
 
+    /// How tall the page draws the element with this debug selector.
+    pub fn height(&mut self, selector: &'static str) -> f32 {
+        self.controls();
+        let bounds = self.cx.debug_bounds(selector).expect("a drawn element");
+        bounds.size.height.into()
+    }
+
     /// The text in the editor, which accessibility reports as its value.
     pub fn text(&mut self) -> String {
         let editor = self

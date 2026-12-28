@@ -330,8 +330,11 @@ fn a_crashed_host_comes_back_and_never_repeats_the_prompt(cx: &mut TestAppContex
     app.ready();
     assert_eq!((place.prompts(), app.text().as_str()), (1, REQUEST));
 
+    app.press("left");
     app.choose("Retry work");
     app.arrive(Phase::Review);
+    // Nobody edited anything, so the page has nothing to say about edits.
+    assert!(!app.page().contains("Your edits"), "{}", app.page());
     assert_eq!((place.prompts(), place.branches().as_str()), (3, "main"));
     assert_eq!(place.untouched(), before);
 }
@@ -358,8 +361,7 @@ fn a_first_start_leads_to_the_one_step_that_only_a_person_can_take(cx: &mut Test
         .unwrap()
         .replace("PATH", place.project.to_str().unwrap());
     let output = Command::new("/bin/sh")
-        .args(["-c", &format!("{command} --home \"$0\"")])
-        .arg(&place.home)
+        .args(["-c", &command])
         .output()
         .unwrap();
     assert!(output.status.success(), "{command}: {output:?}");
@@ -446,8 +448,11 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
     assert!(!app.page().contains("limit = 40"));
     // A long request is folded, and its heading still says all of it.
     assert!(app.page().contains(long.lines().last().unwrap()));
+    let folded = app.height("scope");
     app.choose("Show the whole request");
+    assert!(app.height("scope") > folded);
     app.choose("Show less");
+    assert_eq!(app.height("scope"), folded);
     app.choose("Show the whole request");
     // Another page folds it again.
     app.choose("+   New work");
@@ -506,12 +511,13 @@ case $1 in
     echo '{"type":"partial","text":"append source"}'
     dd bs=1 count=1 2>/dev/null >/dev/null
     echo '{"type":"ending"}'
+    sleep 1
     echo '{"type":"final","text":"append src/slug.ts export const limit = 40"}' ;;
 esac
 "#;
     fs::write(&helper, script).unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut app = App::with_voice(place.host(0), Some(helper), cx);
+    let mut app = App::with_voice(place.host(60_000), Some(helper), cx);
     app.ready();
     app.choose("Turn on microphone");
     app.choose("Allow microphone");
@@ -532,4 +538,40 @@ esac
         (app.live.borrow().model().tasks().len(), place.prompts()),
         (0, 0)
     );
+
+    // Another surface corrects the task while the person speaks. The words wait to be placed, and the
+    // instruction is the new one, because nobody edited the old one.
+    app.choose("Start");
+    app.until("the prompt is sent", |_| place.prompts() == 1);
+    app.choose("Dictate");
+    let correction = "append src/slug.ts export const limit = 90";
+    app.revise_elsewhere(correction);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !app.page().contains("Insert transcript") {
+        assert!(Instant::now() < end, "no transcript:\n{}", app.page());
+    }
+    assert_eq!(app.text(), correction);
+    assert!(!app.page().contains("Draft for"), "{}", app.page());
+
+    // Words that wait count as something written, so the page does not follow another commit in silence.
+    app.choose("+   New work");
+    app.choose("Dictate");
+    app.cx.simulate_input("x");
+    app.press("backspace");
+    app.choose("Stop listening");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !app.page().contains("Insert transcript") {
+        assert!(Instant::now() < end, "no transcript:\n{}", app.page());
+    }
+    assert_eq!(app.text(), "");
+    let words = ["commit", "-q", "--allow-empty", "-m", "Someone else's work"];
+    git(&place.project, &words);
+    let head = git(&place.project, &["rev-parse", "HEAD"]);
+    app.until("the host reads the commit", |live| {
+        live.model().repos()[0].base == head
+    });
+    app.choose("Insert transcript");
+    assert_eq!(app.text(), REQUEST);
+    let review = "Review the repository and choose its current base.";
+    assert!(app.page().contains(review), "{}", app.page());
 }

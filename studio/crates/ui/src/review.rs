@@ -361,6 +361,7 @@ impl<P: Port> WorkingPage<P> {
         let (size, line) = if long { (16., 25.) } else { (20., 30.) };
         let request = div()
             .id("scope")
+            .debug_selector(|| "scope".into())
             .role(Aria::Heading)
             .aria_level(1)
             .aria_label(task.text.clone())

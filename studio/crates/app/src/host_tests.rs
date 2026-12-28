@@ -112,8 +112,9 @@ fn without_settings_or_a_program_the_person_learns_what_to_do() {
     assert_eq!(
         said,
         format!(
-            "Choose a repository first. Run: {} /entry.ts init --repo PATH",
-            bun.display()
+            "Choose a repository first. Run: {} /entry.ts init --repo PATH --home {}",
+            bun.display(),
+            host.home.display()
         )
     );
     // The app bundle has a space in its name, and a name can have a quote.

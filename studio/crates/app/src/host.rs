@@ -1,5 +1,6 @@
 //! Finds the host on this computer, or starts it as a process of its own.
 
+use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -29,7 +30,7 @@ pub struct Host {
 #[derive(Clone)]
 pub struct Program {
     pub bun: PathBuf,
-    /// The host's `main.ts`.
+    /// The host's `main.ts` in a checkout, and its `main.js` in an app bundle.
     pub entry: PathBuf,
 }
 
@@ -60,8 +61,13 @@ impl Host {
             return Err("The Studio host is not running.".into());
         };
         if !self.home.join("settings.json").exists() {
+            let home = if usual_home().as_ref() == Some(&self.home) {
+                String::new()
+            } else {
+                format!(" --home {}", quoted(&self.home))
+            };
             return Err(format!(
-                "Choose a repository first. Run: {} {} init --repo PATH",
+                "Choose a repository first. Run: {} {} init --repo PATH{home}",
                 quoted(&program.bun),
                 quoted(&program.entry)
             ));
@@ -158,6 +164,11 @@ fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
         .read_to_string(&mut text)
         .ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// The private folder that the app and the command line use when nobody names one.
+pub fn usual_home() -> Option<PathBuf> {
+    Some(env::home_dir()?.join("Library/Application Support/Smithers Studio"))
 }
 
 /// One word of a command that a person pastes into a shell.

@@ -174,8 +174,14 @@ test("a choice stays when only its status changes", async () => {
   await tab.type("#request", REQUEST)
   await tab.pick("Repository", "Orchard")
   git(project, "commit", "-q", "--allow-empty", "-m", "Someone else's work")
-  await tab.shows("The repository changed. Choose the destination again.")
+  const warning = "The repository changed. Choose the destination again."
+  await tab.shows(warning)
   expect(git(project, "rev-parse", "HEAD")).not.toBe(base)
+  // Another answer is no answer to this question.
+  await tab.pick("Model for this request", "builder")
+  await tab.shows(warning)
+  await tab.pick("Repository", "Orchard")
+  await tab.until("the warning is answered", `!document.body.innerText.includes(${JSON.stringify(warning)})`)
 })
 
 test("one repository and one model need no choice, until one of them changes under a request", async () => {
@@ -198,6 +204,64 @@ test("one repository and one model need no choice, until one of them changes und
   await tab.shows("Nothing is pushed.")
   await tab.read(`document.querySelector("dialog[open] summary").click()`)
   await tab.shows(base)
+})
+
+/** A recognizer that hears what the test says. The one in Chrome needs a microphone and a language pack. */
+const RECOGNIZER = `
+  navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] })
+  globalThis.SpeechRecognition = class {
+    static available = async () => "available"
+    #local = false
+    get processLocally() { return this.#local }
+    set processLocally(value) { this.#local = value }
+    start() {
+      globalThis.hear = (transcript) => this.onresult({ results: [Object.assign([{ transcript }], { isFinal: true })] })
+      setTimeout(() => this.onstart())
+    }
+    stop() { setTimeout(() => this.onend()) }
+    abort() {}
+  }`
+
+test("dictated words only ever reach the draft", async () => {
+  const { chrome, host, project, prompts } = await open(0)
+  const tab = await chrome.visit("about:blank")
+  await tab.call("Page.addScriptToEvaluateOnNewDocument", { source: RECOGNIZER })
+  await tab.call("Page.navigate", { url: host.url })
+  await pair(tab, host.tokens.web)
+  await tab.click("Turn on microphone")
+  await tab.click("Allow microphone")
+  const field = `document.querySelector("#request").value`
+  await tab.click("Dictate")
+  await tab.shows("Listening locally")
+  await tab.read(`hear(${JSON.stringify(REQUEST)})`)
+  expect(await tab.read<string>(field)).toBe("")
+  await tab.click("Finish dictation")
+  await tab.until("the words are in the request", `${field} === ${JSON.stringify(REQUEST)}`)
+  // Words start nothing. A person still presses Start.
+  await Bun.sleep(300)
+  expect(prompts()).toEqual([])
+  await tab.click("Start")
+  await tab.shows("+export const limit = 40")
+
+  // A person who types while they speak places the words themselves. They count as something written, so
+  // the page does not follow another commit in silence.
+  await tab.click("New work")
+  await tab.click("Dictate")
+  await tab.shows("Listening locally")
+  await tab.type("#request", "x")
+  await tab.type("#request", "")
+  await tab.read(`hear("add a limit")`)
+  await tab.click("Finish dictation")
+  await tab.shows("Transcript to review")
+  expect(await tab.read<string>(field)).toBe("")
+  git(project, "commit", "-q", "--allow-empty", "-m", "Someone else's work")
+  await tab.shows("The repository changed. Choose the destination again.")
+  await tab.shows("Select and copy the words you want to keep.")
+  await tab.type("#request", "add a limit")
+  await tab.shows("The repository changed. Choose the destination again.")
+  await tab.pick("Repository", "Orchard")
+  await tab.until("the page may start", `[...document.querySelectorAll("button")].some((item) => item.innerText.trim() === "Start" && !item.disabled)`)
+  expect(tab.problems).toEqual([])
 })
 
 test("a crashed host is found again and the prompt is not repeated", async () => {

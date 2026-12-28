@@ -22,7 +22,7 @@ mod app {
     use std::rc::Rc;
 
     use gpui::{App, KeyBinding, Menu, MenuItem, actions};
-    use studio_app::{Host, Limits, Live, Program, show};
+    use studio_app::{Host, Limits, Live, Program, show, usual_home};
     use studio_ui::window::Assets;
 
     actions!(studio, [CloseWindow, Quit]);
@@ -97,7 +97,7 @@ mod app {
     fn home() -> Option<PathBuf> {
         let mut words = env::args_os().skip(1);
         let home = match (words.next(), words.next(), words.next()) {
-            (None, ..) => env::home_dir()?.join("Library/Application Support/Smithers Studio"),
+            (None, ..) => usual_home()?,
             (Some(name), Some(path), None) if name == "--home" => PathBuf::from(path),
             _ => return None,
         };
@@ -115,7 +115,7 @@ mod app {
         if let Some(contents) = contents {
             let program = Program {
                 bun: contents.join("Helpers/bun"),
-                entry: contents.join("Resources/studio/host/src/main.ts"),
+                entry: contents.join("Resources/studio/host/src/main.js"),
             };
             return (
                 Some(program),

@@ -237,8 +237,10 @@ export class Peer {
   }
   async ask(frame: Record<string, unknown>): Promise<HostFrame> {
     const req = `${this.name}-${++this.#request}-${Math.random().toString(36).slice(2)}`
-    this.send({ req, ...frame } as unknown as ClientFrame)
     const name = String(frame.req ?? req)
+    // A repeated request waits for its own answer, not for the one before.
+    this.replies.delete(name)
+    this.send({ req, ...frame } as unknown as ClientFrame)
     await this.until(() => this.replies.has(name) || this.closed)
     const reply = this.replies.get(name)
     if (reply === undefined) throw new Error("the connection closed before the reply")
@@ -262,7 +264,19 @@ export class Peer {
       if (reply.last) return Buffer.concat(parts).toString()
     }
   }
-  /** Opens the decision and presses it after the pause that the host requires. */
+  /**
+   * Presses the decision that the task shows, after the pause that the host requires. The host counts the
+   * pause from when it reads the acknowledgement, and it refuses a press on a view that has just moved.
+   * Both happen on a busy computer. A person who is told so presses again.
+   */
+  async press(frame: { readonly req?: string; readonly decision: string; readonly subject: string }): Promise<HostFrame> {
+    for (let tries = 0;; tries++) {
+      await Bun.sleep(450)
+      const reply = await this.ask({ t: "press", ...frame })
+      if (tries === 20 || reply.t !== "refused" || !["too_soon", "stale_subject"].includes(reply.code)) return reply
+    }
+  }
+  /** Opens the decision and presses it. */
   async approve(id: string): Promise<HostFrame> {
     const { branch, candidate, revision } = this.task(id)
     const opened = await this.ask({
@@ -270,8 +284,7 @@ export class Peer {
     })
     if (opened.t !== "accepted") return opened
     await this.until(() => this.task(id).decision !== null)
-    await Bun.sleep(450)
     const { decision } = this.task(id)
-    return this.ask({ t: "press", decision: decision?.id ?? "", subject: decision?.subject ?? "" })
+    return this.press({ decision: decision?.id ?? "", subject: decision?.subject ?? "" })
   }
 }

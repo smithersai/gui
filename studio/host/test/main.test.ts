@@ -1,8 +1,8 @@
 /** Runs the real command line in its own process, the way a person and the native app do. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { dirname, isAbsolute, join } from "node:path"
 import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
@@ -110,6 +110,14 @@ test("init names what is missing, and the next command works as it is printed", 
   const again = await studio(spaced, "init", "--repo", project)
   expect(again.out).not.toContain("Set author")
   expect(again.out).toContain("Set client.program to the path of Claude Code. It was not found.")
+
+  // PATH may name a folder by its place in the current one. The host runs elsewhere.
+  rmSync(spaced, { recursive: true })
+  writeFileSync(join(dirname(home), "claude"), "")
+  const env = { PATH: ":.:/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
+  spawnSync(BUN, ["--no-install", MAIN, "init", "--repo", project, "--home", spaced], { cwd: dirname(home), env })
+  const found = JSON.parse(readFileSync(join(spaced, "settings.json"), "utf8")).models[0].client.program
+  expect([isAbsolute(found), realpathSync(found)]).toEqual([true, realpathSync(join(dirname(home), "claude"))])
 })
 
 test("serve prints one line, serves both surfaces and ends on request", async () => {
@@ -186,6 +194,16 @@ test("stop never ends a program that got the process id of a dead host", async (
   const next = begin(home, "serve")
   await until(() => next.out().endsWith("\n"))
   expect((await studio(home, "stop")).code).toBe(0)
+})
+
+test.if(APP !== undefined)("the app starts the host that it carries", async () => {
+  const { home, project } = place()
+  await studio(home, "init", "--repo", project)
+  // Opened in the background and hidden, so it takes nothing from the person at this Mac.
+  spawnSync("/usr/bin/open", ["-g", "-j", "-n", APP ?? "", "--args", "--home", home])
+  cleanups.push(() => spawnSync("/usr/bin/pkill", ["-f", home]))
+  await until(() => existsSync(join(home, "run/session.json")))
+  expect(await studio(home, "status")).toMatchObject({ code: 0, err: "" })
 })
 
 test("a wrong command explains itself and starts nothing", async () => {

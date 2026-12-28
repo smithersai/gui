@@ -32,6 +32,8 @@ impl Editor {
                                 page.filter(cx);
                             }
                         } else {
+                            // An update may have waited for the end of a composition.
+                            page.follow(w, cx);
                             page.changed(cx);
                         }
                     }

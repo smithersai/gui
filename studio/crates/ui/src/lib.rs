@@ -164,7 +164,7 @@ impl Place {
     /// again, unless the request is still empty.
     fn choose_only(&mut self, model: &Model) {
         let draft = &mut self.draft;
-        let empty = draft.text.is_empty();
+        let empty = draft.text.is_empty() && self.transcript.is_none();
         if let [repo] = model.repos()
             && repo.ready
             && (empty || draft.target.is_none())
@@ -207,6 +207,14 @@ impl Draft {
                 .filter(|r| r.provider == task.plan.route.provider)
                 .cloned(),
             ..Self::default()
+        }
+    }
+
+    /// The same words keep the caret where the person left it.
+    fn keep_caret(&mut self, old: &Self) {
+        if self.text == old.text {
+            self.selection = old.selection.clone();
+            self.reversed = old.reversed;
         }
     }
 
@@ -401,11 +409,16 @@ impl<P: Port> WorkingPage<P> {
                     self.reconcile(window, cx);
                 }
             }
-            Event::Refused { ticket, detail } => self.failed(ticket, detail),
-            Event::Unknown(ticket) => self.failed(
-                ticket,
-                "Outcome unknown. Check the latest work before repeating this request.".into(),
-            ),
+            Event::Refused { ticket, detail } => {
+                self.failed(ticket, detail);
+                self.follow(window, cx);
+            }
+            Event::Unknown(ticket) => {
+                let detail =
+                    "Outcome unknown. Check the latest work before repeating this request.";
+                self.failed(ticket, detail.into());
+                self.follow(window, cx);
+            }
             Event::Text { ticket, result } => {
                 if let Some((_, digest)) = self.blob.take_if(|(id, _)| *id == ticket) {
                     match result {
@@ -551,7 +564,9 @@ impl<P: Port> WorkingPage<P> {
     /// Another surface can change the request. The page shows the new one unless the person edited
     /// the old one, which is theirs to resolve.
     fn follow(&mut self, window: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) || self.recording.is_some() {
+        // `reconcile` settles what this page sent, and it compares the draft with that.
+        let sent = |p: &Pending<_>| p.key == self.key && matches!(p.intent, Intent::Submit(_));
+        if self.editor.marked(cx) || self.recording.is_some() || self.requests.iter().any(sent) {
             return;
         }
         self.changed(cx);
@@ -565,7 +580,8 @@ impl<P: Port> WorkingPage<P> {
                 .filter(|task| !self.here.draft.bound_to(task) && !self.here.edited())
                 .map(|task| Draft::for_task(task, model))
         };
-        if let Some(next) = next {
+        if let Some(mut next) = next {
+            next.keep_caret(&self.here.draft);
             self.here.fill(next);
             self.editor.load(&self.here.draft, window, cx);
         }
@@ -832,10 +848,7 @@ impl<P: Port> WorkingPage<P> {
                 place.message = Some("Earlier request accepted. Your edits are still here.".into());
                 continue;
             }
-            if next.text == sent.text {
-                next.selection = draft.selection.clone();
-                next.reversed = draft.reversed;
-            }
+            next.keep_caret(draft);
             if pending.key.is_some() {
                 place.fill(next);
             } else {
@@ -956,6 +969,8 @@ impl<P: Port> WorkingPage<P> {
                         );
                     }
                 }
+                // An update may have waited for the end of the recording.
+                self.follow(window, cx);
             }
         }
     }

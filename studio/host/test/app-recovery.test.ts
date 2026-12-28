@@ -70,8 +70,8 @@ async function applyAndDie(delay: number, from: "press" | "branch"): Promise<{ r
   await page.until(() => page.task(id).decision !== null)
   await Bun.sleep(450)
   const { decision } = page.task(id)
-  const press = { t: "press" as const, req: "the-press", decision: decision?.id ?? "", subject: decision?.subject ?? "" }
-  page.send(press)
+  const press = { req: "the-press", decision: decision?.id ?? "", subject: decision?.subject ?? "" }
+  page.send({ t: "press", ...press })
   const ref = join(project, ".git/refs/heads", branch)
   if (from === "branch") while (!existsSync(ref)) await new Promise(setImmediate)
   if (delay > 0) await Bun.sleep(delay)
@@ -83,8 +83,7 @@ async function applyAndDie(delay: number, from: "press" | "branch"): Promise<{ r
   await back.until(() => SETTLED.has(back.task(id).phase), 45_000)
   const seen = back.task(id).phase
   // The same press is sent again, because its reply was lost. It never makes a second branch.
-  if (seen === "deciding") await Bun.sleep(450)
-  await back.ask(press)
+  expect((await back.press(press)).t).toBe("accepted")
   await back.until(() => SETTLED.has(back.task(id).phase) && back.task(id).phase !== "deciding")
   await Bun.sleep(100)
   const task = back.task(id)

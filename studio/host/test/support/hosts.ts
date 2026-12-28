@@ -47,7 +47,8 @@ export function makePlace(): Place {
     base, project, home,
     prompts: () => {
       const path = join(home, "prompts.log")
-      return existsSync(path) ? readFileSync(path, "utf8").trimEnd().split("\n") : []
+      // The file exists a moment before its first line does. Only a line that has ended counts.
+      return existsSync(path) ? readFileSync(path, "utf8").split("\n").slice(0, -1) : []
     },
     remove: () => rmSync(root, { recursive: true, force: true })
   }

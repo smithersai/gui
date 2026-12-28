@@ -255,7 +255,7 @@ export function mount(root, port) {
       route: task?.plan.route.id || "", repo: task?.plan.repo || "",
       routeStamp: "", repoStamp: "", version: 0, error: "", accepted: null,
       scroll: 0, editorScroll: 0, quote: "", suggestions: [], artifacts: new Map(),
-      focus: "request", warning: ""
+      focus: "request"
     }
     sessions.set(key, state)
     return state
@@ -731,19 +731,30 @@ export function mount(root, port) {
     if (capture) finishVoice(true)
     current.route = id
     current.routeStamp = choiceOf(routes.get(id))
-    current.warning = ""
     current.version++
     routeSelect.value = id
     draw()
   }
 
+  /** A choice that is gone keeps its stamp until the person chooses again. */
+  function lost(state) {
+    if (!state.repo && state.repoStamp) return "The repository changed. Choose the destination again."
+    if (!state.route && state.routeStamp) return "The model route changed. Review the account and destination again."
+    return ""
+  }
+
   /** With one repository or one model there is nothing to choose. After a change the person looks again,
-   * unless the request is still empty. */
+   * unless they have not written or dictated anything yet. */
   function chooseOnly(state) {
-    if (state.id != null || state.warning && state.draft.text) return
+    if (state.id != null) return
+    const empty = !state.draft.text && !state.suggestions.length && capture?.state !== state
     const models = view.routes.filter(executable)
-    if (!state.repo && view.repos.length === 1) Object.assign(state, { repo: view.repos[0].id, warning: "" })
-    if (!state.route && models.length === 1) Object.assign(state, { route: models[0].id, warning: "" })
+    if (!state.repo && (empty || !state.repoStamp) && view.repos.length === 1) {
+      Object.assign(state, { repo: view.repos[0].id, repoStamp: "" })
+    }
+    if (!state.route && (empty || !state.routeStamp) && models.length === 1) {
+      Object.assign(state, { route: models[0].id, routeStamp: "" })
+    }
   }
 
   function syncDestinations() {
@@ -752,14 +763,10 @@ export function mount(root, port) {
     const route = routes.get(state.route)
     if (state.id == null && state.repo && changed(repo, state.repoStamp)) {
       state.repo = ""
-      state.repoStamp = ""
-      state.warning = "The repository changed. Choose the destination again."
       state.version++
     }
     if (state.route && changed(route, state.routeStamp)) {
       state.route = ""
-      state.routeStamp = ""
-      state.warning = "The model route changed. Review the account and destination again."
       state.version++
     }
     chooseOnly(state)
@@ -801,7 +808,7 @@ export function mount(root, port) {
       "Connect to start work and to see saved drafts."
     if (view.status === "connecting") return "You can keep editing while the host connects."
     if (view.status !== "online") return "Keep drafting. Reconnect to send your request."
-    if (state.warning) return state.warning
+    if (lost(state)) return lost(state)
     if (state.id == null && !view.repos.length) return "Add a repository on the host to start work."
     if (!repo) return state.id == null ? "Choose a repository to start." : "This repository is unavailable on the host."
     if (!repo.ready) return repo.reason || "The repository is unavailable. Check the host."
@@ -1255,7 +1262,6 @@ export function mount(root, port) {
     if (capture) finishVoice(true)
     current.repo = repoSelect.value
     current.repoStamp = choiceOf(repos.get(current.repo))
-    current.warning = ""
     current.version++
     draw()
   })

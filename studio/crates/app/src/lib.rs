@@ -25,7 +25,7 @@ use gpui::{App, AsyncApp, Result, Task, WindowHandle};
 use studio_ui::{Event, WorkingPage};
 
 pub use drafts::Drafts;
-pub use host::{Host, Program};
+pub use host::{Host, Program, usual_home};
 pub use live::{Live, Message};
 pub use voice::{Limits, Voice};
 
