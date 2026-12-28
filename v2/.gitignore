@@ -4,3 +4,8 @@ zig-out/
 *.tsbuildinfo
 /ui/dist/
 /native/.build/
+/native/Core/
+/native/.build/
+/native/.swiftpm/
+.env.sh
+.scratch/

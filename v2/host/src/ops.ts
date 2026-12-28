@@ -96,10 +96,19 @@ function core({ store, runs, asks, views, router, meter, data, say, wake }: Part
   return [
     {
       name: "say", title: "Say something", about: "Says something in the conversation, as the person.", who: ["person", "outside"],
-      args: fields({ space: SPACE, text: text("The words.", { maxLength: 100_000 }), via: text("How it was said.", { enum: ["text", "voice"] }) }, ["text"]),
-      run: ({ space, text: words, via = "text" }, actor, id) => {
-        if (!store.get("space", space)) throw new Refusal("missing", "That space does not exist.")
+      args: fields({ space: SPACE, scope: text("The space, or RUN/STEP to talk to the agent of that step."), text: text("The words.", { maxLength: 100_000 }), via: text("How it was said.", { enum: ["text", "voice", "mcp"] }) }, ["text"]),
+      run: ({ space: here, scope, text: words, via = "text" }, actor, id) => {
         if (words.trim() === "") throw new Refusal("args", "There is nothing to say.")
+        const space = scope ?? here
+        if (space.includes("/")) {
+          const [r, s] = space.split("/") as [string, string], row = run(r), step = row.steps.find((x) => x.id === s)
+          if (step?.kind !== "agent") throw new Refusal("missing", "There is no agent to talk to.")
+          if (!isOver(step.state)) return { step: runs.steer(r, words, s, id) }
+          // The agent has ended, so its session goes on as new work. The words show where they were said.
+          store.change((tx) => store.add(tx, { scope: space, kind: "you", cid: id }, words))
+          return { run: runs.start({ space: row.space, title: words.split("\n", 1)[0]!.slice(0, 80), steps: [job({ id: "work", title: step.title, task: words, role: step.role, continues: space })], cid: id, id: `r_${id}` }) }
+        }
+        if (!store.get("space", space)) throw new Refusal("missing", "That space does not exist.")
         const how = actor.kind === "outside" ? "mcp" as const : via as "text" | "voice"
         const item = store.change((tx) => { const at = Date.now(); tx.edit("space", space, { at }); return store.add(tx, { scope: space, kind: "you", via: how, cid: id }, words) })
         say(space, item, words, how)

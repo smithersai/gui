@@ -19,6 +19,7 @@ export class Terminals {
   readonly #rings = new Map<number, Ring>()
   readonly #links = new Map<string, Link>()
   readonly #reads = new Map<string, Map<number, number>>()
+  #closed = false
   readonly #views = new Map<string, number>()
   readonly #opening = new Map<string, Promise<number>>()
   #backend: Backend | undefined
@@ -55,6 +56,8 @@ export class Terminals {
     for (const [client, reads] of this.#reads) if (reads.has(id)) this.#pump(client, id)
   }
   #exit(id: number, code: number): void {
+    // The shells outlive the host, so one can end while the host closes.
+    if (this.#closed) return
     const view = [...this.#views].find(([, t]) => t === id)?.[0]
     if (view && this.store.get("view", view)) this.store.change((tx) => { const v = this.store.get("view", view)!; tx.edit("view", view, { data: { ...v.data, exit: code }, rev: v.rev + 1 }) })
   }
@@ -124,5 +127,5 @@ export class Terminals {
       { name: "term.read", title: "Read the end of a terminal", about: "Reads the last lines of a terminal that is open, when the person asks about something in it.", who: ["talk", "outside", "step"], reads: true, args: fields({ space: text("The space. Leave it out for the current one."), lines: { type: "integer", minimum: 1, maximum: 400 } }), run: ({ space, lines = 60 }) => { const v = this.store.all("view").filter(([, x]) => x.kind === "term" && x.space === space).sort((x, y) => y[1].at - x[1].at)[0]; return v ? { text: this.tail(v[0], lines) } : { text: "", note: "No terminal is open." } } }
     ]
   }
-  async close(): Promise<void> { await this.#backend?.end() }
+  async close(): Promise<void> { this.#closed = true; await this.#backend?.end() }
 }

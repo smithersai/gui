@@ -1,8 +1,9 @@
 /**
  * Runs a command that can write only where it should.
  *
- * macOS uses Seatbelt and Linux uses bubblewrap. A computer with neither says so in `fence`, and the
- * router shows it, because a fence that is quietly absent is worse than none.
+ * macOS uses Seatbelt and Linux uses bubblewrap. On a computer with neither, `fence` is "none" and a
+ * person is asked before each command, because a fence that is quietly absent is worse than none. A
+ * cloud workspace is a machine of its own that holds nothing else, so there the machine is the fence.
  */
 import { existsSync, realpathSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
@@ -14,8 +15,11 @@ const HOME = homedir()
 const SECRETS = [".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", ".azure", ".netrc", ".password-store", "Library/Keychains"].map((p) => join(HOME, p))
 const real = (path: string): string => { try { return realpathSync(path) } catch { return path } }
 
-export type Fence = "seatbelt" | "bubblewrap" | "none"
-export const fence: Fence = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? "seatbelt" : process.platform === "linux" && which("bwrap") ? "bubblewrap" : "none"
+export type Fence = "seatbelt" | "bubblewrap" | "machine" | "none"
+export let fence: Fence = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? "seatbelt" : process.platform === "linux" && which("bwrap") ? "bubblewrap" : "none"
+
+/** Says that this whole machine is only for Smithers. */
+export const ownMachine = (): void => { if (fence === "none") fence = "machine" }
 
 export type Limits = {
   /** Folders that the command can change. Temporary folders are always included. */
@@ -43,6 +47,6 @@ export function fenced(command: readonly string[], limits: Limits): string[] {
       which("bwrap")!, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", tmpdir(), tmpdir(), ...(tmpdir() === "/tmp" ? [] : ["--bind", "/tmp", "/tmp"]),
       ...limits.write.filter(existsSync).flatMap((p) => ["--bind", p, p]), ...(limits.keep ?? []).filter(existsSync).flatMap((p) => ["--ro-bind", p, p]),
       ...SECRETS.filter(existsSync).flatMap((p) => ["--tmpfs", p]), ...(limits.network === false ? ["--unshare-net"] : []), "--", ...command]
-    case "none": return [...command]
+    case "machine": case "none": return [...command]
   }
 }

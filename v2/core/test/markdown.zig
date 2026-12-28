@@ -197,6 +197,11 @@ test "spans: code, escapes and line breaks" {
     try expectSpans("a  \n   b", "{a  \n}{b}");
 }
 
+test "spans: a lone backtick further on does not undo the code before it" {
+    try expectSpans("*a `b*c` d* e ` f", "{/a }{/`b*c}{/ d}{ e ` f}");
+    try expectSpans("*x [`]`](u) y ` z", "{*x }{`@u ]}{ y ` z}");
+}
+
 test "spans: links" {
     try expectSpans("[a](b) [c *d*](<e f> \"t\") ![i](j)", "{@b a}{ }{@e f c }{/@e f d}{ }{@j i}");
     try expectSpans("*x [a_b_c](u_v_w) y*", "{/x }{/@u_v_w a_b_c}{/ y}");
@@ -253,10 +258,10 @@ test "hostile text costs linear time" {
     // size a quadratic reader needs minutes, and the test runner would notice.
     const size = 1 << 20;
     const seeds = [_][]const u8{
-        "*a ",     "**a ",   "_a ",    "~~a ",     "[",        "[a](",  "`",     "[`a` ",  "`` ` ",
-        "<https://a", "https://a ", "\\",  "***a ** ", "[](x",     "(",     "> ",    "*a_",    "[a](b \"",
-        "https://a)", "![",     "*_~~`[", "a|",       "|-",       "- ",    "1. ",   "#",      "```",
-        "\t",      " ",      "-",      "[*a](b)",  "*[*a*](b)", "``` a", "[a *b ", "<http://a*",
+        "*a ",        "**a ",       "_a ",    "~~a ",     "[",         "[a](",  "`",      "[`a` ",      "`` ` ",
+        "<https://a", "https://a ", "\\",     "***a ** ", "[](x",      "(",     "> ",     "*a_",        "[a](b \"",
+        "https://a)", "![",         "*_~~`[", "a|",       "|-",        "- ",    "1. ",    "#",          "```",
+        "\t",         " ",          "-",      "[*a](b)",  "*[*a*](b)", "``` a", "[a *b ", "<http://a*",
     };
     const gpa = testing.allocator;
     var text: std.ArrayList(u8) = .empty;

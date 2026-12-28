@@ -123,6 +123,60 @@ test "older pages: one at a time, and only while there is more" {
     try testing.expect(!rig.core.moreTimeline(12345));
 }
 
+test "older pages: deleting everything held does not hide the items before it" {
+    var rig: Rig = try .connected(gpa);
+    defer rig.deinit();
+    const timeline = try rig.core.openTimeline("s_1");
+    try rig.drain();
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_9\",1,{\"n\":9,\"kind\":\"note\"},\"9\"]],\"more\":true}");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":11,\"del\":[[\"item\",\"i_9\"]]}");
+    // i_4 changed, and what lies between it and i_9 is unknown. It comes with its page.
+    try rig.feed("{\"t\":\"rows\",\"cursor\":12,\"put\":[[\"item\",\"i_4\",2,{\"scope\":\"s_1\",\"n\":4,\"kind\":\"note\"}]]}");
+    try rig.expectRows(timeline, "");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":13,\"put\":[[\"item\",\"i_10\",1,{\"scope\":\"s_1\",\"n\":10,\"kind\":\"note\"}]]}");
+    try rig.expectRows(timeline, "33:");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":14,\"del\":[[\"item\",\"i_10\"]]}");
+    try testing.expect(rig.core.moreTimeline(timeline));
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"before\":9,\"limit\":200}");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_4\",2,{\"n\":4,\"kind\":\"note\"},\"4\"],[\"i_6\",1,{\"n\":6,\"kind\":\"note\"},\"6\"]],\"more\":true}");
+    try rig.expectRows(timeline, "33:4|33:6");
+    // A page without items is the end, whatever it says about more.
+    try testing.expect(rig.core.moreTimeline(timeline));
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"before\":4,\"limit\":200}");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[],\"more\":true}");
+    try testing.expect(!rig.core.moreTimeline(timeline));
+}
+
+test "a page for a timeline that was closed is not the page of the one opened after it" {
+    var rig: Rig = try .connected(gpa);
+    defer rig.deinit();
+    const first = try rig.core.openTimeline("s_1");
+    try rig.drain();
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_9\",1,{\"n\":9,\"kind\":\"note\"},\"9\"]],\"more\":true}");
+    try testing.expect(rig.core.moreTimeline(first));
+    try rig.drain();
+    rig.core.closeTimeline(first);
+    const second = try rig.core.openTimeline("s_1");
+    try testing.expect(first != second);
+    try rig.expectOut("{\"t\":\"unwatch\",\"scope\":\"s_1\"}");
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"limit\":200}");
+    // The answer to the older page of the first one. Frames do not say which request they answer.
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_2\",1,{\"n\":2,\"kind\":\"note\"},\"2\"]],\"more\":false}");
+    try rig.expectRows(second, "");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_9\",1,{\"n\":9,\"kind\":\"note\"},\"9\"]],\"more\":true}");
+    try rig.expectRows(second, "33:9");
+    try testing.expect(rig.core.moreTimeline(second));
+    // The first one has let go of its place, and so does one whose answer never comes.
+    rig.core.closeTimeline(second);
+    try rig.drain();
+    _ = try rig.core.openTimeline("s_2");
+    try rig.drain();
+    rig.core.closeTimeline(try rig.core.openTimeline("s_2"));
+    try rig.drain();
+    rig.core.closed(0, 0);
+    for (rig.core.timelines.items) |timeline| try testing.expect(timeline.use == .free);
+}
+
 test "rule 4: an item keeps the row with the higher revision" {
     var rig, const timeline = try Rig.watching(gpa);
     defer rig.deinit();
@@ -186,6 +240,15 @@ test "rule 6: a gap in the cursor is an error, an old frame is not" {
     try rig.feed("{\"t\":\"rows\",\"cursor\":3,\"full\":true,\"put\":[]}");
     try expectTable(&rig, 1, "a ");
     try testing.expectEqual(11, rig.core.link.cursor);
+}
+
+test "a cursor at the end of its range is just a number" {
+    var rig: Rig = try .connected(gpa);
+    defer rig.deinit();
+    try rig.feed("{\"t\":\"rows\",\"cursor\":18446744073709551615,\"full\":true,\"put\":[]}");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":18446744073709551615,\"put\":[]}");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":0,\"put\":[]}");
+    try testing.expectEqual(std.math.maxInt(u64), rig.core.link.cursor);
 }
 
 test "rule 7: an accepted resume keeps the tables and watches again" {
@@ -267,21 +330,17 @@ test "rule 9 and malformed frames are refused as a whole" {
     @memset(long, ' ');
     try rig.refuse(error.Limit, long);
     const bad = [_][]const u8{
-        "",                                                             "[]",
-        "{\"t\":1}",                                                    "{\"x\":1}",
-        "{\"t\":\"pong\"} x",                                           "{\"t\":\"pong\"",
-        "{\"t\":\"pong\",\"s\":\"\xff\"}",                              "{\"t\":\"text\",\"item\":\"a\",\"at\":-1,\"s\":\"\"}",
-        "{\"t\":\"text\",\"item\":\"\",\"at\":1,\"s\":\"\"}",           "{\"t\":\"text\",\"item\":\"a\",\"at\":1}",
-        "{\"t\":\"done\",\"id\":\"x\"}",                                "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":{}}",
-        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{}]]}",  "{\"t\":\"page\",\"scope\":\"s_1\",\"more\":1,\"items\":[]}",
-        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":1},\"\"],[\"a\",2,{\"n\":2},\"\"]]}",
-        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":1},\"\"],[\"b\",2,{\"n\":1},\"\"]]}",
-        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":9223372036854775808},\"\"]]}",
-        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"run\",\"b\",1]]}",
-        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"run\",\"b\",1,[]]]}",
-        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"item\",\"b\",1,{\"scope\":\"s_1\"}]]}",
-        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}]],\"del\":[[\"run\"]]}",
-        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"item\",\"a\",1,{\"scope\":\"s_1\",\"n\":1}],[\"item\",\"b\",1,{\"scope\":\"s_1\",\"n\":1}]]}",
+        "",                                                                                                 "[]",
+        "{\"t\":1}",                                                                                        "{\"x\":1}",
+        "{\"t\":\"pong\"} x",                                                                               "{\"t\":\"pong\"",
+        "{\"t\":\"pong\",\"s\":\"\xff\"}",                                                                  "{\"t\":\"text\",\"item\":\"a\",\"at\":-1,\"s\":\"\"}",
+        "{\"t\":\"text\",\"item\":\"\",\"at\":1,\"s\":\"\"}",                                               "{\"t\":\"text\",\"item\":\"a\",\"at\":1}",
+        "{\"t\":\"done\",\"id\":\"x\"}",                                                                    "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":{}}",
+        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{}]]}",                                      "{\"t\":\"page\",\"scope\":\"s_1\",\"more\":1,\"items\":[]}",
+        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":1},\"\"],[\"a\",2,{\"n\":2},\"\"]]}", "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":1},\"\"],[\"b\",2,{\"n\":1},\"\"]]}",
+        "{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"a\",1,{\"n\":9223372036854775808},\"\"]]}",        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"run\",\"b\",1]]}",
+        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"run\",\"b\",1,[]]]}",               "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"item\",\"b\",1,{\"scope\":\"s_1\"}]]}",
+        "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}]],\"del\":[[\"run\"]]}",                "{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"item\",\"a\",1,{\"scope\":\"s_1\",\"n\":1}],[\"item\",\"b\",1,{\"scope\":\"s_1\",\"n\":1}]]}",
     };
     for (bad) |frame| try rig.refuse(error.Frame, frame);
     const id: [257]u8 = @splat('x');
@@ -333,6 +392,25 @@ test "the host's version of a message wins over the local copy" {
     try rig.expectRows(timeline, "1:hello!");
 }
 
+test "a row with the same cid in another conversation leaves the message alone" {
+    var rig, const space = try Rig.watching(gpa);
+    defer rig.deinit();
+    const step = try rig.core.openTimeline("r_1/work");
+    _ = try rig.core.say(step, "go on", "");
+    try rig.drain();
+    try rig.expectRows(step, "1:go on");
+    // The host starts a run for these words. Its row is in the space and may come first.
+    try rig.feed("{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"item\",\"i_2\",1,{\"scope\":\"s_1\",\"n\":2,\"kind\":\"run\",\"cid\":\"" ++ prefix ++ "1\"}]]}");
+    try rig.expectRows(space, "30:");
+    const drawn = rig.core.timelineAt(step).?.rows.items[0];
+    try testing.expect(drawn.flags & Flag.pending != 0);
+    try rig.feed("{\"t\":\"page\",\"scope\":\"r_1/work\",\"items\":[[\"i_1\",1,{\"n\":1,\"kind\":\"you\",\"len\":5,\"cid\":\"" ++ prefix ++ "1\"},\"go on\"]],\"more\":false}");
+    try rig.expectRows(step, "1:go on");
+    const settled = rig.core.timelineAt(step).?.rows.items[0];
+    try testing.expectEqual(drawn.key, settled.key);
+    try testing.expect(settled.flags & Flag.pending == 0);
+}
+
 test "a failed message keeps its text, survives a closed timeline and goes when it is forgotten" {
     var rig, const timeline = try Rig.watching(gpa);
     defer rig.deinit();
@@ -373,10 +451,10 @@ test "unanswered operations go out again with the same id after a reconnect" {
     try rig.core.opened("");
     try rig.drain();
     try rig.feed("{\"t\":\"welcome\",\"v\":1,\"epoch\":\"e1\",\"cursor\":10}");
-    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"limit\":200}");
     try rig.expectOut(first);
     try rig.expectOut("{\"t\":\"op\",\"id\":\"" ++ prefix ++ "2\",\"name\":\"say\",\"args\":{\"scope\":\"s_1\",\"text\":\"hey\"}}");
     try rig.expectOut("{\"t\":\"op\",\"id\":\"" ++ prefix ++ "4\",\"name\":\"late\",\"args\":{}}");
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"limit\":200}");
     try rig.expectSilence();
     // The host did the work before the connection broke. The page shows the message once.
     try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_1\",1,{\"n\":1,\"kind\":\"you\",\"len\":3,\"cid\":\"" ++ prefix ++ "2\"},\"hey\"]],\"more\":false}");

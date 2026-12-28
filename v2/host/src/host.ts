@@ -18,6 +18,7 @@ import type { Backend } from "./pty.ts"
 import { Router } from "./router.ts"
 import { Runs, type RunsOptions } from "./runs.ts"
 import { serve } from "./server.ts"
+import { ownMachine } from "./sandbox.ts"
 import { Store } from "./store.ts"
 import { Termd } from "./termd.ts"
 import { Terminals } from "./terminals.ts"
@@ -49,6 +50,7 @@ function secret(data: string, name: string): string {
 
 export async function openHost(o: HostOptions): Promise<Host> {
   const at = performance.now(), log = o.log ?? ((t) => console.error(t))
+  if (o.cloud) ownMachine()
   mkdirSync(o.data, { recursive: true, mode: 0o700 }); chmodSync(o.data, 0o700)
   const held = lock(o.data), orphans = adopt(join(o.data, "children"))
   if (orphans > 0) log(`ended ${orphans} programs of a host that was killed`)

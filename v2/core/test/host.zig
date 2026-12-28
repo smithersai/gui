@@ -38,6 +38,8 @@ pub const Host = struct {
     log: std.ArrayList(Frame) = .empty,
     /// How many of the last `rows` frames a resume can still get.
     keep: usize = 12,
+    /// Text goes missing although the socket stays open.
+    lossy: bool = false,
     answers: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     connected: bool = false,
@@ -126,7 +128,7 @@ pub const Host = struct {
                 if (item.text.items.len == from) return;
                 // Sometimes the frame starts earlier than what is new.
                 const early = generate.boundary(item.text.items, from - random.uintAtMost(usize, @min(from, 9)));
-                if (random.uintLessThan(u8, 12) != 0) try self.sendText(item, @min(early, from));
+                if (!self.lossy or random.uintLessThan(u8, 12) != 0) try self.sendText(item, @min(early, from));
             },
             12...14 => {
                 const item = self.pick() orelse return;
@@ -153,6 +155,13 @@ pub const Host = struct {
                 self.disconnect();
             },
         }
+    }
+
+    /// Ends an item. Its row then tells the length of the whole text.
+    pub fn finish(self: *Host, item: *Item) !void {
+        item.live = false;
+        item.rev += 1;
+        try self.publish(try self.putItem(item), "");
     }
 
     fn pick(self: *Host) ?*Item {
@@ -269,7 +278,13 @@ pub const Host = struct {
             const args = frame.get("args").?.object;
             const text = args.get("text").?.string;
             const kept = if (self.random.boolean()) text else std.mem.trim(u8, text, " \n");
-            try self.addItem(scopeOf(args.get("scope").?.string), "you", id, kept);
+            const scope = scopeOf(args.get("scope").?.string);
+            // Words to an agent that has ended start a run, whose row elsewhere has the same `cid`.
+            const starts = self.random.uintLessThan(u8, 3) == 0;
+            const first = self.random.boolean();
+            if (starts and first) try self.addItem(scopes.len - 1 - scope, "run", id, "");
+            try self.addItem(scope, "you", id, kept);
+            if (starts and !first) try self.addItem(scopes.len - 1 - scope, "run", id, "");
         }
         if (!early) try self.send(reply);
     }

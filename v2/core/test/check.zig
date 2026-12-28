@@ -145,7 +145,7 @@ pub fn digest(core: *const Core) u64 {
     }.number;
     add(&hash, core.rev);
     add(&hash, core.link.cursor);
-    add(&hash, @intFromEnum(core.link.state));
+    add(&hash, @backingInt(core.link.state));
     add(&hash, @intFromBool(core.link.snapshot));
     add(&hash, @intFromBool(core.link.first));
     hash.update(core.link.epoch.items);
@@ -160,9 +160,9 @@ pub fn digest(core: *const Core) u64 {
     }
     const items = core.items.rows.slice();
     for (core.timelines.items) |*timeline| {
-        add(&hash, @intFromEnum(timeline.newest));
-        add(&hash, @intFromEnum(timeline.older));
-        add(&hash, @intFromBool(timeline.more));
+        add(&hash, @backingInt(timeline.newest));
+        add(&hash, @backingInt(timeline.older));
+        add(&hash, timeline.floor);
         add(&hash, @intFromBool(timeline.stale));
         hash.update(std.mem.sliceAsBytes(timeline.rows.items));
         for (timeline.order.items) |slot| {
@@ -177,7 +177,7 @@ pub fn digest(core: *const Core) u64 {
     }
     for (core.ops.list.items) |op| {
         add(&hash, op.number);
-        add(&hash, @intFromEnum(op.state));
+        add(&hash, @backingInt(op.state));
         hash.update(op.reply);
     }
     add(&hash, core.needs.items.len);

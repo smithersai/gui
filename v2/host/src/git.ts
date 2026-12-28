@@ -140,7 +140,9 @@ export class Repo {
    * same lines. Those files hold both versions between conflict marks.
    */
   async merge(base: string, ours: string, theirs: string): Promise<{ commit: string; clashes: string[] }> {
-    const r = await this.#exec(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", `--merge-base=${base}`, ours, theirs], { ok: [0, 1] })
+    // Git before 2.40 cannot be told the base. Two commits on top of it say the same.
+    const [a, b] = await Promise.all([ours, theirs].map((c) => this.run(["commit-tree", `${c}^{tree}`, "-m", "Smithers side", "-p", base])))
+    const r = await this.#exec(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a!, b!], { ok: [0, 1] })
     const [tree, ...clashes] = Buffer.from(r.bytes).toString("utf8").split("\0").filter(Boolean)
     return { commit: await this.run(["commit-tree", tree!, "-m", "Smithers merge", "-p", ours]), clashes }
   }

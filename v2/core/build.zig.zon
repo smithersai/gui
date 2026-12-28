@@ -1,0 +1,8 @@
+.{
+    .name = .smithers_core,
+    .version = "0.1.0",
+    .fingerprint = 0x13f7873603fade94,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "include", "src", "test", "bench", "README.md" },
+}

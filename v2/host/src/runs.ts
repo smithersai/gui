@@ -16,7 +16,7 @@ import { type FileChange, Repo } from "./git.ts"
 import { Log } from "./log.ts"
 import type { Meter } from "./meter.ts"
 import { movedBecause, type Router } from "./router.ts"
-import { fence, fenced } from "./sandbox.ts"
+import { type Fence, fence, fenced } from "./sandbox.ts"
 import { newId, type Store } from "./store.ts"
 import { type Actor, type Args, type Choice, type Fault, isOver, type Json, Refusal, type Run, type State, type Step, type StepKind, type Use } from "./wire.ts"
 
@@ -76,6 +76,8 @@ export type RunsOptions = {
   /** A plugin can make better folders than plain Git does. */
   worktree?: (repo: Repo, folder: string, at: string) => Promise<Repo>
   engine: () => Promise<Engine>
+  /** What keeps a command inside its folder. */
+  fence?: Fence
 }
 
 export class Runs {
@@ -89,6 +91,7 @@ export class Runs {
   #closing = false
 
   constructor(options: RunsOptions) { this.#o = options }
+  #fence(): Fence { return this.#o.fence ?? fence }
 
   // --- Starting, stopping and talking to a run
 
@@ -133,12 +136,12 @@ export class Runs {
     } finally { this.#settle(id, "stopped"); this.#stopping.delete(id) }
   }
   /** Gives more words to an agent that works now. */
-  steer(id: string, text: string, step?: string): string {
+  steer(id: string, text: string, step?: string, cid?: string): string {
     const run = this.#run(id), agents = run.steps.filter((s) => s.kind === "agent" && (s.state === "working" || s.state === "waiting") && (step === undefined || s.id === step))
     if (agents.length === 0) throw new Refusal("over", step === undefined ? "No agent is working in that run." : "That step is not working.")
     if (agents.length > 1) throw new Refusal("which", `Say which step: ${agents.map((s) => s.id).join(", ")}.`)
     const key = `${id}/${agents[0]!.id}`
-    this.#o.store.change((tx) => this.#o.store.add(tx, { scope: key, kind: "you" }, text))
+    this.#o.store.change((tx) => this.#o.store.add(tx, { scope: key, kind: "you", ...(cid ? { cid } : {}) }, text))
     if (!this.#sessions.get(key)?.steer(text)) this.#queued.set(key, [...(this.#queued.get(key) ?? []), text])
     return agents[0]!.id
   }
@@ -294,7 +297,8 @@ export class Runs {
     return signal.aborted ? { state: "stopped", note: "Stopped." } : r.code === 0 ? { state: "done", note: `Passed in ${seconds(r.ms)}.` } : { state: "failed", note: r.why }
   }
   async #shell(id: string, step: string, command: string, folder: string, repo: Repo, log: Log, signal: AbortSignal): Promise<{ code: number; tail: string; why: string; ms: number }> {
-    if (outward(command) && !await this.#permit(id, step, command, { command, folder }, signal)) return { code: -1, tail: "", why: "It was not allowed.", ms: 0 }
+    const open = this.#fence() === "none"
+    if ((open || outward(command)) && !await this.#permit(id, step, command, { command, folder }, signal, open ? "Nothing on this computer keeps the command inside its folder. Install bubblewrap to stop this question." : "")) return { code: -1, tail: "", why: "It was not allowed.", ms: 0 }
     const call = newId("t"), at = performance.now(), decoder = new TextDecoder()
     let tail = ""
     log.on({ t: "tool", id: call, name: "shell", title: command })
@@ -310,9 +314,9 @@ export class Runs {
   }
 
   /** Asks a person before something that the sandbox cannot take back. */
-  async #permit(id: string, step: string, title: string, subject: Json, signal: AbortSignal): Promise<boolean> {
+  async #permit(id: string, step: string, title: string, subject: Json, signal: AbortSignal, why = ""): Promise<boolean> {
     const { asks } = this.#o, run = this.#run(id)
-    const question = asks.open({ space: run.space, run: id, step, title: title.length > 120 ? `${title.slice(0, 117)}…` : title, body: title.length > 120 ? title : "", subject })
+    const question = asks.open({ space: run.space, run: id, step, title: title.length > 120 ? `${title.slice(0, 117)}…` : title, body: [title.length > 120 ? title : "", why].filter(Boolean).join("\n\n"), subject })
     this.#edit(id, step, { state: "waiting" })
     try { return await asks.wait(question, signal) === "yes" } finally { if (!this.#closing && !isOver(this.#step(id, step).state)) this.#edit(id, step, { state: "working" }) }
   }
@@ -389,7 +393,7 @@ export class Runs {
           session = await port.open({
             cwd: folder, model: use.model, hands, system: STANDING, ...(use.effort ? { effort: use.effort } : {}), ...(work.ref ? { resume: work.ref } : {}), ...(door ? { mcp: door } : {}),
             // An agent that runs inside our own sandbox may do what the sandbox allows, except reach outside.
-            approve: async (call, stop) => (port.fenced && fence !== "none" && !outward(call.title)) || this.#permit(id, job.id, call.title, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]))
+            approve: async (call, stop) => (port.fenced && this.#fence() !== "none" && !outward(call.title)) || this.#permit(id, job.id, call.title, { tool: call.tool, input: call.input as Json }, AbortSignal.any([stop, signal]))
           })
           this.#sessions.set(key, session)
           end = await speak(words)

@@ -72,6 +72,11 @@ describe.concurrent("several steps", () => {
   test("a command cannot write outside the folder", withRig(async (r) => {
     const out = join(process.env.HOME!, `smithers-escape-${process.pid}`), run = await r.over(r.start({ id: "t", title: "t", kind: "command", command: `echo in > in.txt; echo x > ${out}` })); expect(r.read("in.txt")).toBe("in\n"); expect(existsSync(out)).toBe(false); expect(run.state).toBe("failed")
   }))
+  test("with no fence a person is asked before a command", withRig(async (r) => {
+    const id = r.start({ id: "t", title: "t", kind: "command", command: "echo in > in.txt" }, { id: "u", title: "u", kind: "command", command: "echo no > no.txt", needs: ["t"] })
+    const [one, row] = await r.question(); expect([row.title, row.body]).toEqual(["echo in > in.txt", "Nothing on this computer keeps the command inside its folder. Install bubblewrap to stop this question."]); expect(existsSync(join(r.folder, "in.txt"))).toBe(false); r.answer(one, "yes")
+    const two = await r.until(() => r.store.all("ask").find(([a, x]) => a !== one && x.state === "open")?.[0]); r.answer(two, "no"); expect(states(await r.over(id))).toEqual({ t: "done", u: "failed" }); expect(r.read("in.txt")).toBe("in\n"); expect(existsSync(join(r.folder, "no.txt"))).toBe(false)
+  }, { fence: "none" }))
   test("sixty steps at once all end", withRig(async (r) => { const run = await r.over(r.start(...Array.from({ length: 60 }, (_, i): Job => ({ id: `s${i}`, title: `${i}`, kind: "op", op: "x" }))), 20_000); expect(run.state).toBe("done"); expect(run.steps.every((s) => s.state === "done")).toBe(true) }), 25_000)
 })
 

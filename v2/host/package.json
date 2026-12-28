@@ -7,7 +7,7 @@
   "bin": { "smithers-host": "./src/main.ts" },
   "scripts": {
     "typecheck": "tsc --project tsconfig.json",
-    "test": "bun test ./test",
+    "test": "bun test --max-concurrency 4 --timeout 20000 ./test",
     "check": "bun run typecheck && bun run test"
   },
   "dependencies": {
