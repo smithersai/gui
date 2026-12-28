@@ -148,12 +148,14 @@ pub(super) fn phase(task: &Task) -> &'static str {
 }
 
 fn repo_label(repo: &Repo) -> String {
-    format!(
-        "{} / {} · {}",
-        repo.name,
-        repo.branch.as_deref().unwrap_or("Detached"),
-        repo.location
-    )
+    // Zeros until the host has read the repository, and in one without a commit.
+    let read = repo.base.bytes().any(|digit| digit != b'0');
+    let branch = repo.branch.as_deref().unwrap_or("Detached");
+    if read {
+        format!("{} / {branch} · {}", repo.name, repo.location)
+    } else {
+        format!("{} · {}", repo.name, repo.location)
+    }
 }
 
 fn role(role: Role) -> &'static str {
@@ -746,7 +748,8 @@ impl<P: Port> WorkingPage<P> {
                     "Choose an implementation or interface model. The host reports available routes here."
                 }));
                 for (index, route) in model.routes().iter().enumerate() {
-                    let selected = self.here.draft.route.as_ref() == Some(route);
+                    let chosen = self.here.draft.route.as_ref();
+                    let selected = chosen.is_some_and(|chosen| chosen.is_choice(route));
                     let available = runnable(route) && model.is_live();
                     let choice = route.clone();
                     let detail = route.reason.as_deref().unwrap_or(if route.ready {

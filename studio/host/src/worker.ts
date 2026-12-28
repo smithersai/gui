@@ -533,8 +533,11 @@ async function withSession<T>(config: Config, work: (session: Session) => Promis
 }
 
 async function trustedProgram(path: string): Promise<string> {
-  const program = await realpath(path).catch(() => fail("unsafe_program"))
-  const info = await lstat(program).catch(() => fail("unsafe_program"))
+  // A program that is gone is only unavailable. One that others can change is a danger, so nothing stands in for it.
+  const missing = (error: NodeJS.ErrnoException): never =>
+    fail(error.code === "ENOENT" ? "client_unavailable" : "unsafe_program")
+  const program = await realpath(path).catch(missing)
+  const info = await lstat(program).catch(missing)
   const owned = info.uid === 0 || info.uid === process.getuid?.()
   if (!info.isFile() || !owned || (info.mode & 0o022) !== 0 || (info.mode & 0o111) === 0) {
     fail("unsafe_program")

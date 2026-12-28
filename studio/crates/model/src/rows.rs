@@ -467,6 +467,19 @@ pub struct Route {
     pub reason: Option<String>,
 }
 
+impl Route {
+    /// The same work would go to the same account and payer. Only the status may differ, because it
+    /// changes under a choice that a person already made.
+    pub fn is_choice(&self, other: &Self) -> bool {
+        let chosen = |route: &Self| Self {
+            ready: true,
+            reason: None,
+            ..route.clone()
+        };
+        chosen(self) == chosen(other)
+    }
+}
+
 impl fmt::Debug for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Route")

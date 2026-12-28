@@ -285,6 +285,10 @@ const taskAt = (app: App, index = 0): TaskRow => {
   if (found === undefined) throw new Error("expected a task")
   return found.row as unknown as TaskRow
 }
+/** Waits for a prompt. Work that ends before it says why, so a test never waits for nothing. */
+const prompted = (app: App, sent: Promise<void>): Promise<void> => Promise.race([sent, app.idle().then(() => {
+  throw new Error(`the work ended before its prompt: ${taskAt(app).problem} ${app.faults.join(" ")}`)
+})])
 const logOf = (app: App, { proofs }: TaskRow, id: string): string => {
   const log = proofs.find((proof) => proof.id === id)?.log
   return new TextDecoder().decode((log ? app.evidence.read(log) : null) ?? undefined)
@@ -598,7 +602,7 @@ test("stop refuses a late answer and holds a lost one as unknown", async () => {
     return build(prompt)
   }
   await app.service.submit(start(f, "r1", TEXT))
-  await sent.promise
+  await prompted(app, sent.promise)
   await app.service.submit(stop("r2", taskAt(app)))
   await app.idle()
   expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [], workersUpdated: false })
@@ -611,7 +615,7 @@ test("stop refuses a late answer and holds a lost one as unknown", async () => {
     throw new WorkerError("cancelled", "sent")
   }
   await app.service.submit(start(f, "r3", TEXT))
-  await sent.promise
+  await prompted(app, sent.promise)
   await app.service.submit(stop("r4", taskAt(app, 1)))
   await app.idle()
   expect(taskAt(app, 1)).toMatchObject({ phase: "unknown", candidate: null })

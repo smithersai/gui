@@ -196,7 +196,7 @@ const BEFORE_REF: ReadonlySet<GitErrorCode> = new Set<GitErrorCode>([
 ])
 
 /** The model cannot be used now, and nothing about the request, the person or the payer is wrong. */
-const UNAVAILABLE: ReadonlySet<EnactErrorCode> = new Set<EnactErrorCode>([
+export const UNAVAILABLE: ReadonlySet<string> = new Set<EnactErrorCode>([
   "route_unavailable", "client_unavailable", "client_failed", "service_failed", "timeout", "protocol_violation",
   "catalog_unverified", "model_not_newest", "effort_unsupported"
 ])

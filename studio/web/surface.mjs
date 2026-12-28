@@ -15,9 +15,18 @@ const keyFor = id => id == null ? "new" : `task/${id}`
 const short = text => text.replace(/\s+/gu, " ").trim().slice(0, 100)
 const reason = error => error?.message || "The host could not complete this request."
 const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
-const repoLabel = r => `${r.name} / ${r.branch ?? "Detached"} · ${r.where}`
+/** False until the host has read the repository, and in one without a commit. */
+const hasCommit = repo => /[^0]/.test(repo.base)
+const repoLabel = r => `${r.name}${hasCommit(r) ? ` / ${r.branch ?? "Detached"}` : ""} · ${r.where}`
+const changed = (row, stamp) => Boolean(stamp) && (!row || !["", stamp].includes(choiceOf(row)))
 const destination = r => `${r.provider} · ${r.account} · Paid by ${r.payer} · ${r.destination}`
-const fingerprint = row => row ? JSON.stringify(row) : ""
+/** What a person chose. Its status may change under the choice: "Checking this account" and then ready, or
+ * one more edited file. Another account, payer or commit is another choice. */
+const choiceOf = row => {
+  if (!row || row.base && !hasCommit(row)) return ""
+  const { ready: _ready, reason: _reason, excluded: _excluded, ...chosen } = row
+  return JSON.stringify(chosen)
+}
 const sameSelection = (a, b) => a.anchor === b.anchor && a.head === b.head
 
 function selection(field) {
@@ -324,7 +333,7 @@ export function mount(root, port) {
     if (!current.editing) {
       current.editing = true
       current.route = task.plan.route.id
-      current.routeStamp = fingerprint(routes.get(current.route))
+      current.routeStamp = choiceOf(routes.get(current.route))
       current.draft = {
         text: task.text, anchor: task.text.length, head: task.text.length, revision: task.revision
       }
@@ -721,7 +730,7 @@ export function mount(root, port) {
   function selectRoute(id) {
     if (capture) finishVoice(true)
     current.route = id
-    current.routeStamp = fingerprint(routes.get(id))
+    current.routeStamp = choiceOf(routes.get(id))
     current.warning = ""
     current.version++
     routeSelect.value = id
@@ -732,19 +741,20 @@ export function mount(root, port) {
     const state = current
     const repo = repos.get(state.repo)
     const route = routes.get(state.route)
-    if (state.id == null && state.repo && state.repoStamp && fingerprint(repo) !== state.repoStamp) {
+    if (state.id == null && state.repo && changed(repo, state.repoStamp)) {
       state.repo = ""
       state.repoStamp = ""
       state.warning = "The repository changed. Choose the destination again."
       state.version++
     }
-    if (state.route && state.routeStamp && fingerprint(route) !== state.routeStamp) {
+    if (state.route && changed(route, state.routeStamp)) {
       state.route = ""
       state.routeStamp = ""
       state.warning = "The model route changed. Review the account and destination again."
       state.version++
     }
-    if (state.route && !state.routeStamp && route) state.routeStamp = fingerprint(route)
+    if (state.repo && !state.repoStamp) state.repoStamp = choiceOf(repo)
+    if (state.route && !state.routeStamp) state.routeStamp = choiceOf(route)
     if (view.repos !== lastRepoRows) {
       options(repoSelect, "Choose repository", view.repos, repoLabel, state.repo)
       lastRepoRows = view.repos
@@ -914,7 +924,7 @@ export function mount(root, port) {
     const task = tasks.get(state.id)
     return JSON.stringify([
       state.key, state.draft.revision, state.repo, state.route,
-      fingerprint(repos.get(state.repo)), fingerprint(routes.get(state.route)),
+      choiceOf(repos.get(state.repo)), choiceOf(routes.get(state.route)),
       task?.revision, task?.branch, task?.plan.base, task?.candidate?.digest,
       task?.decision?.id, state.quote
     ])
@@ -1234,7 +1244,7 @@ export function mount(root, port) {
   on(repoSelect, "change", () => {
     if (capture) finishVoice(true)
     current.repo = repoSelect.value
-    current.repoStamp = fingerprint(repos.get(current.repo))
+    current.repoStamp = choiceOf(repos.get(current.repo))
     current.warning = ""
     current.version++
     draw()

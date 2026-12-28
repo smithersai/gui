@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use studio_model::{
     AUTO_BRANCH, Command, Fault, Label, MAX_CATALOG, MAX_TEXT_BYTES, Model, Phase, Rejection,
-    Status,
+    Route, Status,
 };
 use studio_wire::{
     AUDIO_CAPABILITY, Capability, CapabilityState, Change, Door, HostFrame, JsonObject, Proto, Row,
@@ -538,5 +538,29 @@ fn a_large_view_changes_one_row_in_place() {
     for (at, task) in model.tasks().iter().enumerate() {
         assert_eq!(task.id, format!("t{}", at + 1));
         assert_eq!(model.task(&task.id), Some(task));
+    }
+}
+
+#[test]
+fn a_choice_of_a_model_outlives_its_status() {
+    let read = |edits: Value| {
+        let mut fields = route("opus", "build").row;
+        fields.extend(object(edits));
+        serde_json::from_value::<Route>(Value::Object(fields)).unwrap()
+    };
+    let chosen = read(json!({}));
+    assert!(chosen.is_choice(&read(json!({ "ready": false, "reason": "Checking" }))));
+    let others = [
+        ("name", "Opus (now Astra)"),
+        ("provider", "openai"),
+        ("model", "astra"),
+        ("effort", "low"),
+        ("account", "Work"),
+        ("payer", "Credits"),
+        ("destination", "EU"),
+        ("role", "ui"),
+    ];
+    for (field, other) in others {
+        assert!(!chosen.is_choice(&read(json!({ field: other }))), "{field}");
     }
 }

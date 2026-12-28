@@ -209,6 +209,30 @@ test("a signed out account is shown and comes back after a check", async () => {
   await page.until(() => page.row("route", "builder")?.ready === true)
 })
 
+test("the page promises an alternate only when a run would ask it", async () => {
+  const f = await desk((settings) => ({
+    ...settings,
+    models: settings.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
+      { ...model, alternates: ["backup"] },
+      { ...model, name: "Backup", route: { ...model.route, id: "backup", model: "backup-1" } }
+    ]))
+  }))
+  const studio = await f.open()
+  const page = await Peer.web(studio.url, studio.tokens.web)
+  const cases: Array<[string, boolean]> = [
+    ["client_unavailable", true], ["unsafe_program", false], ["timeout", true], ["login_mismatch", false]
+  ]
+  for (const [code, served] of cases) {
+    f.model("builder").inspect = async () => {
+      throw Object.assign(new Error("private words"), { code })
+    }
+    await studio.refresh()
+    const name = served ? "builder (now Backup)" : "builder"
+    await page.until(() => page.row("route", "builder")?.ready === served && page.row("route", "builder")?.name === name)
+    expect(page.row("route", "builder")?.reason === null).toBe(served)
+  }
+})
+
 test("stop during a prompt ends in a stopped task that a new requirement continues", async () => {
   const f = await desk()
   const studio = await f.open()

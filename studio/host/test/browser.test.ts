@@ -1,5 +1,6 @@
 /** A real Chrome, the real page and a real host. Only the model is scripted. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { renameSync } from "node:fs"
 import { Chrome, type Tab } from "./support/chrome.ts"
 import { branches, type Host, launch as start, makePlace } from "./support/hosts.ts"
 import { fingerprint, git, Peer } from "./support/scripted.ts"
@@ -102,6 +103,37 @@ test("the native app starts, the browser continues and a reload keeps the draft"
   await tab.shows(REQUEST)
   expect(id).not.toBe("")
   expect(tab.problems).toEqual([])
+})
+
+test("a choice stays when only its status changes", async () => {
+  const place = makePlace()
+  cleanups.push(place.remove)
+  const { base, home, project } = place
+  // This host cannot read the repository, so the page knows no commit when the person chooses.
+  renameSync(`${project}/.git`, `${project}/away`)
+  const [host, chrome] = await Promise.all([launch(home, project, 0), Chrome.open()])
+  cleanups.push(chrome.close)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  await tab.type("#request", REQUEST)
+  await tab.pick("Repository", "Orchard")
+  await tab.pick("Model for this request", "builder")
+  expect(await tab.text()).not.toContain("Detached")
+  // The next host reads the repository and checks the account again.
+  await host.kill()
+  await tab.until("the page says that it is offline", `![...document.querySelectorAll(".online")].some((item) => item.checkVisibility())`)
+  renameSync(`${project}/away`, `${project}/.git`)
+  await launch(home, project, 0)
+  await tab.until("the page may start", `[...document.querySelectorAll("button")].some((item) => item.innerText.trim() === "Start" && !item.disabled)`, 40_000)
+  await tab.click("Start")
+  await tab.shows("+export const limit = 40")
+  // Another commit is another choice.
+  await tab.click("New work")
+  await tab.type("#request", REQUEST)
+  await tab.pick("Repository", "Orchard")
+  git(project, "commit", "-q", "--allow-empty", "-m", "Someone else's work")
+  await tab.shows("The repository changed. Choose the destination again.")
+  expect(git(project, "rev-parse", "HEAD")).not.toBe(base)
 })
 
 test("a crashed host is found again and the prompt is not repeated", async () => {

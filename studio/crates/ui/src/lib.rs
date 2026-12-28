@@ -182,7 +182,7 @@ impl Draft {
         let selected = self.route.as_ref()?;
         model
             .route(&selected.id)
-            .filter(|live| *live == selected && runnable(live))
+            .filter(|live| live.is_choice(selected) && runnable(live))
     }
 }
 

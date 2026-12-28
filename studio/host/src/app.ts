@@ -36,7 +36,7 @@ import { isAbsolute, join } from "node:path"
 import { openAttachment, scopedTasks } from "./attachment.ts"
 import type { FrameCredential } from "./catalog.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
-import { envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec } from "./enact.ts"
+import { envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE } from "./enact.ts"
 import { type Apply, EvidenceStore } from "./evidence.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
@@ -179,9 +179,9 @@ export function connectClient({ client, route }: ModelSettings, stateDir: string
 }
 
 const MODEL_REASONS: Readonly<Record<string, string>> = {
-  unsafe_program: "The client program is missing or another user can change it.",
+  unsafe_program: "Another user can change the client program.",
   unsafe_profile: "The client profile folder is missing or another user can change it.",
-  client_unavailable: "The client program could not start.",
+  client_unavailable: "The client program is missing or could not start.",
   client_failed: "The client program stopped with an error.",
   client_unsupported: "This client version is not supported.",
   login_unverified: "The client is signed out. Sign in, then check again.",
@@ -312,7 +312,7 @@ async function assemble(
 
   // Models. One that is not confirmed gets no client at all, so nothing can start it by mistake.
   const connect = options.connect ?? connectClient
-  type Seat = { readonly model: ModelSettings; readonly worker: TextWorker | null; reason: string | null }
+  type Seat = { readonly model: ModelSettings; readonly worker: TextWorker | null; reason: string | null; code: string | null }
   const seats = settings.models.map((model): Seat => {
     const dir = privateFolder(join(clientDir, model.route.id))
     let reason: string | null = CHECKING
@@ -326,12 +326,12 @@ async function assemble(
         reason = "The client settings are not valid."
       }
     }
-    return { model, worker, reason }
+    return { model, worker, reason, code: worker === null ? "route_unavailable" : null }
   })
 
-  /** The alternate that would do the work now, when the check of the chosen model has failed. */
-  const standIn = ({ model, reason }: Seat): Seat | undefined =>
-    reason === null || reason === CHECKING ? undefined : model.alternates
+  /** The alternate that would do the work now. The page promises one only when a run would really ask it. */
+  const standIn = ({ code, model }: Seat): Seat | undefined =>
+    code === null || !UNAVAILABLE.has(code) ? undefined : model.alternates
       .map((id) => seats.find((seat) => seat.model.route.id === id)).find((seat) => seat?.reason === null)
 
   // Repositories
@@ -506,12 +506,12 @@ async function assemble(
       if (seat.worker === null) return
       try {
         await seat.worker.inspect(stopping.signal)
-        seat.reason = null
+        Object.assign(seat, { reason: null, code: null })
       } catch (error) {
         if (stopping.signal.aborted) return
         const code = error instanceof WorkerError ? error.code : codeOf(error)
         monitor.fault(`model/${seat.model.route.id}`, code)
-        seat.reason = MODEL_REASONS[code] ?? "This account could not be checked."
+        Object.assign(seat, { reason: MODEL_REASONS[code] ?? "This account could not be checked.", code })
       }
       if (!closed) workspace.configure(rows())
     }))

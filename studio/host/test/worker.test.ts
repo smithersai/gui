@@ -636,7 +636,7 @@ test("refuses an unsafe program before any launch", async () => {
   await chmod(options.program, 0o644)
   expect(await refusal(worker.inspect(never()))).toBe("preflight unsafe_program")
   await rm(options.program)
-  expect(await refusal(worker.inspect(never()))).toBe("preflight unsafe_program")
+  expect(await refusal(worker.inspect(never()))).toBe("preflight client_unavailable")
   const folder = createClaudeMaxWorker({ ...options, program: dir })
   expect(await refusal(folder.inspect(never()))).toBe("preflight unsafe_program")
   expect(await kinds()).toEqual([])
