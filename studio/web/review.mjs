@@ -149,7 +149,7 @@ function time(at) {
   return Number.isNaN(date.getTime()) ? String(at) : date.toLocaleString()
 }
 
-function artifact(port, label, digest, memory, isDiff, onQuote) {
+function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   const details = node("details", "artifact")
   const summary = node("summary", "", label)
   const status = node("div", "meta")
@@ -165,7 +165,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote) {
   viewport.setAttribute("aria-label", label)
   const excerpt = node("code")
   const include = button("Include line in request", () => {
-    if (selected) onQuote(selected.number, selected.text)
+    if (!disposed && allowQuote && selected) onQuote(selected.number, selected.text)
   }, "small")
   const clear = button("Clear selection", () => choose(null), "quiet small")
   const quote = node("div", "quote stack bracket", excerpt, node("div", "row", include, clear))
@@ -173,7 +173,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote) {
   const saved = memory.get(key) || { open: isDiff, page: 0, top: 0, left: 0, selected: null }
   let content = null
   let generation = 0
-  let loading = false
+  let loadState = "unread"
   let disposed = false
   let page = 0
   let selected = saved.selected
@@ -296,11 +296,12 @@ function artifact(port, label, digest, memory, isDiff, onQuote) {
   }
 
   async function load() {
-    if (disposed || loading || content !== null || !details.open) return
-    loading = true
+    if (disposed || loadState === "loading" || content !== null || !details.open) return
+    loadState = "loading"
     const request = ++generation
     retry.hidden = true
     message(status, "Loading…")
+    onChange?.()
     try {
       const result = await port.blob(digest)
       if (disposed || generation !== request) return
@@ -312,23 +313,36 @@ function artifact(port, label, digest, memory, isDiff, onQuote) {
         page++
       }
       renderPage(true)
+      // The port verifies the digest. A response received while collapsed
+      // still needs to be shown before this particular diff is ready.
+      loadState = details.open ? "ready" : "unread"
     } catch (error) {
       if (disposed || generation !== request) return
       content = null
+      loadState = "failed"
       message(status, `Could not read ${label.toLocaleLowerCase()}. ${error?.message || "Reconnect and try again."}`)
       retry.hidden = false
     } finally {
-      if (request === generation) loading = false
+      if (!disposed && request === generation) onChange?.()
     }
   }
 
   details.ontoggle = () => {
-    if (details.open) load()
-    else remember()
+    if (disposed) return
+    if (!details.open) remember()
+    else if (content !== null) loadState = "ready"
+    else if (loadState === "unread") {
+      load()
+      return
+    }
+    onChange?.()
   }
   if (details.open) queueMicrotask(load)
   return {
     element: details,
+    get state() {
+      return details.open || loadState === "ready" ? loadState : "closed"
+    },
     remember,
     enable(value) {
       allowQuote = value
@@ -539,6 +553,9 @@ export function createReview(article, port, actions) {
       actions.command("task.deny", { decision: task.decision.id }, task)
   }, "quiet")
   const actionReason = node("p", "meta")
+  actionReason.id = "branch-action-reason"
+  actionReason.setAttribute("role", "status")
+  create.setAttribute("aria-describedby", actionReason.id)
   const branch = node("section", "section stack", result, destination,
     node("div", "row", deny, create), actionReason)
   article.append(scope, status, change, proofSection, branch)
@@ -594,7 +611,7 @@ export function createReview(article, port, actions) {
   }
 
   function canCreate() {
-    return Boolean(task?.candidate && task.blocked === null && repo?.ready &&
+    return Boolean(task?.candidate && diff?.state === "ready" && task.blocked === null && repo?.ready &&
       flags.online && !flags.busy && !flags.dirty && !flags.capture)
   }
 
@@ -705,12 +722,17 @@ export function createReview(article, port, actions) {
       task.phase === "applying" || task.stopRequested
     create.disabled = !canCreate()
     put(create.lastChild, task.decision ? "Review decision…" : "Create branch…")
-    message(actionReason, create.hidden ? "" : flags.dirty ?
+    const diffReason = diff?.state === "ready" ? "" :
+      diff?.state === "closed" ? `Open Diff under Sealed change to review r${task.revision}.` :
+      diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Diff.` :
+      `Loading the diff for r${task.revision} before branch review.`
+    const otherReason = flags.dirty ?
       "Send or discard the unsent correction before creating a branch." :
       flags.capture ? "Finish dictation before reviewing the decision." :
       !repo?.ready ? repo?.reason || "The destination is unavailable." :
       !flags.online ? "Reconnect to review this decision." :
-      task.blocked === "busy" ? "Wait for all outstanding work to finish." : "")
+      task.blocked === "busy" ? "Wait for all outstanding work to finish." : ""
+    message(actionReason, create.hidden ? "" : [diffReason, otherReason].filter(Boolean).join(" "))
   }
 
   function update(next, nextRepo, nextFlags) {
@@ -718,6 +740,7 @@ export function createReview(article, port, actions) {
     const changed = previous?.id !== next?.id
     const candidateChanged = changed || previous?.revision !== next?.revision ||
       previous?.candidate?.digest !== next?.candidate?.digest ||
+      previous?.candidate?.tree !== next?.candidate?.tree ||
       previous?.candidate?.diff !== next?.candidate?.diff ||
       previous?.candidate?.files !== next?.candidate?.files
     const sameFlags = Object.keys(nextFlags).every(key => flags[key] === nextFlags[key])
@@ -756,9 +779,15 @@ export function createReview(article, port, actions) {
     change.hidden = proofSection.hidden = !task.candidate
     if (task.candidate) {
       if (candidateChanged) {
-        const owner = task
-        diff = artifact(port, "Diff", task.candidate.diff, flags.memory, true,
-          (line, text) => actions.quote(owner, line, text))
+        // Same-revision activity can replace the task row without replacing
+        // this artifact. Quote against the latest row only while it owns it.
+        const currentDiff = artifact(port, "Diff", task.candidate.diff, flags.memory, true,
+          (line, text) => {
+            if (diff === currentDiff) actions.quote(task, line, text)
+          }, () => {
+            if (diff === currentDiff) renderBranch()
+          })
+        diff = currentDiff
         files = artifact(port, "Changed files", task.candidate.files, flags.memory, false)
         snapshot.replaceChildren(node("div", "meta", `r${task.revision} · ${task.plan.repo} · ${task.branch}`),
           diff.element, files.element,

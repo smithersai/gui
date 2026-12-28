@@ -488,11 +488,15 @@ export function mount(root, port) {
   }
 
   function renderList() {
-    const query = search.value.trim().toLocaleLowerCase()
+    const term = search.value.trim()
+    const query = term.toLocaleLowerCase()
+    const exact = tasks.get(term)
+    // Rank an exact task ID before substring matches, even beyond the first page.
+    const ordered = exact ? [exact, ...view.tasks.filter(task => task !== exact)] : view.tasks
     const groups = new Map()
     let count = 0
     let matching = 0
-    for (const task of view.tasks) {
+    for (const task of ordered) {
       const state = sessions.get(keyFor(task.id))
       const needs = needsAttention(task) || state?.editing || state?.suggestions.length
       if (needs) count++
@@ -513,6 +517,11 @@ export function mount(root, port) {
       title.dataset.key = groupKey
       put(title, repos.get(repo)?.name || repo)
       rows.push(title)
+      const names = new Map()
+      for (const task of group) {
+        const name = short(task.text)
+        names.set(name, (names.get(name) || 0) + 1)
+      }
       for (const task of group) {
         const key = keyFor(task.id)
         const state = sessions.get(key)
@@ -523,12 +532,16 @@ export function mount(root, port) {
           item.firstChild.className = "clip"
           item.append(node("small", "clip"))
         }
-        put(item.firstChild, short(task.text))
+        const name = short(task.text)
+        const duplicate = names.get(name) > 1
+        put(item.firstChild, name)
         const detail = state?.suggestions.length ? "Transcript to review" :
           state?.editing ? `Unsent · r${state.draft.revision}` :
           task.problem || phaseName(task)
-        put(item.lastChild, detail)
-        item.title = `${short(task.text)} · ${detail}`
+        const subtitle = duplicate ? `${task.id} · ${detail}` : detail
+        item.lastChild.classList.toggle("clip", !duplicate)
+        put(item.lastChild, subtitle)
+        item.title = `${name} · ${subtitle}`
         if (current.id === task.id) item.setAttribute("aria-current", "page")
         else item.removeAttribute("aria-current")
         rows.push(item)
@@ -1172,8 +1185,13 @@ export function mount(root, port) {
     scheduleList()
   })
   on(search, "keydown", event => {
-    if (event.isComposing) return
-    if (event.key === "Enter" && !event.repeat) taskList.querySelector(".task-link")?.click()
+    if (event.isComposing || event.keyCode === 229) return
+    if (event.key === "Enter" && !event.repeat) {
+      event.preventDefault()
+      // Input and Return can arrive before the queued list render.
+      renderList()
+      taskList.querySelector(".task-link")?.click()
+    }
     if (event.key === "Escape" && search.value) {
       event.preventDefault()
       search.value = ""
