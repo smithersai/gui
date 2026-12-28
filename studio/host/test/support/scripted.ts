@@ -8,6 +8,7 @@ import type { TaskRow } from "../../src/domain.ts"
 import { parseSettings, type Settings } from "../../src/settings.ts"
 import { type ClientFrame, decodeHost, encodeClient, type HostFrame, packet, PacketReader, type Row } from "../../src/wire.ts"
 import type { TextWorker, WorkerRoute } from "../../src/worker.ts"
+import { marksOf, type Part, replyTo } from "./reply.ts"
 
 const GIT_ENV = {
   PATH: "/usr/bin:/bin", HOME: "/var/empty", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -76,21 +77,18 @@ function between(text: string, from: string, to: string): string {
 
 /** Obeys lines such as `append src/slug.ts export const limit = 40`. */
 export function build(prompt: string): string {
-  const brief = /"brief":"([0-9a-f]{64})"/.exec(prompt)?.[1] ?? ""
+  const { brief } = marksOf(prompt)
   const request = between(prompt, `REQUEST\nBEGIN ${brief}\n`, `\nEND ${brief}`)
   const lines = request.split("\n").flatMap((line) => {
     const [, path = "", text = ""] = /^append (\S+) (.+)$/.exec(line) ?? []
     return path === "" ? [] : [{ path, text }]
   })
-  const edits = [...new Set(lines.map(({ path }) => path))].map((path) => {
+  return replyTo(prompt, [...new Set(lines.map(({ path }) => path))].map((path): Part => {
     const added = lines.filter((line) => line.path === path).map(({ text }) => `${text}\n`).join("")
-    const start = prompt.indexOf(`FILE ${JSON.stringify(path)} base `)
+    const start = prompt.indexOf(`FILE ${JSON.stringify(path)}\n`)
     if (start === -1) return { path, kind: "create", content: added }
-    const file = prompt.slice(start)
-    const current = between(file, `BEGIN ${brief}\n`, `\nEND ${brief}`)
-    return { path, kind: "replace", base: /base ([0-9a-f]{64})/.exec(file)?.[1], content: current + added }
-  })
-  return JSON.stringify({ version: 1, brief, edits })
+    return { path, kind: "replace", content: between(prompt.slice(start), `BEGIN ${brief}\n`, `\nEND ${brief}`) + added }
+  }), "I added the lines that you asked for.")
 }
 
 export function judge(prompt: string): string {

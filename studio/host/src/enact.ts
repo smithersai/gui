@@ -290,23 +290,23 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
 
   /**
    * Asks the chosen model, or the next approved alternate when a model is unavailable. Once the run was
-   * admitted, a prompt may have been sent, so from then on nobody else is asked.
+   * admitted, a prompt may have been sent, so from then on nobody else is asked. `standIn` tells the
+   * person that an alternate answered and why.
    */
-  async function askAny(id: string, prompt: string, signal: AbortSignal, ready: () => Promise<void>, channel: AttemptChannel) {
+  async function askAny(id: string, prompt: string, signal: AbortSignal, ready: () => Promise<void>) {
     const first = grant.routes.find(({ route }) => route.id === id)
     let why: EnactErrorCode | undefined
     for (const next of [id, ...first?.alternates ?? []]) {
       let admitted = false
       try {
         const seat = seatFor(next, "build", "ui")
-        if (first !== undefined && why !== undefined) {
-          await channel.progress(`${first.route.model} is not available. ${problems[why].what} ` +
-            `The approved alternate ${seat.route.model} is doing this work.`)
-        }
-        return await ask(seat, prompt, signal, () => {
+        const reply = await ask(seat, prompt, signal, () => {
           admitted = true
           return ready()
         })
+        const standIn = first === undefined || why === undefined ? null
+          : `${first.route.model} was not available. ${problems[why].what} The approved alternate ${seat.route.model} did this work.`
+        return { reply, standIn }
       } catch (error) {
         if (admitted || !(error instanceof EnactError) || !UNAVAILABLE.has(error.code)) throw error
         why ??= error.code
@@ -400,12 +400,16 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     const prompt = earlier === null
       ? change.prompt
       : `${change.prompt}\n${quoted(EARLIER_ATTEMPT, change.brief, earlier)}`
-    const reply = await askAny(launch.route, prompt, signal, () => requireBase(repo, launch), channel)
+    const { reply, standIn } = await askAny(launch.route, prompt, signal, () => requireBase(repo, launch))
 
     // A valid plan repeats the brief, so the worker has read exactly this request and these files.
-    const plan = change.plan(reply)
+    const plan = planOf(change, reply)
     if (!(await channel.acknowledge()).ok) throw new EnactError("not_acknowledged")
     requireActive(signal)
+    // The person reads who did the work and what it says about it. The words of a model decide nothing.
+    const note = [standIn, plan.note].filter((part) => part !== null).join(" ")
+    if (note !== "") await channel.progress(note)
+    if ("error" in plan) throw plan.error
     if ((await change.apply(plan)).kind !== "applied") throw new EnactError("incomplete_write")
     const snapshot = await git.seal(work)
     if (!isPlanned(plan, snapshot)) throw new EnactError("unexpected_files")
@@ -522,6 +526,16 @@ const EARLIER_ATTEMPT = [
 ].join("\n")
 
 /** The marker is a digest that covers the text or its request, so the text cannot contain it. */
+/** A model that explains why it changed nothing has read the request, so its words reach the person first. */
+function planOf(change: SourceChange, reply: string): ChangePlan | { readonly note: string; readonly error: ChangeError } {
+  try {
+    return change.plan(reply)
+  } catch (error) {
+    if (error instanceof ChangeError && error.code === "no_change" && error.note !== null) return { note: error.note, error }
+    throw error
+  }
+}
+
 function quoted(title: string, marker: string, text: string): string {
   return `${title}\nBEGIN ${marker}\n${text}\nEND ${marker}\n`
 }

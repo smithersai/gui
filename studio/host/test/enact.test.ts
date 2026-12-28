@@ -20,6 +20,7 @@ import {
   type ServiceAnswer, type TextWorker, WorkerError, type WorkerErrorCode, type WorkerPhase, type WorkerRoute
 } from "../src/worker.ts"
 import { openWorkspace } from "../src/workspace.ts"
+import { marksOf, type Part, replyTo } from "./support/reply.ts"
 
 setDefaultTimeout(120_000)
 
@@ -102,7 +103,7 @@ function between(text: string, from: string, to: string): string {
   return text.slice(start, end)
 }
 
-const briefOf = (prompt: string): string => capture(prompt, /"brief":"([0-9a-f]{64})"/)
+const briefOf = (prompt: string): string => marksOf(prompt).brief
 
 /** Obeys lines such as "append PATH TEXT". After "keep" it repeats what the earlier diff added. */
 function build(prompt: string): string {
@@ -116,14 +117,11 @@ function build(prompt: string): string {
   for (const [, path = "", line] of request.matchAll(/^append (\S+) (.*)$/gm)) {
     wanted.set(path, `${wanted.get(path) ?? kept}${line}\n`)
   }
-  const edits = [...wanted].map(([path, added]) => {
-    const start = prompt.indexOf(`FILE ${JSON.stringify(path)} base `)
+  return replyTo(prompt, [...wanted].map(([path, added]): Part => {
+    const start = prompt.indexOf(`FILE ${JSON.stringify(path)}\n`)
     if (start === -1) return { path, kind: "create", content: added }
-    const file = prompt.slice(start)
-    const current = between(file, `BEGIN ${brief}\n`, `\nEND ${brief}`)
-    return { path, kind: "replace", base: capture(file, / base ([0-9a-f]{64})\n/), content: current + added }
-  })
-  return JSON.stringify({ version: 1, brief, edits })
+    return { path, kind: "replace", content: between(prompt.slice(start), `BEGIN ${brief}\n`, `\nEND ${brief}`) + added }
+  }), "Done as asked.")
 }
 
 /** Fails any diff that adds the word it looks for. */
@@ -377,7 +375,7 @@ test("a revision starts from the base again and carries the earlier verified cha
 
 test("an unusable answer publishes nothing and says whether its outcome is known", async () => {
   const f = await fixture()
-  const { acknowledged, run, seals } = await direct(f)
+  const { acknowledged, notes, run, seals } = await direct(f)
   const { builder } = f
   const honest = { answer: builder.answer, reply: builder.reply, served: {} }
   const plant: Reply = (prompt) => {
@@ -388,8 +386,9 @@ test("an unusable answer publishes nothing and says whether its outcome is known
     ["model_mismatch", "ended", { served: { model: "fixture-build-2" } }],
     ["effort_mismatch", "ended", { served: { effort: "high" } }],
     ["stale_base", "ended", { reply: (prompt) => build(prompt).replace(briefOf(prompt), hex("0")) }],
-    ["no_change", "ended", { reply: (prompt) => JSON.stringify({ version: 1, brief: briefOf(prompt), edits: [] }) }],
+    ["no_change", "ended", { reply: (prompt) => replyTo(prompt, []) }],
     ["out_of_scope", "ended", { reply: (prompt) => build(prompt).replace("src/slug.ts", "notes.txt") }],
+    ["no_change", "ended", { reply: (prompt) => replyTo(prompt, [], "The list is not in these files.") }],
     ["bad_reply", "ended", { reply: () => "Done." }],
     ["login_mismatch", "ended", { answer: async () => { throw new WorkerError("login_mismatch") } }],
     ["admission_missing", "ended", { answer: async () => ({ model: BUILDER.model, effort: BUILDER.effort, text: "" }) }],
@@ -401,8 +400,11 @@ test("an unusable answer publishes nothing and says whether its outcome is known
     Object.assign(builder, honest, change)
     const launch = attemptOf(f)
     expect(await run(launch)).toEqual({ t: "settled", task: launch.task, run: launch.run, outcome, code })
-    // Only the last reply was a valid answer to its brief.
-    expect(acknowledged).toEqual(code === "unexpected_files" ? [launch.run] : [])
+    // A model that explains itself has read the brief. Its words come before the reason.
+    const explained = notes.splice(0)
+    expect(explained).toEqual(change.reply?.toString().includes("not in these files") ? ["The list is not in these files."]
+      : code === "unexpected_files" ? ["Done as asked."] : [])
+    expect(acknowledged.splice(0)).toEqual(explained.length > 0 ? [launch.run] : [])
   }
 
   Object.assign(builder, honest)
@@ -490,8 +492,8 @@ test("an approved alternate takes over only while nothing was sent, and says so"
   expect(first.enactment.resolve({ repo: "orchard", base: f.base, route: "builder" })?.route.id).toBe("builder")
   candidateOf(await first.run(attemptOf(f)))
   expect(backup.prompts).toHaveLength(1)
-  expect(first.notes.at(-1)).toBe(`${BUILDER.model} is not available. The settings name an older model. ` +
-    "The approved alternate claude-sonnet-fixture is doing this work.")
+  expect(first.notes).toEqual([`${BUILDER.model} was not available. The settings name an older model. ` +
+    "The approved alternate claude-sonnet-fixture did this work. Done as asked."])
 
   // Each of these stops the attempt with its own reason, and the alternate never sees the prompt.
   for (const [broken, outcome, code] of [
@@ -794,7 +796,7 @@ test("a folder grant covers tracked source files and new ones", async () => {
   const { evidence, run } = await direct(f, { grant })
   const text = `${TEXT}\nappend src/extra.ts export const extra = true`
   const candidate = candidateOf(await run(attemptOf(f, { text })))
-  expect(f.builder.prompts[0]).toContain('FILE "src/slug.ts" base ')
+  expect(f.builder.prompts[0]).toContain('FILE "src/slug.ts"')
   expect(f.builder.prompts[0]).not.toContain(UNAPPROVED)
   const files = new TextDecoder().decode(evidence.read(candidate.files) ?? undefined)
   expect(files).toContain("src/extra.ts")

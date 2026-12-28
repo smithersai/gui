@@ -69,7 +69,7 @@ Reports never come from a client frame.
 | `t` | Door | Fields after `t` and `task` | Meaning |
 |---|---|---|---|
 | `acknowledge` | worker | `revision` `run` | The worker has read this revision. Only this sets **Workers updated** |
-| `progress` | worker | `revision` `run` `note` | Up to 512 bytes, displayed as literal text |
+| `progress` | worker | `revision` `run` `note` | Up to 2,048 bytes, displayed as literal text. It carries what the model says about its change, and which alternate did the work |
 | `candidate` | host | `revision` `run` `candidate` | The host sealed the attempt's result. This ends the run |
 | `edited` | host | `revision` `previous` `candidate` | The host sealed a person's edit. All evidence expires |
 | `proved` | host | `run` `candidate` `verdict` `log` | `passed`, `consistent` or `failed`. This ends the run |

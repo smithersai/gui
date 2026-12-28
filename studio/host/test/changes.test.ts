@@ -9,6 +9,7 @@ import { dirname, join } from "node:path"
 import { CHANGE_LIMITS, ChangeError, SourceChange } from "../src/changes.ts"
 import type { ChangeErrorCode } from "../src/changes.ts"
 import { GitWorkspaces } from "../src/git.ts"
+import { marksOf, type Part, replyTo } from "./support/reply.ts"
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "studio-changes-")))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -84,18 +85,11 @@ test("a model reply becomes exactly the diff that Git seals", async () => {
   const change = await SourceChange.open({
     workspace, stateDir, request: "Trim slugs and add a café.", files: ["src/slug.ts"], create: ["src/café.ts"]
   })
-  const reply = JSON.stringify({
-    version: 1,
-    brief: change.brief,
-    edits: [
-      {
-        path: "src/slug.ts", kind: "edit", base: sha256(original),
-        changes: [{ old: "text.toLowerCase", new: "text.trim().toLowerCase" }]
-      },
-      { path: "src/café.ts", kind: "create", content: 'export const café = "☕"\n' }
-    ]
-  }, null, 2)
-  const outcome = await change.apply(change.plan(`\n${reply}\n`))
+  const reply = replyTo(change.prompt, [
+    { path: "src/slug.ts", kind: "edit", pairs: [[original, original.replace("text.toLowerCase", "text.trim().toLowerCase")]] },
+    { path: "src/café.ts", kind: "create", content: 'export const café = "☕"\n' }
+  ], "Slugs are trimmed now.\n")
+  const outcome = await change.apply(change.plan(`Here it is.\n\`\`\`\n${reply}\`\`\`\n`))
   expect(outcome.kind).toBe("applied")
 
   const candidate = await workspaces.seal(work)
@@ -125,7 +119,7 @@ test("the prompt carries exact content and ignores approval order", async () => 
   const scope = { ...at, request: "Do it", files: ["src/z.ts", "src/a.ts"], create: ["src/é.ts", "src/b.ts"] }
   const { prompt, brief } = await SourceChange.open(scope)
   const quoted = (path: string, body: string) =>
-    `FILE "${path}" base ${sha256(body)}\nBEGIN ${brief}\n${body}\nEND ${brief}`
+    `FILE "${path}"\nBEGIN ${brief}\n${body}\nEND ${brief}`
   expect(prompt).toContain(`${quoted("src/a.ts", text)}\n${quoted("src/z.ts", "")}`)
   expect(prompt).toContain(`BEGIN ${brief}\nDo it\nEND ${brief}`)
   expect(prompt).toContain('NEW FILES\n"src/b.ts"\n"src/é.ts"\n')
@@ -149,27 +143,26 @@ test("edits are exact, keep modes and do not depend on order", async () => {
   await chmod(file("src/cli.ts"), 0o755)
   const files = ["src/long.ts", "src/cli.ts", "docs/empty.md", "src/same.ts"]
   const change = await SourceChange.open({ ...at, request: "r", files, create: ["src/[id].tsx", "src/unused.ts"] })
-  const changes = [
-    { old: "3", new: "4" },
-    { old: "'𝒜'", new: "'🧵'" },
-    { old: "const b = 'é'\r\n", new: "" }
-  ]
-  const edits = [
-    { path: "src/cli.ts", kind: "replace", base: sha256("old\n"), content: "" },
-    { path: "src/long.ts", kind: "edit", base: sha256(long), changes },
+  const pairs: Array<[string, string]> = [["const c = 3", "const c = 4\nconst d = 5"], ["const a = '𝒜'", "const a = '🧵'"], ["const b = 'é'", ""]]
+  const parts: Part[] = [
+    { path: "src/cli.ts", kind: "replace", content: "" },
+    { path: "src/long.ts", kind: "edit", pairs },
     { path: "src/[id].tsx", kind: "create", content: "" },
-    { path: "docs/empty.md", kind: "replace", base: sha256(""), content: "# Now\n" }
+    { path: "docs/empty.md", kind: "replace", content: "# Now\n\n\n" }
   ]
-  const plan = change.plan(JSON.stringify({ version: 1, brief: change.brief, edits }))
-  changes.reverse()
-  expect(change.plan(JSON.stringify({ edits: edits.toReversed(), brief: change.brief, version: 1 }))).toEqual(plan)
+  const plan = change.plan(replyTo(change.prompt, parts))
+  pairs.reverse()
+  expect(change.plan(replyTo(change.prompt, parts.toReversed()))).toEqual(plan)
+  // The line breaks of the reply itself have no meaning.
+  expect(change.plan(replyTo(change.prompt, parts).replaceAll("\n", "\r\n"))).toEqual(plan)
   expect(await refusal(() => change.apply({ ...plan }))).toBe("unknown_plan")
 
   expect(await change.apply(plan)).toEqual({ kind: "applied", files: plan.files })
   expect(plan.files.map(({ path, kind }) => [path, kind])).toEqual([
     ["docs/empty.md", "modified"], ["src/[id].tsx", "created"], ["src/cli.ts", "modified"], ["src/long.ts", "modified"]
   ])
-  expect(await readFile(file("src/long.ts"), "utf8")).toBe("\ufeffconst a = '🧵'\r\nconst c = 4\r\n")
+  expect(await readFile(file("src/long.ts"), "utf8")).toBe("\ufeffconst a = '🧵'\r\nconst c = 4\r\nconst d = 5\r\n")
+  // Blank lines that a model leaves before the next marker are not part of the file.
   expect(await readFile(file("docs/empty.md"), "utf8")).toBe("# Now\n")
   expect(await readFile(file("src/same.ts"), "utf8")).toBe("same\n")
   expect((await lstat(file("src/cli.ts"))).mode & 0o777).toBe(0o755)
@@ -178,26 +171,68 @@ test("edits are exact, keep modes and do not depend on order", async () => {
   expect(await refusal(() => change.apply(plan))).toBe("already_used")
 })
 
-test("random edits in any order match a direct construction", async () => {
-  const tokens = Array.from({ length: 40 }, (_, index) => `<${index}é𝒜>`)
-  const text = tokens.join("")
-  const at = await checkoutWith({ "a.ts": text })
+test("code that would need escaping elsewhere arrives unchanged", async () => {
+  const code = 'test("a \\"quoted\\" title\\n", () => `${a}\\u0041`)\n@@@ not a marker\n```ts\n{"edits":[]}\n```\n<<<<<<< a\n'
+  const at = await checkoutWith({ "a.ts": "const a = 1\n" })
+  const change = await SourceChange.open({ ...at, request: "r", files: ["a.ts"], create: ["b.md"] })
+  await change.apply(change.plan(replyTo(change.prompt, [
+    { path: "a.ts", kind: "edit", pairs: [["const a = 1", code]] }, { path: "b.md", kind: "create", content: code }
+  ])))
+  for (const name of ["a.ts", "b.md"]) expect(await readFile(join(at.workspace.checkout, name), "utf8")).toBe(code)
+})
+
+test("the marker never occurs in what the model reads", async () => {
+  const at = await checkoutWith({ "a.ts": "a\n" })
+  const plain = await SourceChange.open({ ...at, request: "r", files: ["a.ts"], create: [] })
+  const { mark } = marksOf(plain.prompt)
+  expect(plain.brief).toStartWith(mark)
+  expect(mark).toHaveLength(8)
+  // A person can paste an earlier reply into the next request. Its marker belongs to another brief.
+  const pasted = await SourceChange.open({ ...at, request: `Why?\n${replyTo(plain.prompt, [])}`, files: ["a.ts"], create: [] })
+  expect(marksOf(pasted.prompt.slice(0, pasted.prompt.indexOf("REQUEST"))).mark).not.toBe(mark)
+})
+
+test("the model can tell the person what it did or why it did nothing", async () => {
+  const at = await checkoutWith({ "a.ts": "a\n" })
   const change = await SourceChange.open({ ...at, request: "r", files: ["a.ts"], create: [] })
+  const part: Part = { path: "a.ts", kind: "replace", content: "b\n" }
+  const note = (text: string) => change.plan(replyTo(change.prompt, [part], text)).note
+  expect(note("")).toBeNull()
+  expect(note("\n```\n")).toBeNull()
+  expect(note("Titles are trimmed.\nA test\u202e covers\tit.\u0007\n")).toBe("Titles are trimmed. A test covers it.")
+  const long = note("word ".repeat(100))
+  expect(long).toEndWith("word…")
+  expect(long?.length).toBeLessThanOrEqual(CHANGE_LIMITS.noteLength + 1)
+  const nothing = await Promise.resolve().then(() => change.plan(replyTo(change.prompt, [], "The list lives in config.json."))).catch((error) => error)
+  expect(nothing).toMatchObject({ code: "no_change", message: "no_change", note: "The list lives in config.json." })
+})
+
+test("random line edits in any order match a direct construction", async () => {
   const random = generator(11)
-  for (let round = 0; round < 300; round += 1) {
-    const expected = [...tokens]
-    const changes: Array<{ old: string; new: string }> = []
-    for (let left = random(12) + 1; left > 0; left -= 1) {
-      const index = random(tokens.length)
-      const old = tokens[index]
-      if (old === undefined || expected[index] !== old) continue
-      const next = "🧵\n".repeat(random(3))
-      expected[index] = next
-      changes.splice(random(changes.length + 1), 0, { old, new: next })
+  for (const [ending, closed] of [["\n", true], ["\n", false], ["\r\n", true], ["\r\n", false]] as const) {
+    const rows = Array.from({ length: 40 }, (_, index) => `  ${index}é𝒜 "x" `)
+    const join = (lines: string[]) => lines.join(ending) + (closed && lines.length > 0 ? ending : "")
+    const at = await checkoutWith({ "a.ts": join(rows) })
+    const change = await SourceChange.open({ ...at, request: "r", files: ["a.ts"], create: [] })
+    for (let round = 0; round < 200; round += 1) {
+      const expected: string[] = []
+      const pairs: Array<[string, string]> = []
+      for (let at = 0; at < rows.length;) {
+        const taken = rows.slice(at, at + random(3) + 1)
+        at += taken.length
+        // The last line of a file without a final break cannot simply vanish, because the break before it stays.
+        const last = !closed && at === rows.length
+        if (random(4) !== 0) expected.push(...taken)
+        else {
+          const next = Array.from({ length: last ? 1 : random(4) }, () => `🧵${random(9)}`)
+          expected.push(...next)
+          pairs.splice(random(pairs.length + 1), 0, [taken.join("\n"), next.join("\n")])
+        }
+      }
+      if (pairs.length === 0) continue
+      const plan = change.plan(replyTo(change.prompt, [{ path: "a.ts", kind: "edit", pairs }]))
+      expect(plan.files[0]?.after).toBe(sha256(join(expected)))
     }
-    const edits = [{ path: "a.ts", kind: "edit", base: sha256(text), changes }]
-    const plan = change.plan(JSON.stringify({ version: 1, brief: change.brief, edits }))
-    expect(plan.files[0]?.after).toBe(sha256(expected.join("")))
   }
 })
 
@@ -266,8 +301,7 @@ test("only the checkout that the host prepared is accepted", async () => {
   expect(await refusal(() => open(other))).toBe("unsafe_checkout")
 
   const change = await open(at)
-  const edits = [{ path: "a.ts", kind: "replace", base: sha256("a\n"), content: "b\n" }]
-  const plan = change.plan(JSON.stringify({ version: 1, brief: change.brief, edits }))
+  const plan = change.plan(replyTo(change.prompt, [{ path: "a.ts", kind: "replace", content: "b\n" }]))
   await rename(at.workspace.checkout, `${at.workspace.checkout}-old`)
   await cp(`${at.workspace.checkout}-old`, at.workspace.checkout, { recursive: true })
   expect(await refusal(() => change.apply(plan))).toBe("unsafe_checkout")
@@ -275,39 +309,43 @@ test("only the checkout that the host prepared is accepted", async () => {
 })
 
 test("a reply that breaks any rule is refused as a whole", async () => {
-  const at = await checkoutWith({ "src/a.ts": "one two two\n", "src/b.ts": "b\n" })
+  const at = await checkoutWith({ "src/a.ts": "one\ntwo\ntwo\nthree\n", "src/b.ts": "b\n" })
   const change = await SourceChange.open({ ...at, request: "r", files: ["src/a.ts", "src/b.ts"], create: ["src/c.ts"] })
   const before = await contents(at.workspace.checkout)
-  const base = sha256("one two two\n")
-  const good = { path: "src/b.ts", kind: "replace", base: sha256("b\n"), content: "ok\n" }
-  const reply = (...edits: unknown[]) => JSON.stringify({ version: 1, brief: change.brief, edits })
-  const whole = (extra: object) => reply(good, { path: "src/a.ts", kind: "replace", base, content: "x", ...extra })
-  const made = (extra: object) => reply(good, { path: "src/c.ts", kind: "create", content: "x", ...extra })
-  const edit = (...changes: unknown[]) => reply(good, { path: "src/a.ts", kind: "edit", base, changes })
+  const good: Part = { path: "src/b.ts", kind: "replace", content: "ok\n" }
+  const reply = (...parts: Part[]) => replyTo(change.prompt, parts)
+  const whole = (extra: { path?: string; content?: string }) => reply(good, { path: "src/a.ts", kind: "replace", content: "x", ...extra })
+  const made = (extra: { path?: string; content?: string }) => reply(good, { path: "src/c.ts", kind: "create", content: "x", ...extra })
+  const edit = (...pairs: Array<[string, string]>) => reply(good, { path: "src/a.ts", kind: "edit", pairs })
+  const { mark } = marksOf(change.prompt)
+  const line = (rest: string) => `@@@ ${mark} ${rest}\n`
+  const without = (rest: string, text = reply(good)) => text.replace(line(rest), "")
   expect(await refusal(() => change.plan(reply(good)))).toBe("accepted")
 
   const cases: Array<[ChangeErrorCode, string[]]> = [
     ["bad_reply", [
-      "", "null", "[]", "{}", `\`\`\`json\n${reply(good)}\n\`\`\``, `Done. ${reply(good)}`, `${reply(good)}}`,
-      `\ufeff${reply(good)}`, "[".repeat(50_000), reply(good).replace("ok", "\\ud800"), reply(good, good), reply([good]),
-      reply(good).replace('"version":1', '"version":2,"version":1'), reply(good).replace('"version":1', '"version":2'),
-      reply(good).replace('"content"', '"content":"no","content"'), JSON.stringify({ brief: change.brief, edits: [good] }),
-      whole({ mode: "100755" }), whole({ kind: "delete" }), whole({ content: null }), whole({ path: 1 }),
-      made({ base: null }), edit({ old: "absent", new: "" }), edit({ old: "two", new: "2" }), edit({ old: "", new: "x" }),
-      edit({ old: "one", new: "1" }, { old: "e t", new: "" }), edit({ old: "one", new: "1", all: true })
+      "", "Done.", '{"version":1,"edits":[]}', without("end"), reply(good).slice(0, -3), without(`change ${change.brief}`),
+      `${line(`change ${change.brief}`)}${reply(good)}`, reply(good).replace("ok", "\ud800"), reply(good, good),
+      reply(good).replace(`@@@ ${mark} replace`, `@@@ ${mark} delete`), reply(good).replace(`@@@ ${mark} replace`, `@@@ ${mark}replace`),
+      reply(good).replace(' "src/b.ts"', ""), reply(good).replace('"src/b.ts"', '"src/b.ts'), reply(good).replace('"src/b.ts"', '"src/b.ts" 0755'),
+      reply(good).replace(line("end"), `${line("new")}x\n${line("end")}`), reply(good).replace(line("end"), line("end now")),
+      reply(good).replace(line('replace "src/b.ts"'), `stray\n${line('replace "src/b.ts"')}`),
+      edit(), edit(["absent", ""]), edit(["two", "2"]), edit(["", "x"]), edit(["tw", "x"]), edit([" one", "x"]),
+      edit(["one\ntwo", "1"], ["two\ntwo", ""]), without("new", edit(["one", "1"])), without("old", edit(["one", "1"])),
+      edit(["one", "1"]).replace(line("old"), `stray\n${line("old")}`)
     ]],
-    ["stale_base", [whole({ base: sha256("other") }), reply(good).replace(change.brief, sha256("other"))]],
+    ["stale_base", [reply(good).replace(change.brief, sha256("other"))]],
     ["out_of_scope", [
       whole({ path: "src/A.ts" }), whole({ path: "../a.ts" }), whole({ path: "src/c.ts" }), whole({ path: "__proto__" }),
       made({ path: "src/a.ts" }), made({ path: "src/d.ts" }), made({ path: "package.json" })
     ]],
-    ["no_change", [reply(), whole({ content: "one two two\n" }), edit(), edit({ old: "one", new: "one" })]],
+    ["no_change", [reply(), whole({ content: "one\ntwo\ntwo\nthree\n" }), edit(["one", "one"])]],
     ["unsupported_content", [whole({ content: "\0" }), made({ content: 'import "@elizaos/core"' })]],
     ["too_large", [" ".repeat(CHANGE_LIMITS.replyBytes + 1), made({ content: "é".repeat(CHANGE_LIMITS.fileBytes / 2 + 1) })]]
   ]
   for (const [code, replies] of cases) {
     for (const text of replies) {
-      expect([text.slice(0, 300), await refusal(() => change.plan(text))]).toEqual([text.slice(0, 300), code])
+      expect([text.slice(0, 400), await refusal(() => change.plan(text))]).toEqual([text.slice(0, 400), code])
     }
   }
   expect(await contents(at.workspace.checkout)).toEqual(before)
@@ -318,29 +356,28 @@ test("damaged replies never leave the scope or change a byte", async () => {
   const scope = ["src/a.ts", "src/b.ts", "src/c.ts"]
   const change = await SourceChange.open({ ...at, request: "r", files: scope.slice(0, 2), create: scope.slice(2) })
   const before = await contents(at.workspace.checkout)
-  const valid = JSON.stringify({
-    version: 1,
-    brief: change.brief,
-    edits: [
-      { path: "src/a.ts", kind: "edit", base: sha256("one\ntwo\n"), changes: [{ old: "two", new: "é" }] },
-      { path: "src/b.ts", kind: "replace", base: sha256("é\n"), content: "🧵\n" },
-      { path: "src/c.ts", kind: "create", content: "" }
-    ]
-  })
-  const pieces = ['"', "\\", "{", "}", "[", "]", ",", ":", "null", "\\ud800", "\0", "../", "🧵", '"mode":7,', "1e999", "```"]
+  const valid = replyTo(change.prompt, [
+    { path: "src/a.ts", kind: "edit", pairs: [["two", "é"]] },
+    { path: "src/b.ts", kind: "replace", content: "🧵\n" },
+    { path: "src/c.ts", kind: "create", content: "" }
+  ])
+  const { mark } = marksOf(change.prompt)
+  const verbs = ["change", "edit", "create", "replace", "old", "new", "end"].map((verb) => `\n@@@ ${mark} ${verb}`)
+  const pieces = ["\n", "\r", '"', "\\", "@@@", ` ${mark}`, "\0", "../", "/etc/a.ts", "🧵", "```", " ", ...verbs]
   const random = generator(7)
   let refused = 0
-  for (let round = 0; round < 4_000; round += 1) {
+  for (let round = 0; round < 6_000; round += 1) {
     let reply = valid
     for (let left = random(3) + 1; left > 0; left -= 1) {
       const from = random(reply.length + 1)
-      const cut = random(3) === 0 ? random(40) : random(2)
+      const cut = random(3) === 0 ? random(60) : random(2)
       reply = reply.slice(0, from) + (pieces[random(pieces.length)] ?? "") + reply.slice(from + cut)
     }
     if ((await refusal(() => change.plan(reply))) !== "accepted") refused += 1
     else for (const { path } of change.plan(reply).files) expect(scope).toContain(path)
   }
   expect(refused).toBeGreaterThan(3_000)
+  expect(refused).toBeLessThan(6_000)
   expect(await contents(at.workspace.checkout)).toEqual(before)
 })
 
@@ -357,11 +394,10 @@ test("anything that moved after the prompt stops the whole plan", async () => {
     const { checkout } = at.workspace
     const files = ["src/a.ts", "src/context.ts"]
     const change = await SourceChange.open({ ...at, request: "r", files, create: ["src/new.ts"] })
-    const edits = [
-      { path: "src/a.ts", kind: "replace", base: sha256("a\n"), content: "b\n" },
+    const plan = change.plan(replyTo(change.prompt, [
+      { path: "src/a.ts", kind: "replace", content: "b\n" },
       { path: "src/new.ts", kind: "create", content: "new\n" }
-    ]
-    const plan = change.plan(JSON.stringify({ version: 1, brief: change.brief, edits }))
+    ]))
     await disturb(checkout)
     const before = await contents(checkout)
     expect(await refusal(() => change.apply(plan))).toBe(code)
@@ -374,12 +410,11 @@ test("anything that moved after the prompt stops the whole plan", async () => {
 test.skipIf(process.getuid?.() === 0)("a write that fails midway reports what is on disk", async () => {
   const at = await checkoutWith({ "lib/a.ts": "a\n", "src/b.ts": "b\n" })
   const change = await SourceChange.open({ ...at, request: "r", files: ["lib/a.ts", "src/b.ts"], create: ["src/c.ts"] })
-  const edits = [
+  const plan = change.plan(replyTo(change.prompt, [
     { path: "src/c.ts", kind: "create", content: "c\n" },
-    { path: "src/b.ts", kind: "replace", base: sha256("b\n"), content: "B\n" },
-    { path: "lib/a.ts", kind: "replace", base: sha256("a\n"), content: "A\n" }
-  ]
-  const plan = change.plan(JSON.stringify({ version: 1, brief: change.brief, edits }))
+    { path: "src/b.ts", kind: "replace", content: "B\n" },
+    { path: "lib/a.ts", kind: "replace", content: "A\n" }
+  ]))
   const locked = join(at.workspace.checkout, "src")
   await chmod(locked, 0o555)
   const outcome = await change.apply(plan)
@@ -408,9 +443,7 @@ test("a folder grant lets the reply name new source files and nothing else", asy
 
   const change = await open(["src/"])
   expect(change.prompt).toContain('any new source file in an existing folder under "src/"')
-  const create = (path: string) => change.plan(JSON.stringify({
-    version: 1, brief: change.brief, edits: [{ path, kind: "create", content: "new\n" }]
-  }))
+  const create = (path: string) => change.plan(replyTo(change.prompt, [{ path, kind: "create", content: "new\n" }]))
   for (const path of ["docs/y.md", "src/a.ts", "src/.env", "src/secrets.ts", "src/../b.ts", "src/data.json", "src/build.rs"]) {
     expect(await refusal(() => create(path))).toBe("out_of_scope")
   }
@@ -420,15 +453,11 @@ test("a folder grant lets the reply name new source files and nothing else", asy
   expect(await readFile(join(workspace.checkout, "src/b.ts"), "utf8")).toBe("new\n")
 
   const second = await open(["src/"])
-  const reply = (path: string) => JSON.stringify({
-    version: 1, brief: second.brief, edits: [{ path, kind: "create", content: "again\n" }]
-  })
+  const reply = (path: string) => replyTo(second.prompt, [{ path, kind: "create", content: "again\n" }])
   // The file appeared after the prompt was written, so it is never replaced.
   expect(await refusal(() => second.apply(second.plan(reply("src/b.ts"))))).toBe("unsafe_file")
   const third = await open(["./"])
-  const missing = third.plan(JSON.stringify({
-    version: 1, brief: third.brief, edits: [{ path: "src/deep/c.ts", kind: "create", content: "c\n" }]
-  }))
+  const missing = third.plan(replyTo(third.prompt, [{ path: "src/deep/c.ts", kind: "create", content: "c\n" }]))
   expect(await refusal(() => third.apply(missing))).toBe("unsafe_file")
   expect(await readFile(join(workspace.checkout, "src/b.ts"), "utf8")).toBe("new\n")
 })

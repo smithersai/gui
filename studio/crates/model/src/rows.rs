@@ -12,7 +12,7 @@ use studio_wire::{JsonObject, MAX_ID_LENGTH, MAX_NAME_LENGTH, Subject};
 
 use crate::{MAX_CATALOG, MAX_TASKS, MAX_TEXT_BYTES};
 
-const MAX_NOTE_BYTES: usize = 512;
+const MAX_NOTE_BYTES: usize = 2048;
 const MAX_BRANCH_LENGTH: usize = 200;
 const MAX_REQUIREMENTS: usize = 8;
 const MAX_RUNS: usize = 32;

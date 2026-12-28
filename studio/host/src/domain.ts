@@ -6,7 +6,7 @@ export const TASK_TABLE = "task";
 export const TAG_PREFIX = "task.";
 export const LIMITS = {
   textBytes: 16 * 1024,
-  noteBytes: 512,
+  noteBytes: 2048,
   idLength: 128,
   nameLength: 64,
   branchLength: 200,
