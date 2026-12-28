@@ -90,7 +90,7 @@ The host accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task
 
 ## Local branches
 
-The `git` module gives each attempt its own checkout. Applying an approved change creates one local branch named `smithers/<task>-r<revision>`.
+The `git` module gives each attempt its own checkout. Applying an approved change creates one local branch such as `smithers/make-slugs-unique-1f0c2a9b-r1`. The name holds words of the request, the start of the task id and the revision.
 
 - Your files, index, current branch and Git config are never written.
 - Apply verifies the reviewed change again. It stops if the branch name is taken or `HEAD` has left the starting commit.

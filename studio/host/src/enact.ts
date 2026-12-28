@@ -477,7 +477,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
 
     let outcome: Awaited<ReturnType<GitWorkspaces["apply"]>>
     try {
-      outcome = await git.apply(work, { digest, commit, task, revision })
+      outcome = await git.apply(work, { digest, commit, task, revision, branch: launch.branch })
     } catch (error) {
       if (!(error instanceof GitError)) throw new EnactError("unexpected", "unknown")
       throw new EnactError(error.code, BEFORE_REF.has(error.code) ? "ended" : "unknown")

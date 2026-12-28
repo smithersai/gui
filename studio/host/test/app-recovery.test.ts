@@ -72,7 +72,7 @@ async function applyAndDie(delay: number, from: "press" | "branch"): Promise<{ r
   const { decision } = page.task(id)
   const press = { t: "press" as const, req: "the-press", decision: decision?.id ?? "", subject: decision?.subject ?? "" }
   page.send(press)
-  const ref = join(project, ".git/refs/heads/smithers", `${id}-r1`)
+  const ref = join(project, ".git/refs/heads", branch)
   if (from === "branch") while (!existsSync(ref)) await new Promise(setImmediate)
   if (delay > 0) await Bun.sleep(delay)
   await first.kill()
@@ -91,9 +91,9 @@ async function applyAndDie(delay: number, from: "press" | "branch"): Promise<{ r
   const found = branches(project)
   if (task.applied === null) expect(found).toEqual(["main"])
   else {
-    expect(found).toEqual(["main", `smithers/${id}-r1`])
-    expect(git(project, "rev-parse", `smithers/${id}-r1`)).toBe(task.applied.commit)
-    expect(git(project, "rev-parse", `smithers/${id}-r1^`)).toBe(base)
+    expect(found).toEqual(["main", task.branch])
+    expect(git(project, "rev-parse", task.branch)).toBe(task.applied.commit)
+    expect(git(project, "rev-parse", `${task.branch}^`)).toBe(base)
   }
   expect(fingerprint(project)).toEqual(before)
   await second.kill()

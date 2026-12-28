@@ -45,6 +45,8 @@ A person or a delegated frame such as MCP, speech or a subapp may submit these. 
 
 `text` is the full replacement scope, up to 16 KiB. `branch` holds up to 200 ASCII characters under rules stricter than Git's.
 
+The host names every branch `smithers/<words>-<id>-r<revision>`: words of the request, the start of the task id and the revision. `task.start` sends `smithers/auto`. `task.propose` sends the task's `branch`, or `smithers/auto` for the same name.
+
 ```submit
 {"payload":{"base":"0123456789abcdef0123456789abcdef01234567","branch":"smithers/slugs","repo":"orchard","route":"opus","text":"Make project slugs unique"},"req":"r1","t":"submit","tag":"task.start"}
 {"expect":{"revision":1,"task":"t1"},"payload":{"route":"opus","text":"Make project slugs unique within each tenant"},"req":"r2","t":"submit","tag":"task.revise"}

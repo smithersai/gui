@@ -335,7 +335,8 @@ test("a harness can ask for a branch and only the person can confirm it", async 
   expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: opened, subject }))
     .toMatchObject({ ok: true });
   await app.idle();
-  const branch = `smithers/${app.tasks()[0]?.id}-r1`;
+  const branch = app.tasks()[0]?.branch;
+  expect(branch).toStartWith("smithers/");
   expect(await link.call("task__status", { task }))
     .toMatchObject({ tasks: [{ phase: "applied", created: { branch, commit: COMMIT } }] });
   expect(await link.call("task__status")).toMatchObject({ tasks: [], next: null });

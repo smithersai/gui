@@ -1,3 +1,4 @@
+import { readDiffLine } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
@@ -194,7 +195,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   let selected = saved.selected
   let activeLine = null
   let allowQuote = true
-  const pages = [{ offset: 0, number: 1 }]
+  const pages = [{ offset: 0, number: 1, heading: false }]
   details.append(summary, status, retry, tools, viewport, quote)
   retry.hidden = tools.hidden = viewport.hidden = quote.hidden = true
   details.open = saved.open
@@ -233,14 +234,18 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     const start = pages[index]
     let offset = start.offset
     let number = start.number
+    let heading = start.heading
     const lines = []
     while (offset < content.length && lines.length < 160 && offset - start.offset < 65536) {
       const end = content.indexOf("\n", offset)
       const stop = end < 0 ? content.length : end
-      lines.push({ number: number++, text: content.slice(offset, stop) })
+      const text = content.slice(offset, stop)
+      const read = readDiffLine(text, heading)
+      heading = read.heading
+      lines.push({ number: number++, text, kind: read.kind })
       offset = end < 0 ? content.length : end + 1
     }
-    if (offset < content.length) pages[index + 1] = { offset, number }
+    if (offset < content.length) pages[index + 1] = { offset, number, heading }
     return lines
   }
 
@@ -252,9 +257,6 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
       const hasSelection = lines.some(item => item.number === selected?.number)
       for (const item of lines) {
         const line = item.text
-        const kind = line.startsWith("@@") || line.startsWith("diff --git ") ? "hunk" :
-          line.startsWith("+") && !line.startsWith("+++") ? "add" :
-          line.startsWith("-") && !line.startsWith("---") ? "remove" : ""
         const gutter = button(String(item.number), () => {
           choose(selected?.number === item.number ? null : item)
         }, "gutter")
@@ -262,7 +264,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
         gutter.setAttribute("aria-pressed", "false")
         gutter.tabIndex = (hasSelection ? selected.number === item.number : item === lines[0]) ? 0 : -1
         const code = node("code", "", line)
-        const row = node("div", `line ${kind}`, gutter, code)
+        const row = node("div", `line ${item.kind}`, gutter, code)
         row.dataset.line = String(item.number)
         gutter.onkeydown = event => {
           const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0

@@ -12,7 +12,48 @@ pub(super) struct Diff {
     pub digest: String,
     text: String,
     starts: Vec<u32>,
+    kinds: Vec<Kind>,
     widest: usize,
+}
+
+/// What one line of a Git patch is. A removed SQL comment `-- x` reads `--- x`, exactly like a file
+/// header, so the place of a line decides and not its text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    File,
+    Heading,
+    Hunk,
+    Added,
+    Removed,
+    Same,
+}
+
+impl Kind {
+    /// `before` is the line above. Inside a hunk no line can start with `diff` or `@@`.
+    fn read(line: &str, before: Self) -> Self {
+        if line.starts_with("diff --git ") {
+            Self::File
+        } else if line.starts_with("@@") {
+            Self::Hunk
+        } else if matches!(before, Self::File | Self::Heading) {
+            Self::Heading
+        } else {
+            match line.as_bytes().first() {
+                Some(b'+') => Self::Added,
+                Some(b'-') => Self::Removed,
+                _ => Self::Same,
+            }
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Self::Added => GREEN,
+            Self::Removed => RED,
+            Self::Heading | Self::Hunk => DIM,
+            Self::File | Self::Same => INK,
+        }
+    }
 }
 
 impl Diff {
@@ -20,6 +61,8 @@ impl Diff {
         // The transport limits text to 16 MiB. Keep one offset per line,
         // not one allocation per line or a new split on every frame.
         let mut starts = Vec::new();
+        let mut kinds = Vec::new();
+        let mut kind = Kind::Same;
         let (mut offset, mut width, mut widest) = (0, 0, 0);
         for line in text.split_inclusive('\n') {
             let chars = line.chars().count();
@@ -27,6 +70,8 @@ impl Diff {
                 widest = starts.len();
                 width = chars;
             }
+            kind = Kind::read(line, kind);
+            kinds.push(kind);
             starts.push(offset as u32);
             offset += line.len();
         }
@@ -34,6 +79,7 @@ impl Diff {
             digest,
             text,
             starts,
+            kinds,
             widest,
         }
     }
@@ -347,12 +393,7 @@ impl<P: Port> WorkingPage<P> {
                             range
                                 .filter_map(|index| {
                                     let line = diff.line(index)?;
-                                    let color = match line.as_bytes().first() {
-                                        Some(b'+') if !line.starts_with("+++") => GREEN,
-                                        Some(b'-') if !line.starts_with("---") => RED,
-                                        Some(b'@') => DIM,
-                                        _ => INK,
-                                    };
+                                    let color = diff.kinds.get(index)?.color();
                                     let selected = p.here.draft.line.as_ref().is_some_and(|r| {
                                         r.digest == diff.digest && r.line == index + 1
                                     });
@@ -776,5 +817,30 @@ impl<P: Port> WorkingPage<P> {
         } else {
             self.here.message = Some("The change needs another review.".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_place_of_a_diff_line_decides_what_it_is() {
+        let patch = "diff --git a/q.sql b/q.sql\nindex 1..2 100644\n--- a/q.sql\n+++ b/q.sql\n\
+            @@ -1,3 +1,3 @@\n--- old comment\n+++ counter\n same\n-gone\n\\ No newline at end of file\n\
+            diff --git a/r b/r\nnew file mode 100644\n--- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x";
+        let diff = Diff::new("d".into(), patch.into());
+        use Kind::*;
+        assert_eq!(
+            diff.kinds,
+            [
+                File, Heading, Heading, Heading, Hunk, Removed, Added, Same, Removed, Same, File,
+                Heading, Heading, Heading, Hunk, Added
+            ]
+        );
+        assert_eq!(diff.kinds.len(), diff.starts.len());
+        assert_eq!(diff.line(5), Some("--- old comment"));
+        assert_eq!(diff.line(diff.widest), Some("\\ No newline at end of file"));
+        assert_eq!(diff.line(16), None);
     }
 }

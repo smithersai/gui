@@ -5,7 +5,7 @@ import { existsSync } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { type Blocker, branchRef, explainBase, GitError, GitWorkspaces } from "../src/git.ts"
+import { type Blocker, explainBase, GitError, GitWorkspaces } from "../src/git.ts"
 
 setDefaultTimeout(60_000)
 
@@ -144,7 +144,7 @@ test("a full run creates one branch, runs no hooks and leaves the person's check
   expect(await host.commit(work, candidate.digest, DETAILS)).toBe(commit)
   expect(git(project, ["for-each-ref", "--format=%(refname)"])).toBe("refs/heads/main")
 
-  const target = { digest: candidate.digest, commit, task: "slugs", revision: 2 }
+  const target = { digest: candidate.digest, commit, task: "slugs", revision: 2, branch: "smithers/slugs-r2" }
   const ref = "refs/heads/smithers/slugs-r2"
   expect(await host.apply(work, target)).toEqual({ kind: "applied", ref, commit })
   expect(await host.apply(work, target)).toEqual({ kind: "already_applied", ref, commit })
@@ -232,8 +232,8 @@ test("a restarted host finds the same work, and a moved HEAD is reported", async
   expect((await failure(restarted.prepare(work, moved))).code).toBe("identity_conflict")
   expect((await failure(restarted.prepare({ project, workId: "attempt-2" }, head))).code).toBe("head_moved")
   expect((await failure(restarted.resume({ project, workId: "attempt-3" }))).code).toBe("not_found")
-  const ref = branchRef("slugs", 1)
-  expect(await restarted.apply(work, { digest: candidate.digest, commit, task: "slugs", revision: 1 }))
+  const ref = "refs/heads/smithers/slugs-r1"
+  expect(await restarted.apply(work, { digest: candidate.digest, commit, task: "slugs", revision: 1, branch: "smithers/slugs-r1" }))
     .toEqual({ kind: "head_moved", ref, found: moved })
   expect(() => git(project, ["rev-parse", "--verify", ref])).toThrow()
 })
@@ -244,15 +244,17 @@ test("apply refuses edited candidates, foreign commits and occupied names", asyn
   await put(checkout, { "src/a.txt": "reviewed\n" })
   const { digest } = await host.seal(work)
   const commit = await host.commit(work, digest, DETAILS)
-  const target = { digest, commit, task: "slugs", revision: 1 }
-  const ref = branchRef("slugs", 1)
+  const target = { digest, commit, task: "slugs", revision: 1, branch: "smithers/slugs-r1" }
+  const ref = "refs/heads/smithers/slugs-r1"
 
   await put(checkout, { "src/a.txt": "tampered\n" })
   expect((await failure(host.apply(work, target))).code).toBe("candidate_changed")
   expect((await failure(host.commit(work, digest, DETAILS))).code).toBe("candidate_changed")
   await put(checkout, { "src/a.txt": "reviewed\n" })
   expect((await failure(host.apply(work, { ...target, commit: head }))).code).toBe("commit_mismatch")
-  expect((await failure(host.apply(work, { ...target, task: "../main" }))).code).toBe("invalid_input")
+  for (const change of [{ task: "../main" }, { task: "other" }, { revision: 2 }, { branch: "main" }, { branch: "smithers/../main" }]) {
+    expect((await failure(host.apply(work, { ...target, ...change }))).code).toBe("invalid_input")
+  }
   expect(git(project, ["for-each-ref", "--format=%(refname)"])).toBe("refs/heads/main")
 
   git(project, ["update-ref", ref, head])

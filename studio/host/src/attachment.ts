@@ -41,7 +41,7 @@
 import { type Core, McpAdapter } from "@smthrs/app-core";
 import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
-import { AUTO_BRANCH, type FrameClient, type Reply, taskBranch } from "./catalog.ts";
+import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import {
   isCommand, isTask, LIMITS, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
@@ -342,13 +342,12 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     }
     const expect = name === "start" ? undefined : locate(task)?.expect;
     if (name !== "start" && expect === undefined) return missing(name);
-    const branch = expect === undefined ? AUTO_BRANCH : taskBranch(expect.task, expect.revision);
     const payloads: Record<Change, JsonObject> = {
-      start: { text, repo, base, route, branch },
+      start: { text, repo, base, route, branch: AUTO_BRANCH },
       revise: { text, route },
       stop: {},
       recheck: { candidate },
-      propose: { candidate, branch },
+      propose: { candidate, branch: AUTO_BRANCH },
     };
     const payload = payloads[name];
     const tag = `${TAG_PREFIX}${name}`;

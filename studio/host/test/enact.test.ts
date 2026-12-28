@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { taskBranch } from "../src/branch.ts"
 import { AUTO_BRANCH } from "../src/catalog.ts"
 import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
 import {
@@ -700,7 +701,7 @@ test("a branch is planned before it exists and an unclear result is never repeat
   const launch = attemptOf(f)
   const { digest, tree } = candidateOf(await run(launch))
   const { base, repo, revision, task } = launch
-  const branch = `smithers/${task}-r1`
+  const branch = taskBranch(task, 1, TEXT)
   const ref = `refs/heads/${branch}`
   const applyOf = (changes: Partial<Apply> = {}): Apply => ({
     flow: "apply", run: fresh("run"), task, revision, repo, base, candidate: digest, tree, branch,

@@ -64,7 +64,7 @@ test("a person takes a task from the browser to a branch", async () => {
   await picture(tab, "branch")
 
   const branch = branches(project).find((name) => name !== "main") ?? ""
-  expect(branch).toMatch(/^smithers\/[0-9a-f-]{36}-r1$/)
+  expect(branch).toMatch(/^smithers\/[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f]{8}-r1$/)
   expect(git(project, "rev-parse", `${branch}^`)).toBe(base)
   expect(git(project, "show", `${branch}:src/slug.ts`)).toEndWith("export const limit = 40")
   expect(fingerprint(project)).toEqual(before)

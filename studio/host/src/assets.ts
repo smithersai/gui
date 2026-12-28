@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 const PAPER = ["mark.svg", "Geist.woff2", "GeistMono.woff2"] as const
-const PAGE = ["index.html", "style.css", "surface.mjs", "review.mjs"] as const
+const PAGE = ["index.html", "style.css", "surface.mjs", "review.mjs", "diff.mjs"] as const
 
 /** `studio` is the folder that holds `web/` and `host/`. The brand files live beside it in `site/`. */
 export async function loadBrowser(studio: string): Promise<Map<string, Uint8Array>> {

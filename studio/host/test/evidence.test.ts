@@ -676,6 +676,6 @@ test("records a real Git candidate from seal to apply", async () => {
   // A restart between the plan and the ref update recovers the same commit.
   reopen()
   expect(store.planned(approved)).toBe(target)
-  const outcome = await git.apply(item, { digest: sealed.digest, commit: target, task: "t1", revision: 1 })
+  const outcome = await git.apply(item, { digest: sealed.digest, commit: target, task: "t1", revision: 1, branch: approved.branch })
   expect(outcome).toEqual({ kind: "applied", ref: `refs/heads/${approved.branch}`, commit: target })
 }, 60_000)

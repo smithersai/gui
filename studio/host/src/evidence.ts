@@ -13,7 +13,7 @@
  *   // After the person's press.
  *   const commit = evidence.planned(apply) ?? (await git.commit(found.work, apply.candidate, details))
  *   evidence.plan(apply, commit)
- *   const outcome = await git.apply(found.work, { digest: apply.candidate, commit, task, revision })
+ *   const outcome = await git.apply(found.work, { digest: apply.candidate, commit, task, revision, branch })
  *
  * What the caller must do
  * - Pass the database of an open StateStore. Write outside any transaction, because a write that
@@ -43,9 +43,9 @@
 import type { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { resolve } from "node:path"
+import { ownsBranch } from "./branch.ts"
 import { type Candidate, isLaunch, type Launch } from "./domain.ts"
 import {
-  branchRef,
   type Candidate as Snapshot,
   type ChangedFile,
   type Entry,
@@ -272,7 +272,7 @@ export class EvidenceStore {
     }
     const { base, candidate, decision, repo, revision, run, task, tree } = launch
     if (commit.length !== base.length || commit === base || commit === tree) throw new EvidenceError("invalid_input")
-    if (!isOwnBranch(launch)) throw new EvidenceError("wrong_branch")
+    if (!ownsBranch(launch.branch, task, revision)) throw new EvidenceError("wrong_branch")
     this.#write(() => {
       const sealed = this.#sealed(task, repo, base, candidate, revision)
       if (sealed?.revision !== revision || sealed.tree !== tree) throw new EvidenceError("not_sealed")
@@ -440,14 +440,6 @@ function isChangedFile(value: unknown): value is ChangedFile {
     (lines === null || (isObject(lines) && isCount(lines.added) && isCount(lines.deleted)))
 }
 
-function isOwnBranch({ branch, revision, task }: Apply): boolean {
-  try {
-    return branchRef(task, revision) === `refs/heads/${branch}`
-  } catch {
-    // Some task ids are valid in the journal and cannot name a branch.
-    return false
-  }
-}
 
 /** The diff must be text and must show every changed file exactly once. */
 function requireReadable(patch: Uint8Array, files: number): void {

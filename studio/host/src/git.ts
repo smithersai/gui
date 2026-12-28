@@ -14,7 +14,7 @@
  *   const candidate = await git.seal(work)          // show files, patch, blockers and disclosures
  *   const commit = await git.commit(work, candidate.digest, { message, name, email, at })
  *   // Journal the commit id, then wait for the person's press.
- *   const outcome = await git.apply(work, { digest: candidate.digest, commit, task: "slugs", revision: 2 })
+ *   const outcome = await git.apply(work, { digest: candidate.digest, commit, task, revision, branch })
  *
  * Rules for the host
  * - Stop the worker before seal. Two full scans must agree, which catches most live writers.
@@ -31,6 +31,7 @@ import { createHash } from "node:crypto"
 import type { Stats } from "node:fs"
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from "node:fs/promises"
 import { dirname, isAbsolute, join, sep } from "node:path"
+import { ownsBranch } from "./branch.ts"
 
 export const LIMITS = {
   changedFiles: 2_000,
@@ -44,7 +45,6 @@ export type Limits = { readonly [K in keyof typeof LIMITS]: number }
 
 const TEXT_BYTES = 200
 const MESSAGE_BYTES = 64 * 1024
-const TASK_LENGTH = 64
 const IGNORED_SHOWN = 200
 const RECORD_VERSION = 1
 /** The first release that honors GIT_CONFIG_GLOBAL, encoded as major * 1000 + minor. */
@@ -126,6 +126,8 @@ export interface Target {
   readonly commit: string
   readonly task: string
   readonly revision: number
+  /** The short name. It must belong to this task and revision. */
+  readonly branch: string
 }
 
 /** `found` is the branch's commit, or null when there is no such branch. */
@@ -244,7 +246,6 @@ const CHANGES: Readonly<Record<string, ChangedFile["change"] | undefined>> = {
 const SYMLINK = "120000"
 const GITLINK = "160000"
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-const TASK = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const UNSAFE_TEXT = /[\p{Cc}\p{Cs}]/u
 
 interface Place {
@@ -349,10 +350,11 @@ export class GitWorkspaces {
    * Observes the branch of one revision. `holds` tells whether it is at `commit` or grew from it, so a
    * person who already continued on the branch does not make a finished Apply look lost.
    */
-  async branch(project: string, task: string, revision: number, commit: string): Promise<BranchState> {
+  async branch(project: string, target: Omit<Target, "digest">): Promise<BranchState> {
+    const { commit } = target
     requireObjectId("commit", commit)
     const gitDir = await this.#repository(project)
-    const found = await this.#resolve(gitDir, branchRef(task, revision))
+    const found = await this.#resolve(gitDir, branchRef(target))
     if (found === null) return { found, holds: false }
     if (found === commit) return { found, holds: true }
     const { code } = await this.#exec(["merge-base", "--is-ancestor", commit, found], { gitDir, allow: [0, 1, 128] })
@@ -516,7 +518,7 @@ export class GitWorkspaces {
   async apply(work: Work, target: Target): Promise<ApplyOutcome> {
     const { digest, commit } = target
     requireObjectId("commit", commit)
-    const ref = branchRef(target.task, target.revision)
+    const ref = branchRef(target)
     const gitDir = await this.#repository(work.project)
     const present = await this.#resolve(gitDir, ref)
     if (present === commit) return { kind: "already_applied", ref, commit }
@@ -690,10 +692,9 @@ export class GitWorkspaces {
 }
 
 /** The only destination that apply can write. */
-export function branchRef(task: string, revision: number): string {
-  if (task.length > TASK_LENGTH || !TASK.test(task)) throw new GitError("invalid_input", "task")
-  if (!Number.isSafeInteger(revision) || revision < 0) throw new GitError("invalid_input", "revision")
-  return `refs/heads/smithers/${task}-r${revision}`
+function branchRef({ branch, revision, task }: Pick<Target, "branch" | "revision" | "task">): string {
+  if (!ownsBranch(branch, task, revision)) throw new GitError("invalid_input", "branch")
+  return `refs/heads/${branch}`
 }
 
 /** Says what the work starts from and which local work it leaves out. */

@@ -335,7 +335,9 @@ details[open] > summary { margin-bottom: 6px }
 .line { display: flex; position: relative; min-height: 22px; align-items: baseline }
 .line.add { background: var(--add); color: var(--good) }
 .line.remove { background: var(--remove); color: var(--error) }
-.line.hunk { color: var(--muted); background: var(--wash) }
+.line.file { background: var(--wash) }
+.line.hunk, .line.heading { color: var(--muted) }
+.line.hunk { background: var(--wash) }
 .line.selected { background: var(--selected); color: var(--ink) }
 .line.selected::before {
   content: "";

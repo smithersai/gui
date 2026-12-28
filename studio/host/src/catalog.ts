@@ -28,12 +28,12 @@ import {
   applySubject, type Command, type Door, type Input, isCommand, isPress, isReport, isTask, LIMITS, type Plan,
   readCommand, type Report, type Run, step, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
+import { ownsBranch, taskBranch } from "./branch.ts";
 import { bindRequest, type Cursor, type Flow, type StateStore, StoreError, type Tx } from "./store.ts";
 import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 
-/** The only branch that task.start accepts. The host replaces it with `taskBranch`. */
+/** Leaves the name to the host. `task.start` accepts nothing else. */
 export const AUTO_BRANCH = "smithers/auto";
-export const taskBranch = (task: string, revision: number): string => `smithers/${task}-r${revision}`;
 
 export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
 export type PressFrame = Extract<ClientFrame, { t: "press" }>;
@@ -190,7 +190,9 @@ function subjectOf(task: Task | null, decision: string): string | null {
 /** The host names every branch. A name from an old revision passes here and is refused as stale. */
 function branchAllowed(command: Command): boolean {
   if (command.t === "start") return command.branch === AUTO_BRANCH;
-  if (command.t === "propose") return command.branch === taskBranch(command.task, command.revision);
+  if (command.t === "propose") {
+    return command.branch === AUTO_BRANCH || ownsBranch(command.branch, command.task, command.revision);
+  }
   return true;
 }
 
@@ -230,11 +232,14 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   }
 
   /** Runs inside one app-core commit. Everything written here becomes durable together or not at all. */
-  function decide(tx: Tx, door: Door, by: string, input: Input): Core.Json | Core.Failed {
+  function decide(tx: Tx, door: Door, by: string, asked: Input): Core.Json | Core.Failed {
     const first = newId();
     const ids = [first, ...Array.from({ length: LIMITS.requirements - 1 }, () => newId())];
-    const stored = tx.get(TASK_TABLE, input.t === "start" ? first : input.task);
+    const stored = tx.get(TASK_TABLE, asked.t === "start" ? first : asked.task);
     const task = stored === undefined ? null : readTask(stored);
+    const input = asked.t === "propose" && asked.branch === AUTO_BRANCH && task !== null
+      ? { ...asked, branch: task.branch }
+      : asked;
     const decided = step(task, input, {
       at: now(),
       door,
@@ -246,8 +251,9 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
         : null,
     });
     if (!decided.ok) return failed(decided.code);
+    if (input.t === "propose" && input.branch !== task?.branch) return failed("stale_subject");
     const next: Task = input.t === "start" || input.t === "revise"
-      ? { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision) }
+      ? { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision, decided.task.text) }
       : decided.task;
     if (!isTask(next)) return failed("bad_context");
     // Every run in `decided.halts` is stored in this task as withdrawn, which is the halt instruction.

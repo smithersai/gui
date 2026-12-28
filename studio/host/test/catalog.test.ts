@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type ActiveRun, AUTO_BRANCH, type CatalogOptions, openCatalog, type Outcome, type PlanRequest, type PressFrame,
-  type Reply, type SubmitFrame, taskBranch,
+  type Reply, type SubmitFrame,
 } from "../src/catalog.ts";
+import { taskBranch } from "../src/branch.ts";
 import { applySubject, type Candidate, isLaunch, LIMITS, type Plan, type TaskRow } from "../src/domain.ts";
 import { StateStore } from "../src/store.ts";
 import { canonical, decodeHost, encodeHost, type JsonObject } from "../src/wire.ts";
@@ -129,7 +130,7 @@ test("a task runs from start to a created branch", async () => {
   const started = await app.person.submit(start("r1"));
   const first = only(app);
   expect(started).toEqual({ t: "accepted", req: "r1", run: first.id, seq: 1 });
-  expect(first).toMatchObject({ phase: "starting", branch: taskBranch(first.id, 1), at: AT, rev: 1 });
+  expect(first).toMatchObject({ phase: "starting", branch: taskBranch(first.id, 1, first.text), at: AT, rev: 1 });
 
   const [attempt] = app.store.outbox().items;
   expect(isLaunch(attempt?.input)).toBe(true);
@@ -151,7 +152,7 @@ test("a task runs from start to a created branch", async () => {
   expect(isLaunch(apply?.input)).toBe(true);
   expect(apply).toMatchObject({
     id: live(app).id, kind: "apply",
-    input: { branch: taskBranch(first.id, 1), decision: press.decision, subject: press.subject, by: PERSON.actor },
+    input: { branch: first.branch, decision: press.decision, subject: press.subject, by: PERSON.actor },
   });
   expect(code(await app.workers.fromHost("applied", {
     t: "applied", task: first.id, run: live(app).id, commit: COMMIT,
@@ -197,8 +198,9 @@ test("one simultaneous correction wins and withdrawal survives a restart", async
   const revise = (text: string) => submit("r2", "revise", { text, route: "opus" }, before);
   const replies = await Promise.all([app.person.submit(revise("one")), app.frame.submit(revise("two"))]);
   expect(replies.map(code).sort()).toEqual(["accepted", "stale_subject"]);
+  const words = code(replies[0]!) === "accepted" ? "one" : "two";
   expect(only(app)).toMatchObject({
-    revision: 2, branch: taskBranch(before.id, 2), text: code(replies[0]!) === "accepted" ? "one" : "two",
+    revision: 2, text: words, branch: taskBranch(before.id, 2, words),
   });
   expect(app.store.outbox().items.map(({ id }) => id)).toEqual([old.id, live(app).id]);
   app.store.close();
@@ -230,7 +232,9 @@ test("only the person approves and only the exact subject", async () => {
       candidate: CANDIDATE.digest, branch: ready.branch, ...changes,
     }, { id: ready.id, revision }));
   expect(code(await propose("r2", { branch: "main" }))).toBe("invalid_payload");
-  expect(code(await propose("r2", { branch: taskBranch(ready.id, 2) }, 2))).toBe("stale_subject");
+  expect(code(await propose("r2", { branch: taskBranch(ready.id, 2, ready.text) }, 2))).toBe("stale_subject");
+  // The tail is right and the words are not the ones on the task.
+  expect(code(await propose("r2", { branch: taskBranch(ready.id, 1, "Something else") }))).toBe("stale_subject");
   expect(code(await propose("r2", { candidate: hex("9") }))).toBe("stale_subject");
   expect(code(await propose("r2", {}))).toBe("accepted");
 

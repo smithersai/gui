@@ -442,7 +442,7 @@ async function assemble(
     if (planned === null) return null
     const place = settings.repositories.find(({ id }) => id === launch.repo)
     if (place === undefined) return undefined
-    return (await git.branch(place.path, launch.task, launch.revision, planned)).holds ? planned : null
+    return (await git.branch(place.path, { ...launch, commit: planned })).holds ? planned : null
   }
 
   async function inspectUnknown(): Promise<void> {

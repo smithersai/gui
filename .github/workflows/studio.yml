@@ -17,7 +17,9 @@ permissions:
 
 concurrency:
   group: studio-${{ github.ref }}
-  cancel-in-progress: true
+  # Runners for macOS can queue for longer than the time between two pushes. A run on main therefore always
+  # ends, and only the newest waiting one follows it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Selects this toolchain for every cargo command, whatever the runner default is.

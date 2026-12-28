@@ -7,8 +7,8 @@
     "bun": "1.4.1"
   },
   "scripts": {
-    "typecheck": "tsc --project tsconfig.json",
-    "test": "bun test ./test",
+    "typecheck": "tsc --project tsconfig.json && tsc --project ../web/tsconfig.json",
+    "test": "bun test ./test ../web/test",
     "check": "bun run typecheck && bun run test"
   },
   "dependencies": {
