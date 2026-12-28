@@ -1,6 +1,6 @@
 /** The whole host as its own process, seen only through the socket, MCP and the file system. */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { TestClient } from "./client.ts"
 import { type Fakes, installFakes } from "./fake/install.ts"
@@ -9,9 +9,12 @@ import { project, sh, temp } from "./rig.ts"
 let fakes: Fakes
 beforeAll(() => { fakes = installFakes() }); afterAll(() => fakes.remove())
 
+/** `HOST_PROGRAM` runs these tests on the program that `build.sh` makes. */
+const program = process.env.HOST_PROGRAM ? [process.env.HOST_PROGRAM] : [process.execPath, join(import.meta.dir, "../src/main.ts")]
+
 type Up = { url: string; data: string; folder: string; token: string; process: Bun.Subprocess; ready: number }
 async function up(data = temp("host-"), folder = project(), args: string[] = []): Promise<Up> {
-  const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/main.ts"), "--data", data, "--open", folder, "--tied", ...args], { stdin: "pipe", stdout: "pipe", stderr: "inherit", env: process.env })
+  const p = Bun.spawn([...program, "--data", data, "--open", folder, "--web", join(data, "no-page"), "--tied", ...args], { stdin: "pipe", stdout: "pipe", stderr: "inherit", env: process.env })
   const reader = p.stdout.getReader(); let line = ""
   while (!line.includes("\n")) { const r = await reader.read(); if (r.done) throw new Error("the host ended"); line += Buffer.from(r.value).toString() }
   const m = JSON.parse(line); reader.releaseLock()
@@ -23,7 +26,7 @@ async function scene(work: (c: TestClient, h: Up, space: string) => Promise<void
     const space = c.table("space")[0]![0]; c.send({ t: "watch", scope: space, limit: 200 })
     await c.until(() => c.table("agent").filter(([, a]) => a.state === "ready").length === 5, "agents")
     await work(c, h, space); expect(c.faults).toEqual([])
-  } finally { c.close(); h.process.kill("SIGTERM"); await h.process.exited; Bun.spawnSync(["pkill", "-f", `termd.ts ${h.data}`]) }
+  } finally { c.close(); h.process.kill("SIGTERM"); await h.process.exited; Bun.spawnSync(["pkill", "-f", `(termd.ts|--shells) ${h.data}`]); for (const d of [h.data, h.folder]) rmSync(d, { recursive: true, force: true }) }
 }
 /** Bun's `expect(promise).rejects` stops the event loop, and then no socket can answer. */
 const code = (p: Promise<unknown>): Promise<string> => p.then(() => "fine", (e) => e.code)
@@ -74,7 +77,7 @@ describe.concurrent("a host", () => {
     c.ws.send(typed(t.terminal, "X=kept; stty size; echo a-$((40+2))\r")); await c.until(() => seen().includes("a-42") && seen().includes("20 90"), "the shell"); const from = t.from + c.bytes.get(t.terminal)!.data.length
     h.process.kill("SIGKILL"); await h.process.exited; const h2 = await up(h.data, h.folder), d = await new TestClient(h2.url, h2.token).open()
     const again = await d.op("term.attach", { view, cols: 90, rows: 20, terminal: t.terminal, from }); expect(again).toMatchObject({ terminal: t.terminal, from }); d.ws.send(typed(t.terminal, "echo b-$X\r")); await d.until(() => d.bytes.get(t.terminal)?.data.toString().includes("b-kept"), "the same shell"); expect(d.faults).toEqual([])
-    await d.op("term.close", { view }); d.close(); h2.process.kill("SIGTERM"); await h2.process.exited; Bun.spawnSync(["pkill", "-f", `termd.ts ${h.data}`])
+    await d.op("term.close", { view }); d.close(); h2.process.kill("SIGTERM"); await h2.process.exited; Bun.spawnSync(["pkill", "-f", `(termd.ts|--shells) ${h.data}`])
   }, 25_000)
 
   test("work goes on after the host is killed, and each step ends once", async () => {
@@ -98,6 +101,6 @@ describe.concurrent("a host", () => {
     const get = (headers: Record<string, string>, path = "/health") => fetch(h.url + path, { headers }).then((r) => r.status); expect(await get({})).toBe(200); expect(await get({ host: "evil.example" })).toBe(421); expect(await get({ origin: "https://evil.example" })).toBe(403); expect(await get({}, "/%2e%2e/%2e%2e/package.json")).toBe(404)
     for (const f of ["token", "mcp-token", "host.db", "host.json"]) expect([f, (statSync(join(h.data, f)).mode & 0o77)]).toEqual([f, 0]); expect(statSync(h.data).mode & 0o77).toBe(0)
     expect(await code(c.op("open", { kind: "file", path: "../../etc/passwd" }))).toBe("denied"); expect(await code(c.op("nope"))).toBe("unknown"); expect(await code(c.op("space.open", { folder: "~" }))).toBe("args")
-    const second = Bun.spawn([process.execPath, join(import.meta.dir, "../src/main.ts"), "--data", h.data], { stdout: "pipe" }); expect(JSON.parse(await new Response(second.stdout).text())).toMatchObject({ already: true, url: h.url }); expect(sh(h.folder, "git status --porcelain")).toBe("")
+    const second = Bun.spawn([...program, "--data", h.data], { stdout: "pipe" }); expect(JSON.parse(await new Response(second.stdout).text())).toMatchObject({ already: true, url: h.url }); expect(sh(h.folder, "git status --porcelain")).toBe("")
   }), 25_000)
 })

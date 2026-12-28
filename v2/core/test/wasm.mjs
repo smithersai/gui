@@ -75,6 +75,6 @@ assert.equal(sm.sm_row_index(core, timeline, last.key), BigInt(count - 1));
 assert.notEqual(withText("hi", (ptr, len) => sm.sm_say(core, timeline, ptr, len, 0, 0)), 0);
 assert.equal(next().args.text, "hi");
 sm.sm_closed(core, 1000n, 0);
-assert.equal(sm.sm_retry_at(core), 1125n);
+assert.equal(sm.sm_retry_at(core), 1000n);
 sm.sm_free(core);
 console.log(`wasm: a session with 20,000 deltas works, ${readFileSync(process.argv[2]).length} bytes`);

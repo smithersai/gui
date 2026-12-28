@@ -525,6 +525,13 @@ test "operations: the oldest answered one makes room, a waiting one never does" 
     try testing.expectError(error.Limit, rig.core.op("x", ""));
 }
 
+test "the first try after a cut is at once, also when the clock starts at zero" {
+    var rig: Rig = try .init(gpa);
+    defer rig.deinit();
+    rig.core.closed(0, 0);
+    try testing.expectEqual(1, rig.core.link.retryAt());
+}
+
 test "backoff doubles, and a connection that stayed live clears it" {
     var rig: Rig = try .init(gpa);
     defer rig.deinit();

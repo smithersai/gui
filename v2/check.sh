@@ -11,10 +11,10 @@ part() {
   case $1 in
     types)  (cd host && bun node_modules/typescript/bin/tsc --noEmit -p . && bun node_modules/typescript/bin/tsc --noEmit -p ../ui) ;;
     runs)   (cd host && tests test/runs.test.ts) ;;
-    host)   (cd host && tests test/host.test.ts test/fallback.test.ts) ;;
+    host)   (cd host && tests test/host.test.ts test/fallback.test.ts test/elsewhere.test.ts test/attach.test.ts) ;;
     agents) (cd host && tests test/agents.test.ts test/git.test.ts test/engine.test.ts test/watch.test.ts test/reflex.test.ts $(ls test/voice.test.ts test/plugins.test.ts 2>/dev/null)) ;;
     ui)     (cd ui && tests ./test) ;;
-    proof)  (cd host && tests $(ls -d ./test/model ./test/fuzz ./test/crash 2>/dev/null)) ;;
+    proof)  (cd host && d=$(ls -d ./test/model ./test/fuzz ./test/crash 2>/dev/null); [ -z "$d" ] || tests $d) ;;
     core)   (cd core && zig build test --summary all) ;;
     *) echo "no part $1. Parts: ${all[*]}"; return 2 ;;
   esac
@@ -25,7 +25,7 @@ if [ "${1:-}" = --in-box ]; then
   if [ "$2" = core ]; then
     curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz | tar xJ -C /opt && export PATH="/opt/zig-x86_64-linux-0.17.1:$PATH" || exit 125
   else
-    (cd host && bun install --frozen-lockfile --silent) || exit 125
+    (cd host && bun install --frozen-lockfile --silent) && (cd ui && bun install --frozen-lockfile --silent) || exit 125
     (apt-get update -qq && apt-get install -y -qq bubblewrap) >/dev/null 2>&1 || exit 125
   fi
   git config --global user.name check; git config --global user.email check@localhost; git config --global init.defaultBranch main

@@ -44,7 +44,8 @@ pub const Link = struct {
     pub fn closed(self: *Link, now_ms: u64, random: u32) void {
         const stable = self.state == .live and now_ms -| self.due_ms >= limits.stable_ms;
         if (stable) self.failures = 0;
-        self.due_ms = now_ms +| delay(self.failures, random);
+        // Zero says that nothing waits, so the first try after a cut at zero is at one.
+        self.due_ms = @max(now_ms +| delay(self.failures, random), 1);
         self.failures +|= 1;
         self.state = .closed;
         self.hello_due = false;

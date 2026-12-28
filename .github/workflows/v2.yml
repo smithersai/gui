@@ -1,0 +1,63 @@
+# The checks of v2/. Each part of v2/check.sh is one job, so the slowest one sets the time.
+name: v2
+
+on:
+  push:
+    branches: [main, v2-from-scratch]
+    paths: ["v2/**", ".github/workflows/v2.yml"]
+  pull_request:
+    paths: ["v2/**", ".github/workflows/v2.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, runs, host, agents, ui, proof, core]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: v2, persist-credentials: false }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.1 }
+      - uses: mlugg/setup-zig@v2
+        with: { version: 0.17.1 }
+      - name: Fence for commands
+        # Ubuntu 24.04 forbids the namespaces that bubblewrap needs unless this is off.
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+      - name: Tools
+        run: |
+          git config --global user.name check && git config --global user.email check@localhost && git config --global init.defaultBranch main
+          (cd v2/host && bun install --frozen-lockfile)
+          (cd v2/ui && bun install --frozen-lockfile)
+          if [ "${{ matrix.part }}" = ui ]; then (cd v2/core && zig build wasm); fi
+      - run: ./v2/check.sh ${{ matrix.part }}
+
+  mac:
+    # A Mac costs ten times as much, so it checks what goes to main.
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: v2, persist-credentials: false }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.1 }
+      - uses: mlugg/setup-zig@v2
+        with: { version: 0.17.1 }
+      - run: git config --global user.name check && git config --global user.email check@localhost && git config --global init.defaultBranch main
+      - run: cd v2/host && bun install --frozen-lockfile
+      - run: ./v2/native/build-core.sh
+      - run: ./v2/native/test.sh

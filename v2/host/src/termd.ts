@@ -10,6 +10,7 @@
 import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { Socket } from "bun"
+import { packed } from "./place.ts"
 import { childEnv } from "./agents/child.ts"
 import { type Backend, type Hears, Ptys, type Shell, type Spec } from "./pty.ts"
 
@@ -110,7 +111,7 @@ export class Termd implements Backend {
     const old = await open()
     if (old) return old
     // Numbers never repeat, so a client cannot take a new shell for one that it knew.
-    const p = Bun.spawn([process.execPath, import.meta.path, path, String(Math.floor(Date.now() / 1000) % 1_000_000_000)], { stdio: ["ignore", "ignore", "ignore"], detached: true, env: childEnv() })
+    const p = Bun.spawn([process.execPath, ...(packed ? ["--shells"] : [import.meta.path]), path, String(Math.floor(Date.now() / 1000) % 1_000_000_000)], { stdio: ["ignore", "ignore", "ignore"], detached: true, env: childEnv() })
     p.unref()
     for (let i = 0; i < 400; i++) { const t = await open(); if (t) return t; await Bun.sleep(10) }
     throw new Error("The terminal program did not start.")
@@ -137,4 +138,4 @@ export class Termd implements Backend {
   /** Ends every shell and the program. */
   stop(): void { this.pipe.send(json({ do: "end" })) }
 }
-if (import.meta.main) listenAt(process.argv[2]!, Number(process.argv[3] ?? 0))
+if (import.meta.main && !packed) listenAt(process.argv[2]!, Number(process.argv[3] ?? 0))

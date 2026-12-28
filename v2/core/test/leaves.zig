@@ -197,13 +197,15 @@ test "index: equals a map under random puts and removals, without growing" {
     try testing.expect(index.entries.len <= 1024);
 }
 
-test "link: the delay lies between half of the ceiling and the ceiling" {
+test "link: the first try is at once, then the delay lies between half of the ceiling and the ceiling" {
     const delay = core.link.delay;
-    try testing.expectEqual(125, delay(0, 0));
-    try testing.expectEqual(250, delay(0, std.math.maxInt(u32)));
-    try testing.expectEqual(250, delay(1, 0));
-    try testing.expectEqual(16_000, delay(6, std.math.maxInt(u32)));
-    try testing.expectEqual(15_000, delay(7, 0));
-    try testing.expectEqual(30_000, delay(7, std.math.maxInt(u32)));
-    try testing.expectEqual(30_000, delay(std.math.maxInt(u32), std.math.maxInt(u32)));
+    const most = std.math.maxInt(u32);
+    try testing.expectEqual(0, delay(0, most));
+    try testing.expectEqual(125, delay(1, 0));
+    try testing.expectEqual(250, delay(1, most));
+    try testing.expectEqual(250, delay(2, 0));
+    try testing.expectEqual(4_000, delay(5, most));
+    try testing.expectEqual(4_000, delay(6, 0));
+    try testing.expectEqual(8_000, delay(6, most));
+    try testing.expectEqual(8_000, delay(most, most));
 }

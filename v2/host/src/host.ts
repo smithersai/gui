@@ -12,7 +12,10 @@ import { Asks } from "./asks.ts"
 import { Coordinator } from "./coordinator.ts"
 import { onDemand, openEngine } from "./engine.ts"
 import { Mcp } from "./mcp.ts"
+import { attachOp } from "./attach.ts"
+import { Elsewhere } from "./elsewhere.ts"
 import { Meter } from "./meter.ts"
+import { beside } from "./place.ts"
 import { Ops } from "./ops.ts"
 import type { Backend } from "./pty.ts"
 import { Router } from "./router.ts"
@@ -29,6 +32,8 @@ import { Watch } from "./watch.ts"
 export const VERSION = "2.0.0-dev"
 export type HostOptions = {
   data: string; port?: number; hostname?: string; names?: string[]; web?: string; cloud?: boolean; name?: string
+  /** The host program for other kinds of computers, one folder for each. */
+  programs?: string
   agents?: readonly AgentPort[]; terminals?: () => Promise<Backend>; worktree?: RunsOptions["worktree"]; log?: (text: string) => void
 }
 export type Host = { url: string; token: string; mcpToken: string; store: Store; ops: Ops; runs: Runs; router: Router; coordinator: Coordinator; meter: Meter; /** Milliseconds from the call to an open socket. */ ready: number; close(): Promise<void> }
@@ -78,6 +83,8 @@ export async function openHost(o: HostOptions): Promise<Host> {
   const coordinator: Coordinator = new Coordinator({ store, router, runs, asks, meter, ops, door })
   const terminals = new Terminals(store, o.terminals ?? (() => Termd.connect(o.data)))
   for (const op of terminals.ops()) ops.add(op)
+  const elsewhere = new Elsewhere({ data: o.data, version: VERSION, programs: o.programs ?? beside("programs", "../../programs"), log })
+  for (const op of [...elsewhere.ops(), attachOp]) ops.add(op)
   const watch = new Watch({ store, meter, file: join(o.data, "host.db"), version: VERSION, clients: () => server.clients() })
   for (const op of watch.ops((id) => { const r = store.get("run", id); if (!r) throw new Refusal("missing", "That run does not exist."); return r })) ops.add(op)
 
@@ -85,7 +92,7 @@ export async function openHost(o: HostOptions): Promise<Host> {
   const server = serve({
     unit: (name, ms, ok) => watch.op(name, ms, ok),
     store, ops, mcp: new Mcp(ops, VERSION), terminals, token, who: (t) => callers.get(t), port: o.port ?? 0, hostname, names: ["127.0.0.1", "localhost", "[::1]", ...(o.names ?? [])],
-    files: join(o.data, "files"), web: o.web ?? join(import.meta.dir, "../../ui/dist"), version: VERSION, cloud: o.cloud ?? false, name: o.name ?? computer().replace(/\.local$/, "")
+    files: join(o.data, "files"), web: o.web ?? beside("web", "../../ui/dist"), version: VERSION, cloud: o.cloud ?? false, name: o.name ?? computer().replace(/\.local$/, "")
   })
   address = `http://127.0.0.1:${server.port}`
   // Apps on this computer find the host here.
@@ -99,7 +106,7 @@ export async function openHost(o: HostOptions): Promise<Host> {
   return {
     url: server.url, token, mcpToken, store, ops, runs, router, coordinator, meter, ready,
     close: () => closing ??= (async () => {
-      watch.close(); coordinator.close(); const over = runs.close()
+      watch.close(); elsewhere.close(); coordinator.close(); const over = runs.close()
       await server.stop(); await engine.close(); await over
       await terminals.close(); router.close(); store.close(); held.close()
     })()

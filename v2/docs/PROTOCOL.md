@@ -69,6 +69,10 @@ The host owns the truth. A client holds a projection, unsent drafts and scroll p
 
 A file that a person drops or pastes goes to `POST /file?name=NAME` with `Authorization: Bearer TOKEN` and the bytes as the body, at most 32 MB. The host answers `{"path": …}`, a place under its data folder that only its owner can read. The words that follow name that path, so every agent can read it. Only the person's token works here.
 
+## Another computer, or Smithers Cloud
+
+The same host runs anywhere, and a client never knows the difference. `elsewhere.open {name, by}` on the host here reaches the other computer through a command: `ssh`, or `smthrs environment exec`, which also reaches a Smithers Cloud workspace. It sends the host program once, starts it in a session of its own, and answers `{url, token}`. The address is a port on this computer. Each connection to it is one command that copies bytes both ways, so nothing listens to the network there, and a cut line is a cut socket (rule 7). Work goes on there when this computer sleeps. The agents that work there are the ones that are signed in there.
+
 ## Decisions
 
 1. When a client draws an `ask`, it sends the operation `seen {ask, subject}`.

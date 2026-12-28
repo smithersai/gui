@@ -33,7 +33,7 @@ Mac and wide browser                                    iPhone and narrow browse
 
 | Part | Rule |
 |---|---|
-| Top line, 44 pt | The space's name opens a list of spaces, with search and "Open a folder". On the right, one status: nothing when quiet, `◐ 2` when runs work, `● 1` in the signal color when an ask waits. A press shows them. There is nothing else |
+| Top line, 44 pt | The space's name opens a list of spaces, with search, "Open a folder" and "Open on another computer". That one shows `elsewhere`, takes a name that ssh knows or a saved Smithers environment, and calls `elsewhere.open`. The answer is an address and a token: the Mac makes one more `Client`, the browser opens `URL/#TOKEN`. A space there carries the computer's name in muted text. On the right, one status: nothing when quiet, `◐ 2` when runs work, `● 1` in the signal color when an ask waits. A press shows them. There is nothing else |
 | Conversation | One timeline. It follows the newest row while the person is at the end. When they scroll up it stays where it is and shows "New below" |
 | Side view | From 960 pt of width, 45 % of it, and the person can drag the edge. Below 960 pt it covers the conversation. `place: "side"` |
 | Full view | Covers everything but the top line. `place: "full"` |

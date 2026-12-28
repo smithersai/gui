@@ -61,6 +61,6 @@ export async function rig(more: Partial<RunsOptions> & { folder?: string; data?:
     notes: (scope) => store.page(scope).items.filter((i) => i[2].kind === "note").map((i) => i[3]),
     answer: (id, choice) => { const a = store.get("ask", id)!; if (a.state === "open") store.change((tx) => tx.edit("ask", id, { seen: 1 })); asks.answer(id, choice, a.subject) },
     question: (ms) => until(() => store.all("ask").find(([, a]) => a.state === "open"), ms),
-    close: async () => { const over = runs.close(); router.close(); await (await engine)?.close(); await over; store.close(); if (!more.data) rmSync(data, { recursive: true, force: true }) }
+    close: async () => { const over = runs.close(); router.close(); await (await engine)?.close(); await over; store.close(); if (!more.data) rmSync(data, { recursive: true, force: true }); if (!more.folder) rmSync(folder, { recursive: true, force: true }) }
   }
 }

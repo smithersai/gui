@@ -98,7 +98,7 @@ int main(void) {
   sm_timeline_close(core, timeline);
   CHECK(sm_rows(core, timeline, &count) == NULL);
   sm_closed(core, 1000, 0);
-  CHECK(sm_link(core) == SM_LINK_CLOSED && sm_retry_at(core) == 1125);
+  CHECK(sm_link(core) == SM_LINK_CLOSED && sm_retry_at(core) == 1000);
   sm_free(core);
   sm_free(NULL);
   if (failures == 0) puts("abi: every function of the header works from C");
