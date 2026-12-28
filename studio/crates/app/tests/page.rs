@@ -186,6 +186,25 @@ impl App {
         });
     }
 
+    /// Sends a correction that this page knows nothing about, as the browser does.
+    fn revise_elsewhere(&mut self, text: &str) {
+        let task = self.task().unwrap();
+        let expect = task.binding();
+        let sent = self.live.borrow_mut().send(studio_model::Command::Revise {
+            expect,
+            route: "builder",
+            text,
+        });
+        assert!(sent.is_ok());
+        self.until("the correction arrives", |live| {
+            live.model().tasks()[0].revision == task.revision + 1
+        });
+    }
+
+    fn open_task(&mut self) {
+        self.choose("Work");
+    }
+
     fn arrive(&mut self, phase: Phase) -> Task {
         self.until(&format!("the task is {phase:?}"), |live| {
             live.model()
@@ -341,6 +360,44 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
         );
     }
     assert!(!app.page().contains("limit = 40"));
+}
+
+#[gpui::test]
+fn the_instruction_follows_other_surfaces_until_a_person_edits_it(cx: &mut TestAppContext) {
+    let place = Place::new("follow");
+    let mut app = App::open(place.host(1_200), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.until("the page shows the task", |live| {
+        live.model().tasks().len() == 1
+    });
+    // Moving the caret is not an edit.
+    app.press("left");
+    app.revise_elsewhere("append src/slug.ts export const limit = 80");
+    let text = app.task().unwrap().text;
+    assert_eq!(app.text(), text);
+    assert!(!app.page().contains("Draft for"), "{}", app.page());
+
+    app.rewrite("my own words");
+    app.revise_elsewhere("append src/slug.ts export const limit = 90");
+    assert_eq!(app.text(), "my own words");
+    assert!(app.page().contains("Draft for r2 · Now r3"));
+    app.quit();
+
+    // Edits return after a restart. An instruction that nobody edited does not.
+    let mut app = App::open(place.host(1_200), cx);
+    app.ready();
+    app.open_task();
+    assert_eq!(app.text(), "my own words");
+    app.choose("Load current scope");
+    app.press("left");
+    app.quit();
+    let mut app = App::open(place.host(1_200), cx);
+    app.ready();
+    app.revise_elsewhere("append src/slug.ts export const limit = 100");
+    app.open_task();
+    assert_eq!(app.text(), "append src/slug.ts export const limit = 100");
+    assert!(!app.page().contains("Draft for"), "{}", app.page());
 }
 
 #[gpui::test]

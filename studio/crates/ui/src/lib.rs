@@ -123,6 +123,8 @@ type Cx<'a, P> = Context<'a, WorkingPage<P>>;
 #[derive(Default)]
 struct Place {
     draft: Draft,
+    /// The instruction that the page filled in by itself.
+    given: Draft,
     surface: ScrollHandle,
     diff: UniformListScrollHandle,
     diff_cursor: usize,
@@ -140,13 +142,31 @@ enum Storage {
 impl Place {
     fn open(port: &impl Port, key: &Key) -> Self {
         let task = key.as_deref().and_then(|id| port.model().task(id));
-        let draft = port.restore(key.as_deref()).unwrap_or_else(|| {
-            task.map_or_else(Draft::default, |t| Draft::for_task(t, port.model()))
-        });
+        let given = task.map_or_else(Draft::default, |t| Draft::for_task(t, port.model()));
+        // Every edit of a task names its revision. See `WorkingPage::save` for one that does not.
+        let edited = port
+            .restore(key.as_deref())
+            .filter(|kept| key.is_none() || kept.revision.is_some());
         Self {
-            draft,
+            draft: edited.unwrap_or_else(|| given.clone()),
+            given,
             ..Self::default()
         }
+    }
+
+    fn fill(&mut self, given: Draft) {
+        self.draft = given.clone();
+        self.given = given;
+    }
+
+    /// Whether the person has changed anything. Moving the caret changes nothing.
+    fn edited(&self) -> bool {
+        let (now, given) = (&self.draft, &self.given);
+        now.text != given.text
+            || now.revision != given.revision
+            || now.target != given.target
+            || now.route != given.route
+            || now.line != given.line
     }
 }
 
@@ -399,9 +419,14 @@ impl<P: Port> WorkingPage<P> {
             if place.draft.oversized() {
                 return;
             }
-            let result = port
-                .borrow_mut()
-                .save(key.as_deref(), &place.draft, sequence);
+            // An instruction that nobody edited is not kept. The task has its current text.
+            let nothing = Draft::default();
+            let draft = if key.is_some() && !place.edited() {
+                &nothing
+            } else {
+                &place.draft
+            };
+            let result = port.borrow_mut().save(key.as_deref(), draft, sequence);
             place.storage = Some((
                 sequence,
                 result.map_or_else(Storage::Failed, |_| Storage::Queued),
@@ -490,7 +515,28 @@ impl<P: Port> WorkingPage<P> {
         self.key.as_deref().and_then(|id| model.task(id))
     }
 
+    /// Another surface can change the request. The page shows the new one unless the person edited
+    /// the old one, which is theirs to resolve.
+    fn follow(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.recording.is_some() {
+            return;
+        }
+        self.changed(cx);
+        let next = {
+            let live = self.port.borrow();
+            let model = live.model();
+            self.current(model)
+                .filter(|task| !self.here.draft.bound_to(task) && !self.here.edited())
+                .map(|task| Draft::for_task(task, model))
+        };
+        if let Some(next) = next {
+            self.here.fill(next);
+            self.editor.load(&self.here.draft, window, cx);
+        }
+    }
+
     fn check_context(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        self.follow(window, cx);
         let port = self.port.clone();
         let live = port.borrow();
         let model = live.model();
@@ -748,7 +794,11 @@ impl<P: Port> WorkingPage<P> {
                 next.selection = draft.selection.clone();
                 next.reversed = draft.reversed;
             }
-            place.draft = next;
+            if pending.key.is_some() {
+                place.fill(next);
+            } else {
+                place.draft = next;
+            }
             place.message = None;
             self.save(&pending.key);
             if current {

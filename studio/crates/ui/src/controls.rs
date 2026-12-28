@@ -1244,7 +1244,7 @@ impl<P: Port> WorkingPage<P> {
         if self.editor.marked(cx) {
             return;
         }
-        let mut next = {
+        let given = {
             let live = self.port.borrow();
             let model = live.model();
             let Some(t) = self.current(model) else { return };
@@ -1256,16 +1256,15 @@ impl<P: Port> WorkingPage<P> {
         self.interrupt();
         if keep {
             self.changed(cx);
-            let old = &self.here.draft;
-            if old.target != next.target {
+            if self.here.draft.target != given.target {
                 return;
             }
-            next.text = old.text.clone();
-            next.selection = old.selection.clone();
-            next.reversed = old.reversed;
-            next.route = old.route.clone();
+            self.here.draft.revision = given.revision;
+            self.here.draft.line = None;
+            self.here.given = given;
+        } else {
+            self.here.fill(given);
         }
-        self.here.draft = next;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
         self.save(&self.key.clone());
