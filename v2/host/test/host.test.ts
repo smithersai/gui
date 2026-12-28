@@ -1,6 +1,6 @@
 /** The whole host as its own process, seen only through the socket, MCP and the file system. */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs"
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { TestClient } from "./client.ts"
 import { type Fakes, installFakes } from "./fake/install.ts"
@@ -49,6 +49,25 @@ describe.concurrent("a host", () => {
     try { c.send({ t: "watch", scope: c.table("space")[0]![0], limit: 200 }); await c.op("say", { text: "hello" }); await c.until(() => c.talk().includes("say: ok: hello"), "the answer"); expect(c.talk()).toEqual(["you: hello", "say: ok: hello"]) }
     finally { c.close(); h.process.kill("SIGTERM"); await h.process.exited; for (const d of [h.data, h.folder]) rmSync(d, { recursive: true, force: true }) }
   }, 25_000)
+
+  test("a person in a terminal gets a page that is signed in, also when a host runs already", async () => {
+    const data = temp("host-"), folder = project(), other = project(), pages = join(data, "pages"), browser = join(data, "browser")
+    writeFileSync(browser, `#!/bin/sh\ncat "$1" >> '${pages}'\n`, { mode: 0o755 })
+    const start = async (args: string[], until: string) => {
+      let seen = ""; const p = Bun.spawn([...program, "--data", data, "--web", join(data, "no-page"), ...args], { cwd: folder, env: { ...process.env, BROWSER: browser }, terminal: { cols: 200, rows: 40, data: (_, b) => { seen += Buffer.from(b).toString() } } })
+      for (const end = Date.now() + 15_000; Date.now() < end && !seen.includes(until);) await Bun.sleep(20)
+      return { p, seen }
+    }
+    const one = await start([], "Ctrl+C"), token = readFileSync(join(data, "token"), "utf8"), link = /http:\S+#\S+/.exec(one.seen)?.[0] ?? ""
+    try {
+      expect(one.seen).toContain("Smithers runs at http://127.0.0.1:"); expect(link).toEndWith(`/#${token}`)
+      const c = await new TestClient(link.split("/#")[0]!, token).open(); expect(c.table("space").map(([, s]) => s.folder)).toEqual([folder])
+      const two = await start([other], "signs you in"); await two.p.exited; expect(two.seen).toContain("Smithers already runs at"); expect(two.p.exitCode).toBe(0)
+      await c.until(() => c.table("space").some(([, s]) => s.folder === other), "the other folder"); c.close()
+      const bad = await start([join(data, "nothing")], "\n"); await bad.p.exited; expect(bad.p.exitCode).toBe(1); expect(bad.seen).not.toContain(" at "); expect(bad.seen.trim().split("\n").length).toBe(1)
+      expect(readFileSync(pages, "utf8").split(link).length - 1).toBe(2); expect(statSync(join(data, "open.html")).mode & 0o777).toBe(0o600)
+    } finally { one.p.kill("SIGINT"); await one.p.exited; for (const d of [data, folder, other]) rmSync(d, { recursive: true, force: true }) }
+  }, 40_000)
 
   test("a plan with a decision ends in one answer", () => scene(async (c) => {
     const { run } = await c.op("plan", { title: "Two parts", steps: [{ id: "a", title: "A", task: "@write a.txt A\n@say A is done." }, { id: "b", title: "B", task: "@write new.txt B\n@say B is done." }, { id: "ok", title: "Go on?", question: "Both parts are ready.", needs: ["a", "b"] }, { id: "r", title: "Review", role: "review", task: "@recall", needs: ["ok"] }] })
