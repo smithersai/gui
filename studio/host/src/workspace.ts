@@ -1,0 +1,542 @@
+/**
+ * One open workspace. This module connects the catalog, the flow engine and the operation ledger, and
+ * gives the transport a ready StudioService. It adds no execution engine and no transport of its own.
+ *
+ *   const store = StateStore.open({ directory, outside, workspace, owner });
+ *   const workspace = await openWorkspace({ store, directory, credentials, person, resolve, rows, readBlob, enact });
+ *   const server = await StudioServer.start({ service: workspace.service, tokens, socket, assets });
+ *   workspace.onCommit(() => server.publish());
+ *   workspace.start();
+ *   // Later
+ *   await server.stop();
+ *   if (await workspace.close()) store.close();
+ *
+ * What the caller guarantees
+ * - It holds an exclusive host lease for `directory` before opening and until the process ends. An
+ *   admission by any earlier incarnation is then known to belong to a host that is gone.
+ * - `directory` is the private directory that `store` was opened in.
+ * - `rows` hold public values only. They stay fixed while the workspace is open. Open again to change them.
+ * - `enact` follows the contract in flows.ts. An attempt must await `channel.acknowledge()` after its
+ *   authenticated worker has read the scope. Without that its candidate is refused.
+ *
+ * How work moves
+ * - Every launch comes from the durable outbox and runs through StudioFlows. It leaves the outbox only
+ *   after its final report is committed, so a crash at any point repeats the delivery and not the effect.
+ * - Each task gets a fair share of the slots. Withdrawn launches have their own slots, so a stop never
+ *   waits for running work.
+ * - Work with an unknown outcome is reported once and then parked. It stays in the outbox and in
+ *   `unresolved()` across restarts. Inspect the outside world and call `reconcile` to close it.
+ * - Nothing polls. The pump wakes after a commit, after a delivery and on `start`, `retry` and `reconcile`.
+ *
+ * If `close` returns false, some work ignored its abort. Wait again, or exit without closing the store.
+ * The next host then reports that work as unknown.
+ */
+import type { Principal } from "@smthrs/app-core";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  type CatalogOptions, type FrameClient, type FrameCredential, openCatalog, type Outcome, type PersonCredential,
+  type Reply,
+} from "./catalog.ts";
+import { isLaunch, isTask, type Launch, type Report, TASK_TABLE } from "./domain.ts";
+import { type Enact, openFlows, type TerminalReport } from "./flows.ts";
+import { type Claim, type Finding, type Operation, Operations } from "./operations.ts";
+import type { Outcome as Answer, PressCommand, Projection, StudioService, Transport } from "./server.ts";
+import { type StateStore, StoreError } from "./store.ts";
+import { canonical, decodeHost, encodeHost, type Row } from "./wire.ts";
+
+export const DEFAULT_CONCURRENCY = 3;
+export const MAX_CONCURRENCY = 32;
+export const CLOSE_LIMIT_MS = 10_000;
+
+/** Change this when the same journal position starts to produce different rows. */
+const PROJECTION_VERSION = 1;
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const SAFE_CODE = /^[A-Za-z0-9_]{1,64}$/;
+/** The run was withdrawn, replaced or never acknowledged, so its result cannot be used. */
+const UNUSABLE: ReadonlySet<string> = new Set(["stale_run", "stale_subject", "not_acknowledged"]);
+
+/** Speaks for the worker of exactly one attempt. It stops working when `enact` returns. */
+export interface AttemptChannel {
+  /** Call once the worker has read this revision. Repeating it is safe. */
+  readonly acknowledge: () => Promise<Outcome>;
+  /** A short public note. Each one is a durable commit, so send milestones and not output. */
+  readonly progress: (note: string) => Promise<Outcome>;
+}
+
+/** `flows.Enact` with a channel for attempts. Other launches have no worker and receive null. */
+export type WorkspaceEnact = (
+  launch: Launch,
+  signal: AbortSignal,
+  accept: (providerRef: string) => void,
+  channel: AttemptChannel | null,
+) => Promise<TerminalReport>;
+
+export interface WorkspaceOptions {
+  /** The caller closes it after `close` has returned true. */
+  readonly store: StateStore;
+  readonly directory: string;
+  readonly credentials: Principal.Credentials;
+  readonly person: PersonCredential;
+  /** Asked only about a ready repository and a ready build or ui route from `rows`. */
+  readonly resolve: CatalogOptions["resolve"];
+  /** The public repo and route rows. */
+  readonly rows: readonly Row[];
+  /** Returns null unless the person may read the digest. */
+  readonly readBlob: StudioService["blob"];
+  readonly enact: WorkspaceEnact;
+  /** How many launches may be enacted at once. */
+  readonly concurrency?: number;
+  readonly now?: () => number;
+  /** Must never return the same identifier twice. */
+  readonly newId?: () => string;
+  /** Receives a fixed place and an error code, never private text. It must not throw. */
+  readonly onFault?: (where: string, code: string) => void;
+}
+
+/** A launch that will not continue by itself. */
+export interface Unresolved {
+  readonly run: string;
+  readonly task: string;
+  readonly flow: Launch["flow"];
+  readonly code: string;
+  /** False when delivery failed on the host side. Use `retry` once the cause is gone. */
+  readonly reconcilable: boolean;
+}
+
+/** What an inspection proved. Make it after the run appeared in `unresolved()`. */
+export interface Inspection {
+  /** The commit of the created branch, or null when nothing is running and no result exists. */
+  readonly commit: string | null;
+  /** A short opaque reference to the check. */
+  readonly evidence: string;
+}
+
+export interface Workspace {
+  readonly service: StudioService;
+  /** Delegated access for MCP, speech and subapps. It has no way to press. */
+  readonly frame: (credential: FrameCredential, client: string) => FrameClient;
+  /** Calls the listener after every committed change. Returns a function that removes it. */
+  readonly onCommit: (listener: () => void) => () => void;
+  /** Starts dispatch and recovers what an earlier host left. Commands are durable before this. */
+  readonly start: () => void;
+  /** Resolves when no command or delivery is in progress. Parked launches do not count. */
+  readonly idle: () => Promise<void>;
+  readonly unresolved: () => Unresolved[];
+  readonly reconcile: (run: string, inspection: Inspection) => void;
+  /** Offers a parked launch again. This never repeats an effect. */
+  readonly retry: (run: string) => void;
+  /** Refuses new commands and aborts work. True means that everything ended within the limit. */
+  readonly close: (limitMs?: number) => Promise<boolean>;
+}
+
+interface Entry {
+  readonly launch: Launch;
+  state: "queued" | "working" | "withdrawing" | "parked";
+  controller: AbortController;
+  code: string;
+  claim: Claim | null;
+}
+
+type Check = (value: unknown) => boolean;
+const text: Check = (value) => typeof value === "string" && value.trim() !== "";
+const flag: Check = (value) => typeof value === "boolean";
+const optional: Check = (value) => value === null || text(value);
+const count: Check = (value) => typeof value === "number" && value >= 0;
+
+const SHAPES: Readonly<Record<string, Readonly<Record<string, Check>>>> = {
+  repo: {
+    id: text, name: text, base: (value) => typeof value === "string" && OID.test(value), branch: optional,
+    excluded: count, where: text, ready: flag, reason: optional,
+  },
+  route: {
+    id: text, name: text, provider: text, model: text, effort: text, account: text, payer: text, destination: text,
+    role: (value) => value === "lead" || value === "build" || value === "ui" || value === "review",
+    ready: flag, reason: optional,
+  },
+};
+
+/** Returns a private copy. The wire codec checks identifiers, repeats, integers and size. */
+function checkedRows(rows: readonly Row[]): readonly Row[] {
+  const frame = decodeHost(
+    encodeHost({ t: "snapshot", epoch: "config", cursor: "0", part: 0, parts: 1, rows: [...rows] }),
+  );
+  const copy = frame.t === "snapshot" ? frame.rows : [];
+  for (const { id, row, table } of copy) {
+    const shape = Object.hasOwn(SHAPES, table) ? SHAPES[table] : undefined;
+    const valid = shape !== undefined && row.id === id &&
+      Object.keys(row).length === Object.keys(shape).length &&
+      Object.entries(shape).every(([name, holds]) => Object.hasOwn(row, name) && holds(row[name]));
+    if (!valid) throw new StoreError("invalid_input", "rows");
+  }
+  return copy;
+}
+
+const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
+
+function codeOf(error: unknown): string {
+  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  return typeof code === "string" && SAFE_CODE.test(code) ? code : "unexpected";
+}
+
+const answerOf = (reply: Reply): Answer =>
+  reply.t === "accepted" ? { ok: true, run: reply.run, seq: reply.seq } : { ok: false, code: reply.code };
+
+const ended = ({ run, task }: Launch, code: string): TerminalReport =>
+  ({ t: "settled", task, run, outcome: "ended", code });
+
+/** Builds the report for a launch that was closed by an inspection. */
+function reconciledReport(launch: Launch, { receipt, state }: Operation): TerminalReport {
+  if (state !== "succeeded") return ended(launch, "confirmed_ended");
+  if (launch.flow !== "apply") return ended(launch, "result_lost");
+  // The branch exists, so an unreadable commit must not be reported as no result.
+  if (receipt === null || !OID.test(receipt)) throw new StoreError("store_failed", "receipt");
+  return { t: "applied", task: launch.task, run: launch.run, commit: receipt };
+}
+
+/** Opens the workspace without dispatching anything. The caller still owns and closes the store. */
+export async function openWorkspace(options: WorkspaceOptions): Promise<Workspace> {
+  const { person, store } = options;
+  const limit = options.concurrency ?? DEFAULT_CONCURRENCY;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CONCURRENCY) {
+    throw new StoreError("invalid_input", "concurrency");
+  }
+  const config = checkedRows(options.rows);
+  const incarnation = randomUUID();
+  const operations = new Operations(store.db, options.now);
+  operations.install();
+
+  const entries = new Map<string, Entry>();
+  const pending = new Set<Promise<void>>();
+  const listeners = new Set<() => void>();
+  let position = 0;
+  let started = false;
+  let closed = false;
+
+  const fault = (where: string, code: string): void => options.onFault?.(where, code);
+  const offered = (table: string, id: string) =>
+    config.find((item) => item.table === table && item.id === id && item.row.ready === true)?.row;
+
+  const catalog = await openCatalog({
+    store,
+    credentials: options.credentials,
+    person,
+    now: options.now,
+    newId: options.newId,
+    onFault: fault,
+    resolve: (request) => {
+      const role = offered("route", request.route)?.role;
+      const usable = offered("repo", request.repo) !== undefined && (role === "build" || role === "ui");
+      return usable ? options.resolve(request) : null;
+    },
+  });
+  let announced = store.cursor().seq;
+
+  /** Lets `idle` and `close` wait for work that must not be cut off. */
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    const settled = work.then(() => {}, () => {});
+    pending.add(settled);
+    void settled.then(() => pending.delete(settled));
+    return work;
+  };
+  const idle = async (): Promise<void> => {
+    while (pending.size > 0) await Promise.all(pending);
+  };
+
+  /** Reacts to anything committed since the last call. The pump goes first, so a stop acts at once. */
+  const changed = (): void => {
+    try {
+      const { seq } = store.cursor();
+      if (seq === announced) return;
+      announced = seq;
+    } catch (error) {
+      return fault("store", codeOf(error));
+    }
+    pump();
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (error) {
+        fault("listener", codeOf(error));
+      }
+    }
+  };
+
+  const commit = <T>(send: () => Promise<T>): Promise<T> => track(send().finally(changed));
+
+  /** Reports are idempotent, so one is repeated after the catalog has to mount a new engine. */
+  const record = (send: () => Promise<Outcome>): Promise<Outcome> =>
+    commit(async () => {
+      const first = await send();
+      return !first.ok && first.code === "stale_engine" ? send() : first;
+    });
+  const tell = (request: string, report: Report): Promise<Outcome> =>
+    record(() => catalog.workers.fromHost(request, report));
+
+  /** Runs inside the transaction that grants the work and reads what is committed there. */
+  const isCurrent = (launch: Launch): boolean => {
+    const found = store.db.query<{ body: string | null }, [string, string]>(
+      "SELECT body FROM studio_row WHERE collection = ? AND name = ?",
+    ).get(TASK_TABLE, launch.task);
+    if (found === null || found.body === null) return false;
+    const task: unknown = JSON.parse(found.body);
+    if (!isTask(task)) throw new StoreError("store_failed", TASK_TABLE);
+    return task.runs.some((run) =>
+      run.id === launch.run && run.flow === launch.flow && run.revision === launch.revision &&
+      run.status === "requested" && !run.withdrawn);
+  };
+
+  const enact: Enact = async (launch, signal, accept) => {
+    if (launch.flow !== "attempt") return options.enact(launch, signal, accept, null);
+    const { revision, run, task } = launch;
+    let open = true;
+    let notes = 0;
+    const say = async (request: string, report: Report): Promise<Outcome> =>
+      open ? record(() => catalog.workers.fromWorker(run, request, report)) : { ok: false, code: "stale_run" };
+    try {
+      return await options.enact(launch, signal, accept, {
+        acknowledge: () => say("acknowledge", { t: "acknowledge", task, revision, run }),
+        // An attempt is enacted at most once, so this counter never repeats a request.
+        progress: (note) => say(`progress-${++notes}`, { t: "progress", task, revision, run, note }),
+      });
+    } finally {
+      open = false;
+    }
+  };
+
+  const flows = await openFlows({ directory: options.directory, db: store.db, incarnation, isCurrent, enact });
+
+  const park = (entry: Entry, code: string): void => {
+    entry.state = "parked";
+    entry.code = code;
+    fault("unresolved", code);
+  };
+
+  /** Commits the final report and only then releases the outbox record. */
+  const finish = async (entry: Entry, report: TerminalReport): Promise<void> => {
+    const { launch } = entry;
+    const { run } = launch;
+    let outcome = await tell(`${run}:result`, report);
+    if (!outcome.ok && UNUSABLE.has(outcome.code)) {
+      // The flow archive keeps the refused report. The code is fixed, so a repeat after a crash matches.
+      fault("refused_result", outcome.code);
+      outcome = await tell(`${run}:settled`, ended(launch, "result_refused"));
+    }
+    // A run that is no longer listed has already ended.
+    if (!outcome.ok && outcome.code !== "stale_run") return park(entry, outcome.code);
+    store.db.transaction(() => {
+      if (typeof operations.get(run)?.settledAt === "number") operations.deliver(run);
+      store.acknowledge(run);
+    }).immediate();
+    entries.delete(run);
+  };
+
+  /** Shows an unknown outcome once and takes over its investigation. The outbox keeps the launch. */
+  const suspend = async (entry: Entry, code: string): Promise<void> => {
+    const { run, task } = entry.launch;
+    const listed = catalog.workers.runs().find(({ id }) => id === run);
+    if (listed !== undefined && listed.status !== "unknown") {
+      const outcome = await tell(`${run}:unknown`, { t: "settled", task, run, outcome: "unknown", code });
+      if (!outcome.ok) return park(entry, outcome.code);
+    }
+    const recovery = operations.recover(run, incarnation);
+    if (recovery.kind === "settled") {
+      entry.state = "queued";
+      return;
+    }
+    entry.claim = recovery.claim;
+    park(entry, code);
+  };
+
+  const deliver = async (entry: Entry): Promise<void> => {
+    const { launch } = entry;
+    const result = await flows.run(launch, entry.controller.signal);
+    switch (result.kind) {
+      case "reported":
+        return finish(entry, result.report);
+      case "reconciled":
+        return finish(entry, reconciledReport(launch, result.operation));
+      case "withheld":
+        if (result.reason === "withdrawn") return finish(entry, ended(launch, "withdrawn"));
+        // Nothing was granted. The next offer learns whether the run was withdrawn.
+        entry.state = "queued";
+        return;
+      case "held":
+        // Another call in this process may still be working, so its claim must not be taken.
+        return result.owner === incarnation ? park(entry, "busy") : suspend(entry, "host_lost");
+      case "unknown":
+        return suspend(entry, result.code);
+    }
+  };
+
+  const begin = (entry: Entry, state: "working" | "withdrawing"): void => {
+    entry.state = state;
+    entry.claim = null;
+    entry.controller = new AbortController();
+    void track(deliver(entry).catch((error: unknown) => park(entry, codeOf(error))).finally(pump));
+  };
+
+  /** Reads only outbox records that were added since the last call. */
+  const load = (): void => {
+    for (let after: number | null = position; after !== null;) {
+      const page = store.outbox({ after });
+      for (const item of page.items) {
+        position = item.position;
+        const launch: unknown = item.input;
+        if (isLaunch(launch) && launch.run === item.id) {
+          entries.set(item.id, { launch, state: "queued", controller: new AbortController(), code: "", claim: null });
+        } else {
+          fault("outbox", "invalid_launch");
+        }
+      }
+      after = page.next;
+    }
+  };
+
+  function pump(): void {
+    if (!started || closed) return;
+    try {
+      load();
+      if (entries.size === 0) return;
+      const live = new Set(catalog.workers.runs().filter(({ withdrawn }) => !withdrawn).map(({ id }) => id));
+      const shares = new Map<string, number>();
+      let working = 0;
+      let withdrawing = 0;
+      for (const { controller, launch, state } of entries.values()) {
+        if (state === "withdrawing") withdrawing++;
+        if (state !== "working") continue;
+        if (!live.has(launch.run)) controller.abort();
+        working++;
+        shares.set(launch.task, (shares.get(launch.task) ?? 0) + 1);
+      }
+      // Admission refuses these, so they can never be enacted. They only need their end recorded.
+      for (const entry of entries.values()) {
+        if (withdrawing >= limit) break;
+        if (entry.state !== "queued" || live.has(entry.launch.run)) continue;
+        withdrawing++;
+        begin(entry, "withdrawing");
+      }
+      // The task with the least running work goes first, then the oldest launch.
+      while (working < limit) {
+        let next: Entry | undefined;
+        let least = Infinity;
+        for (const entry of entries.values()) {
+          const share = shares.get(entry.launch.task) ?? 0;
+          if (entry.state !== "queued" || share >= least || !live.has(entry.launch.run)) continue;
+          next = entry;
+          least = share;
+        }
+        if (next === undefined) break;
+        working++;
+        shares.set(next.launch.task, least + 1);
+        begin(next, "working");
+      }
+    } catch (error) {
+      fault("pump", codeOf(error));
+    }
+  }
+
+  const issue = async (req: string, send: () => Promise<Reply>): Promise<Reply> =>
+    closed ? { t: "refused", req, code: "unavailable", detail: "Smithers is closing." } : commit(send);
+
+  // The catalog hashes this name together with the actor, so its length has no limit to respect.
+  const clientName = (via: Transport, client: string): string => `${via}/${client}`;
+
+  const press = async ({ client, decision, req, subject, via }: PressCommand): Promise<Answer> =>
+    answerOf(await issue(req, () =>
+      catalog.clients.person(clientName(via, client)).press({ t: "press", req, decision, subject })));
+
+  /**
+   * True when this person's client already has a committed request with this name. The store keeps those
+   * names for good and answers them before any handler runs, so sending one again cannot act. The key
+   * repeats the format of `bindRequest`. A mismatch would only make a repeat pass the normal checks.
+   */
+  const isCommitted = ({ client, req, via }: PressCommand): boolean => {
+    const request = JSON.stringify([digest([person.actor, clientName(via, client)]), req]);
+    return store.db.query<{ seq: number }, [string]>(
+      "SELECT seq FROM studio_request WHERE act = 'person' AND request = ?",
+    ).get(request) !== null;
+  };
+
+  let shown: { epoch: string; seq: number; projection: Projection } | undefined;
+  const view = (): Projection => {
+    const at = store.cursor();
+    if (shown !== undefined && shown.seq === at.seq && shown.epoch === at.epoch) return shown.projection;
+    const { cursor, rows } = catalog.clients.tasks();
+    // The configuration is part of the epoch, so one cursor never names two different views.
+    const epoch = shown?.epoch === cursor.epoch
+      ? shown.projection.epoch
+      : digest([PROJECTION_VERSION, cursor.epoch, config]);
+    const projection: Projection = { epoch, cursor: String(cursor.seq), rows: [...config, ...rows] };
+    shown = { ...cursor, projection };
+    return projection;
+  };
+
+  const parked = (run: string): Entry => {
+    const entry = entries.get(run);
+    if (entry?.state !== "parked") throw new StoreError("not_found", "run");
+    return entry;
+  };
+  const requeue = (entry: Entry): void => {
+    entry.state = "queued";
+    pump();
+  };
+
+  let drained: Promise<boolean> | undefined;
+
+  return {
+    service: {
+      view,
+      submit: async ({ client, via, ...frame }) =>
+        answerOf(await issue(frame.req, () =>
+          catalog.clients.person(clientName(via, client)).submit({ ...frame, t: "submit" }))),
+      replay: async (command) => (isCommitted(command) ? press(command) : null),
+      press,
+      blob: (wanted, signal) => options.readBlob(wanted, signal),
+    },
+    frame: (credential, client) => {
+      // A delegate must never be recorded as the person.
+      if (credential.actor === person.actor) throw new StoreError("invalid_input", "frame actor");
+      const delegate = catalog.clients.frame(credential, `frame/${client}`);
+      return { submit: (frame) => issue(frame.req, () => delegate.submit(frame)) };
+    },
+    onCommit: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    start: () => {
+      started = true;
+      pump();
+    },
+    idle,
+    unresolved: () =>
+      [...entries.values()].filter(({ state }) => state === "parked").map(({ claim, code, launch }) => ({
+        run: launch.run, task: launch.task, flow: launch.flow, code, reconcilable: claim !== null,
+      })),
+    reconcile: (run, { commit: created, evidence }) => {
+      const entry = parked(run);
+      if (entry.claim === null) throw new StoreError("not_found", "claim");
+      const isApply = entry.launch.flow === "apply";
+      if (created !== null && (!isApply || !OID.test(created))) throw new StoreError("invalid_input", "commit");
+      let finding: Finding = { outcome: "failed", receipt: evidence, evidence };
+      if (isApply) finding = { outcome: "absent", evidence };
+      if (created !== null) finding = { outcome: "succeeded", receipt: created, evidence };
+      // The ledger holds the finding first, so a crash after this line still delivers it.
+      operations.reconcile(entry.claim, finding);
+      requeue(entry);
+    },
+    retry: (run) => requeue(parked(run)),
+    close: async (limitMs = CLOSE_LIMIT_MS) => {
+      closed = true;
+      drained ??= flows.close().then(idle).then(() => true);
+      const expiry = Promise.withResolvers<boolean>();
+      const timer = setTimeout(() => expiry.resolve(false), limitMs);
+      try {
+        return await Promise.race([drained, expiry.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
