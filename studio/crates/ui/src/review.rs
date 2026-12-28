@@ -3,8 +3,9 @@ use std::time::Duration;
 use super::*;
 use crate::controls::*;
 use gpui::{
-    ClickEvent, Div, FontWeight, KeyDownEvent, KeyboardButton, ListHorizontalSizingBehavior,
-    MouseButton, MouseDownEvent, Role as Aria, ScrollStrategy, div, px, rgb, uniform_list,
+    ClickEvent, Div, FontFeatures, FontWeight, KeyDownEvent, KeyboardButton,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Role as Aria, ScrollStrategy, div,
+    px, rgb, uniform_list,
 };
 use studio_model::{Flow, ProofKind, Repo, RunStatus, Verdict};
 
@@ -94,12 +95,19 @@ impl Diff {
     }
 }
 
-fn mono(text: impl Into<String>) -> Div {
+/// The look of [`mono`], for a part whose parent already says the same. Code shows each character:
+/// with ligatures the font joins `--` into one dash and moves it.
+fn code() -> Div {
     div()
         .font_family("Geist Mono")
+        .font_features(FontFeatures::disable_ligatures())
         .text_size(px(14.))
         .line_height(px(22.))
-        .child(text.into())
+}
+
+#[track_caller]
+fn mono(text: impl Into<String>) -> Div {
+    code().child(words(text))
 }
 
 fn bracket() -> Div {
@@ -138,11 +146,11 @@ pub fn evidence(task: &Task) -> Div {
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Evidence · r{}", task.revision)),
+                    .child(words(format!("Evidence · r{}", task.revision))),
             )
             .child(note(summary(task))),
     );
-    for proof in &task.proofs {
+    for (index, proof) in task.proofs.iter().enumerate() {
         let kind = match proof.kind {
             ProofKind::Check => "Check",
             ProofKind::Review if proof.independent => "Independent review",
@@ -156,9 +164,10 @@ pub fn evidence(task: &Task) -> Div {
         };
         body = body.child(
             row()
+                .id(("proof", index))
                 .flex_wrap()
                 .justify_between()
-                .child(format!("{} · {}", proof.id, kind))
+                .child(words(format!("{} · {}", proof.id, kind)))
                 .child(note(label).text_color(rgb(color))),
         );
     }
@@ -177,7 +186,7 @@ pub fn runs(task: &Task) -> Div {
         task.plan.route.provider,
         task.plan.route.id
     )));
-    for run in &task.runs {
+    for (index, run) in task.runs.iter().enumerate() {
         let job = match run.flow {
             Flow::Attempt => "Worker",
             Flow::Check => "Check",
@@ -190,15 +199,16 @@ pub fn runs(task: &Task) -> Div {
             RunStatus::Requested => "Requested",
             RunStatus::Acknowledged => "Acknowledged",
         };
-        body = body.child(note(format!(
+        let line = format!(
             "r{} · {} {} · {status}",
             run.revision,
             job,
             run.reference.as_deref().unwrap_or(&run.id)
-        )));
+        );
+        body = body.child(note(line).id(("run", index)));
     }
     if let Some(message) = &task.note {
-        body = body.child(div().line_height(px(25.)).child(message.clone()));
+        body = body.child(div().line_height(px(25.)).child(words(message)));
     }
     if let Some(problem) = task.problem_text() {
         body = body.child(note(problem).text_color(rgb(RED)));
@@ -320,7 +330,11 @@ impl<P: Port> WorkingPage<P> {
                             row()
                                 .justify_between()
                                 .flex_wrap()
-                                .child(div().font_weight(FontWeight::MEDIUM).child("Exact change"))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(words("Exact change")),
+                                )
                                 .child(note(format!(
                                     "{} → r{}",
                                     &task.plan.base[..8],
@@ -346,24 +360,42 @@ impl<P: Port> WorkingPage<P> {
                         ),
                 )
                 .child(evidence(task));
-            if !matches!(task.phase, Phase::Applying | Phase::Applied) {
-                work = work.child(self.review_actions(task, model, cx));
-            }
         }
         scope = scope.child(work);
-        column().flex_1().min_h_0().child(
-            column()
-                .id("surface")
-                .role(Aria::Group)
-                .aria_label("Current work")
-                .track_scroll(&self.here.surface)
-                .overflow_y_scroll()
-                .size_full()
-                .items_center()
-                .px(px(if margin { 40. } else { 20. }))
-                .py(px(32.))
-                .child(scope),
-        )
+        let inset = px(if margin { 40. } else { 20. });
+        let surface = column()
+            .id("surface")
+            .role(Aria::Group)
+            .aria_label("Current work")
+            .track_scroll(&self.here.surface)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .px(inset)
+            .py(px(32.))
+            .child(scope);
+        let open = !matches!(task.phase, Phase::Applying | Phase::Applied);
+        let page = column().flex_1().min_h_0().gap_0().child(surface);
+        // The next step stays in view however long the change is.
+        page.when(open && task.candidate.is_some(), |page| {
+            page.child(
+                column()
+                    .flex_none()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .px(inset)
+                    .py(px(8.))
+                    .child(
+                        self.review_actions(task, model, cx)
+                            .w_full()
+                            .max_w(px(1024.))
+                            .when(margin, |s| s.pl(px(112.))),
+                    ),
+            )
+        })
     }
 
     fn diff_view(&self, diff: &Diff, cx: &Cx<P>) -> Div {
@@ -424,10 +456,15 @@ impl<P: Port> WorkingPage<P> {
                                                 div().w(px(9.)).flex_none()
                                             })
                                             .child(
-                                                mono(format!("{:>5}", index + 1))
-                                                    .text_color(rgb(DIM)),
+                                                code()
+                                                    .text_color(rgb(DIM))
+                                                    .child(format!("{:>5}", index + 1)),
                                             )
-                                            .child(mono(line).text_color(rgb(color)))
+                                            .child(
+                                                code()
+                                                    .text_color(rgb(color))
+                                                    .child(line.to_owned()),
+                                            )
                                             .on_click(cx.listener(move |p, _, w, cx| {
                                                 p.select_line(&digest, index, w, cx);
                                             })),
@@ -691,11 +728,11 @@ impl<P: Port> WorkingPage<P> {
         );
         let mut body = column().w_full().gap(px(12.))
             .child(div().text_size(px(17.)).line_height(px(26.))
-                .child("Create a new local branch from this sealed change. Your checkout stays as it is. Nothing is pushed."))
+                .child(words("Create a new local branch from this sealed change. Your checkout stays as it is. Nothing is pushed.")))
             .child(note(destination))
             .child(mono(&task.branch).w_full().min_w_0().whitespace_normal().font_weight(FontWeight::MEDIUM))
             .child(note(format!("Task {} · r{} · Requested by {}", task.id, task.revision, decision.by)))
-            .child(task.text.clone()).child(evidence(task));
+            .child(words(&task.text)).child(evidence(task));
         // The decision is about the words above. The identifiers are for whoever compares them.
         let label = if open.exact {
             "Hide exact identifiers"
@@ -731,8 +768,14 @@ impl<P: Port> WorkingPage<P> {
                     .aria_label(format!("{name} {value}"))
                     .w_full()
                     .gap(px(2.))
-                    .child(note(name))
-                    .child(mono(value).w_full().min_w_0().whitespace_normal()),
+                    .child(small().child(name))
+                    .child(
+                        code()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(value.clone()),
+                    ),
             );
         }
         let retry = "Release any held keys. Click once, press Return or Space, or activate with a screen reader.";

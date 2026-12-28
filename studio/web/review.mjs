@@ -573,9 +573,10 @@ export function createReview(article, port, actions) {
   actionReason.id = "branch-action-reason"
   actionReason.setAttribute("role", "status")
   create.setAttribute("aria-describedby", actionReason.id)
-  const branch = node("section", "section stack", result, destination,
-    node("div", "row", deny, create), actionReason)
-  article.append(scope, status, change, proofSection, branch)
+  const branch = node("section", "section stack", result, destination)
+  // The next step stays in view however long the change is.
+  const next = node("div", "next row", actionReason, deny, create)
+  article.append(scope, status, change, proofSection, branch, next)
 
   function releasePaint() {
     try { paintDispose?.() }
@@ -738,6 +739,7 @@ export function createReview(article, port, actions) {
     create.hidden = !task.candidate || task.blocked === "already_applied" ||
       task.phase === "applying" || task.stopRequested
     create.disabled = !canCreate()
+    next.hidden = create.hidden && deny.hidden
     put(create.lastChild, task.decision ? "Review decision…" : "Create branch…")
     const diffReason = diff?.state === "ready" ? "" :
       diff?.state === "closed" ? `Open Diff under Sealed change to review r${task.revision}.` :

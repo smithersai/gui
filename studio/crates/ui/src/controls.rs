@@ -1,7 +1,10 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::Location;
+
 use super::*;
 use gpui::{
     ClickEvent, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria, ScrollStrategy,
-    Stateful, div, img, px, rgb, svg, uniform_list,
+    Stateful, Text, div, img, px, rgb, svg, uniform_list,
 };
 use studio_model::{Problem, Repo, Status};
 
@@ -23,12 +26,27 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_w_0().gap(px(8.))
 }
 
-pub(super) fn note(text: impl Into<String>) -> Div {
+/// Text that a screen reader can read. A plain string is only drawn. The place in the source and the
+/// text name it, so each row of a loop needs an id of its own.
+#[track_caller]
+pub(super) fn words(text: impl Into<String>) -> Text {
+    let text = text.into();
+    let mut name = DefaultHasher::new();
+    (Location::caller(), &text).hash(&mut name);
+    Text::new(ElementId::Integer(name.finish()), text.into())
+}
+
+/// The look of a note, for a part whose parent already says the same.
+pub(super) fn small() -> Div {
     div()
         .text_size(px(13.))
         .line_height(px(19.))
         .text_color(rgb(DIM))
-        .child(text.into())
+}
+
+#[track_caller]
+pub(super) fn note(text: impl Into<String>) -> Div {
+    small().child(words(text))
 }
 
 pub(super) fn heading(text: &str) -> Stateful<Div> {
@@ -105,6 +123,12 @@ pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
             .text_color(rgb(DIM))
             .bg(rgb(WASH))
     }
+}
+
+/// The next step is a person's.
+fn waits(task: &Task) -> bool {
+    use Phase::{Deciding, Failed, Review, Unknown};
+    matches!(task.phase, Deciding | Failed | Unknown | Review)
 }
 
 pub(super) fn phase(task: &Task) -> &'static str {
@@ -498,12 +522,7 @@ impl<P: Port> WorkingPage<P> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, task)| {
-                    if self.needs_you
-                        && !matches!(
-                            task.phase,
-                            Phase::Deciding | Phase::Failed | Phase::Unknown | Phase::Review
-                        )
-                    {
+                    if self.needs_you && !waits(task) {
                         return None;
                     }
                     (query.is_empty()
@@ -585,9 +604,10 @@ impl<P: Port> WorkingPage<P> {
             button(
                 "needs",
                 if self.needs_you {
-                    "Show all work"
+                    "Show all work".into()
                 } else {
-                    "Needs you"
+                    let waiting = model.tasks().iter().filter(|task| waits(task));
+                    format!("Needs you · {}", waiting.count())
                 },
                 true,
                 cx.listener(|p, _, _, cx| {
@@ -674,7 +694,7 @@ impl<P: Port> WorkingPage<P> {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child(title.to_owned()),
                                             )
-                                            .child(note(detail).truncate())
+                                            .child(small().truncate().child(detail))
                                             .on_click(cx.listener(move |page, _, w, cx| {
                                                 page.rail_cursor = ix;
                                                 page.go(Some(id.clone()), w, cx);
@@ -725,7 +745,7 @@ impl<P: Port> WorkingPage<P> {
                 } else {
                     "Choose an implementation or interface model. The host reports available routes here."
                 }));
-                for route in model.routes() {
+                for (index, route) in model.routes().iter().enumerate() {
                     let selected = self.here.draft.route.as_ref() == Some(route);
                     let available = runnable(route) && model.is_live();
                     let choice = route.clone();
@@ -735,6 +755,7 @@ impl<P: Port> WorkingPage<P> {
                         "Unavailable"
                     });
                     let mut item = column()
+                        .id(("route", index))
                         .pt(px(16.))
                         .border_t_1()
                         .border_color(rgb(RULE))
@@ -748,7 +769,7 @@ impl<P: Port> WorkingPage<P> {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_size(px(17.))
-                                .child(route.name.clone()),
+                                .child(words(&route.name)),
                         )
                         .child(note(terms(route)));
                     if available {
@@ -781,10 +802,11 @@ impl<P: Port> WorkingPage<P> {
                         "No repositories listed. Add a repository on the host.",
                     ));
                 }
-                for repo in model.repos() {
+                for (index, repo) in model.repos().iter().enumerate() {
                     let target = (repo.id.clone(), repo.base.clone());
                     let enabled = model.is_live() && repo.ready;
                     let mut item = column()
+                        .id(("repository", index))
                         .pt(px(16.))
                         .border_t_1()
                         .border_color(rgb(RULE))
@@ -792,7 +814,7 @@ impl<P: Port> WorkingPage<P> {
                             div()
                                 .text_size(px(17.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(repo_label(repo)),
+                                .child(words(repo_label(repo))),
                         )
                         .child(note(format!(
                             "Base {} · {} local items excluded",
@@ -826,9 +848,9 @@ impl<P: Port> WorkingPage<P> {
                 let mic = self.port.borrow().microphone();
                 let ready = mic == Microphone::NeedsPermission;
                 body = body
-                    .child(div().text_size(px(16.)).line_height(px(25.)).child(
+                    .child(div().text_size(px(16.)).line_height(px(25.)).child(words(
                         "Audio stays on this device. Your words appear in the draft for editing.",
-                    ))
+                    )))
                     .child(note(
                         "Allow access, then press Dictate or hold F8 to speak.",
                     ))
@@ -874,7 +896,7 @@ impl<P: Port> WorkingPage<P> {
         if draft.oversized() {
             return body
                 .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
-                .child(draft.text.clone());
+                .child(words(&draft.text));
         }
         if let Some(task) = task {
             let revision = draft.revision.unwrap_or(0);
@@ -943,14 +965,14 @@ impl<P: Port> WorkingPage<P> {
             }
         }
         body = body.child(self.editor.element());
-        if let Some(words) = &self.here.transcript {
+        if let Some(transcript) = &self.here.transcript {
             body = body.child(
                 column()
                     .border_l_2()
                     .border_color(rgb(INK))
                     .pl(px(12.))
                     .child(note("Transcript · Review before inserting"))
-                    .child(words.clone())
+                    .child(words(transcript))
                     .child(
                         row()
                             .flex_wrap()

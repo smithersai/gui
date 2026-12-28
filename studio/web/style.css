@@ -214,7 +214,9 @@ small, .meta { font-size: 13px; line-height: 1.5; color: var(--muted) }
   border-radius: 2px;
 }
 .page { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0 }
-.reading { min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable }
+.reading {
+  min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scroll-padding-bottom: 72px;
+}
 .reading > article, .compose-inner {
   width: min(100%, 1040px);
   margin-inline: auto;
@@ -301,6 +303,11 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .suggestion .literal { max-height: 9em; overflow: auto }
 .section { padding-block: 20px; border-top: 1px solid var(--line); min-width: 0 }
 .section:first-child { border-top: 0; padding-top: 0 }
+.next {
+  position: sticky; bottom: 0; justify-content: flex-end; padding-block: 8px;
+  background: var(--paper); border-top: 1px solid var(--line);
+}
+.next .meta { flex: 1 1 240px }
 .scope { font-size: 22px; line-height: 1.45; font-weight: 480; letter-spacing: -.02em; white-space: pre-wrap; unicode-bidi: plaintext }
 .stamp { font: 13px/1.6 var(--mono); color: var(--muted) }
 .annotated { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 16px }

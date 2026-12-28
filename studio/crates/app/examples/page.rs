@@ -40,7 +40,7 @@ mod drive {
     use crate::driver::App;
 
     const FRAME: Duration = Duration::from_millis(100);
-    const PATIENCE: Duration = Duration::from_secs(300);
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     struct Stage {
         app: App,

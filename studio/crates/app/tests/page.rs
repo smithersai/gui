@@ -227,6 +227,16 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
     app.wait_to_decide();
     app.choose("Create local branch");
     let applied = app.arrive(Phase::Applied).applied.unwrap();
+    // A screen reader learns the result and its evidence too, not only a person who sees them.
+    let page = app.page();
+    for words in [
+        "Local branch created · r1",
+        &applied.branch,
+        &applied.commit,
+        "Passed",
+    ] {
+        assert!(page.contains(words), "no {words:?} in:\n{page}");
+    }
 
     let branch = git(
         &place.project,

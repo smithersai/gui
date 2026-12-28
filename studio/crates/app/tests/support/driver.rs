@@ -89,22 +89,18 @@ impl App {
         }
     }
 
+    /// Everything that a screen reader can say about the page.
     pub fn page(&mut self) -> String {
-        let lines = self
-            .controls()
-            .into_iter()
-            .filter(|control| !control.label.is_empty());
-        lines
-            .map(|c| {
-                format!(
-                    "{}{} {:?} {:?}\n",
-                    if c.focused { "> " } else { "" },
-                    c.role,
-                    c.label,
-                    c.description
-                )
-            })
-            .collect()
+        let mut page = String::new();
+        for c in self.controls() {
+            let mark = if c.focused { "> " } else { "" };
+            if c.role == "Label" {
+                page += &format!("{mark}{}\n", c.value);
+            } else if !c.label.is_empty() {
+                page += &format!("{mark}{} {:?} {:?}\n", c.role, c.label, c.description);
+            }
+        }
+        page
     }
 
     /// A key goes down and up again. Buttons act on the release.
@@ -119,19 +115,21 @@ impl App {
         self.cx.run_until_parked();
     }
 
-    /// Moves to the button whose label starts like this and presses Return.
+    /// Moves to the button or list whose label starts like this and presses Return.
     pub fn choose(&mut self, label: &str) {
         self.reach(label);
         self.press("enter");
     }
 
-    /// Moves with Tab to the button whose label starts like this.
+    /// Moves with Tab to the button or list whose label starts like this.
     pub fn reach(&mut self, label: &str) {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let controls = self.controls();
             let count = controls.len();
-            let wanted = |c: &Control| c.role == "Button" && c.label.starts_with(label);
+            let wanted = |c: &Control| {
+                matches!(c.role.as_str(), "Button" | "List") && c.label.starts_with(label)
+            };
             if controls
                 .iter()
                 .any(|c| wanted(c) && c.description != "Unavailable")
