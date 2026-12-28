@@ -1,0 +1,83 @@
+{
+  "proto": 1,
+  "client": [
+    { "name": "hello minimal", "json": "{\"build\":\"dev\",\"client\":\"mac-1\",\"proto\":1,\"t\":\"hello\",\"token\":\"example-token-01\"}" },
+    { "name": "hello resuming", "json": "{\"build\":\"1.0.0+ab12\",\"client\":\"web:2\",\"proto\":1,\"resume\":{\"cursor\":\"c/9==\",\"epoch\":\"e1\"},\"t\":\"hello\",\"token\":\"example-token-01\"}" },
+    { "name": "submit minimal", "json": "{\"payload\":null,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"task.create\"}" },
+    { "name": "submit with subject, integer bounds, escapes and code point key order", "json": "{\"expect\":{\"revision\":2,\"task\":\"t1\"},\"payload\":{\"n\":[-9007199254740991,0,9007199254740991],\"s\":\"\u00e9\\n\\u001f\\\"\\\\/\",\"\uff5a\":true,\"\ud83d\ude00\":null},\"req\":\"r2\",\"t\":\"submit\",\"tag\":\"task.revise\"}" },
+    { "name": "press", "json": "{\"decision\":\"d1\",\"req\":\"r3\",\"subject\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"t\":\"press\"}" },
+    { "name": "read minimal", "json": "{\"args\":{},\"limit\":1,\"query\":\"tasks\",\"req\":\"r4\",\"t\":\"read\"}" },
+    { "name": "read at the limit", "json": "{\"args\":{\"after\":\"c2\"},\"limit\":500,\"query\":\"task.log\",\"req\":\"r4\",\"t\":\"read\"}" },
+    { "name": "blob at the limit", "json": "{\"digest\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"length\":131072,\"offset\":0,\"req\":\"r5\",\"t\":\"blob\"}" },
+    { "name": "ack", "json": "{\"cursor\":\"c1\",\"t\":\"ack\"}" }
+  ],
+  "host": [
+    { "name": "welcome minimal", "json": "{\"capabilities\":[],\"door\":\"frame\",\"epoch\":\"e1\",\"proto\":1,\"t\":\"welcome\"}" },
+    { "name": "welcome with every capability state", "json": "{\"capabilities\":[{\"id\":\"audio.pcm16\",\"state\":\"proven\"},{\"id\":\"harness.claude\",\"state\":\"detected\"},{\"id\":\"harness.codex\",\"state\":\"configured\"},{\"id\":\"dictation\",\"state\":\"absent\"}],\"door\":\"person\",\"epoch\":\"e1\",\"proto\":1,\"t\":\"welcome\"}" },
+    { "name": "snapshot empty", "json": "{\"cursor\":\"c1\",\"epoch\":\"e1\",\"part\":0,\"parts\":1,\"rows\":[],\"t\":\"snapshot\"}" },
+    { "name": "snapshot last part", "json": "{\"cursor\":\"c1\",\"epoch\":\"e1\",\"part\":1,\"parts\":2,\"rows\":[{\"id\":\"t1\",\"rev\":1,\"row\":{\"title\":\"x\"},\"table\":\"tasks\"}],\"t\":\"snapshot\"}" },
+    { "name": "delta that only moves the cursor", "json": "{\"changes\":[],\"epoch\":\"e1\",\"from\":\"c1\",\"t\":\"delta\",\"to\":\"c2\"}" },
+    { "name": "delta with an update and a tombstone", "json": "{\"changes\":[{\"id\":\"t1\",\"rev\":2,\"row\":{},\"table\":\"tasks\"},{\"id\":\"t1\",\"rev\":3,\"row\":null,\"table\":\"drafts\"}],\"epoch\":\"e1\",\"from\":\"c2\",\"t\":\"delta\",\"to\":\"c3\"}" },
+    { "name": "accepted", "json": "{\"req\":\"r1\",\"run\":\"run-1\",\"seq\":0,\"t\":\"accepted\"}" },
+    { "name": "refused request", "json": "{\"code\":\"stale_subject\",\"detail\":\"The task has a newer revision.\",\"req\":\"r1\",\"t\":\"refused\"}" },
+    { "name": "refused hello", "json": "{\"code\":\"unsupported_version\",\"detail\":\"\",\"req\":\"hello\",\"t\":\"refused\"}" },
+    { "name": "rows empty", "json": "{\"req\":\"r4\",\"rows\":[],\"t\":\"rows\"}" },
+    { "name": "rows with next page", "json": "{\"next\":\"c9\",\"req\":\"r4\",\"rows\":[{\"id\":\"t1\",\"rev\":1,\"row\":{\"done\":false},\"table\":\"tasks\"}],\"t\":\"rows\"}" },
+    { "name": "blobPart empty and last", "json": "{\"bytes\":\"\",\"last\":true,\"offset\":0,\"req\":\"r5\",\"t\":\"blobPart\"}" },
+    { "name": "blobPart holding 00 01 02 ff", "json": "{\"bytes\":\"AAEC/w==\",\"last\":false,\"offset\":4,\"req\":\"r5\",\"t\":\"blobPart\"}" },
+    { "name": "resync", "json": "{\"reason\":\"gap\",\"t\":\"resync\"}" }
+  ],
+  "clientRejected": [
+    { "name": "empty body", "code": "size", "json": "" },
+    { "name": "cut short", "code": "syntax", "json": "{\"cursor\":\"c1\"" },
+    { "name": "forty open arrays", "code": "depth", "json": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[" },
+    { "name": "root array", "code": "field", "json": "[]" },
+    { "name": "missing tag", "code": "tag", "json": "{}" },
+    { "name": "unknown tag", "code": "tag", "json": "{\"t\":\"approve\"}" },
+    { "name": "host tag from a client", "code": "tag", "json": "{\"reason\":\"gap\",\"t\":\"resync\"}" },
+    { "name": "newer version", "code": "version", "json": "{\"proto\":2,\"t\":\"hello\"}" },
+    { "name": "short token", "code": "field", "json": "{\"build\":\"dev\",\"client\":\"c1\",\"proto\":1,\"t\":\"hello\",\"token\":\"short\"}" },
+    { "name": "missing field", "code": "field", "json": "{\"t\":\"ack\"}" },
+    { "name": "extra field", "code": "field", "json": "{\"cursor\":\"c1\",\"t\":\"ack\",\"x\":1}" },
+    { "name": "whitespace", "code": "canonical", "json": "{\"cursor\":\"c1\", \"t\":\"ack\"}" },
+    { "name": "unsorted keys", "code": "canonical", "json": "{\"t\":\"ack\",\"cursor\":\"c1\"}" },
+    { "name": "duplicate key", "code": "canonical", "json": "{\"cursor\":\"c0\",\"cursor\":\"c1\",\"t\":\"ack\"}" },
+    { "name": "needless escape", "code": "canonical", "json": "{\"cursor\":\"\\u00631\",\"t\":\"ack\"}" },
+    { "name": "escaped lone surrogate", "code": "canonical", "json": "{\"payload\":\"\\ud800\",\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "fraction", "code": "number", "json": "{\"payload\":1.0,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "exponent", "code": "number", "json": "{\"payload\":1e3,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "negative zero", "code": "number", "json": "{\"payload\":-0,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "unsafe integer", "code": "number", "json": "{\"payload\":9007199254740992,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "prototype key", "code": "key", "json": "{\"payload\":{\"__proto__\":{}},\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "null optional field", "code": "field", "json": "{\"expect\":null,\"payload\":1,\"req\":\"r1\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "reserved request identity", "code": "field", "json": "{\"payload\":1,\"req\":\"hello\",\"t\":\"submit\",\"tag\":\"a\"}" },
+    { "name": "press with a short digest", "code": "field", "json": "{\"decision\":\"d1\",\"req\":\"r1\",\"subject\":\"0123\",\"t\":\"press\"}" },
+    { "name": "read of nothing", "code": "field", "json": "{\"args\":{},\"limit\":0,\"query\":\"tasks\",\"req\":\"r1\",\"t\":\"read\"}" },
+    { "name": "blob over the limit", "code": "field", "json": "{\"digest\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"length\":131073,\"offset\":0,\"req\":\"r1\",\"t\":\"blob\"}" }
+  ],
+  "hostRejected": [
+    { "name": "repeated capability", "code": "field", "json": "{\"capabilities\":[{\"id\":\"a\",\"state\":\"absent\"},{\"id\":\"a\",\"state\":\"proven\"}],\"door\":\"person\",\"epoch\":\"e1\",\"proto\":1,\"t\":\"welcome\"}" },
+    { "name": "part outside parts", "code": "field", "json": "{\"cursor\":\"c1\",\"epoch\":\"e1\",\"part\":1,\"parts\":1,\"rows\":[],\"t\":\"snapshot\"}" },
+    { "name": "tombstone in rows", "code": "field", "json": "{\"req\":\"r1\",\"rows\":[{\"id\":\"t1\",\"rev\":1,\"row\":null,\"table\":\"tasks\"}],\"t\":\"rows\"}" },
+    { "name": "delta that goes nowhere", "code": "field", "json": "{\"changes\":[],\"epoch\":\"e1\",\"from\":\"c1\",\"t\":\"delta\",\"to\":\"c1\"}" },
+    { "name": "delta naming a row twice", "code": "field", "json": "{\"changes\":[{\"id\":\"t1\",\"rev\":1,\"row\":{},\"table\":\"tasks\"},{\"id\":\"t1\",\"rev\":2,\"row\":null,\"table\":\"tasks\"}],\"epoch\":\"e1\",\"from\":\"c1\",\"t\":\"delta\",\"to\":\"c2\"}" },
+    { "name": "reserved table name", "code": "field", "json": "{\"changes\":[{\"id\":\"t1\",\"rev\":1,\"row\":{},\"table\":\"constructor\"}],\"epoch\":\"e1\",\"from\":\"c1\",\"t\":\"delta\",\"to\":\"c2\"}" },
+    { "name": "row that is an array", "code": "field", "json": "{\"changes\":[{\"id\":\"t1\",\"rev\":1,\"row\":[],\"table\":\"tasks\"}],\"epoch\":\"e1\",\"from\":\"c1\",\"t\":\"delta\",\"to\":\"c2\"}" },
+    { "name": "negative sequence", "code": "field", "json": "{\"req\":\"r1\",\"run\":\"run-1\",\"seq\":-1,\"t\":\"accepted\"}" },
+    { "name": "refusal code with a space", "code": "field", "json": "{\"code\":\"not found\",\"detail\":\"\",\"req\":\"r1\",\"t\":\"refused\"}" },
+    { "name": "base64 with stray bits", "code": "field", "json": "{\"bytes\":\"AB==\",\"last\":true,\"offset\":0,\"req\":\"r1\",\"t\":\"blobPart\"}" },
+    { "name": "empty blobPart that is not last", "code": "field", "json": "{\"bytes\":\"\",\"last\":false,\"offset\":0,\"req\":\"r1\",\"t\":\"blobPart\"}" },
+    { "name": "resync without a reason", "code": "field", "json": "{\"t\":\"resync\"}" }
+  ],
+  "packets": [
+    { "name": "ack", "kind": "json", "body": "7b22637572736f72223a226331222c2274223a2261636b227d", "hex": "00000019017b22637572736f72223a226331222c2274223a2261636b227d" },
+    { "name": "two samples", "kind": "audio", "body": "0100ff7f", "hex": "00000004020100ff7f" }
+  ],
+  "packetsRejected": [
+    { "name": "empty body", "code": "size", "hex": "0000000001" },
+    { "name": "one byte over the limit, from the header alone", "code": "size", "hex": "0004000101" },
+    { "name": "unknown kind", "code": "kind", "hex": "000000010300" },
+    { "name": "partial header", "code": "truncated", "hex": "000000" },
+    { "name": "partial body", "code": "truncated", "hex": "00000002017b" }
+  ]
+}
