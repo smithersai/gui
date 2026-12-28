@@ -133,6 +133,9 @@ export function mount(root, port) {
     renderList()
   }, "quiet small")
   const taskList = node("div", "rail-list")
+  const emptyWork = node("p", "meta")
+  emptyWork.id = "work-empty"
+  emptyWork.setAttribute("role", "status")
   const rail = node("nav", "rail", newWork, searchBox, attention, taskList)
   rail.setAttribute("aria-label", "Work")
 
@@ -460,17 +463,39 @@ export function mount(root, port) {
     navigate(from.pop(), false)
   }
 
+  function syncRail() {
+    // Capture focus before hiding either side of the responsive navigation.
+    const focused = document.activeElement
+    const inline = !drawer && !narrow.matches && view.tasks.length > 0
+    workspace.classList.toggle("alone", !inline)
+    rail.hidden = !drawer && !inline
+    workButton.hidden = !narrow.matches || (!view.tasks.length && current.id == null)
+    attention.hidden = !view.tasks.length
+    if (signal.aborted) return
+    if (inline && focused === workButton) search.focus({ preventScroll: true })
+    else if (rail.hidden && !workButton.hidden && rail.contains(focused)) workButton.focus({ preventScroll: true })
+  }
+
   function openWork() {
-    if (composing || modal || root.querySelector("dialog[open]")) return
-    if (narrow.matches || !view.tasks.length) {
+    if (composing || modal) return
+    if (drawer && !drawer.dialog.open) closeDrawer()
+    if (!drawer && root.querySelector("dialog[open]")) return
+    if (!drawer && (narrow.matches || !view.tasks.length)) {
       drawer = sheet(root, "Work", () => {
         workspace.prepend(rail)
         drawer = null
+        syncRail()
+        if (!signal.aborted && document.activeElement === document.body) {
+          const target = current.editing ? field : reading
+          target.focus({ preventScroll: true })
+        }
       })
       drawer.dialog.classList.add("drawer")
       drawer.body.replaceWith(rail)
       drawer.actions.remove()
     }
+    syncRail()
+    renderList()
     search.focus()
     search.select()
   }
@@ -547,7 +572,15 @@ export function mount(root, port) {
         rows.push(item)
       }
     }
-    if (!matching) rows.push(node("p", "meta", query || filter ? "No matching work." : "No work yet."))
+    if (!matching) {
+      put(emptyWork, view.tasks.length ? "No matching work." :
+        view.status === "online" ? "No work yet on this host. Start a request in New work to see it here." :
+        view.status === "connecting" ? "Connecting to the host to load its work." :
+        view.status === "offline" ? "Reconnect to see work from your host." :
+        "Connect a host to see its work here. Choose New work to draft a request.")
+      rows.push(emptyWork)
+      search.setAttribute("aria-describedby", emptyWork.id)
+    } else search.removeAttribute("aria-describedby")
     if (matching > pageSize) {
       const more = button(`Show more · ${matching - pageSize} remaining`, () => {
         const index = pageSize
@@ -1076,9 +1109,7 @@ export function mount(root, port) {
     }
     page.classList.toggle("fresh", fresh)
     top.classList.toggle("opening", fresh && !view.tasks.length)
-    workspace.classList.toggle("alone", !view.tasks.length)
-    rail.hidden = !drawer && !view.tasks.length
-    workButton.hidden = !view.tasks.length && fresh
+    syncRail()
     back.disabled = !history.length
     next.disabled = !forward.length
     back.hidden = next.hidden = back.disabled && next.disabled
@@ -1173,7 +1204,8 @@ export function mount(root, port) {
     settle()
     draw()
     if (previous?.routes !== view.routes || previous?.status !== view.status) modal?.refresh?.()
-    if (previous?.tasks !== view.tasks || previous?.repos !== view.repos) scheduleList()
+    if (previous?.tasks !== view.tasks || previous?.repos !== view.repos ||
+        (!view.tasks.length && previous?.status !== view.status)) scheduleList()
     if (first) {
       first = false
       loadEditor(document.activeElement === document.body || document.activeElement === root)
@@ -1246,9 +1278,10 @@ export function mount(root, port) {
   })
   on(document, "keydown", event => {
     if (event.isComposing || composing || event.keyCode === 229 || event.defaultPrevented) return
-    if (root.querySelector("dialog[open]")) return
     const command = (event.metaKey || event.ctrlKey) && !event.altKey
-    if (command && event.key.toLowerCase() === "k") {
+    const findWork = command && event.key.toLowerCase() === "k"
+    if (root.querySelector("dialog[open]") && !(findWork && drawer?.dialog.open)) return
+    if (findWork) {
       event.preventDefault()
       if (!event.repeat) openWork()
     } else if (command && event.key === "Enter" && event.target === field && !event.shiftKey) {
@@ -1289,7 +1322,15 @@ export function mount(root, port) {
     if (document.hidden) finishVoice(true)
   })
   on(narrow, "change", () => {
-    if (!narrow.matches) closeDrawer()
+    if (!narrow.matches && drawer) {
+      const focused = document.activeElement
+      const inWork = drawer.dialog.contains(focused)
+      closeDrawer()
+      if (inWork && view.tasks.length) {
+        const target = rail.contains(focused) ? focused : search
+        target.focus({ preventScroll: true })
+      }
+    } else syncRail()
     sizeEditor()
   })
   on(window, "resize", sizeEditor)
