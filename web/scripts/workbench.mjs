@@ -219,6 +219,7 @@ try {
     } else if (stage !== 'test-components') {
       const output = stage === 'build' ? ['--outDir', join(workbench, 'dist'), '--emptyOutDir'] : []
       await pnpm(['--filter', '@smthrs/workbench-browser', 'run', stage, ...output, ...args], env)
+      if (stage === 'build') await run(process.execPath, ['--experimental-vm-modules', 'bench/frontend.mjs'], web, env)
     }
   }
 } catch (error) {

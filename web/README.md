@@ -31,6 +31,8 @@ pnpm workbench test-host       # real terminal router, client, and Worker contra
 pnpm workbench verify          # check, test-components, test-host, build and pack-ui
 ```
 
+Both `pnpm workbench build` and `pnpm workbench verify` enforce the [workbench frontend budget](bench/frontend.md) before packaging. To check an existing `workbench/dist/` again, run `node --experimental-vm-modules bench/frontend.mjs` from `web/`.
+
 `pnpm workbench dev` starts Vite, mirrors edits from this checkout, and forwards `/api` and `/auth` to the local Smithers service when `SMITHERS_WORKBENCH_API` is set. `pnpm workbench test` and `pnpm workbench e2e` run the original integration suites and expect the Smithers Postgres, Electric and Worker services described in [the host documentation](https://github.com/smithersai/smithers/tree/f505a2a75688/apps/mvp). The host owns deployment and the same-origin API. Set `SMITHERS_BUILD` to name a deployment in `/version.json` or let the build use the GitHub or local jj revision.
 
 The initial browser sources and service contracts came from [Smithers at b27d6b95153a](https://github.com/smithersai/smithers/tree/b27d6b95153a).

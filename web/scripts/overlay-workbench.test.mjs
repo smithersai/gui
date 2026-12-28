@@ -61,6 +61,11 @@ const stubPrelude = `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path')
 const argv = process.argv.slice(2), root = process.env.FIXTURE_ROOT
 const gui = path.join(root, 'web/workbench/src'), app = path.join(process.cwd(), 'apps/mvp/src')
+if (argv.includes('@smthrs/workbench-browser') && argv.includes('build')) {
+  const dist = argv[argv.indexOf('--outDir') + 1]
+  fs.mkdirSync(path.join(dist, 'assets'), { recursive: true })
+  fs.writeFileSync(path.join(dist, 'assets/index-fixture.js'), 'throw new Error("must not execute")')
+}
 const read = file => { try { return fs.readFileSync(file, 'utf8') } catch { return undefined } }
 const until = (ok, then = () => {}) => {
   const deadline = Date.now() + 5_000
@@ -98,6 +103,7 @@ async function workspace(t, pnpm) {
   const web = join(root, 'web')
   await write(web, {
     'package.json': '{"type":"module"}',
+    'bench/frontend.mjs': await readFile(new URL('../bench/frontend.mjs', import.meta.url)),
     'scripts/pack-ui.mjs': "export async function packUi({ run, scratch }) { await run('pnpm', ['pack'], scratch) }\n",
     'workbench/host-owned.json': '["src/feature/contract.ts"]',
     'workbench/dev/host-contract.test.mjs': '',
@@ -212,6 +218,35 @@ fs.writeFileSync(path.join(root, 'continued'), 'unexpected')
   assert.notEqual(result.code, 0)
   assert.match(result.stderr, /exited 7/)
   await assert.rejects(readFile(join(options.root, 'continued')), { code: 'ENOENT' })
+  assert.deepEqual(await scratchDirs(options.tmp), [])
+})
+
+test('verify rejects an over-budget build before packaging and removes scratch', { timeout }, async t => {
+  const options = await workspace(t, `
+if (argv.includes('pack')) fs.writeFileSync(path.join(root, 'packed'), 'unexpected')
+`)
+  const checker = join(options.root, 'web/bench/frontend.mjs')
+  const source = await readFile(checker, 'utf8')
+  await writeFile(checker, source.replace(/(rawBytes|gzipBytes|parseCpuMs): [\d_]+/g, '$1: 0'))
+  const result = await launch(options, 'verify').closed
+  assert.notEqual(result.code, 0)
+  for (const key of ['rawBytes', 'gzipBytes', 'parseCpuMs']) {
+    assert.match(result.stderr, new RegExp(key + ' exceeds the frontend budget'))
+  }
+  await assert.rejects(readFile(join(options.root, 'packed')), { code: 'ENOENT' })
+  assert.deepEqual(await scratchDirs(options.tmp), [])
+})
+
+test('build rejects a service worker without application JavaScript', { timeout }, async t => {
+  const options = await workspace(t, `
+if (argv.includes('build')) {
+  const dist = argv[argv.indexOf('--outDir') + 1]
+  fs.renameSync(path.join(dist, 'assets/index-fixture.js'), path.join(dist, 'sw.js'))
+}
+`)
+  const result = await launch(options, 'build').closed
+  assert.notEqual(result.code, 0)
+  assert.match(result.stderr, /Missing workbench application JavaScript/)
   assert.deepEqual(await scratchDirs(options.tmp), [])
 })
 
