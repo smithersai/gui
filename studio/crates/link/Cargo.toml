@@ -1,0 +1,16 @@
+[package]
+name = "studio-link"
+version = "0.1.0"
+description = "Connects a client's view to one Studio host without blocking the interface."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel = "=2.5.0"
+sha2 = "=0.11.3"
+studio-model = { path = "../model" }
+studio-wire = { path = "../wire" }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,610 @@
+//! Drives a session through injected queues and through a real Unix socket.
+
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use studio_link::{
+    Events, Lost, MAX_COMMANDS, MAX_TEXT_SIZE, MAX_TEXTS, Observation, Port, Reason, SendError,
+    Session, TextError, Transport,
+};
+use studio_model::{Command, Fault, Rejection, Status};
+use studio_wire::{
+    ClientFrame, Door, HELLO_REQUEST, HostFrame, MAX_BLOB_BYTES, Proto, Row, Subject, decode_client,
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const FIRST: &str = "firstconnection1";
+const OTHER: &str = "otherconnection2";
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs a future on this thread and fails when it takes too long.
+fn wait<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "nothing happened in time");
+        thread::park_timeout(left);
+    }
+}
+
+fn next(session: &mut Session, events: &mut Events) -> Option<Observation> {
+    let event = wait(events.recv()).expect("an event");
+    session.receive(event)
+}
+
+fn welcome(door: Door) -> HostFrame {
+    HostFrame::Welcome {
+        proto: Proto,
+        epoch: "e1".into(),
+        door,
+        capabilities: vec![],
+    }
+}
+
+/// A complete state holding the task documented in `protocol/TASKS.md`.
+fn snapshot(cursor: &str) -> HostFrame {
+    let document = include_str!("../../../protocol/TASKS.md");
+    let (_, rest) = document.split_once("```row\n").expect("a row example");
+    let line = rest.lines().next().expect("a row");
+    let Ok(Value::Object(row)) = serde_json::from_str(line) else {
+        panic!("a row is an object");
+    };
+    let row = Row {
+        table: "task".into(),
+        id: "t1".into(),
+        rev: 5,
+        row,
+    };
+    HostFrame::Snapshot {
+        epoch: "e1".into(),
+        cursor: cursor.into(),
+        part: 0,
+        parts: 1,
+        rows: vec![row],
+    }
+}
+
+fn accepted(req: &str) -> HostFrame {
+    HostFrame::Accepted {
+        req: req.into(),
+        run: "t1".into(),
+        seq: 7,
+    }
+}
+
+fn refused(req: &str) -> HostFrame {
+    HostFrame::Refused {
+        req: req.into(),
+        code: "busy".into(),
+        detail: "Wait.".into(),
+    }
+}
+
+fn ended(reason: Reason) -> Option<Observation> {
+    let lost = Lost::default();
+    Some(Observation::Ended { reason, lost })
+}
+
+fn ack(cursor: &str) -> ClientFrame {
+    ClientFrame::Ack {
+        cursor: cursor.into(),
+    }
+}
+
+fn stop(task: &str) -> Command<'static> {
+    let task = task.into();
+    Command::Stop {
+        expect: Subject { task, revision: 1 },
+    }
+}
+
+fn request(frame: ClientFrame) -> String {
+    match frame {
+        ClientFrame::Submit { req, .. } | ClientFrame::Blob { req, .. } => req,
+        other => panic!("not a request but {other:?}"),
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A session with an adapter that the test plays itself.
+struct Desk {
+    session: Session,
+    events: Events,
+    port: Port,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let (transport, port) = Transport::pair(FIRST).expect("a transport");
+        let mut session = Session::default();
+        let (events, lost) = session.connect(transport);
+        assert_eq!(lost, Lost::default());
+        Self {
+            session,
+            events,
+            port,
+        }
+    }
+
+    fn live() -> Self {
+        let mut desk = Self::new();
+        desk.greet("c1");
+        desk
+    }
+
+    fn greet(&mut self, cursor: &str) {
+        let updated = Some(Observation::Updated);
+        assert_eq!(self.give(welcome(Door::Person)), updated);
+        assert_eq!(self.session.status(), Status::Syncing);
+        assert_eq!(self.give(snapshot(cursor)), updated);
+        assert_eq!(self.session.status(), Status::Live);
+        assert_eq!(self.sent(), ack(cursor));
+    }
+
+    fn give(&mut self, frame: HostFrame) -> Option<Observation> {
+        self.port.events.try_send(frame).expect("room");
+        next(&mut self.session, &mut self.events)
+    }
+
+    fn sent(&self) -> ClientFrame {
+        let text = self.port.frames.try_recv().expect("a frame");
+        decode_client(text).expect("a valid frame")
+    }
+
+    /// Reads a text that the host answers with these parts.
+    fn read(&mut self, digest: &str, parts: &[&[u8]]) -> Option<Observation> {
+        self.session.read_text(digest).expect("queued");
+        let mut seen = None;
+        let mut expected = 0;
+        for (index, bytes) in parts.iter().enumerate() {
+            assert_eq!(seen, None);
+            let ClientFrame::Blob { req, offset, .. } = self.sent() else {
+                panic!("not a blob request");
+            };
+            assert_eq!(offset, expected);
+            expected += bytes.len() as u64;
+            seen = self.give(HostFrame::BlobPart {
+                req,
+                offset,
+                bytes: bytes.to_vec(),
+                last: index + 1 == parts.len(),
+            });
+        }
+        seen
+    }
+}
+
+fn failure(seen: Option<Observation>) -> TextError {
+    match seen {
+        Some(Observation::TextFailed { error, .. }) => error,
+        other => panic!("not a failure but {other:?}"),
+    }
+}
+
+#[test]
+fn answers_reach_the_command_that_asked() {
+    let mut desk = Desk::live();
+    let first = desk.session.send(stop("t1")).expect("queued");
+    let second = desk.session.send(stop("t1")).expect("queued");
+    let (one, two) = (request(desk.sent()), request(desk.sent()));
+    assert!(one.starts_with(FIRST) && one != two);
+
+    let task = "t1".into();
+    let ticket = second;
+    let seen = desk.give(accepted(&two));
+    assert_eq!(seen, Some(Observation::Accepted { ticket, task }));
+    let seen = desk.give(refused(&one));
+    let expected = Observation::Refused {
+        ticket: first,
+        code: "busy".into(),
+        detail: "Wait.".into(),
+    };
+    assert_eq!(seen, Some(expected));
+
+    // A second answer means that both sides disagree about what was asked.
+    assert_eq!(desk.give(accepted(&two)), ended(Reason::Unexpected));
+    assert!(!desk.session.is_open());
+    assert_eq!(desk.session.model().tasks().len(), 1);
+}
+
+#[test]
+fn a_local_rejection_sends_nothing() {
+    assert!(Transport::pair("short").is_err());
+    let offline = Err(SendError::Offline);
+    assert_eq!(Session::default().send(stop("t1")), offline);
+
+    let text = digest(b"");
+    let mut desk = Desk::new();
+    let early = Err(SendError::Rejected(Rejection::NotLive));
+    assert_eq!(desk.session.send(stop("t1")), early);
+    assert_eq!(desk.session.read_text(&text), offline);
+
+    desk.greet("c1");
+    let missing = Err(SendError::Rejected(Rejection::TaskMissing));
+    assert_eq!(desk.session.send(stop("t9")), missing);
+    let invalid = desk.session.read_text("nope");
+    assert!(matches!(invalid, Err(SendError::Invalid(_))));
+    assert!(desk.port.frames.is_empty());
+
+    for _ in 0..MAX_COMMANDS {
+        desk.session.send(stop("t1")).expect("queued");
+    }
+    for _ in 0..MAX_TEXTS {
+        desk.session.read_text(&text).expect("queued");
+    }
+    assert_eq!(desk.session.send(stop("t1")), Err(SendError::Busy));
+    assert_eq!(desk.session.read_text(&text), Err(SendError::Busy));
+    assert_eq!(desk.port.frames.len(), MAX_COMMANDS + MAX_TEXTS);
+
+    let mut desk = Desk::live();
+    desk.port.close(Reason::Closed);
+    assert_eq!(desk.session.send(stop("t1")), offline);
+}
+
+#[test]
+fn a_replaced_connection_reports_open_work_and_falls_silent() {
+    let mut desk = Desk::live();
+    let command = desk.session.send(stop("t1")).expect("queued");
+    let text = desk.session.read_text(&digest(b"")).expect("queued");
+    let answer = accepted(&request(desk.sent()));
+    desk.port.events.try_send(answer).expect("room");
+    let late = wait(desk.events.recv()).expect("an event");
+
+    let (transport, port) = Transport::pair(OTHER).expect("a transport");
+    let (events, lost) = desk.session.connect(transport);
+    let expected = Lost {
+        commands: vec![command],
+        texts: vec![text],
+    };
+    assert_eq!(lost, expected);
+    assert!(desk.port.frames.is_closed());
+    assert_eq!(desk.session.receive(late), None);
+    assert_eq!(desk.session.status(), Status::Offline);
+    assert_eq!(desk.session.model().tasks().len(), 1);
+
+    (desk.events, desk.port) = (events, port);
+    desk.greet("c2");
+    let again = desk.session.send(stop("t1")).expect("queued");
+    assert_ne!(again, command);
+    assert!(request(desk.sent()).starts_with(OTHER));
+
+    desk.port.close(Reason::TimedOut);
+    let seen = next(&mut desk.session, &mut desk.events);
+    let lost = Lost {
+        commands: vec![again],
+        texts: vec![],
+    };
+    let reason = Reason::TimedOut;
+    assert_eq!(seen, Some(Observation::Ended { reason, lost }));
+    assert!(wait(desk.events.recv()).is_none());
+    assert_eq!(desk.session.model().tasks().len(), 1);
+}
+
+#[test]
+fn a_text_is_returned_only_when_it_is_intact() {
+    let mut desk = Desk::live();
+    let whole = "+ caf\u{e9}\n";
+    let name = digest(whole.as_bytes());
+    // The first part ends inside a character.
+    let (head, tail) = whole.as_bytes().split_at(6);
+    let seen = desk.read(&name, &[head, tail]);
+    assert!(matches!(seen, Some(Observation::Text { text, .. }) if text == whole));
+    let seen = desk.read(&digest(b""), &[b""]);
+    assert!(matches!(seen, Some(Observation::Text { text, .. }) if text.is_empty()));
+
+    let seen = desk.read(&name, &[head, b"\xa8\n"]);
+    assert_eq!(failure(seen), TextError::Damaged);
+    let seen = desk.read(&digest(b"\xff"), &[b"\xff"]);
+    assert_eq!(failure(seen), TextError::NotText);
+    let chunk = vec![b'x'; MAX_BLOB_BYTES];
+    let parts = vec![chunk.as_slice(); MAX_TEXT_SIZE / MAX_BLOB_BYTES + 1];
+    assert_eq!(failure(desk.read(&name, &parts)), TextError::TooLarge);
+
+    desk.session.read_text(&name).expect("queued");
+    let misplaced = HostFrame::BlobPart {
+        req: request(desk.sent()),
+        offset: 1,
+        bytes: whole.into(),
+        last: true,
+    };
+    assert_eq!(failure(desk.give(misplaced)), TextError::Damaged);
+
+    desk.session.read_text(&name).expect("queued");
+    let answer = refused(&request(desk.sent()));
+    let error = failure(desk.give(answer));
+    assert!(matches!(error, TextError::Refused { code, .. } if code == "busy"));
+    assert_eq!(desk.session.status(), Status::Live);
+}
+
+#[test]
+fn a_connection_that_cannot_be_followed_ends() {
+    let gap = HostFrame::Delta {
+        epoch: "e1".into(),
+        from: "c8".into(),
+        to: "c9".into(),
+        changes: vec![],
+    };
+    let declined = Reason::Refused {
+        code: "busy".into(),
+        detail: "Wait.".into(),
+    };
+    let person = || welcome(Door::Person);
+    for (frames, reason) in [
+        (vec![welcome(Door::Frame)], Reason::NotPerson),
+        (vec![snapshot("c1")], Reason::Unexpected),
+        (vec![refused(HELLO_REQUEST)], declined),
+        (vec![person(), refused(HELLO_REQUEST)], Reason::Unexpected),
+        (vec![person(), person()], Reason::Unexpected),
+        (vec![person(), gap], Reason::Fault(Fault::Gap)),
+    ] {
+        let mut desk = Desk::new();
+        let mut seen = None;
+        for frame in frames {
+            seen = desk.give(frame);
+        }
+        assert_eq!(seen, ended(reason));
+        assert_eq!(desk.session.status(), Status::Offline);
+        assert!(desk.port.frames.is_closed());
+    }
+}
+
+#[cfg(unix)]
+mod local {
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use studio_link::Local;
+    use studio_wire::{ErrorCode, PacketKind, PacketReader, Token, WireError, encode_host, packet};
+
+    use super::*;
+
+    const TOKEN: &str = "an-example-token-for-tests";
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("sl-{}-{number}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let created = DirBuilder::new().mode(0o700).create(&path);
+            created.expect("a private folder");
+            Self(path)
+        }
+
+        fn local(&self, patience: Duration) -> Local {
+            Local {
+                socket: self.0.join("s"),
+                build: "test-1".into(),
+                client: "client-1".into(),
+                token: Token(TOKEN.into()),
+                patience,
+            }
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Host {
+        stream: UnixStream,
+        packets: PacketReader,
+    }
+
+    impl Host {
+        fn read(&mut self) -> ClientFrame {
+            loop {
+                let mut byte = [0];
+                self.stream.read_exact(&mut byte).expect("a frame in time");
+                let read = self.packets.read(&mut &byte[..]);
+                if let Some(packet) = read.expect("a packet") {
+                    return decode_client(packet.body).expect("a valid frame");
+                }
+            }
+        }
+
+        fn write(&mut self, frame: &HostFrame) {
+            for chunk in encoded(frame).chunks(4093) {
+                self.stream.write_all(chunk).expect("a reader");
+            }
+        }
+
+        /// Proves that the client left, whatever it sent before.
+        fn expect_end(&mut self) {
+            let mut chunk = [0; 4096];
+            loop {
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    // Linux reports this when the client left data unread.
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => return,
+                    Err(error) => panic!("the client is still connected ({error})"),
+                }
+            }
+        }
+    }
+
+    fn encoded(frame: &HostFrame) -> Vec<u8> {
+        let text = encode_host(frame).expect("a valid frame");
+        packet(PacketKind::Json, text).expect("a packet")
+    }
+
+    /// Connects a session to a host that has read the hello.
+    fn meet(patience: Duration) -> (Session, Events, Host) {
+        let folder = Folder::new();
+        let local = folder.local(patience);
+        let listener = UnixListener::bind(&local.socket).expect("a socket");
+        let (sender, connections) = mpsc::channel();
+        thread::spawn(move || sender.send(listener.accept()));
+        let mut session = Session::default();
+        let (events, _) = session.connect(local.connect(FIRST).expect("a transport"));
+        let connection = connections.recv_timeout(LIMIT).expect("a connection");
+        let (stream, _) = connection.expect("a stream");
+        stream.set_read_timeout(Some(LIMIT)).expect("a timeout");
+        let mut host = Host {
+            stream,
+            packets: PacketReader::default(),
+        };
+        let ClientFrame::Hello { client, token, .. } = host.read() else {
+            panic!("the first frame is not a hello");
+        };
+        assert_eq!((client.as_str(), token.0.as_str()), ("client-1", TOKEN));
+        (session, events, host)
+    }
+
+    #[test]
+    fn a_session_works_over_a_real_socket() {
+        let (mut session, mut events, mut host) = meet(Local::PATIENCE);
+        for frame in [welcome(Door::Person), snapshot("c1")] {
+            host.write(&frame);
+            let seen = next(&mut session, &mut events);
+            assert_eq!(seen, Some(Observation::Updated));
+        }
+        let content = "+ a line\n".repeat(20_000);
+        let command = session.send(stop("t1")).expect("queued");
+        let ticket = session.read_text(&digest(content.as_bytes()));
+        let ticket = ticket.expect("queued");
+        assert_eq!(host.read(), ack("c1"));
+        let submitted = request(host.read());
+
+        for expected in [false, true] {
+            let ClientFrame::Blob {
+                req,
+                offset,
+                length,
+                ..
+            } = host.read()
+            else {
+                panic!("not a blob request");
+            };
+            let rest = &content.as_bytes()[offset as usize..];
+            let bytes = rest[..rest.len().min(length as usize)].to_vec();
+            let last = bytes.len() == rest.len();
+            assert_eq!(last, expected);
+            host.write(&HostFrame::BlobPart {
+                req,
+                offset,
+                bytes,
+                last,
+            });
+            let text = content.clone();
+            let complete = last.then_some(Observation::Text { ticket, text });
+            assert_eq!(next(&mut session, &mut events), complete);
+        }
+
+        // An answer sent right before the host leaves still counts.
+        host.write(&accepted(&submitted));
+        drop(host);
+        let answer = Observation::Accepted {
+            ticket: command,
+            task: "t1".into(),
+        };
+        assert_eq!(next(&mut session, &mut events), Some(answer));
+        assert_eq!(next(&mut session, &mut events), ended(Reason::Closed));
+        assert_eq!(session.send(stop("t1")), Err(SendError::Offline));
+        assert_eq!(session.model().tasks().len(), 1);
+    }
+
+    #[test]
+    fn a_broken_host_ends_the_connection_with_a_reason() {
+        let malformed = |code| Reason::Malformed(WireError { code, path: "" });
+        let whole = encoded(&welcome(Door::Person));
+        let partial = [whole.as_slice(), &whole[..3]].concat();
+        for (bytes, leaves, reason) in [
+            (vec![], false, Reason::TimedOut),
+            (partial.clone(), false, Reason::TimedOut),
+            (partial, true, malformed(ErrorCode::Truncated)),
+            // Audio was never negotiated.
+            (vec![0, 0, 0, 1, 2], false, malformed(ErrorCode::Kind)),
+        ] {
+            let (mut session, mut events, mut host) = meet(Duration::from_secs(1));
+            host.stream.write_all(&bytes).expect("a reader");
+            if leaves {
+                host.stream.shutdown(Shutdown::Write).expect("an end");
+            }
+            if bytes.starts_with(&whole) {
+                let seen = next(&mut session, &mut events);
+                assert_eq!(seen, Some(Observation::Updated));
+            }
+            assert_eq!(next(&mut session, &mut events), ended(reason));
+            host.expect_end();
+        }
+    }
+
+    #[test]
+    fn leaving_closes_the_socket_even_when_the_queue_is_full() {
+        let resync = HostFrame::Resync {
+            reason: "gap".into(),
+        };
+        for frames in [0, 200] {
+            // The other half stays alive, so only the dropped one can end the connection.
+            let (session, events, mut host) = meet(Local::PATIENCE);
+            (0..frames).for_each(|_| host.write(&resync));
+            drop(session);
+            host.expect_end();
+            drop(events);
+
+            let (session, events, mut host) = meet(Local::PATIENCE);
+            (0..frames).for_each(|_| host.write(&resync));
+            drop(events);
+            host.expect_end();
+            drop(session);
+        }
+    }
+
+    #[test]
+    fn only_a_private_socket_receives_the_token() {
+        let attempt = |local: &Local| {
+            let mut session = Session::default();
+            let (mut events, _) = session.connect(local.connect(FIRST).expect("a transport"));
+            next(&mut session, &mut events)
+        };
+        let folder = Folder::new();
+        let mut local = folder.local(Local::PATIENCE);
+        let missing = Reason::Unreachable(ErrorKind::NotFound);
+        assert_eq!(attempt(&local), ended(missing));
+
+        let listener = UnixListener::bind(&local.socket).expect("a socket");
+        listener.set_nonblocking(true).expect("a mode");
+        let shared = Permissions::from_mode(0o750);
+        fs::set_permissions(&folder.0, shared).expect("permissions");
+        assert_eq!(attempt(&local), ended(Reason::NotPrivate));
+        assert!(listener.accept().is_err());
+
+        local.token = Token("short".into());
+        let error = local.connect(FIRST).err();
+        assert_eq!(error.map(|error| error.path), Some("token"));
+    }
+}
