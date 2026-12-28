@@ -105,6 +105,8 @@ export type StoreErrorCode =
   | "nested_commit"
   | "not_found"
   | "resync_required"
+  /** SQLite rolled the write back, so nothing was recorded. */
+  | "disk_full"
   | "store_failed"
 
 /**
@@ -568,7 +570,9 @@ function errorCode(error: unknown): string {
 }
 
 function storeError(error: unknown): StoreError {
-  return error instanceof StoreError ? error : new StoreError("store_failed", errorCode(error), { cause: error })
+  if (error instanceof StoreError) return error
+  const code = errorCode(error)
+  return new StoreError(code === "SQLITE_FULL" || code === "ENOSPC" ? "disk_full" : "store_failed", code, { cause: error })
 }
 
 function isWhole(value: number, min: number, max: number = Number.MAX_SAFE_INTEGER): boolean {

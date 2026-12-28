@@ -78,7 +78,7 @@ Apart from the version case, a host sends no reply to malformed input. Closing i
 
 `WireError` holds a code and a known field name. It never holds input, so it can be logged. Never log a `hello` frame or raw bytes. `detail` is shown to people and must not contain credentials or private paths.
 
-Initial refusal codes are `unauthenticated`, `unsupported_version`, `forbidden`, `unknown_tag`, `invalid_payload`, `identity_conflict`, `stale_subject`, `not_found`, `over_limit` and `unavailable`. Initial resync reasons are `gap`, `epoch` and `overflow`.
+Initial refusal codes are `unauthenticated`, `unsupported_version`, `forbidden`, `unknown_tag`, `invalid_payload`, `identity_conflict`, `stale_subject`, `not_found`, `over_limit`, `disk_full` and `unavailable`. After `disk_full` the host has recorded nothing. Initial resync reasons are `gap`, `epoch` and `overflow`.
 
 ## Examples
 

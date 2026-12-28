@@ -159,6 +159,7 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 - The app bundle is not notarized and nobody has tested dictation in it with a real voice yet. The browser surface needs the host on the same Mac.
 - `init` is the only way to add a repository. The app has no settings screen.
+- A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
 - The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.

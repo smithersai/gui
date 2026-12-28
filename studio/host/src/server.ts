@@ -98,6 +98,7 @@ const REFUSALS = {
   not_found: "That is no longer available.",
   over_limit: "Too much is waiting. Try again shortly.",
   unavailable: "The host could not finish this. Try again.",
+  disk_full: "This disk is full, so nothing was recorded. Free some space, then try again.",
   task_exists: "That task already exists.",
   plan_mismatch: "That repository, base or route is not available.",
   outcome_unknown: "An earlier run has an unknown outcome, so new work must wait.",

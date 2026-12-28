@@ -8,7 +8,7 @@ import type { FlowErrorCode } from "../src/flows.ts"
 
 /** Codes that the workspace and the launch flow write as text. */
 type Written =
-  | "aborted" | "confirmed_ended" | "enact_failed" | "host_lost" | "ledger_behind" | "report_refused"
+  | "aborted" | "confirmed_ended" | "disk_full" | "enact_failed" | "host_lost" | "ledger_behind" | "report_refused"
   | "result_lost" | "result_refused" | "settlement_failed" | "unreconciled" | "withdrawn"
 type Code = ChangeErrorCode | EnactErrorCode | EvidenceErrorCode | FlowErrorCode | Written
 interface Problem {

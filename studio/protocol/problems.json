@@ -23,6 +23,7 @@
   "confirmed_ended": { "what": "The work ended without a result.", "next": "Send the request again." },
   "conflict": { "what": "Different evidence is already saved for this change.", "next": "Send the request again to make a new change." },
   "corrupt": { "what": "The saved evidence is damaged.", "next": "Send the request again to make a new change." },
+  "disk_full": { "what": "This disk is full.", "next": "Free some space, then send the request again." },
   "effort_mismatch": { "what": "The model answered with a different effort setting, so Studio discarded the answer.", "next": "Send the request again, or choose another model." },
   "effort_unproven": { "what": "The effort setting that the model used could not be confirmed.", "next": "Send the request again, or choose another model." },
   "effort_unsupported": { "what": "This model does not support the chosen effort setting.", "next": "Correct the model in the Studio settings, or choose another model." },

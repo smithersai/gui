@@ -132,6 +132,7 @@ const ALIASES: Readonly<Record<string, string>> = {
 
 /** The refusals a client may see. Any other code is a host fault and reads as `unavailable`. */
 const DETAILS: Readonly<Record<string, string>> = {
+  disk_full: "This disk is full, so nothing was recorded. Free some space, then try again.",
   unauthenticated: "This connection is no longer signed in.",
   forbidden: "This connection cannot do that.",
   unknown_tag: "This version does not know that command.",

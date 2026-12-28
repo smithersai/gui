@@ -352,3 +352,18 @@ test("clients send allowed input and see only task rows", async () => {
   expect(decodeHost(snapshot)).toMatchObject({ t: "snapshot", rows: [{ table: "task", row: { phase: "deciding" } }] });
   for (const secret of [PERSON.session, FRAME.session]) expect(snapshot).not.toContain(secret);
 });
+
+test("a full disk records nothing, says so and takes the same request once there is space", async () => {
+  const app = await open(scratch());
+  const pages = Number(Object.values(app.store.db.query("PRAGMA page_count").get() as object)[0]);
+  app.store.db.run(`PRAGMA max_page_count = ${pages}`);
+  // Longer than the free part of any page, so the write needs a page that the disk does not have.
+  const request = start("r1", { text: "Make slugs unique. ".repeat(800) });
+  const refused = await app.person.submit(request);
+  expect(refused).toMatchObject({ t: "refused", code: "disk_full" });
+  expect(refused.t === "refused" && refused.detail).toContain("Free some space");
+  expect(app.clients.tasks().rows).toEqual([]);
+  app.store.db.run("PRAGMA max_page_count = 4294967294");
+  expect(code(await app.person.submit(request))).toBe("accepted");
+  expect(only(app).revision).toBe(1);
+});
