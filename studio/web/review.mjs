@@ -1,4 +1,4 @@
-import { readDiffLine } from "./diff.mjs"
+import { readDiffLine, splitNames } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
@@ -527,6 +527,7 @@ export function createReview(article, port, actions) {
   let planStamp = ""
   let branchStamp = ""
   let lastStatus = ""
+  let lastNote = ""
   let paintDispose = null
   let painted = null
   const logs = new Map()
@@ -646,6 +647,14 @@ export function createReview(article, port, actions) {
       task.decision?.id === original.decision.id && task.decision.subject === original.decision.subject &&
       task.rev === original.rev && JSON.stringify(task) === exact && JSON.stringify(repo) === location
     decision = confirmation(actions.root, original, repo, valid, actions.press)
+  }
+
+  function renderNote() {
+    const note = task.note ?? ""
+    progress.hidden = !note
+    if (note === lastNote) return
+    lastNote = note
+    progress.replaceChildren(...splitNames(note).map(part => part.code ? node("code", "", part.text) : part.text))
   }
 
   function renderActivity() {
@@ -785,7 +794,7 @@ export function createReview(article, port, actions) {
       task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :
       `Worker acknowledgement pending · r${task.revision}`
     put(acknowledgement, ack)
-    message(progress, task.note)
+    renderNote()
     message(problem, problemText(task))
     message(blocked, blocker(task))
     stale.hidden = !flags.stale

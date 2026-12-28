@@ -51,6 +51,9 @@ test("a person takes a task from the browser to a branch", async () => {
   await request(tab)
   await tab.shows("+export const limit = 40")
   await picture(tab, "review")
+  // The summary shows a name as code, and its backticks are gone.
+  const summary = `(() => { const name = document.querySelector("article p code"); return [name?.textContent, name?.closest("p")?.textContent] })()`
+  expect(await tab.read<unknown>(summary)).toEqual(["src/slug.ts", "I added the lines that you asked for to src/slug.ts."])
   await tab.click("Create branch…")
   await tab.click("Review decision…")
   await tab.shows("Nothing is pushed.")

@@ -13,3 +13,17 @@ export function readDiffLine(line, heading) {
   if (heading) return { kind: "heading", heading }
   return { kind: line.startsWith("+") ? "add" : line.startsWith("-") ? "remove" : "", heading }
 }
+
+/**
+ * Splits text at names between backticks. A name stays on one line and is not empty. Every other backtick
+ * is plain text.
+ *
+ * @param {string} text
+ * @returns {{ text: string, code: boolean }[]}
+ */
+export function splitNames(text) {
+  // The pattern captures the name, so split puts each name at an odd index.
+  return text.split(/`([^`\n]+)`/)
+    .map((part, index) => ({ text: part, code: index % 2 === 1 }))
+    .filter(part => part.text !== "")
+}

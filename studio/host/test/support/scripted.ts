@@ -88,7 +88,7 @@ export function build(prompt: string): string {
     const start = prompt.indexOf(`FILE ${JSON.stringify(path)}\n`)
     if (start === -1) return { path, kind: "create", content: added }
     return { path, kind: "replace", content: between(prompt.slice(start), `BEGIN ${brief}\n`, `\nEND ${brief}`) + added }
-  }), "I added the lines that you asked for.")
+  }), "I added the lines that you asked for to `src/slug.ts`.")
 }
 
 export function judge(prompt: string): string {
