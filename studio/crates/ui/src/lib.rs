@@ -10,7 +10,7 @@
 mod controls;
 mod editor;
 mod review;
-pub use review::{code, evidence, runs};
+pub use review::{code, evidence, runs, summary_of_model};
 pub mod window;
 
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
@@ -294,6 +294,8 @@ pub struct WorkingPage<P: Port> {
     recording: Option<Recording>,
     sequence: u64,
     notice: Option<String>,
+    /// The person opened the folded request of this task.
+    whole: bool,
 }
 
 impl<P: Port> WorkingPage<P> {
@@ -352,6 +354,7 @@ impl<P: Port> WorkingPage<P> {
             recording: None,
             sequence: 0,
             notice: None,
+            whole: false,
         }
     }
 
@@ -506,6 +509,7 @@ impl<P: Port> WorkingPage<P> {
             std::mem::replace(&mut self.key, key),
             std::mem::replace(&mut self.here, place),
         );
+        self.whole = false;
         self.editor.load(&self.here.draft, window, cx);
         self.show(None, window, cx);
         self.check_context(window, cx);

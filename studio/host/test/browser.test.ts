@@ -84,7 +84,7 @@ test("a person takes a task from the browser to a branch", async () => {
   expect(await tab.read("JSON.stringify(localStorage) + location.href + document.cookie")).not.toContain(host.tokens.web)
 })
 
-test("a short task fills the window, with the request row at the bottom", async () => {
+test("a short task fills the window, and a long request folds", async () => {
   const { chrome, host } = await open(60_000)
   const tab = await chrome.visit(host.url)
   await pair(tab, host.tokens.web)
@@ -94,6 +94,17 @@ test("a short task fills the window, with the request row at the bottom", async 
   const ends = await tab.read<Array<number>>(`[".rail", ".composer"].map((name) => Math.round(innerHeight - document.querySelector(name).getBoundingClientRect().bottom))`)
   await picture(tab, "short-task")
   expect(ends).toEqual([0, 0])
+
+  // A long request is folded to six lines, so that the rest of the page stays in view.
+  await tab.click("New work")
+  await request(tab, `${REQUEST}\n${"because of this ".repeat(60)}`)
+  await tab.shows("Show the whole request")
+  const lines = `Math.round(document.querySelector("h1.scope").getBoundingClientRect().height / (16 * 1.55))`
+  expect(await tab.read<number>(lines)).toBe(6)
+  await tab.click("Show the whole request")
+  expect(await tab.read<number>(lines)).toBeGreaterThan(6)
+  await tab.click("Show less")
+  expect(await tab.read<number>(lines)).toBe(6)
   expect(tab.problems).toEqual([])
 })
 

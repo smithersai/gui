@@ -4,9 +4,9 @@ use std::time::Duration;
 use super::*;
 use crate::controls::*;
 use gpui::{
-    ClickEvent, Div, FontFeatures, FontWeight, KeyDownEvent, KeyboardButton,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Role as Aria, ScrollStrategy, div,
-    px, rgb, uniform_list,
+    ClickEvent, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, KeyboardButton,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Role as Aria, ScrollStrategy,
+    Stateful, StyledText, div, px, rgb, uniform_list,
 };
 use studio_model::{Flow, ProofKind, Repo, RunStatus, Verdict};
 
@@ -96,12 +96,17 @@ impl Diff {
     }
 }
 
-/// The look of code, without words for a screen reader. Every character stays apart: the ligatures of
-/// Geist Mono join `--` and move it. They are `liga`, so GPUI's own switch, `calt`, leaves them on.
+/// Every character of code stays apart: the ligatures of Geist Mono join `--` and move it. They are
+/// `liga`, so GPUI's own switch, `calt`, leaves them on.
+fn apart() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("liga".into(), 0)]))
+}
+
+/// The look of code, without words for a screen reader.
 pub fn code() -> Div {
     div()
         .font_family("Geist Mono")
-        .font_features(FontFeatures(Arc::new(vec![("liga".into(), 0)])))
+        .font_features(apart())
         .text_size(px(14.))
         .line_height(px(22.))
 }
@@ -175,6 +180,53 @@ pub fn evidence(task: &Task) -> Div {
     body
 }
 
+/// The text of a note as it is drawn, and the byte ranges of the names in it. A name stands between
+/// two backticks on one line and is not empty. Its backticks go. Every other backtick stays.
+fn names(note: &str) -> (String, Vec<Range<usize>>) {
+    let mut text = String::with_capacity(note.len());
+    let mut ranges = Vec::new();
+    let mut rest = note;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let close = after
+            .find(['`', '\n'])
+            .filter(|end| *end > 0 && after[*end..].starts_with('`'));
+        text.push_str(&rest[..open]);
+        if let Some(end) = close {
+            let start = text.len();
+            text.push_str(&after[..end]);
+            ranges.push(start..text.len());
+            rest = &after[end + 1..];
+        } else {
+            text.push('`');
+            rest = after;
+        }
+    }
+    text.push_str(rest);
+    (text, ranges)
+}
+
+/// The words of a model, with its names in the look of code.
+pub fn summary_of_model(note: &str) -> Stateful<Div> {
+    let (text, ranges) = names(note);
+    // GPUI changes the font of whole runs only. An empty highlight makes a run of each name.
+    let runs = ranges.clone().into_iter();
+    let runs = runs.map(|name| (name, HighlightStyle::default()));
+    let fonts = ranges.into_iter().map(|name| (name, "Geist Mono".into()));
+    // Styled text is only drawn, so the element around it speaks for it. A font override keeps the
+    // font features of that element.
+    div()
+        .id("note")
+        .role(Aria::Label)
+        .aria_value(text.clone())
+        .font_features(apart())
+        .child(
+            StyledText::new(text)
+                .with_highlights(runs)
+                .with_font_family_overrides(fonts),
+        )
+}
+
 pub fn runs(task: &Task) -> Div {
     let ack = if task.workers_updated {
         "Worker acknowledged"
@@ -209,7 +261,7 @@ pub fn runs(task: &Task) -> Div {
         body = body.child(note(line).id(("run", index)));
     }
     if let Some(message) = &task.note {
-        body = body.child(div().line_height(px(25.)).child(words(message)));
+        body = body.child(summary_of_model(message).line_height(px(25.)));
     }
     if let Some(problem) = task.problem_text() {
         body = body.child(note(problem).text_color(rgb(RED)));
@@ -291,9 +343,36 @@ impl Confirmation {
     }
 }
 
+/// How many lines of a folded request stay in view.
+const FOLDED_LINES: usize = 6;
+
+/// Whether a request is long, so its text is smaller, and whether it folds. `requestSize` in
+/// web/diff.mjs has the same limits.
+fn request_size(text: &str) -> (bool, bool) {
+    let chars = text.chars().count();
+    let lines = text.trim_end().split('\n').count();
+    (chars > 240, chars > 600 || lines > FOLDED_LINES)
+}
+
 impl<P: Port> WorkingPage<P> {
     pub(super) fn review(&self, task: &Task, model: &Model, margin: bool, cx: &Cx<P>) -> Div {
         let stamp = mono(format!("r{}", task.revision)).text_color(rgb(DIM));
+        let (long, folds) = request_size(&task.text);
+        let (size, line) = if long { (16., 25.) } else { (20., 30.) };
+        let request = div()
+            .id("scope")
+            .role(Aria::Heading)
+            .aria_level(1)
+            .aria_label(task.text.clone())
+            .min_w_0()
+            .text_size(px(size))
+            .line_height(px(line))
+            // GPUI clamps wrapped lines only. The height also limits lines that the person broke.
+            .when(folds && !self.whole, |s| {
+                s.line_clamp(FOLDED_LINES)
+                    .max_h(px(line * FOLDED_LINES as f32))
+            })
+            .child(task.text.clone());
         let mut scope = column()
             .gap(px(20.))
             .w_full()
@@ -305,17 +384,27 @@ impl<P: Port> WorkingPage<P> {
                     .gap_0()
                     .when(!margin, |s| s.flex_col().gap(px(4.)))
                     .child(stamp.w(px(112.)).flex_none())
-                    .child(
-                        div()
-                            .id("scope")
-                            .role(Aria::Heading)
-                            .aria_level(1)
-                            .aria_label(task.text.clone())
-                            .min_w_0()
-                            .text_size(px(20.))
-                            .line_height(px(30.))
-                            .child(task.text.clone()),
-                    ),
+                    .child(column().w_full().child(request).when(folds, |s| {
+                        s.child(
+                            row().child(
+                                button(
+                                    "whole",
+                                    if self.whole {
+                                        "Show less"
+                                    } else {
+                                        "Show the whole request"
+                                    },
+                                    true,
+                                    cx.listener(|p, _, _, cx| {
+                                        p.whole = !p.whole;
+                                        cx.notify();
+                                    }),
+                                )
+                                .aria_expanded(self.whole)
+                                .border_color(rgb(EDGE)),
+                            ),
+                        )
+                    })),
             );
         let mut work = column()
             .gap(px(20.))
@@ -906,5 +995,70 @@ mod tests {
         assert_eq!(diff.line(5), Some("--- old comment"));
         assert_eq!(diff.line(diff.widest), Some("\\ No newline at end of file"));
         assert_eq!(diff.line(16), None);
+    }
+
+    #[test]
+    fn a_request_shrinks_and_folds_only_past_its_limits() {
+        for (text, size) in [
+            ("😀".repeat(240), (false, false)),
+            ("😀".repeat(241), (true, false)),
+            ("😀".repeat(600), (true, false)),
+            ("😀".repeat(601), (true, true)),
+            (["line"; 6].join("\n"), (false, false)),
+            ("line\n".repeat(6), (false, false)),
+            (["line"; 7].join("\n"), (false, true)),
+        ] {
+            assert_eq!(request_size(&text), size, "{text:?}");
+        }
+    }
+
+    /// The drawn text and the part of it that each range covers.
+    fn split(note: &str) -> (String, Vec<String>) {
+        let (text, ranges) = names(note);
+        let found = ranges
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect();
+        (text, found)
+    }
+
+    #[test]
+    fn a_name_between_backticks_loses_them() {
+        for (note, text, found) in [
+            ("", "", vec![]),
+            ("No names here.", "No names here.", vec![]),
+            ("`all`", "all", vec!["all"]),
+            ("Pass `--all`.", "Pass --all.", vec!["--all"]),
+            (
+                "Moved `parse` to `lib.rs`.",
+                "Moved parse to lib.rs.",
+                vec!["parse", "lib.rs"],
+            ),
+            ("`a``b`", "ab", vec!["a", "b"]),
+            ("Größe → `naïve_é` ✓", "Größe → naïve_é ✓", vec!["naïve_é"]),
+            ("One\n`two`\nthree", "One\ntwo\nthree", vec!["two"]),
+        ] {
+            let found: Vec<String> = found.into_iter().map(str::to_owned).collect();
+            assert_eq!(split(note), (text.to_owned(), found), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn every_other_backtick_stays() {
+        for note in [
+            "`",
+            "a ` b",
+            "``",
+            "an empty `` name",
+            "`two\nlines`",
+            "```\n",
+        ] {
+            assert_eq!(split(note), (note.to_owned(), vec![]), "{note:?}");
+        }
+        assert_eq!(
+            split("`open\n`name` and `"),
+            ("`open\nname and `".to_owned(), vec!["name".to_owned()])
+        );
+        assert_eq!(split("``x``"), ("`x`".to_owned(), vec!["x".to_owned()]));
     }
 }

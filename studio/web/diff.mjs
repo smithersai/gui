@@ -15,6 +15,19 @@ export function readDiffLine(line, heading) {
 }
 
 /**
+ * Says whether a request is long, so its text is smaller, and whether it folds. `request_size` in review.rs
+ * has the same limits. The spread counts whole characters, as Rust does.
+ *
+ * @param {string} text
+ * @returns {{ long: boolean, folds: boolean }}
+ */
+export function requestSize(text) {
+  const chars = [...text].length
+  const lines = text.trimEnd().split("\n").length
+  return { long: chars > 240, folds: chars > 600 || lines > 6 }
+}
+
+/**
  * Splits text at names between backticks. A name stays on one line and is not empty. Every other backtick
  * is plain text.
  *

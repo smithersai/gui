@@ -12,6 +12,8 @@ fn main() {
     println!("a person can read what they type ... ok");
     ink::code_keeps_two_dashes_apart(&mut page);
     println!("code keeps two dashes apart ... ok");
+    ink::a_summary_draws_names_as_code(&mut page);
+    println!("a summary draws names as code ... ok");
 }
 
 #[cfg(target_os = "macos")]
@@ -19,25 +21,28 @@ mod ink {
     use std::sync::Arc;
 
     use gpui::{
-        AnyWindowHandle, AppContext, Div, HeadlessAppContext, ParentElement, Render, Styled, px,
-        size,
+        AnyElement, AnyWindowHandle, AppContext, HeadlessAppContext, IntoElement, ParentElement,
+        Render, Styled, div, px, size,
     };
 
-    struct Line(fn() -> Div, &'static str);
+    type Look = fn(&'static str) -> AnyElement;
+
+    struct Line(Look, &'static str);
 
     impl Render for Line {
         fn render(
             &mut self,
             _: &mut gpui::Window,
             _: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            (self.0)()
+        ) -> impl IntoElement {
+            div()
                 .size_full()
                 .bg(gpui::white())
                 .text_color(gpui::black())
+                .font_family("Geist")
                 .text_size(px(40.))
                 .line_height(px(60.))
-                .child(self.1)
+                .child((self.0)(self.1))
         }
     }
 
@@ -57,7 +62,7 @@ mod ink {
         }
 
         /// The dark pixels of each column.
-        fn columns(&mut self, look: fn() -> Div, words: &'static str) -> Vec<usize> {
+        fn columns(&mut self, look: Look, words: &'static str) -> Vec<usize> {
             let cx = &mut self.0;
             let window = cx
                 .open_window(size(px(400.), px(100.)), |_, cx| {
@@ -78,8 +83,15 @@ mod ink {
         }
     }
 
-    fn prose() -> Div {
-        gpui::div().font_family("Geist")
+    fn prose(words: &'static str) -> AnyElement {
+        words.into_any_element()
+    }
+    fn code(words: &'static str) -> AnyElement {
+        let look = studio_ui::code().text_size(px(40.)).line_height(px(60.));
+        look.child(words).into_any_element()
+    }
+    fn summary(words: &'static str) -> AnyElement {
+        studio_ui::summary_of_model(words).into_any_element()
     }
 
     pub fn a_person_can_read_what_they_type(page: &mut Page) {
@@ -98,9 +110,21 @@ mod ink {
             let first = |x: &usize| columns[*x] > 0 && (*x == 0 || columns[x - 1] == 0);
             (0..columns.len()).filter(first).collect()
         };
-        let one = starts(page.columns(studio_ui::code, "-"));
-        let two = starts(page.columns(studio_ui::code, "--"));
+        let one = starts(page.columns(code, "-"));
+        let two = starts(page.columns(code, "--"));
         assert_eq!((one.len(), two.len()), (1, 2), "{one:?} {two:?}");
         assert_eq!(one[0], two[0], "the first dash moved");
+    }
+
+    pub fn a_summary_draws_names_as_code(page: &mut Page) {
+        // An `i` is as wide as any other letter in the code font, and only there.
+        assert_eq!(page.columns(summary, "`iiii`"), page.columns(code, "iiii"));
+        assert_eq!(page.columns(summary, "iiii"), page.columns(prose, "iiii"));
+        assert_ne!(page.columns(code, "iiii"), page.columns(prose, "iiii"));
+        // Within a sentence too, where GPUI draws the words around the name in one go.
+        assert_ne!(
+            page.columns(summary, "a `iiii` b"),
+            page.columns(prose, "a iiii b")
+        );
     }
 }

@@ -1,4 +1,4 @@
-import { readDiffLine, splitNames } from "./diff.mjs"
+import { readDiffLine, requestSize, splitNames } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
@@ -530,11 +530,16 @@ export function createReview(article, port, actions) {
   let lastNote = ""
   let paintDispose = null
   let painted = null
+  let whole = false
   const logs = new Map()
 
   const stamp = node("div", "stamp")
   const request = node("h1", "scope")
-  const scope = node("section", "section annotated", stamp, request)
+  const unfold = button("Show the whole request", () => {
+    whole = !whole
+    renderRequest()
+  }, "small unfold")
+  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold))
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
   const progress = node("p", "prose")
@@ -647,6 +652,16 @@ export function createReview(article, port, actions) {
       task.decision?.id === original.decision.id && task.decision.subject === original.decision.subject &&
       task.rev === original.rev && JSON.stringify(task) === exact && JSON.stringify(repo) === location
     decision = confirmation(actions.root, original, repo, valid, actions.press)
+  }
+
+  function renderRequest() {
+    const { long, folds } = requestSize(task.text)
+    put(request, task.text)
+    request.classList.toggle("long", long)
+    request.classList.toggle("folded", folds && !whole)
+    unfold.hidden = !folds
+    unfold.setAttribute("aria-expanded", String(whole))
+    put(unfold.lastChild, whole ? "Show less" : "Show the whole request")
   }
 
   function renderNote() {
@@ -783,12 +798,13 @@ export function createReview(article, port, actions) {
     }
     if (changed) {
       activity.open = false
+      whole = false
       runStamp = planStamp = branchStamp = lastStatus = ""
     }
     article.hidden = !task
     if (!task) return
     put(stamp, `r${task.revision}`)
-    put(request, task.text)
+    renderRequest()
     put(phase, phaseName(task))
     const ack = task.workersUpdated ? `Workers updated · r${task.revision}` :
       task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :

@@ -309,6 +309,9 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 }
 .next .meta { flex: 1 1 240px }
 .scope { font-size: 22px; line-height: 1.45; font-weight: 480; letter-spacing: -.02em; white-space: pre-wrap; unicode-bidi: plaintext }
+.scope.long { font-size: 16px; line-height: 1.55 }
+.scope.folded { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden }
+.unfold { justify-self: start }
 .stamp { font: 13px/1.6 var(--mono); color: var(--muted) }
 .annotated { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 16px }
 .annotated > .stamp { padding-top: 5px }

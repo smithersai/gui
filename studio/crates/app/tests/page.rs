@@ -229,6 +229,9 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
         (REQUEST, place.base.as_str())
     );
     assert_eq!(place.branches(), "main");
+    // The name in the summary is drawn as code, and a screen reader gets the words that are drawn.
+    let summary = "I added the lines that you asked for to src/slug.ts.\n";
+    assert!(app.page().contains(summary), "{}", app.page());
 
     app.choose("Create branch");
     app.arrive(Phase::Deciding);
@@ -342,13 +345,14 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
     app.until("the page shows the task", |live| {
         live.model().tasks().len() == 1
     });
-    app.rewrite("append src/slug.ts export const limit = 80");
+    let long = format!(
+        "append src/slug.ts export const limit = 80\n{}",
+        "because of this ".repeat(40)
+    );
+    app.rewrite(&long);
     app.choose("Update scope");
     let task = app.arrive(Phase::Review);
-    assert_eq!(
-        (task.revision, task.text.as_str()),
-        (2, "append src/slug.ts export const limit = 80")
-    );
+    assert_eq!((task.revision, task.text.as_str()), (2, long.as_str()));
     let diff = task.candidate.unwrap().diff;
     app.until("the diff is shown", |_| true);
     let end = Instant::now() + Duration::from_secs(10);
@@ -360,6 +364,15 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
         );
     }
     assert!(!app.page().contains("limit = 40"));
+    // A long request is folded, and its heading still says all of it.
+    assert!(app.page().contains(long.lines().last().unwrap()));
+    app.choose("Show the whole request");
+    app.choose("Show less");
+    app.choose("Show the whole request");
+    // Another page folds it again.
+    app.choose("+   New work");
+    app.choose("Work");
+    app.reach("Show the whole request");
 }
 
 #[gpui::test]
