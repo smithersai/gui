@@ -65,6 +65,10 @@ The host owns the truth. A client holds a projection, unsent drafts and scroll p
 11. The host sends a WebSocket ping every 20 seconds. A client that hears nothing for 45 seconds connects again. The client waits 0 ms, then 250 ms, doubling to 8 s, and tries at once when the network or the app comes back.
 12. Close codes: 4400 bad frame, 4401 wrong token, 4426 other version, 1012 the host restarts. After 4401 and 4426 the client does not try again by itself.
 
+## Files
+
+A file that a person drops or pastes goes to `POST /file?name=NAME` with `Authorization: Bearer TOKEN` and the bytes as the body, at most 32 MB. The host answers `{"path": …}`, a place under its data folder that only its owner can read. The words that follow name that path, so every agent can read it. Only the person's token works here.
+
 ## Decisions
 
 1. When a client draws an `ask`, it sends the operation `seen {ask, subject}`.

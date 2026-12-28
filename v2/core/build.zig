@@ -78,16 +78,19 @@ fn tests(b: *std.Build, target: std.Build.ResolvedTarget, lib: *std.Build.Step.C
     const wasm_step = b.step("test-wasm", "Call the wasm module from Node");
     for ([_]*std.Build.Step{ unit_step, abi_step, wasm_step }) |part| step.dependOn(part);
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose name has this text") orelse &.{};
-    const unit = b.addTest(.{
-        .filters = filters,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/all.zig"),
-            .target = target,
-            .optimize = .debug,
-            .imports = &.{.{ .name = "core", .module = module(b, target, .debug) }},
-        }),
-    });
-    unit_step.dependOn(&b.addRunArtifact(unit).step);
+    for ([_][]const u8{ "test/all.zig", "test/generators.zig" }, [_]std.builtin.Optimize{ .debug, .safe }) |path, mode| {
+        const unit = b.addTest(.{
+            .name = std.fs.path.stem(path),
+            .filters = filters,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = mode,
+                .imports = &.{.{ .name = "core", .module = module(b, target, mode) }},
+            }),
+        });
+        unit_step.dependOn(&b.addRunArtifact(unit).step);
+    }
 
     // A C program that sees only the header and the archive, like the Mac app does.
     const abi = b.addExecutable(.{

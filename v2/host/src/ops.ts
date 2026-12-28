@@ -4,7 +4,7 @@
  * A button, a spoken word, the talking agent, a worker and an outside agent over MCP all call the same
  * operation with the same checks. `who` says which of them may.
  */
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, isAbsolute, join, relative, resolve } from "node:path"
 import type { Asks } from "./asks.ts"
@@ -29,6 +29,22 @@ export type Op = {
   /** The subapp that draws the result. */
   ui?: string
   run(args: any, actor: Actor, id: string, signal: AbortSignal): Promise<Json> | Json
+}
+
+/** The projects of a person are nearly always one or two levels under these. */
+const HOMES = ["", "projects", "code", "src", "dev", "work", "repos", "git", "Developer", "Projects", "Documents/GitHub"]
+/** Folders without the hidden ones. A folder that cannot be read counts as empty. */
+function inside(folder: string): string[] { try { return readdirSync(folder, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => join(folder, e.name)) } catch { return [] } }
+const entry = (path: string) => { try { const git = statSync(join(path, ".git"), { throwIfNoEntry: false }); return { path, name: basename(path), repo: git !== undefined, at: Math.round((git ?? statSync(path)).mtimeMs) } } catch { return undefined } }
+function folders(where?: string): Json {
+  if (where !== undefined) {
+    const path = resolve(where.replace(/^~(?=\/|$)/, homedir()))
+    if (!existsSync(path)) throw new Refusal("missing", `There is no folder ${path}.`)
+    const all = inside(path).sort((a, b) => a.localeCompare(b))
+    return { in: path, folders: all.slice(0, 1000).map(entry).filter((e) => e !== undefined), more: Math.max(all.length - 1000, 0) }
+  }
+  const all = new Map(HOMES.flatMap((h) => inside(join(homedir(), h))).map((p) => [p, p] as const))
+  return { in: homedir(), folders: [...all.keys()].map(entry).filter((e) => e?.repo).sort((a, b) => b!.at - a!.at).slice(0, 12) as Json, more: 0 }
 }
 
 const NEVER = new AbortController().signal
@@ -156,8 +172,8 @@ function core({ store, runs, asks, views, router, meter, data, say, wake }: Part
       }
     },
     {
-      name: "open", title: "Show something", who: EVERY, about: "Shows a file, the changes of a run, a terminal or a web page beside the conversation. Use it when seeing helps more than words.",
-      args: fields({ space: SPACE, kind: text("What to show.", { enum: ["file", "diff", "term", "web"] }), path: text("For a file: its path."), line: { type: "integer", minimum: 1, description: "For a file: the line to show." }, run: text("For diff: the run."), url: text("For web: the address."), command: text("For a terminal: what to run in it."), fresh: { type: "boolean", description: "For a terminal: true for another one." }, place: text("Where.", { enum: ["inline", "side", "full"] }) }, ["kind"]),
+      name: "open", title: "Show something", who: EVERY, about: "Shows a file, the changes of a run, a terminal, a web page or what is going on (watch, or one run on a clock when run is given) beside the conversation. Use it when seeing helps more than words.",
+      args: fields({ space: SPACE, kind: text("What to show.", { enum: ["file", "diff", "term", "web", "watch"] }), path: text("For a file: its path."), line: { type: "integer", minimum: 1, description: "For a file: the line to show." }, run: text("For diff: the run."), url: text("For web: the address."), command: text("For a terminal: what to run in it."), fresh: { type: "boolean", description: "For a terminal: true for another one." }, place: text("Where.", { enum: ["inline", "side", "full"] }) }, ["kind"]),
       run: async (a, actor) => {
         const place = (a.place ?? "side") as Place
         switch (a.kind) {
@@ -167,6 +183,10 @@ function core({ store, runs, asks, views, router, meter, data, say, wake }: Part
             if (a.command && actor.kind !== "person") throw new Refusal("denied", "Only a person can start a command in a terminal. Use check.")
             const old = a.fresh ? undefined : store.all("view").filter(([, v]) => v.space === a.space && v.kind === "term").sort((x, y) => y[1].at - x[1].at)[0]
             return { view: old && !a.command ? (views.place(old[0], place), old[0]) : views.open({ space: a.space, kind: "term", title: a.command?.slice(0, 60) ?? "Terminal", key: `term:${newId("t")}`, data: a.command ? { command: a.command } : {}, place }) }
+          }
+          case "watch": {
+            if (a.run) mine(actor, run(a.run).space)
+            return { view: views.open({ space: a.space, kind: "watch", title: a.run ? run(a.run).title : "What is going on", key: a.run ? `watch:${a.run}` : "watch", data: a.run ? { run: a.run } : {}, place }) }
           }
           case "web": { const url = URL.canParse(a.url ?? "") ? new URL(a.url) : undefined; if (!url || !/^https?:$/.test(url.protocol)) throw new Refusal("args", "That is not a web address."); return { view: views.open({ space: a.space, kind: "web", title: url.host, key: `web:${url.origin}`, data: { url: url.href }, place }) } }
         }
@@ -214,6 +234,10 @@ function core({ store, runs, asks, views, router, meter, data, say, wake }: Part
         store.change((tx) => tx.put("space", id, { name: old?.[1].name ?? basename(path), folder: path, branch, at: Date.now() }))
         return { space: id }
       }
+    },
+    {
+      name: "folders", title: "Folders on this computer", about: "Lists folders that can be opened. Without `in` it gives the projects that changed last.", who: ["person"], reads: true, args: fields({ in: text("A folder to look into.") }),
+      run: ({ in: where }) => folders(where)
     },
     {
       name: "route.set", title: "Choose models", about: "Sets the ordered models of one role. An empty list returns to the recommended ones.", who: ["person"],

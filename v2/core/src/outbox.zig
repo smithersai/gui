@@ -34,7 +34,7 @@ pub fn next(core: *Core) Allocator.Error!?[]const u8 {
             return core.out.items;
         }
         if (timeline.older == .due) {
-            try watch(core, core.blob.get(timeline.scope), timeline.floor);
+            try watch(core, core.blob.get(timeline.scope), timeline.before);
             timeline.older = .sent;
             return core.out.items;
         }

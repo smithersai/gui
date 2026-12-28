@@ -204,6 +204,7 @@ pub fn run(gpa: Allocator, seed: u64, steps: usize) !void {
         .lossy = random.uintLessThan(u8, 3) == 0,
     };
     host.lossy = simulation.lossy;
+    host.repeats_items = random.boolean();
     for (0..steps) |_| try simulation.step();
     try simulation.settle();
     try simulation.compare();

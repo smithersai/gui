@@ -23,6 +23,9 @@ pub const items_max: u32 = (1 << item_slot_bits) - 1;
 
 pub const timeline_slot_bits = 10;
 pub const timelines_max: u32 = (1 << timeline_slot_bits) - 1;
+/// Open timelines. The host closes a socket that watches more scopes than this. The other slots
+/// are for timelines that have closed and still wait for a page.
+pub const watched_max: u32 = 64;
 
 pub const table_rows_max: u32 = 1 << 16;
 
@@ -44,7 +47,7 @@ pub const code_ticks_max: u32 = 32;
 
 /// Reconnect delays.
 pub const backoff_first_ms: u64 = 250;
-pub const backoff_ceiling_ms: u64 = 30_000;
+pub const backoff_ceiling_ms: u64 = 8_000;
 /// A live connection that lasts this long clears the count of failures.
 pub const stable_ms: u64 = 10_000;
 

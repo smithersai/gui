@@ -144,7 +144,7 @@ export const claude: AgentPort = {
   id: "claude", name: "Claude", fenced: false,
   async detect() {
     const program = which("claude")
-    if (!program) return { name: "Claude", state: "missing", models: [], why: "Install Claude Code, then sign in." }
+    if (!program) return { name: "Claude", state: "missing", models: [], why: "Install it with `curl -fsSL https://claude.ai/install.sh | bash`, then sign in." }
     const [version, info] = await Promise.all([run([program, "--version"], { ms: 10_000 }), about(program)])
     const row = { name: "Claude", version: version.out.trim().split(" ")[0] ?? "" }
     if (!info) return { ...row, state: "missing", models: [], why: "Claude Code did not answer." }

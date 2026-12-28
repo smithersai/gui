@@ -39,7 +39,7 @@ export class Log {
         this.#tools.delete(e.id)
         if (!t.streamed) this.#print(t, e.s)
         if (t.rest !== "") this.store.append(t.item, `${t.size > 2 * KEEP ? `\n… ${t.size - 2 * KEEP} characters are not shown …\n` : ""}${t.rest}`)
-        this.store.change((tx) => { const item = this.store.item(t.item)!; this.store.finish(tx, t.item, { meta: { ...item.meta, ok: e.ok } }) })
+        this.store.change((tx) => { const item = this.store.item(t.item)!; this.store.finish(tx, t.item, { meta: { ...item.meta, ok: e.ok, ms: Date.now() - item.at } }) })
       }
     }
   }

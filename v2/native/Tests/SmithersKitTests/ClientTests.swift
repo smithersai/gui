@@ -5,16 +5,16 @@ import Testing
 
 /// The Swift client against a real host with fake agents. `HOST_COMMAND` starts it and `HOST_FOLDER` is
 /// its project. `native/test.sh` sets both.
-@MainActor struct HostTests {
+@MainActor struct ClientTests {
   final class Screen: TerminalSink { var text = "", resets = 0; func write(_ b: Data) { text += String(decoding: b, as: UTF8.self) }; func reset() { resets += 1; text = "" } }
   static func until<T>(_ what: String, _ f: () -> T?) async throws -> T {
     for _ in 0 ..< 1500 { if let x = f() { return x }; try await Task.sleep(for: .milliseconds(6)) }
     throw Refused(code: "late", text: "waited for \(what)")
   }
-  static func open() async throws -> (Host, String) {
+  static func open() async throws -> (Client, String) {
     let env = ProcessInfo.processInfo.environment
     let a = try await LocalHost.open(command: env["HOST_COMMAND"]!.split(separator: " ").map(String.init), data: URL(filePath: env["HOST_DATA"]!))
-    let h = Host(url: a.url, token: a.token)
+    let h = Client(url: a.url, token: a.token)
     let space = try await h.op("space.open", ["folder": .string(env["HOST_FOLDER"]!)])["space"]!.string!
     _ = try await until("agents") { h.agents.filter { $0.row.state == .ready }.count == 5 ? true : nil }
     return (h, space)

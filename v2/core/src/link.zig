@@ -63,9 +63,11 @@ pub const Link = struct {
     }
 };
 
-/// Between half of the ceiling and the ceiling, so that clients of a restarted host spread out.
+/// Nothing after the first cut, which most often is a short one. Then between half of the ceiling and
+/// the ceiling, so that clients of a restarted host spread out.
 pub fn delay(failures: u32, random: u32) u64 {
-    const doublings: u6 = @intCast(@min(failures, 16));
+    if (failures == 0) return 0;
+    const doublings: u6 = @intCast(@min(failures - 1, 16));
     const ceiling = @min(limits.backoff_ceiling_ms, limits.backoff_first_ms << doublings);
     const half = ceiling / 2;
     const span = ceiling - half + 1;

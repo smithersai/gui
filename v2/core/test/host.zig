@@ -23,8 +23,8 @@ pub const Item = struct {
 
 pub const TableRow = struct { table: usize, id: []const u8, rev: u64, at: u64, gone: bool = false };
 
-/// One frame on its way to the client, or a `rows` frame that a resume may ask for again.
-const Frame = struct { cursor: u64, bytes: []const u8 };
+/// A `rows` frame that a resume may ask for again. `bare` is the same frame without items.
+const Frame = struct { cursor: u64, bytes: []const u8, bare: []const u8 };
 
 pub const Host = struct {
     /// Everything lives as long as the simulation.
@@ -38,6 +38,9 @@ pub const Host = struct {
     log: std.ArrayList(Frame) = .empty,
     /// How many of the last `rows` frames a resume can still get.
     keep: usize = 12,
+    /// Rule 7: the rows that a resume brings have no items, and an item that has ended never
+    /// changes. When this is true the host is kinder: it repeats items, and changes any of them.
+    repeats_items: bool = false,
     /// Text goes missing although the socket stays open.
     lossy: bool = false,
     answers: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -82,7 +85,9 @@ pub const Host = struct {
     fn publish(self: *Host, puts: []const u8, dels: []const u8) !void {
         self.cursor += 1;
         const bytes = try self.print("{{\"t\":\"rows\",\"cursor\":{d},\"full\":false,\"put\":[{s}],\"del\":[{s}]}}", .{ self.cursor, puts, dels });
-        try self.log.append(self.arena, .{ .cursor = self.cursor, .bytes = bytes });
+        const kept = if (std.mem.startsWith(u8, puts, "[\"item\"")) "" else puts;
+        const bare = try self.print("{{\"t\":\"rows\",\"cursor\":{d},\"full\":false,\"put\":[{s}],\"del\":[{s}]}}", .{ self.cursor, kept, dels });
+        try self.log.append(self.arena, .{ .cursor = self.cursor, .bytes = bytes, .bare = bare });
         try self.send(bytes);
         if (self.random.uintLessThan(u8, 10) == 0) try self.send(bytes); // A duplicate.
     }
@@ -132,6 +137,7 @@ pub const Host = struct {
             },
             12...14 => {
                 const item = self.pick() orelse return;
+                if (!item.live and !self.repeats_items) return;
                 item.rev += 1;
                 item.live = item.live and random.uintLessThan(u8, 3) != 0;
                 try self.publish(try self.putItem(item), "");
@@ -222,19 +228,26 @@ pub const Host = struct {
         unreachable;
     }
 
+    fn welcome(self: *Host, cursor: u64) !void {
+        try self.send(try self.print("{{\"t\":\"welcome\",\"v\":1,\"epoch\":\"e{d}\",\"cursor\":{d}}}", .{ self.epoch, cursor }));
+    }
+
     fn greet(self: *Host, frame: std.json.ObjectMap) !void {
         self.connected = true;
         self.welcomed = true;
-        try self.send(try self.print("{{\"t\":\"welcome\",\"v\":1,\"epoch\":\"e{d}\",\"cursor\":{d}}}", .{ self.epoch, self.cursor }));
         if (frame.get("resume")) |value| {
             const from: u64 = @intCast(value.object.get("cursor").?.integer);
             const same = std.mem.eql(u8, value.object.get("epoch").?.string, try self.print("e{d}", .{self.epoch}));
             const oldest = self.cursor - @min(self.cursor, self.keep);
             if (same and from >= oldest and from <= self.cursor) {
-                for (self.log.items) |one| if (one.cursor > from) try self.send(one.bytes);
+                try self.welcome(from);
+                for (self.log.items) |one| {
+                    if (one.cursor > from) try self.send(if (self.repeats_items) one.bytes else one.bare);
+                }
                 return;
             }
         }
+        try self.welcome(self.cursor);
         var puts: std.ArrayList(u8) = .empty;
         for (self.rows.items) |*row| {
             if (row.gone) continue;

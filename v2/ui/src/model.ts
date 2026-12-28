@@ -13,9 +13,9 @@ export type Space = { name: string; folder: string; branch: string; at: number }
 export type Step = { id: string; title: string; kind: "agent" | "command" | "op" | "ask"; state: State; needs: string[]; role?: string; agent?: string; model?: string; effort?: string; note?: string; add?: number; del?: number; at?: number; end?: number }
 export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string }
 export type Place = "hidden" | "inline" | "side" | "full"
-export type View = { space: string; kind: "diff" | "file" | "term" | "app" | "web"; title: string; key: string; place: Place; rev: number; at: number; data: Record<string, any> }
+export type View = { space: string; kind: "diff" | "file" | "term" | "app" | "web" | "watch"; title: string; key: string; place: Place; rev: number; at: number; data: Record<string, any> }
 export type Choice = { id: string; label: string; style?: "main" | "plain" | "danger" }
-export type Ask = { space: string; run?: string; step?: string; title: string; body: string; choices: Choice[]; subject: string; state: "open" | "answered" | "stale"; answer?: string; note?: string; seen?: number; at: number }
+export type Ask = { space: string; run?: string; step?: string; title: string; body: string; choices: Choice[]; subject: string; state: "open" | "answered" | "stale"; answer?: string; note?: string; seen?: number; done?: number; at: number }
 export type Agent = { name: string; at: number; state: "ready" | "cooling" | "signedout" | "missing" | "checking"; used?: number; until?: number; models: { id: string; name: string; efforts: string[] }[]; why?: string; version?: string }
 export type Route = { title: string; at: number; use: { agent: string; model: string; effort?: string }[]; pinned: boolean }
 export type Plugin = { name: string; at: number; version: string; state: "on" | "off" | "failed" | "starting"; about: string; ops: { name: string; title: string }[]; why?: string }
@@ -43,7 +43,9 @@ export class Model {
   /** Why the host does not want this client. The surface asks for a new token or a reload. */
   refused: "token" | "version" | undefined
 
+  readonly #url: string; readonly #token: string
   private constructor(readonly core: Core, readonly platform: Platform, url: string, token: string, socket?: (url: string) => WebSocket) {
+    this.#url = url; this.#token = token
     this.link = new Link({ url, token, core, changed: () => this.#changed(), bytes: (t, at, b) => this.#bytes(t, at, b), refused: (why) => { this.refused = why; this.#changed() }, ...(socket ? { socket } : {}) })
   }
   static async open(o: { platform: Platform; wasm: Response | Promise<Response> | BufferSource; url: string; token: string; socket?: (url: string) => WebSocket }): Promise<Model> {
@@ -72,6 +74,15 @@ export class Model {
   get<T extends TableName>(name: T, id: string): Rows[T] | undefined { return this.table(name).find((r) => r[0] === id)?.[1] }
   /** The rows of a conversation or of `RUN/STEP`. It stays open until `leave`. */
   timeline(scope: string): Timeline { let t = this.#timelines.get(scope); if (!t) { this.#timelines.set(scope, t = this.core.timeline(scope)); this.link.flush() } return t }
+  /** Asks for older rows. True when more were asked for. */
+  more(scope: string): boolean { const asked = this.#timelines.get(scope)?.more() ?? false; this.link.flush(); return asked }
+  /** Gives the host a file that a person dropped or pasted. The path belongs in the words that follow. */
+  async give(name: string, bytes: Blob): Promise<string> {
+    const u = new URL(this.#url.replace(/^ws/, "http")); u.pathname = "/file"; u.search = new URLSearchParams({ name }).toString()
+    const r = await fetch(u, { method: "POST", body: bytes, headers: { authorization: `Bearer ${this.#token}` } })
+    if (!r.ok) throw new Refused("file", r.status === 413 ? "The file is larger than 32 MB." : await r.text())
+    return ((await r.json()) as { path: string }).path
+  }
   leave(scope: string): void { this.#timelines.get(scope)?.close(); this.#timelines.delete(scope); this.link.flush() }
 
   /** What a person has to look at, most urgent first. */

@@ -12,7 +12,7 @@ part() {
     types)  (cd host && bun node_modules/typescript/bin/tsc --noEmit -p . && bun node_modules/typescript/bin/tsc --noEmit -p ../ui) ;;
     runs)   (cd host && tests test/runs.test.ts) ;;
     host)   (cd host && tests test/host.test.ts test/fallback.test.ts) ;;
-    agents) (cd host && tests test/agents.test.ts test/git.test.ts $(ls test/voice.test.ts test/plugins.test.ts 2>/dev/null)) ;;
+    agents) (cd host && tests test/agents.test.ts test/git.test.ts test/engine.test.ts test/watch.test.ts test/reflex.test.ts $(ls test/voice.test.ts test/plugins.test.ts 2>/dev/null)) ;;
     ui)     (cd ui && tests ./test) ;;
     proof)  (cd host && tests $(ls -d ./test/model ./test/fuzz ./test/crash 2>/dev/null)) ;;
     core)   (cd core && zig build test --summary all) ;;

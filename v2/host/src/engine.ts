@@ -43,6 +43,21 @@ const RunV1 = Flow.make("v2/RunV1", {
     Plan.Node.all(Object.fromEntries(steps.map((step) => [step, StepV1.call({ run, step })]))).pipe(Plan.Node.andThen(StepV1.call({ run, step: END })))
 })
 
+/**
+ * One engine for all runs. It opens for the first one and closes when none is left, because an open
+ * engine asks its database about work many times a second, also when there is none.
+ */
+export function onDemand(open: () => Promise<Engine>, rest = 5_000): Engine {
+  let held: Promise<Engine> | undefined, before: Promise<unknown> = Promise.resolve(), users = 0, timer: Timer | undefined
+  const end = (): Promise<unknown> => { clearTimeout(timer); const old = held; held = undefined; return before = old ? old.then((e) => e.close(), () => {}) : before }
+  const use = async (work: (e: Engine) => Promise<void>): Promise<void> => {
+    clearTimeout(timer); users++
+    const mine = held ??= before.then(open)
+    try { await work(await mine) } catch (e) { if (held === mine) await mine.catch(() => { held = undefined }); throw e } finally { if (--users === 0) timer = setTimeout(end, rest) }
+  }
+  return { run: (run, steps) => use((e) => e.run(run, steps)), stop: (run) => use((e) => e.stop(run)), close: async () => { await end() } }
+}
+
 export async function openEngine(folder: string, enter: Enter, warn: (text: string) => void = () => {}): Promise<Engine> {
   mkdirSync(folder, { recursive: true, mode: 0o700 }); chmodSync(folder, 0o700)
   const work = StepV1.toLayer(({ run, step }) => Effect.promise((signal) => enter(run, step, signal)))

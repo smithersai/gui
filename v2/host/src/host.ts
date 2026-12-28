@@ -10,7 +10,7 @@ import { codex } from "./agents/codex.ts"
 import type { AgentPort } from "./agents/port.ts"
 import { Asks } from "./asks.ts"
 import { Coordinator } from "./coordinator.ts"
-import { type Engine, openEngine } from "./engine.ts"
+import { onDemand, openEngine } from "./engine.ts"
 import { Mcp } from "./mcp.ts"
 import { Meter } from "./meter.ts"
 import { Ops } from "./ops.ts"
@@ -22,8 +22,9 @@ import { ownMachine } from "./sandbox.ts"
 import { Store } from "./store.ts"
 import { Termd } from "./termd.ts"
 import { Terminals } from "./terminals.ts"
-import type { Actor } from "./wire.ts"
+import { type Actor, Refusal } from "./wire.ts"
 import { Views } from "./views.ts"
+import { Watch } from "./watch.ts"
 
 export const VERSION = "2.0.0-dev"
 export type HostOptions = {
@@ -67,21 +68,24 @@ export async function openHost(o: HostOptions): Promise<Host> {
     return { url: `${address}/mcp`, token: t }
   }
 
-  let engine: Promise<Engine> | undefined
+  const engine = onDemand(() => openEngine(join(o.data, "engine"), (r, s, signal) => runs.enter(r, s, signal), (w) => log(`engine: ${w}`)))
   const runs: Runs = new Runs({
     store, router, asks, meter, data: o.data, door, ...(o.worktree ? { worktree: o.worktree } : {}),
     perform: (op, args, actor) => ops.perform(op, args, actor), ended: (run) => coordinator.ended(run),
-    engine: () => engine ??= openEngine(join(o.data, "engine"), (r, s, signal) => runs.enter(r, s, signal), (w) => log(`engine: ${w}`))
+    engine: async () => engine
   })
   const ops: Ops = new Ops({ store, runs, asks, views, router, meter, data: o.data, say: (space, item, words, via) => coordinator.hear(space, item, words, via), wake: (space) => coordinator.wake(space) })
   const coordinator: Coordinator = new Coordinator({ store, router, runs, asks, meter, ops, door })
   const terminals = new Terminals(store, o.terminals ?? (() => Termd.connect(o.data)))
   for (const op of terminals.ops()) ops.add(op)
+  const watch = new Watch({ store, meter, file: join(o.data, "host.db"), version: VERSION, clients: () => server.clients() })
+  for (const op of watch.ops((id) => { const r = store.get("run", id); if (!r) throw new Refusal("missing", "That run does not exist."); return r })) ops.add(op)
 
   const hostname = o.hostname ?? "127.0.0.1"
   const server = serve({
+    unit: (name, ms, ok) => watch.op(name, ms, ok),
     store, ops, mcp: new Mcp(ops, VERSION), terminals, token, who: (t) => callers.get(t), port: o.port ?? 0, hostname, names: ["127.0.0.1", "localhost", "[::1]", ...(o.names ?? [])],
-    web: o.web ?? join(import.meta.dir, "../../ui/dist"), version: VERSION, cloud: o.cloud ?? false, name: o.name ?? computer().replace(/\.local$/, "")
+    files: join(o.data, "files"), web: o.web ?? join(import.meta.dir, "../../ui/dist"), version: VERSION, cloud: o.cloud ?? false, name: o.name ?? computer().replace(/\.local$/, "")
   })
   address = `http://127.0.0.1:${server.port}`
   // Apps on this computer find the host here.
@@ -95,8 +99,8 @@ export async function openHost(o: HostOptions): Promise<Host> {
   return {
     url: server.url, token, mcpToken, store, ops, runs, router, coordinator, meter, ready,
     close: () => closing ??= (async () => {
-      coordinator.close(); const over = runs.close()
-      await server.stop(); await (await engine?.catch(() => undefined))?.close(); await over
+      watch.close(); coordinator.close(); const over = runs.close()
+      await server.stop(); await engine.close(); await over
       await terminals.close(); router.close(); store.close(); held.close()
     })()
   }

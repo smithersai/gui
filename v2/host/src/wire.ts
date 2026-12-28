@@ -27,7 +27,7 @@ export type Step = {
 }
 export type Run = { space: string; item: string; title: string; state: State; at: number; end?: number; steps: Step[]; note?: string }
 export type Place = "hidden" | "inline" | "side" | "full"
-export type ViewKind = "diff" | "file" | "term" | "app" | "web"
+export type ViewKind = "diff" | "file" | "term" | "app" | "web" | "watch"
 export type View = { space: string; kind: ViewKind; title: string; key: string; place: Place; rev: number; at: number; data: Args }
 export type Choice = { id: string; label: string; style?: "main" | "plain" | "danger" }
 export type Ask = {
@@ -37,6 +37,8 @@ export type Ask = {
   state: "open" | "answered" | "stale"; answer?: string; note?: string; at: number
   /** When a client drew it. An answer counts only some time after this. */
   seen?: number
+  /** When it was answered or withdrawn. */
+  done?: number
   /** The operation that the first choice performs. The host reads it. Clients do not send it. */
   does?: { op: string; args: Args }
 }

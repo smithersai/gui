@@ -1,7 +1,9 @@
 /** The socket, the web page and the MCP door of a host. Everything comes through one port. */
 import type { Server, ServerWebSocket } from "bun"
 import { createHash, timingSafeEqual } from "node:crypto"
-import { join, normalize } from "node:path"
+import { mkdirSync } from "node:fs"
+import { writeFile } from "node:fs/promises"
+import { basename, join, normalize } from "node:path"
 import type { Mcp } from "./mcp.ts"
 import type { Ops } from "./ops.ts"
 import type { Batch, Store } from "./store.ts"
@@ -18,11 +20,25 @@ export type ServerOptions = {
   port: number; hostname: string
   /** Names under which a browser may reach the host. This stops a web page that points its own name at this computer. */
   names: readonly string[]
+  /** Where dropped files are kept. */
+  files: string
   web: string; version: string; cloud: boolean; name: string
   unit?: (name: string, ms: number, ok: boolean) => void
 }
 const same = (a: string, b: string): boolean => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest())
 const STAY = 16 * 1024 * 1024
+
+/** A picture or a file that a person drops. The words that they send name its path, so every agent can read it. */
+async function keepFile(folder: string, name: string, request: Request): Promise<Response> {
+  const clean = basename(name.normalize("NFC")).replace(/[\x00-\x1f\x7f/\\:]/g, "").replace(/^\.+/, "").slice(-120) || "file"
+  const bytes = await request.bytes()
+  if (bytes.length === 0) return new Response("The file is empty.", { status: 400 })
+  const into = join(folder, Bun.hash(bytes).toString(36)), path = join(into, clean)
+  // Bun.write ignores the mode on Linux.
+  mkdirSync(into, { recursive: true, mode: 0o700 }); await writeFile(path, bytes, { mode: 0o600 })
+  return Response.json({ path })
+}
+
 const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", wasm: "application/wasm", svg: "image/svg+xml", png: "image/png", woff2: "font/woff2", json: "application/json", webmanifest: "application/manifest+json", ico: "image/x-icon" }
 
 /** What a client may see of a row. The operation behind a question stays here. */
@@ -103,7 +119,7 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
   }
 
   const server: Server<Client> = Bun.serve<Client>({
-    port: o.port, hostname: o.hostname, idleTimeout: 0, maxRequestBodySize: MAX_FRAME,
+    port: o.port, hostname: o.hostname, idleTimeout: 0, maxRequestBodySize: 32 * 1024 * 1024,
     async fetch(request, server) {
       const url = new URL(request.url), host = (request.headers.get("host") ?? "").replace(/:\d+$/, "").toLowerCase()
       if (!o.names.includes(host)) return new Response("Unknown host name.", { status: 421 })
@@ -115,6 +131,10 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
         const actor = o.who((request.headers.get("authorization") ?? "").replace(/^Bearer /i, ""))
         return actor ? o.mcp.handle(request, actor) : new Response("Wrong token.", { status: 401, headers: { "www-authenticate": "Bearer" } })
       }
+      if (url.pathname === "/file" && request.method === "POST") {
+        if (!same((request.headers.get("authorization") ?? "").replace(/^Bearer /i, ""), o.token)) return new Response("Wrong token.", { status: 401 })
+        return keepFile(o.files, url.searchParams.get("name") ?? "", request)
+      }
       if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 })
       const path = normalize(decodeURIComponent(url.pathname)), file = Bun.file(join(o.web, path === "/" ? "index.html" : path)), found = path.startsWith("/") && !path.includes("..") && await file.exists()
       const page = found ? file : Bun.file(join(o.web, "index.html"))
@@ -123,7 +143,7 @@ export function serve(o: ServerOptions): { url: string; port: number; stop(): Pr
       return new Response(page, { headers: {
         "content-type": TYPES[kind] ?? "application/octet-stream", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
         "cache-control": /-[a-z0-9]{8,}\.\w+$/i.test(path) ? "public, max-age=31536000, immutable" : "no-cache",
-        ...(kind === "html" ? { "content-security-policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'" } : {})
+        ...(kind === "html" ? { "content-security-policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; frame-src 'self' blob: data: http: https:; object-src 'none'; base-uri 'none'; form-action 'none'" } : {})
       } })
     },
     websocket: {

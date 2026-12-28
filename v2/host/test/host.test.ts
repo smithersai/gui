@@ -87,6 +87,12 @@ describe.concurrent("a host", () => {
     d.close(); h2.process.kill("SIGTERM"); await h2.process.exited
   }, 25_000)
 
+  test("finds folders and keeps a dropped file where an agent can read it", () => scene(async (c, h) => {
+    sh(h.folder, "mkdir -p sub/.git plain .hidden"); expect((await c.op("folders", { in: h.folder })).folders.map((f: any) => [f.name, f.repo])).toEqual([["plain", false], ["sub", true]]); expect(await code(c.op("folders", { in: "/no/such/folder" }))).toBe("missing"); expect((await c.op("folders")).folders.every((f: any) => f.repo)).toBe(true)
+    const put = (name: string, body: string, token = h.token) => fetch(`${h.url}/file?name=${encodeURIComponent(name)}`, { method: "POST", body, headers: { authorization: `Bearer ${token}` } })
+    const { path } = await (await put("../../.ssh/a shot.png", "pixels")).json() as { path: string }; expect(path.startsWith(join(h.data, "files"))).toBe(true); expect(path.endsWith("/a shot.png")).toBe(true); expect(readFileSync(path, "utf8")).toBe("pixels"); expect(statSync(path).mode & 0o77).toBe(0)
+    expect((await put("..", "x")).status).toBe(200); expect((await put("a", "")).status).toBe(400); expect((await put("a", "x", "wrong")).status).toBe(401); expect((await put("a", "x", readFileSync(join(h.data, "mcp-token"), "utf8"))).status).toBe(401)
+  }), 25_000)
   test("shuts the door on strangers", () => scene(async (c, h) => {
     const bad = await new TestClient(h.url, "wrong").open(); expect(bad.closed).toMatchObject({ code: 4401 }); const rude = new TestClient(h.url, h.token); await rude.open(); rude.ws.send("{}"); await rude.until(() => rude.closed, "the close"); expect(rude.closed!.code).toBe(4400)
     const get = (headers: Record<string, string>, path = "/health") => fetch(h.url + path, { headers }).then((r) => r.status); expect(await get({})).toBe(200); expect(await get({ host: "evil.example" })).toBe(421); expect(await get({ origin: "https://evil.example" })).toBe(403); expect(await get({}, "/%2e%2e/%2e%2e/package.json")).toBe(404)

@@ -54,6 +54,11 @@ export function reflex(words: string, around: Around): Reflex | undefined {
     const last = around.views.filter(([, v]) => v.kind === "diff").sort((a, b) => b[1].at - a[1].at)[0]
     return last ? { ops: [{ op: "place", args: { view: last[0], place: "side" } }] } : { say: "No run has changed a file yet." }
   }
+  if (/^(open|show)( me)?( the)? (monitor|monitoring|watch|dashboard|activity)$|^show me (what('s| is) going on|everything)$/.test(s)) return { ops: [{ op: "open", args: { space: around.space, kind: "watch" } }] }
+  if (/^(why (was|is|did) (it|that|this)( (so|take so))? (slow|long)|where did the time go|show( me)? the (trace|timeline))$/.test(s)) {
+    const last = [...around.runs].sort((a, b) => b[1].at - a[1].at)[0]
+    return last ? { ops: [{ op: "open", args: { space: around.space, kind: "watch", run: last[0] } }] } : { say: "No run has started yet." }
+  }
   if (/^(open|show|new|give me)( me)?( a| the| my)?( new)? (terminal|shell|console)$/.test(s)) return { ops: [{ op: "open", args: { space: around.space, kind: "term", ...(/\bnew\b/.test(s) ? { fresh: true } : {}) } }] }
   if (/^undo( (it|that|this|the last (run|change|changes)))?$/.test(s)) {
     const last = around.views.filter(([, v]) => v.kind === "diff" && typeof v.data.run === "string").map(([, v]) => around.runs.find(([id]) => id === v.data.run)).filter((r) => r !== undefined && r[1].note !== "Undone").sort((a, b) => (b![1].end ?? 0) - (a![1].end ?? 0))[0]

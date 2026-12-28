@@ -142,7 +142,7 @@ export const codex: AgentPort = {
   id: "codex", name: "Codex", fenced: false,
   async detect() {
     const program = which("codex")
-    if (!program) return { name: "Codex", state: "missing", models: [], why: "Install Codex, then sign in." }
+    if (!program) return { name: "Codex", state: "missing", models: [], why: "Install it with `npm install -g @openai/codex`, then sign in." }
     const version = run([program, "--version"], { ms: 10_000 })
     const rpc = new Rpc([program, "app-server", "--stdio"], { cwd: process.cwd(), version: false, note: () => {}, ask: async () => { throw new RpcError(-32601, "no") } })
     try {

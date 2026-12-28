@@ -74,7 +74,7 @@ export class Asks {
     if (!ask.choices.some((c) => c.id === choice)) throw new Refusal("args", "That is not one of the choices.")
     // A press that lands within this time was meant for what was under the pointer before.
     if (ask.seen === undefined || Date.now() - ask.seen < SOON) throw new Refusal("soon", "The question just appeared. Read it, then answer.")
-    const next: Ask = { ...ask, state: "answered", answer: choice }
+    const next: Ask = { ...ask, state: "answered", answer: choice, done: Date.now() }
     this.store.change((tx) => tx.put("ask", id, next))
     this.#tell(id, choice)
     return next

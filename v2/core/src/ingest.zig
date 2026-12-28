@@ -320,7 +320,10 @@ fn page(core: *Core, fields: *const Fields) Error!void {
         askOlder(core, timeline, low);
     } else if (timeline.older == .sent) {
         timeline.older = .idle;
-        timeline.reached(if (reached) |n| @min(n, timeline.floor) else null, more);
+        const end = reached == null and timeline.before == timeline.floor;
+        if (reaches or end) timeline.reached(reached, more);
+        // A page that did not get further back must not be asked for again and again.
+        if (low < timeline.before) askOlder(core, timeline, low);
     } else if (reaches) timeline.reached(reached, more);
     core.rev += 1;
 }
@@ -338,13 +341,19 @@ fn dropMissing(core: *Core, timeline: *const Timeline, plan: *Plan, low: u64, jo
     }
 }
 
-/// Items older than the page may have grown while nobody listened. The length of a finished one
-/// is known. A live one is asked for in any case, because no row says how far it is.
-fn askOlder(core: *Core, timeline: *const Timeline, low: u64) void {
+/// Looks at the held items before a page. The rows of a resume have no items, so one that was live
+/// may have ended since, and only its page tells. An item that has ended never changes, so going
+/// back to the oldest live one is enough. The length of an ended item shows whether text is missing.
+fn askOlder(core: *Core, timeline: *Timeline, low: u64) void {
     const table = core.items.rows.slice();
     for (timeline.order.items) |slot| {
         if (table.items(.n)[slot] >= low) return;
-        if (table.items(.flags)[slot].live) core.ask(slot) else core.askMissing(slot);
+        if (!table.items(.flags)[slot].live) {
+            core.askMissing(slot);
+        } else if (timeline.older == .idle) {
+            timeline.older = .due;
+            timeline.before = low;
+        }
     }
 }
 

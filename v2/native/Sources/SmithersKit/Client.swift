@@ -12,11 +12,16 @@ public struct Refused: LocalizedError, Sendable { public let code: String, text:
 /// Everything here is the host's truth as the core holds it. SwiftUI redraws what reads a table when
 /// that table changes. A `Timeline` is for a view that draws rows itself: it compares `rev`.
 @MainActor @Observable
-public final class Host {
+public final class Client {
   public private(set) var connection = Core.Connection.closed
   public private(set) var welcome: Welcome?
-  public private(set) var spaces: [Entry<Space>] = [], runs: [Entry<Run>] = [], surfaces: [Entry<Surface>] = [], asks: [Entry<Ask>] = []
-  public private(set) var agents: [Entry<Agent>] = [], routes: [Entry<Route>] = [], plugins: [Entry<Plugin>] = []
+  public private(set) var spaces: [Entry<Space>] = []
+  public private(set) var runs: [Entry<Run>] = []
+  public private(set) var surfaces: [Entry<Surface>] = []
+  public private(set) var asks: [Entry<Ask>] = []
+  public private(set) var agents: [Entry<Agent>] = []
+  public private(set) var routes: [Entry<Route>] = []
+  public private(set) var plugins: [Entry<Plugin>] = []
   /// Why the host does not want this app.
   public private(set) var refused: String?
 
@@ -30,9 +35,17 @@ public final class Host {
   /// Frames that are not for the core: sound.
   @ObservationIgnored public var onSound: (Data) -> Void = { _ in }
 
-  final class Attachment { weak var sink: (any TerminalSink)?; let view: String; var cols: Int, rows: Int, terminal: UInt32?, at: UInt64 = 0; init(_ v: String, _ s: any TerminalSink, _ c: Int, _ r: Int) { view = v; sink = s; cols = c; rows = r } }
+  final class Attachment {
+    weak var sink: (any TerminalSink)?
+    let view: String
+    var cols: Int, rows: Int, terminal: UInt32?, at: UInt64 = 0
+    init(_ view: String, _ sink: any TerminalSink, _ cols: Int, _ rows: Int) { self.view = view; self.sink = sink; self.cols = cols; self.rows = rows }
+  }
 
+  @ObservationIgnored private let url: URL
+  @ObservationIgnored private let token: String
   public init(url: URL, token: String) {
+    self.url = url; self.token = token
     link = Link(url: url, token: token, core: core)
     link.changed = { [weak self] in self?.changed() }
     link.bytes = { [weak self] in self?.bytes($0, $1, $2) }
@@ -55,7 +68,7 @@ public final class Host {
     guard core.rev != lastRev else { return }
     lastRev = core.rev
     // Each table is its own property, so a change of one redraws only what reads that one.
-    func set<R: Decodable & Sendable>(_ path: ReferenceWritableKeyPath<Host, [Entry<R>]>, _ t: Core.Table) { let new = core.rows(t, as: R.self); if new != self[keyPath: path] { self[keyPath: path] = new } }
+    func set<R: Decodable & Sendable>(_ path: ReferenceWritableKeyPath<Client, [Entry<R>]>, _ t: Core.Table) { let new = core.rows(t, as: R.self); if new != self[keyPath: path] { self[keyPath: path] = new } }
     set(\.spaces, .space); set(\.runs, .run); set(\.surfaces, .view); set(\.asks, .ask); set(\.agents, .agent); set(\.routes, .route); set(\.plugins, .plugin)
     for t in timelines.values { t.touch() }
   }
@@ -70,6 +83,17 @@ public final class Host {
     if let t = timelines[scope] { return t }
     let t = Timeline(core: core, handle: core.timeline(scope), scope: scope)
     timelines[scope] = t; link.flush(); return t
+  }
+  /// Asks for older rows. True when more were asked for.
+  @discardableResult public func more(_ scope: String) -> Bool { guard let t = timelines[scope] else { return false }; defer { link.flush() }; return core.more(t.handle) }
+  /// Gives the host a file that a person dropped or pasted. The path belongs in the words that follow.
+  /// A host on this Mac can read the file itself, so its own path is enough there.
+  public func give(_ name: String, _ bytes: Data) async throws -> String {
+    var c = URLComponents(url: url, resolvingAgainstBaseURL: false)!; c.scheme = url.scheme == "wss" ? "https" : "http"; c.path = "/file"; c.queryItems = [URLQueryItem(name: "name", value: name)]
+    var r = URLRequest(url: c.url!); r.httpMethod = "POST"; r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    let (body, answer) = try await URLSession.shared.upload(for: r, from: bytes)
+    guard (answer as? HTTPURLResponse)?.statusCode == 200, let path = try JSONDecoder().decode(Json.self, from: body)["path"]?.string else { throw Refused(code: "file", text: "The host did not take the file.") }
+    return path
   }
   public func leave(_ scope: String) { if let t = timelines.removeValue(forKey: scope) { core.closeTimeline(t.handle); link.flush() } }
 
@@ -141,8 +165,6 @@ public final class Timeline {
   public func index(_ key: UInt64) -> Int? { core.index(handle, key) }
   public func measured(_ key: UInt64, _ height: Double) { core.measured(handle, key, Float(height)) }
   public func widthChanged() { core.widthChanged(handle) }
-  /// Asks for older rows. True when more were asked for.
-  @discardableResult public func more() -> Bool { core.more(handle) }
   /// The words of a row without the Markdown mark.
   public func text(_ r: Row) -> String { core.text(r.item, r.off, r.len) }
   /// The language of a code block.

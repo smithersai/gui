@@ -324,6 +324,9 @@ pub const Core = struct {
         if (scope.len == 0 or !std.unicode.utf8ValidateSlice(scope)) return error.Frame;
         if (scope.len > limits.id_bytes_max) return error.Limit;
         if (self.findTimeline(scope)) |slot| return self.timelineHandle(slot);
+        var open: u32 = 0;
+        for (self.timelines.items) |timeline| open += @intFromBool(timeline.use == .open);
+        if (open == limits.watched_max) return error.Limit;
         try self.blob.reserve(self.gpa, scope.len);
         if (self.timelines.items.len == 0) try self.timelines.append(self.gpa, .{});
         const slot: u32 = for (self.timelines.items[1..], 1..) |timeline, slot| {
@@ -418,7 +421,10 @@ pub const Core = struct {
     pub fn moreTimeline(self: *Core, handle: u32) bool {
         const timeline = self.timelineAt(handle) orelse return false;
         if (timeline.newest != .here or !timeline.more) return false;
-        if (timeline.older == .idle) timeline.older = .due;
+        if (timeline.older == .idle) {
+            timeline.older = .due;
+            timeline.before = timeline.floor;
+        }
         return true;
     }
 

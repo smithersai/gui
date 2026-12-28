@@ -256,7 +256,7 @@ test "rule 7: an accepted resume keeps the tables and watches again" {
     defer rig.deinit();
     try rig.feed("{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"run\",\"a\",1,{}],[\"item\",\"i_1\",1,{\"scope\":\"s_1\",\"n\":1,\"kind\":\"note\"}],[\"item\",\"i_2\",1,{\"scope\":\"s_1\",\"n\":2,\"kind\":\"note\"}]]}");
     rig.core.closed(1000, 0);
-    try testing.expectEqual(1125, rig.core.link.retryAt());
+    try testing.expectEqual(1000, rig.core.link.retryAt());
     try rig.core.opened("t");
     try testing.expectEqual(0, rig.core.link.retryAt());
     try rig.expectOut("{\"t\":\"hello\",\"v\":1,\"client\":\"01234567-89ab-cdef-fedc-ba9876543210\",\"token\":\"t\",\"resume\":{\"epoch\":\"e1\",\"cursor\":11}}");
@@ -286,6 +286,27 @@ test "rule 7: a page that reaches back to the held items joins them" {
     try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_4\",1,{\"n\":4,\"kind\":\"note\"},\"4\"],[\"i_2\",2,{\"n\":2,\"kind\":\"note\"},\"2\"]],\"more\":true}");
     try rig.expectRows(timeline, "33:|33:2|33:4");
     try testing.expect(!rig.core.timelineAt(timeline).?.more); // i_1 was the first of all.
+}
+
+test "rule 7: a live item behind the newest page is read again, because it may have ended" {
+    var rig, const timeline = try Rig.watching(gpa);
+    defer rig.deinit();
+    try rig.feed("{\"t\":\"rows\",\"cursor\":11,\"put\":[[\"item\",\"i_1\",1,{\"scope\":\"s_1\",\"n\":1,\"kind\":\"say\",\"live\":true}],[\"item\",\"i_2\",1,{\"scope\":\"s_1\",\"n\":2,\"kind\":\"note\"}],[\"item\",\"i_3\",1,{\"scope\":\"s_1\",\"n\":3,\"kind\":\"note\"}]]}");
+    rig.core.closed(0, 0);
+    try rig.core.opened("");
+    try rig.drain();
+    // i_1 ended in between. The host leaves items out of the rows that a resume brings.
+    try rig.feed("{\"t\":\"welcome\",\"v\":1,\"epoch\":\"e1\",\"cursor\":11}");
+    try rig.feed("{\"t\":\"rows\",\"cursor\":12,\"put\":[]}");
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"limit\":200}");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_3\",1,{\"n\":3,\"kind\":\"note\"},\"\"]],\"more\":true}");
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"before\":3,\"limit\":200}");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_2\",1,{\"n\":2,\"kind\":\"note\"},\"\"]],\"more\":true}");
+    try rig.expectOut("{\"t\":\"watch\",\"scope\":\"s_1\",\"before\":2,\"limit\":200}");
+    try rig.feed("{\"t\":\"page\",\"scope\":\"s_1\",\"items\":[[\"i_1\",2,{\"n\":1,\"kind\":\"say\",\"len\":4},\"Done\"]],\"more\":false}");
+    try rig.expectSilence();
+    try rig.expectRows(timeline, "10:Done|33:|33:");
+    try testing.expectEqual(Flag.first | Flag.last, rig.core.timelineAt(timeline).?.rows.items[0].flags);
 }
 
 test "rule 7: a refused resume replaces everything, and rows stay on screen until then" {
@@ -508,7 +529,7 @@ test "backoff doubles, and a connection that stayed live clears it" {
     var rig: Rig = try .init(gpa);
     defer rig.deinit();
     const half: u32 = 0;
-    for ([_]u64{ 125, 250, 500, 1000, 2000, 4000, 8000, 15000, 15000 }) |wait| {
+    for ([_]u64{ 0, 125, 250, 500, 1000, 2000, 4000, 4000 }) |wait| {
         rig.core.closed(1000, half);
         try testing.expectEqual(1000 + wait, rig.core.link.retryAt());
     }
@@ -517,13 +538,13 @@ test "backoff doubles, and a connection that stayed live clears it" {
     try rig.drain();
     try rig.feed(welcome);
     rig.core.closed(start + 500, half); // Live for half a second only.
-    try testing.expectEqual(start + 500 + 15000, rig.core.link.retryAt());
+    try testing.expectEqual(start + 500 + 4000, rig.core.link.retryAt());
     const later = rig.core.link.retryAt();
     try rig.core.opened("");
     try rig.drain();
     try rig.feed(welcome);
     rig.core.closed(later + 60_000, half);
-    try testing.expectEqual(later + 60_000 + 125, rig.core.link.retryAt());
+    try testing.expectEqual(later + 60_000, rig.core.link.retryAt());
 }
 
 test "heights: estimates, measurements, growth and a new width" {
@@ -628,7 +649,7 @@ test "timelines are limited, and closing frees the place" {
     defer rig.deinit();
     var scope: [8]u8 = undefined;
     var last: u32 = 0;
-    for (0..core_module.limits.timelines_max) |i| {
+    for (0..core_module.limits.watched_max) |i| {
         last = try rig.core.openTimeline(std.fmt.bufPrint(&scope, "s_{d}", .{i}) catch unreachable);
     }
     try testing.expectError(error.Limit, rig.core.openTimeline("one more"));

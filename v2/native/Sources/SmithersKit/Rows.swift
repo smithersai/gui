@@ -49,7 +49,7 @@ public enum WorkState: String, Word {
   public var isOver: Bool { switch self { case .queued, .working, .waiting: false; case .done, .failed, .stopped, .unknown: true } }
 }
 public enum Place: String, Word { case hidden, inline, side, full; public static let other = Self.hidden }
-public enum ViewKind: String, Word { case diff, file, term, app, web, unknown; public static let other = Self.unknown }
+public enum ViewKind: String, Word { case diff, file, term, app, web, watch, unknown; public static let other = Self.unknown }
 public enum StepKind: String, Word { case agent, command, op, ask, unknown; public static let other = Self.unknown }
 public enum AskState: String, Word { case open, answered, stale; public static let other = Self.stale }
 public enum ChoiceStyle: String, Word { case main, plain, danger; public static let other = Self.plain }
@@ -69,7 +69,7 @@ public struct Step: Codable, Sendable, Equatable, Identifiable {
 public struct Run: Codable, Sendable, Equatable { public let space: String, item: String, title: String, state: WorkState, at: Stamp, end: Stamp?, steps: [Step], note: String? }
 public struct Surface: Codable, Sendable, Equatable { public let space: String, kind: ViewKind, title: String, key: String, place: Place, rev: Int, at: Stamp, data: [String: Json] }
 public struct Choice: Codable, Sendable, Equatable, Identifiable { public let id: String, label: String, style: ChoiceStyle? }
-public struct Ask: Codable, Sendable, Equatable { public let space: String, run: String?, step: String?, title: String, body: String, choices: [Choice], subject: String, state: AskState, answer: String?, note: String?, seen: Stamp?, at: Stamp }
+public struct Ask: Codable, Sendable, Equatable { public let space: String, run: String?, step: String?, title: String, body: String, choices: [Choice], subject: String, state: AskState, answer: String?, note: String?, seen: Stamp?, done: Stamp?, at: Stamp }
 public struct Model: Codable, Sendable, Equatable, Identifiable { public let id: String, name: String, efforts: [String] }
 public struct Agent: Codable, Sendable, Equatable { public let name: String, at: Stamp, state: AgentState, used: Double?, until: Stamp?, models: [Model], why: String?, version: String? }
 public struct Use: Codable, Sendable, Equatable { public let agent: String, model: String, effort: String? }

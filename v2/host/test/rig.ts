@@ -36,6 +36,8 @@ export const states = (run: { steps: { id: string; state: string }[] }) => Objec
 /** A test with a rig of its own, so that tests can run at the same time. */
 export const withRig = (work: (r: Rig) => Promise<void>, more: Parameters<typeof rig>[0] = {}) => async () => { const r = await rig(more); try { await work(r) } finally { await r.close() } }
 export async function rig(more: Partial<RunsOptions> & { folder?: string; data?: string } = {}): Promise<Rig> {
+  // Without the fakes this would find the real agents of this computer, and a test would spend real money.
+  if (process.env.FAKE_AGENTS === undefined) throw new Error("Call installFakes() before the first rig.")
   const { folder = project(), data = temp("host-"), ...options } = more
   const store = new Store(join(data, "host.db")), asks = new Asks(store), meter = new Meter(store), router = new Router(store, [claude, codex, gemini]), ended: string[] = [], warnings: string[] = []
   // Every rig starts from one look at the fake agents. Looking is tested with the adapters.

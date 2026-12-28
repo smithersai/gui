@@ -24,8 +24,9 @@ pub const Timeline = struct {
 
     /// The newest page: not asked for, asked for, or here. Rows count only after it is here.
     newest: Request = .idle,
-    /// One page of older items.
+    /// One page of the items before `before`: older ones, or held ones that may have changed.
     older: Request = .idle,
+    before: u64 = 0,
     /// The host has items older than the ones held.
     more: bool = false,
     /// Every item from this `n` on is held or deleted. It is 0 when nothing older exists. The

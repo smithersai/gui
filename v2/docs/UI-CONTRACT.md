@@ -10,7 +10,7 @@ You draw. The host decides, and the client core remembers. If you need a fact th
 |---|---|---|---|
 | Client core: sync, tables, Markdown blocks, heights, outbox | `core/` through `smithers_core.h` | `core/` as WebAssembly | Core |
 | Link: socket, clock, reconnect | `native/Sources/SmithersKit/Link.swift` | `ui/src/link.ts` | Core |
-| Model: typed, observable tables | `native/Sources/SmithersKit/Host.swift` | `ui/src/model.ts` | Core |
+| Model: typed, observable tables | `native/Sources/SmithersKit/Client.swift` | `ui/src/model.ts` | Core |
 | Platform: speech, sound, notifications, clipboard, files, secrets, haptics | `Platform.swift` protocols | `ui/src/platform.ts` interfaces | Core |
 | **Surfaces: everything you see** | `native/Sources/Smithers/` | `ui/src/surfaces/` | UI |
 
@@ -97,7 +97,7 @@ An ask that is not on screen also shows above the composer as one line, so nobod
 | The host cannot be reached | "Not connected. What you write is sent when it is back." The composer still works |
 | `/` as the first letter | A list of the operations from `welcome.ops`, with their titles |
 
-`Enter` sends. `Shift+Enter` makes a line. `Up` in an empty composer brings back the last message. Files that are dropped become paths. A draft belongs to its space and survives a restart. Clear it only when it still equals what was sent.
+`Enter` sends. `Shift+Enter` makes a line. `Up` in an empty composer brings back the last message. A picture or a file that is dropped or pasted goes to the host with `give`, and its path goes into the words. The composer shows a picture as a small preview and any other file as its name. A draft belongs to its space and survives a restart. Clear it only when it still equals what was sent.
 
 ## Views
 
@@ -109,14 +109,16 @@ An ask that is not on screen also shows above the composer as one line, so nobod
 | `web` | A web page with its address and "Open in the browser" | `url` |
 | `app` | A page of a plugin in a sandboxed frame with an opaque origin: `sandbox="allow-scripts allow-forms"` in the browser, a `WKWebView` with a fresh data store and no bridge except the MCP Apps messages on Apple platforms | operations `app.read`, `app.call`, `app.keep`, `app.say` |
 | Step log | The same timeline as the conversation, with tool rows | scope `RUN/STEP` |
+| `watch` without `run` | One calm page that answers "what is going on?", in this order: what works now, what waits for you, what failed and why, then models (turns, first word, cost), agents (how much of the limit is gone, when it ends) and the host (memory, pauses, slow operations). A press on a run opens its clock. Nothing blinks. Reads again every 2 s while it is on screen, and never when it is not | operation `watch` |
+| `watch` with `run` | The run on a clock. One line for each step, bars for turns (with the wait for the first word in a lighter tone), tools and questions, at the same scale. Below it the sum: time, tokens, money. A press on a bar shows its title and its numbers | operation `trace` |
 
 A view that moves between inline, side and full keeps its content, scroll and focus. The same surface moves. It is not built again.
 
 ## First run
 
-1. "Which project?" with the folders that the computer knows and "Choose a folder". Nothing else on the page.
+1. "Which project?" with the folders that `folders` gives and "Choose a folder". On the host's own Mac that opens the system's picker. Elsewhere it walks with `folders {in}`. Nothing else on the page.
 2. The conversation opens. A muted line says what was found: "Claude and Codex are ready. Gemini is signed out." The composer is ready before that line is.
-3. When no agent works: what to install, one command each with a copy button. The page watches and goes on by itself.
+3. When no agent works: what to install, one command each with a copy button. A command stands between backticks in the `why` of its agent row. The page watches and goes on by itself.
 
 ## Look
 
