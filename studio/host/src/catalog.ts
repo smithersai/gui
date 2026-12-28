@@ -1,0 +1,418 @@
+/**
+ * The commands of one workspace. This module joins the task rules in domain.ts to app-core and the
+ * durable store, and it is the only writer of tasks.
+ *
+ *   const catalog = await openCatalog({ store, credentials, person, resolve })
+ *   const person = catalog.clients.person(hello.client)
+ *   send(await person.submit(frame))
+ *   publish(catalog.clients.tasks())
+ *
+ * `clients` is for the owner of client connections.
+ * - Every method answers with the exact frame to send. `accepted.run` is always the task id.
+ * - Authenticate the connection first. Speech, models, MCP and subapps use `frame`, which has no
+ *   way to press. Before `press`, check the acknowledged cursor and the focus lockout.
+ * - Repeating a request with the same content returns its first answer, even after a restart.
+ *   `unavailable` leaves the outcome open, so repeat the same request. A person presses again.
+ *
+ * `workers` is for the launcher and must never reach a connection.
+ * - `store.outbox()` holds each launch with its run as `id`, its flow as `kind` and the complete
+ *   Launch as `input`.
+ * - A halt is the `withdrawn` mark in `runs()`. It commits with the task and stays listed until a
+ *   report ends the run. Check it before delivering a launch and again after a restart.
+ */
+import { Core, Principal } from "@smthrs/app-core";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  applySubject, type Command, type Door, type Input, isCommand, isPress, isReport, isTask, LIMITS, type Plan,
+  readCommand, type Report, type Run, step, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
+} from "./domain.ts";
+import { bindRequest, type Cursor, type Flow, type StateStore, StoreError, type Tx } from "./store.ts";
+import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
+
+/** The only branch that task.start accepts. The host replaces it with `taskBranch`. */
+export const AUTO_BRANCH = "smithers/auto";
+export const taskBranch = (task: string, revision: number): string => `smithers/${task}-r${revision}`;
+
+export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
+export type PressFrame = Extract<ClientFrame, { t: "press" }>;
+export type Reply = Extract<HostFrame, { t: "accepted" | "refused" }>;
+export type PlanRequest = { repo: string; base: string; route: string };
+/** Fits the wire's `Row`. `rev` equals the task's own `rev`. */
+export type TaskEnvelope = { table: string; id: string; rev: number; row: TaskRow };
+export type ActiveRun = Run & { task: string };
+/** The answer to a report. `code` is exact and may name a host fault. */
+export type Outcome = { ok: true; task: string; seq: number } | { ok: false; code: string };
+
+export interface PersonCredential {
+  readonly session: string;
+  /** The public identifier recorded as `by`. It must not reveal the session. */
+  readonly actor: string;
+}
+
+export interface FrameCredential extends PersonCredential {
+  readonly plugin: string;
+}
+
+export interface CatalogOptions {
+  readonly store: StateStore;
+  readonly credentials: Principal.Credentials;
+  readonly person: PersonCredential;
+  /** Returns the approved plan for a known repository, base and consented route, or null. */
+  readonly resolve: (request: PlanRequest) => Plan | null;
+  readonly now?: () => number;
+  /** Must never return the same identifier twice. */
+  readonly newId?: () => string;
+  /** Receives the failures that a client only sees as `unavailable`. */
+  readonly onFault?: (operation: string, code: string) => void;
+}
+
+export interface FrameClient {
+  readonly submit: (frame: SubmitFrame) => Promise<Reply>;
+}
+
+export interface PersonClient extends FrameClient {
+  /** Approves exactly the decision and subject that the person saw. */
+  readonly press: (frame: PressFrame) => Promise<Reply>;
+}
+
+export interface Clients {
+  readonly person: (client: string) => PersonClient;
+  readonly frame: (credential: FrameCredential, client: string) => FrameClient;
+  /** Every public task and the journal position it reflects. Treat the rows as read only. */
+  readonly tasks: () => { cursor: Cursor; rows: TaskEnvelope[] };
+}
+
+export interface Workers {
+  /** Records a worker's message. `run` is the identity its connection was issued for. */
+  readonly fromWorker: (run: string, request: string, report: unknown) => Promise<Outcome>;
+  /** Records what the host itself observed. */
+  readonly fromHost: (request: string, report: Report) => Promise<Outcome>;
+  /** Every run that has not ended. */
+  readonly runs: () => ActiveRun[];
+}
+
+export interface Catalog {
+  readonly clients: Clients;
+  readonly workers: Workers;
+}
+
+type Send = (
+  engine: Core.Engine,
+  intent: Core.Intent,
+) => Effect.Effect<Core.Requested, Core.CoreError | Principal.AuthRefused>;
+
+/** Internal rows that map a decision to its task. They never enter the public projection. */
+const DECISIONS = "decision";
+const PRESS = "task/press";
+const REPORT = "task/report";
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+const COMMANDS: Record<Command["t"], { readonly title: string; readonly fields: readonly string[] }> = {
+  start: { title: "Start a task", fields: ["text", "repo", "base", "route", "branch"] },
+  revise: { title: "Revise a task", fields: ["task", "revision", "text", "route"] },
+  stop: { title: "Stop a task", fields: ["task", "revision"] },
+  recheck: { title: "Run open checks again", fields: ["task", "revision", "candidate"] },
+  propose: { title: "Ask to create the branch", fields: ["task", "revision", "candidate", "branch"] },
+  deny: { title: "Decline the branch", fields: ["task", "revision", "decision"] },
+};
+
+/** Codes from app-core and the store that a client knows by another name. */
+const ALIASES: Readonly<Record<string, string>> = {
+  request_conflict: "identity_conflict",
+  person_only: "forbidden",
+  receipt_required: "forbidden",
+  capability_exceeded: "forbidden",
+  unauthorized: "forbidden",
+  commit_too_large: "over_limit",
+  workspace_full: "over_limit",
+  outbox_full: "over_limit",
+};
+
+/** The refusals a client may see. Any other code is a host fault and reads as `unavailable`. */
+const DETAILS: Readonly<Record<string, string>> = {
+  unauthenticated: "This connection is no longer signed in.",
+  forbidden: "This connection cannot do that.",
+  unknown_tag: "This version does not know that command.",
+  invalid_payload: "The request is incomplete, too large or not allowed.",
+  identity_conflict: "This request was already used for something else.",
+  reply_expired: "This request was accepted earlier and its reply has expired.",
+  over_limit: "A limit was reached. Let current work finish first.",
+  not_found: "That task or decision does not exist.",
+  stale_subject: "The task changed. Review it again.",
+  plan_mismatch: "That repository, base or route is not available.",
+  outcome_unknown: "The outcome of an earlier run is unknown and must be resolved first.",
+  busy: "Current work must end first.",
+  stopped: "The task is stopped. Revise it to continue.",
+  nothing_running: "Nothing is running.",
+  nothing_to_check: "No check needs another run.",
+  no_candidate: "There is no finished change yet.",
+  already_applied: "This change already has a branch.",
+  proof_failed: "A required check or review failed.",
+  proof_missing: "A required check or review has no result yet.",
+  decision_open: "A decision is already open.",
+  decision_closed: "That decision is closed.",
+};
+const UNAVAILABLE = "Smithers could not confirm this request. Try it again.";
+
+const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
+const failed = (code: string): Core.Failed => new Core.Failed(code, code);
+
+const strings = (...names: string[]): Core.Flow["payload"] => ({
+  type: "object",
+  properties: Object.fromEntries(names.map((name) => [name, { type: "string" as const }])),
+  required: names,
+  additionalProperties: false,
+});
+
+function checkedActor(actor: string): string {
+  if (!IDENTIFIER.test(actor)) throw new StoreError("invalid_input", "actor");
+  return actor;
+}
+
+function readTask(value: unknown): Task {
+  if (!isTask(value)) throw new StoreError("store_failed", TASK_TABLE);
+  return value;
+}
+
+function taskOf(output: Core.Json): string {
+  const task = typeof output === "object" && output !== null && "task" in output ? output.task : undefined;
+  if (typeof task !== "string") throw new StoreError("store_failed", "output");
+  return task;
+}
+
+function subjectOf(task: Task | null, decision: string): string | null {
+  const subject = task === null ? null : applySubject(task, decision);
+  return subject === null ? null : digest(subject);
+}
+
+/** The host names every branch. A name from an old revision passes here and is refused as stale. */
+function branchAllowed(command: Command): boolean {
+  if (command.t === "start") return command.branch === AUTO_BRANCH;
+  if (command.t === "propose") return command.branch === taskBranch(command.task, command.revision);
+  return true;
+}
+
+function codeOf(error: unknown): string {
+  if (error instanceof Principal.AuthRefused) return "unauthenticated";
+  if (error instanceof StoreError) return error.code;
+  if (!(error instanceof Core.CoreError)) return "unexpected";
+  return error.reason === "operation_failed" ? error.code ?? "unexpected" : error.reason;
+}
+
+/** Restores all state and takes over the store. Rejects when the person session is not the owner's. */
+export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
+  const { credentials, resolve, store } = options;
+  const now = options.now ?? Date.now;
+  const newId = options.newId ?? randomUUID;
+  const actor = checkedActor(options.person.actor);
+  const { session } = options.person;
+  const evidence: Principal.PersonEvidence = { kind: "gui", door: "strip", session };
+
+  const owner = credentials.authority(await Effect.runPromise(credentials.mint(evidence)));
+  if (owner === undefined) {
+    throw new Principal.AuthRefused({ reason: "not_a_person", detail: "the person session has no authority" });
+  }
+
+  // Reports act through an issuer that only this closure holds. The capability is new each time,
+  // so no configured credential can carry it.
+  const capability = `${REPORT}:${randomUUID()}`;
+  const issuer = Principal.make({
+    verify: () => Effect.succeed({ subject: owner.subject, session: "host", capabilities: [capability] }),
+  });
+  const host = await Effect.runPromise(issuer.mint({ kind: "sdk", runCredential: Redacted.make(capability) }));
+
+  function planFor(task: Task | null, input: Input): Plan | null {
+    if (input.t === "start") return resolve({ repo: input.repo, base: input.base, route: input.route });
+    if (input.t !== "revise" || task === null) return null;
+    return resolve({ repo: task.plan.repo, base: task.plan.base, route: input.route });
+  }
+
+  /** Runs inside one app-core commit. Everything written here becomes durable together or not at all. */
+  function decide(tx: Tx, door: Door, by: string, input: Input): Core.Json | Core.Failed {
+    const first = newId();
+    const ids = [first, ...Array.from({ length: LIMITS.requirements - 1 }, () => newId())];
+    const stored = tx.get(TASK_TABLE, input.t === "start" ? first : input.task);
+    const task = stored === undefined ? null : readTask(stored);
+    const decided = step(task, input, {
+      at: now(),
+      door,
+      actor: by,
+      ids,
+      plan: planFor(task, input),
+      subject: input.t === "propose" ? subjectOf(task, first)
+        : input.t === "press" ? subjectOf(task, input.decision)
+        : null,
+    });
+    if (!decided.ok) return failed(decided.code);
+    const next: Task = input.t === "start" || input.t === "revise"
+      ? { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision) }
+      : decided.task;
+    if (!isTask(next)) return failed("bad_context");
+    // Every run in `decided.halts` is stored in this task as withdrawn, which is the halt instruction.
+    tx.put(TASK_TABLE, next.id, next);
+    if (next.decision !== null) tx.put(DECISIONS, next.decision.id, next.id);
+    for (const launch of decided.launches) tx.launch({ id: launch.run, kind: launch.flow, input: launch });
+    return { task: next.id };
+  }
+
+  const flows: Flow[] = [
+    ...Object.entries(COMMANDS).map(([t, { fields, title }]): Flow => ({
+      tag: `task/${t}`,
+      title,
+      payload: strings("actor", ...fields),
+      run: ({ actor: by, ...rest }, tx) => {
+        const revision = rest.revision === undefined ? {} : { revision: Number(rest.revision) };
+        const command: unknown = { ...rest, ...revision, t };
+        if (!isCommand(command)) return failed("invalid_payload");
+        return decide(tx, tx.act === undefined ? "person" : "frame", String(by), command);
+      },
+    })),
+    {
+      tag: PRESS,
+      title: "Create the local branch",
+      payload: strings("actor", "decision", "subject"),
+      personOnly: "Only the person approves a branch.",
+      protected: true,
+      run: ({ actor: by, decision, subject }, tx) => {
+        const press: unknown = { t: "press", task: tx.get(DECISIONS, String(decision)), decision, subject };
+        // An unknown decision has no task, so it does not decode.
+        return isPress(press) ? decide(tx, "person", String(by), press) : failed("not_found");
+      },
+    },
+    {
+      tag: REPORT,
+      title: "Record what a run did",
+      payload: strings("door", "actor", "report"),
+      capabilities: [capability],
+      run: ({ actor: by, door, report }, tx) => {
+        const input: unknown = JSON.parse(String(report));
+        if (!isReport(input)) return failed("invalid_payload");
+        return decide(tx, door === "worker" ? "worker" : "host", String(by), input);
+      },
+    },
+  ];
+
+  let mounted: Promise<Core.Engine> | undefined;
+  const mount = (): Promise<Core.Engine> =>
+    Effect.runPromise(store.mount({
+      credentials: {
+        ...credentials,
+        authority: (principal) => issuer.authority(principal) ?? credentials.authority(principal),
+      },
+      flows,
+    })).catch((error: unknown) => {
+      mounted = undefined;
+      throw error;
+    });
+
+  async function call(
+    client: string, request: string, operation: string, payload: Core.Fields, send: Send,
+  ): Promise<Outcome> {
+    const intent = bindRequest(client, request, { operation, payload });
+    const using = mounted ??= mount();
+    let outcome: Outcome;
+    try {
+      outcome = await Effect.runPromise(Effect.match(send(await using, intent), {
+        onFailure: (error): Outcome => ({ ok: false, code: codeOf(error) }),
+        onSuccess: ({ journalSeq, output }): Outcome => ({ ok: true, task: taskOf(output), seq: journalSeq }),
+      }));
+    } catch (error) {
+      outcome = { ok: false, code: codeOf(error) };
+    }
+    // The next call mounts again. This one is not repeated, because a press needs the person.
+    if (!outcome.ok && outcome.code === "stale_engine" && mounted === using) mounted = undefined;
+    return outcome;
+  }
+
+  function reply(operation: string, req: string, outcome: Outcome): Reply {
+    if (outcome.ok) return { t: "accepted", req, run: outcome.task, seq: outcome.seq };
+    const code = ALIASES[outcome.code] ?? outcome.code;
+    const detail = DETAILS[code];
+    if (detail !== undefined) return { t: "refused", req, code, detail };
+    options.onFault?.(operation, outcome.code);
+    return { t: "refused", req, code: "unavailable", detail: UNAVAILABLE };
+  }
+
+  // The actor is part of the client identity, so delegates that pick the same client name stay apart.
+  const submitAs = (by: string, client: string, send: Send): FrameClient["submit"] => {
+    const identity = digest([by, client]);
+    return async ({ expect, payload, req, tag }) => {
+      if (!tag.startsWith(TAG_PREFIX) || !Object.hasOwn(COMMANDS, tag.slice(TAG_PREFIX.length))) {
+        return reply(tag, req, { ok: false, code: "unknown_tag" });
+      }
+      const command = readCommand(tag, payload, expect);
+      if (command === null || !branchAllowed(command)) {
+        return reply(tag, req, { ok: false, code: "invalid_payload" });
+      }
+      const { t, ...fields } = command;
+      const operation = `task/${t}`;
+      const text = Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, String(value)]));
+      return reply(operation, req, await call(identity, req, operation, { ...text, actor: by }, send));
+    };
+  };
+
+  const asPerson: Send = (engine, intent) =>
+    Effect.flatMap(engine.openPerson({ session }), (core) => core.submit(intent));
+  const asPress: Send = (engine, intent) =>
+    Effect.gen(function* () {
+      const core = yield* engine.openPerson({ session });
+      const receipt = yield* engine.confirm(evidence, intent);
+      return yield* core.submit({ ...intent, receipt });
+    });
+  const asHost: Send = (engine, intent) => engine.bind(host).submit(intent);
+
+  async function report(door: "worker" | "host", by: string, request: string, input: unknown): Promise<Outcome> {
+    if (!isReport(input)) return { ok: false, code: "invalid_payload" };
+    return call(digest([door, by]), request, REPORT, { door, actor: by, report: canonical(input) }, asHost);
+  }
+
+  // Follows the journal. No row is ever removed, so the epoch holds and `seen` stays valid.
+  const view = new Map<string, TaskEnvelope>();
+  let seen: Cursor | null = null;
+  function refresh(): Cursor {
+    for (;;) {
+      const page = store.changes(seen);
+      for (const { row, table } of page.changes) {
+        if (table !== TASK_TABLE) continue;
+        const task = readTask(row);
+        view.set(task.id, { table, id: task.id, rev: task.rev, row: taskRow(task) });
+      }
+      seen = page.to;
+      if (page.done) return page.to;
+    }
+  }
+
+  mounted = mount();
+  await Effect.runPromise((await mounted).openPerson({ session }));
+
+  return {
+    clients: {
+      person: (client) => ({
+        submit: submitAs(actor, client, asPerson),
+        press: async ({ decision, req, subject }) =>
+          reply(PRESS, req, await call(digest([actor, client]), req, PRESS, { actor, decision, subject }, asPress)),
+      }),
+      frame: (credential, client) => {
+        const from = { session: credential.session, plugin: credential.plugin };
+        return {
+          submit: submitAs(checkedActor(credential.actor), client, (engine, intent) =>
+            Effect.flatMap(engine.openFrame(from), (core) => core.submit(intent))),
+        };
+      },
+      tasks: () => {
+        const cursor = refresh();
+        return { cursor, rows: [...view.values()] };
+      },
+    },
+    workers: {
+      fromWorker: (run, request, input) => report("worker", run, request, input),
+      fromHost: (request, input) => report("host", "host", request, input),
+      runs: () => {
+        refresh();
+        return [...view.values()].flatMap(({ id, row }) => row.runs.map((run): ActiveRun => ({ ...run, task: id })));
+      },
+    },
+  };
+}
