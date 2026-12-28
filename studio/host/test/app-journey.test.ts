@@ -187,7 +187,7 @@ test("work that cannot start says why and calls no model", async () => {
   }))
   const studio = await f.open()
   const page = await Peer.web(studio.url, studio.tokens.web)
-  expect(page.row("route", "builder")).toMatchObject({ ready: false, reason: "Confirm this in settings first. extra-usage-off" })
+  expect(page.row("route", "builder")).toMatchObject({ ready: false, reason: 'Add to "confirmed" in settings.json what is true, then restart the host: extra-usage-off.' })
   expect(await page.ask({
     t: "submit", tag: "task.start", payload: { text: REQUEST, repo: "orchard", base: f.base, route: "builder", branch: "smithers/auto" }
   })).toMatchObject({ t: "refused", code: "plan_mismatch" })

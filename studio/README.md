@@ -72,6 +72,7 @@ cargo run --locked --release -p studio-app
 
 - The app joins the running host or starts one. The host keeps working after you quit the app, and `bun src/main.ts stop` ends it.
 - If the host crashes, the app starts it again. If you stop the host, the app waits until you choose **Reconnect**.
+- The host reads `settings.json` when it starts. After you edit the file, run `bun src/main.ts stop` and choose **Reconnect**.
 - Drafts are saved on this Mac as you type and return after a restart.
 - A task shows its full instruction for you to edit. Until you do, a correction from the browser replaces it there.
 - Every step works from the keyboard. Use Tab to move and Return to activate.

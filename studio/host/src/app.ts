@@ -317,7 +317,7 @@ async function assemble(
     const dir = privateFolder(join(clientDir, model.route.id))
     let reason: string | null = CHECKING
     let worker: TextWorker | null = null
-    if (model.unconfirmed.length > 0) reason = `Confirm this in settings first. ${model.unconfirmed.join(", ")}`
+    if (model.unconfirmed.length > 0) reason = `Add to "confirmed" in settings.json what is true, then restart the host: ${model.unconfirmed.join(", ")}.`
     else {
       try {
         worker = connect(model, dir)

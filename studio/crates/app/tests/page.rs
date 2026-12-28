@@ -337,18 +337,44 @@ fn a_crashed_host_comes_back_and_never_repeats_the_prompt(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn a_first_start_without_settings_offers_the_command_to_copy(cx: &mut TestAppContext) {
+fn a_first_start_leads_to_the_one_step_that_only_a_person_can_take(cx: &mut TestAppContext) {
     let place = Place::new("first");
-    let host = place.host(0);
-    fs::remove_file(place.home.join("settings.json")).unwrap();
+    // The real command line, because the page repeats what it prints.
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/src/main.ts");
+    let program = Program {
+        bun: bun(),
+        entry: entry.canonicalize().unwrap(),
+    };
+    let host = Host {
+        home: place.home.clone(),
+        program: Some(program),
+    };
     let mut app = App::open(host, cx);
     app.cx.run_until_parked();
-    assert!(app.page().contains("Choose a repository first. Run: "));
+    app.cx.simulate_input("fix the slug");
     app.choose("Copy command");
     let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
-    let copied = copied.unwrap();
-    assert!(copied.starts_with('/') && copied.ends_with("entry.ts init --repo PATH"));
-    assert!(place.pid().is_none());
+    let command = copied
+        .unwrap()
+        .replace("PATH", place.project.to_str().unwrap());
+    let output = Command::new("/bin/sh")
+        .args(["-c", &format!("{command} --home \"$0\"")])
+        .arg(&place.home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}: {output:?}");
+
+    app.choose("Reconnect");
+    app.until("the host reads the repository", |live| {
+        live.model().is_live() && live.model().repos().iter().any(|repo| repo.ready)
+    });
+    let page = app.page();
+    assert!(page.contains("orchard / main"), "{page}");
+    assert!(
+        page.contains("settings.json") && !page.contains("Choose a ready model"),
+        "{page}"
+    );
+    assert_eq!(app.text(), "fix the slug");
 }
 
 #[gpui::test]

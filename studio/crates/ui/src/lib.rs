@@ -171,8 +171,7 @@ impl Place {
         {
             draft.target = Some((repo.id.clone(), repo.base.clone()));
         }
-        let mut models = model.routes().iter().filter(|route| works(route));
-        if let (Some(route), None) = (models.next(), models.next())
+        if let Some(route) = only_model(model)
             && route.ready
             && (empty || draft.route.is_none())
         {
@@ -229,6 +228,11 @@ impl Draft {
 
 fn works(route: &Route) -> bool {
     matches!(route.role, Role::Build | Role::Ui)
+}
+
+fn only_model(model: &Model) -> Option<&Route> {
+    let mut models = model.routes().iter().filter(|route| works(route));
+    models.next().filter(|_| models.next().is_none())
 }
 
 fn runnable(route: &Route) -> bool {
@@ -628,7 +632,7 @@ impl<P: Port> WorkingPage<P> {
         self.requests.iter().any(|p| p.key == self.key)
     }
 
-    fn blocked(&self, model: &Model, cx: &App) -> Option<&'static str> {
+    fn blocked<'a>(&self, model: &'a Model, cx: &App) -> Option<&'a str> {
         let draft = &self.here.draft;
         if self.recording.is_some() {
             return Some("Finish dictation and review your words.");
@@ -679,7 +683,13 @@ impl<P: Port> WorkingPage<P> {
             }
         }
         if draft.chosen(model).is_none() {
-            return Some("Choose a ready model for implementation or interface work.");
+            // The model that the person means knows best what is missing.
+            let meant = draft.route.as_ref().and_then(|r| model.route(&r.id));
+            let reason = meant
+                .or_else(|| only_model(model))
+                .and_then(|r| r.reason.as_deref());
+            let choose = "Choose a ready model for implementation or interface work.";
+            return Some(reason.unwrap_or(choose));
         }
         None
     }
