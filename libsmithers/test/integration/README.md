@@ -11,4 +11,4 @@ These suites exercise multi-function flows across the libsmithers core and C ABI
 - `action.zig`: core action callback trampoline coverage for every non-sentinel action tag and payload.
 - `json_edges.zig`: Unicode, 1MB+ strings, empty arrays, nulls, and forward-compatible unknown fields through client and persistence paths.
 - `error_paths.zig`: `out_err` failure/success behavior for client and persistence entry points plus owned error freeing.
-- `memory_stress.zig`: 10k session/palette/text loop using the test allocator to catch non-steady memory behavior.
+- `memory_stress.zig`: 10k session/palette/text loop under a leak-checking allocator to catch non-steady memory behavior.
