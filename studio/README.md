@@ -1,0 +1,72 @@
+# Studio
+
+Studio is a voice-first coding workspace in development beside the existing Smithers GUI. This milestone provides library foundations for native, browser and host code. There is no app to launch yet.
+
+| Path | Contents |
+|---|---|
+| `host/` | TypeScript modules for tasks, storage, Git, speech and routing |
+| `crates/` | Rust code for native and browser targets, including `studio-wire` |
+| `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
+| `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
+
+## Tasks
+
+The host library accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. The [task rules](protocol/TASKS.md) define every payload and refusal.
+
+- After `task.start`, each command names the revision it applies to. Outdated commands are refused, except `task.stop`.
+- Repeating an identical request never acts twice, even after a restart.
+- People and delegates such as speech or MCP can submit commands. Only a person can approve a branch, and that approval is tied to the exact change they reviewed.
+
+## Local branches
+
+The `git` module gives each attempt its own checkout. Applying an approved change creates one local branch named `smithers/<task>-r<revision>`.
+
+- Your files, index, current branch and Git config are never written.
+- Apply verifies the reviewed change again. It stops if the branch name is taken or `HEAD` has left the starting commit.
+- Nothing is fetched, pushed or merged.
+- The repository gains Git objects and one locked worktree registration per checkout.
+
+## Run the checks
+
+You need Bun 1.4.1 and rustup. Run each block from the repository root. The first run downloads dependencies.
+
+```sh
+cd studio/host
+bun install --frozen-lockfile --ignore-scripts
+bun run check
+```
+
+```sh
+rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
+export RUSTUP_TOOLCHAIN=1.100.0
+cd studio
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked --workspace --target wasm32-unknown-unknown
+```
+
+`bun run check` covers TypeScript types and host tests. The commands fail rather than change a lockfile.
+
+### Verify the operation ledger
+
+You need Bun 1.4.1 and `elan` on your `PATH`. Only the toolchain install uses the network.
+
+```sh
+elan toolchain install leanprover/lean4:v4.35.0
+cd studio
+bun --no-install formal/check-operation.ts
+```
+
+This checks the model's proof that a prepared operation is granted dispatch at most once, then replays bounded traces through the TypeScript ledger. The [verification guide](formal/README.md) states its assumptions and limits.
+
+### Continuous integration
+
+[`studio.yml`](../.github/workflows/studio.yml) runs the host and Rust checks on macOS. It does not run the Lean verification or build the existing GUI.
+
+## Limitations
+
+- Studio has no app binary, browser client or dictation.
+- The task catalog stores launches that nothing runs yet, and `speech` and `routing` are not connected to a running product.
+- The `wasm32` check compiles code without running it.
+- The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.
