@@ -1,0 +1,439 @@
+import { describe, expect, test } from "bun:test";
+import { applySubject, step, taskRow, type Context, type Input, type Task } from "../../host/src/domain.ts";
+import { canonical, decodeClient, encodeHost, type ClientFrame, type HostFrame, type Row } from "../../host/src/wire.ts";
+import { Dictation, findRecognizer, VOICE_LIMITS } from "../dictation.ts";
+import { Session, socketUrl, type View } from "../session.ts";
+
+const TOKEN = "pairing-token-0123456789";
+const BASE = "0123456789abcdef0123456789abcdef01234567";
+const CANDIDATE = { digest: "a".repeat(64), tree: BASE, diff: "b".repeat(64), files: "c".repeat(64) };
+const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+function clock() {
+  let now = 0;
+  const jobs = new Set<{ at: number; work: () => void }>();
+  return {
+    now: () => now,
+    later: (work: () => void, ms: number) => {
+      const job = { at: now + ms, work };
+      jobs.add(job);
+      return () => void jobs.delete(job);
+    },
+    run(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...jobs].filter((job) => job.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (next === undefined) break;
+        jobs.delete(next);
+        now = next.at;
+        next.work();
+      }
+      now = end;
+    },
+  };
+}
+
+class FakeSocket {
+  onopen: any = null;
+  onmessage: any = null;
+  onclose: any = null;
+  onerror: any = null;
+  closed = false;
+  sent: ClientFrame[] = [];
+  constructor(readonly url: string) {}
+  send(text: string) { this.sent.push(decodeClient(text)); }
+  close() { this.closed = true; }
+  host(frame: HostFrame) { this.onmessage?.({ data: encodeHost(frame) }); }
+  last(t: ClientFrame["t"]): any { return this.sent.findLast((frame) => frame.t === t); }
+}
+
+function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", broken = false) {
+  const time = clock();
+  const sockets: FakeSocket[] = [];
+  const views: View[] = [];
+  const session = new Session({
+    origin,
+    open: (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+    storage: {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        if (broken) throw new Error("quota");
+        map.set(key, value);
+      },
+      removeItem: (key) => void map.delete(key),
+    },
+    voice: {
+      view: { state: "off", reason: null, partial: "", seconds: 0 },
+      onchange: () => {}, allowMic: async () => {}, dictate: async () => "", stop: () => {},
+    },
+    later: time.later,
+    report: () => {},
+  });
+  session.port.subscribe((view) => void views.push(view));
+  return { session, port: session.port, time, sockets, views, map, view: () => views.at(-1)!, socket: () => sockets.at(-1)! };
+}
+
+function serve(socket: FakeSocket, rows: Row[], door: "person" | "frame" = "person") {
+  socket.onopen?.();
+  socket.host({ t: "welcome", proto: 1, epoch: "e1", door, capabilities: [] });
+  socket.host({ t: "snapshot", epoch: "e1", cursor: "c1", part: 0, parts: 1, rows });
+}
+async function paired(rows: Row[], door: "person" | "frame" = "person", map?: Map<string, string>) {
+  const made = rig(map);
+  const done = made.port.connect(TOKEN);
+  serve(made.socket(), rows, door);
+  await done;
+  return made;
+}
+async function until(ready: () => unknown) {
+  for (let turn = 0; turn < 200 && !ready(); turn++) await Bun.sleep(1);
+  expect(ready()).toBeTruthy();
+}
+const failure = (promise: Promise<unknown>): Promise<any> => promise.then(() => null, (error) => error);
+
+function advance(task: Task | null, input: Input, context: Partial<Context>): Task {
+  const result = step(task, input, { at: 1, door: "person", actor: "p1", ids: [], plan: null, subject: null, ...context });
+  if (!result.ok) throw new Error(result.code);
+  return result.task;
+}
+function deciding(id = "t1"): Task {
+  const run = `${id}-a`;
+  const decision = `${id}-d`;
+  let task = advance(null, { t: "start", text: "Fix slugs", repo: "orchard", base: BASE, route: "opus", branch: "smithers/auto" }, {
+    ids: [id, run], plan: { repo: "orchard", base: BASE, route: { id: "opus", provider: "anthropic" }, requirements: [] },
+  });
+  task = advance(task, { t: "acknowledge", task: id, revision: 1, run }, { door: "worker", actor: run });
+  task = advance(task, { t: "candidate", task: id, revision: 1, run, candidate: CANDIDATE }, { door: "host" });
+  return advance(task, { t: "propose", task: id, revision: 1, candidate: CANDIDATE.digest, branch: task.branch }, {
+    ids: [decision], subject: sha(canonical(applySubject(task, decision))),
+  });
+}
+const row = (task: Task): Row => ({ table: "task", id: task.id, rev: task.rev, row: JSON.parse(canonical(taskRow(task))) });
+const ROUTE: Row = {
+  table: "route", id: "opus", rev: 1, row: {
+    id: "opus", name: "Opus", provider: "anthropic", model: "m", effort: "high", account: "main", payer: "me",
+    destination: "api", role: "build", ready: true, reason: null,
+  },
+};
+const REPO: Row = {
+  table: "repo", id: "orchard", rev: 1, row: {
+    id: "orchard", name: "Orchard", base: BASE, branch: "main", excluded: 0, where: "This Mac", ready: true, reason: null,
+  },
+};
+const START = { text: "Fix slugs", repo: "orchard", base: BASE, route: "opus", branch: "smithers/auto" };
+
+describe("connection", () => {
+  test("only the page's own secure or loopback host is used", async () => {
+    expect(socketUrl("https://studio.example")).toBe("wss://studio.example/ws");
+    expect(socketUrl("http://127.0.0.1:4000")).toBe("ws://127.0.0.1:4000/ws");
+    expect(socketUrl("http://studio.example")).toBeNull();
+    expect(socketUrl("null")).toBeNull();
+    const made = rig(undefined, "http://studio.example");
+    expect((await failure(made.port.connect(TOKEN))).code).toBe("insecure");
+    expect(made.sockets).toHaveLength(0);
+  });
+
+  test("a split snapshot appears whole and is acknowledged after it is shown", async () => {
+    const made = rig();
+    const done = made.port.connect(TOKEN);
+    const socket = made.socket();
+    let acksWhenShown = -1;
+    made.port.subscribe((view) => {
+      if (view.status === "online") acksWhenShown = socket.sent.filter((frame) => frame.t === "ack").length;
+    });
+    socket.onopen();
+    expect(socket.sent).toEqual([expect.objectContaining({ t: "hello", token: TOKEN })]);
+    expect(socket.last("hello").resume).toBeUndefined();
+    socket.host({ t: "welcome", proto: 1, epoch: "e1", door: "person", capabilities: [] });
+    socket.host({ t: "snapshot", epoch: "e1", cursor: "c1", part: 0, parts: 2, rows: [row(deciding())] });
+    expect(made.view().tasks).toHaveLength(0);
+    expect(socket.last("ack")).toBeUndefined();
+    socket.host({ t: "snapshot", epoch: "e1", cursor: "c1", part: 1, parts: 2, rows: [ROUTE, REPO] });
+    await done;
+    expect([made.view().status, made.view().tasks.length, made.view().routes.length]).toEqual(["online", 1, 1]);
+    expect(acksWhenShown).toBe(0);
+    expect(socket.last("ack").cursor).toBe("c1");
+    expect(JSON.stringify([...made.map, made.views])).not.toContain(TOKEN);
+  });
+
+  test("a delta replaces one row, and a gap keeps the old page until a fresh snapshot", async () => {
+    const [one, two] = [deciding("t1"), deciding("t2")];
+    const made = await paired([row(one), row(two)]);
+    const first = made.socket();
+    const before = made.view().tasks;
+    const denied = advance(one, { t: "deny", task: "t1", revision: 1, decision: "t1-d" }, {});
+    first.host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [row(denied)] });
+    expect(made.view().tasks[0]?.decision).toBeNull();
+    expect(made.view().tasks[1]).toBe(before[1]!);
+    expect(first.last("ack").cursor).toBe("c2");
+
+    const abandoned = first.onmessage;
+    first.host({ t: "delta", epoch: "e1", from: "c9", to: "c10", changes: [] });
+    expect([made.view().status, made.view().tasks.length, first.closed]).toEqual(["offline", 2, true]);
+    made.time.run(500);
+    expect(made.sockets).toHaveLength(2);
+    abandoned({ data: encodeHost({ t: "delta", epoch: "e1", from: "c2", to: "c3", changes: [{ table: "task", id: "t1", rev: 9, row: null }] }) });
+    expect(made.view().tasks).toHaveLength(2);
+    serve(made.socket(), [row(denied), row(two)]);
+    expect(made.view().status).toBe("online");
+    expect(made.view().tasks[1]).toBe(before[1]!);
+    expect(made.socket().last("hello").resume).toBeUndefined();
+  });
+
+  test("rows that contradict the shared rules are refused without a retry loop", async () => {
+    const made = rig();
+    const done = failure(made.port.connect(TOKEN));
+    const bad = row(deciding());
+    serve(made.socket(), [{ ...bad, row: { ...bad.row, phase: "applied" } }]);
+    expect((await done).code).toBe("protocol");
+    made.time.run(60_000);
+    expect([made.sockets.length, made.view().tasks.length, made.view().status]).toEqual([1, 0, "offline"]);
+  });
+
+  test("a refused token is forgotten, and a newer attempt replaces an older one", async () => {
+    const made = rig();
+    const older = failure(made.port.connect(TOKEN));
+    const newer = failure(made.port.connect(`${TOKEN}-b`));
+    expect((await older).code).toBe("superseded");
+    made.socket().onopen();
+    made.socket().host({ t: "refused", req: "hello", code: "unauthenticated", detail: "Pair\u202e again" });
+    expect((await newer).message).toBe("Pair again");
+    expect(made.view().status).toBe("unpaired");
+    expect((await failure(made.port.reconnect())).code).toBe("unpaired");
+  });
+});
+
+describe("commands", () => {
+  test("acceptance, refusal and a lost answer stay distinct, and nothing is resent", async () => {
+    const made = await paired([ROUTE, REPO]);
+    const socket = made.socket();
+    const accepted = made.port.submit("task.start", START);
+    socket.host({ t: "accepted", req: socket.last("submit").req, run: "t9", seq: 4 });
+    expect(await accepted).toEqual({ task: "t9", seq: 4 });
+    expect(made.view().tasks).toHaveLength(0);
+
+    const refused = failure(made.port.submit("task.start", START));
+    socket.host({ t: "refused", req: socket.last("submit").req, code: "over_limit", detail: "Too much work" });
+    expect(await refused).toMatchObject({ code: "over_limit", uncertain: false });
+
+    const lost = failure(made.port.submit("task.start", START));
+    socket.onclose();
+    expect(await lost).toMatchObject({ code: "unknown_outcome", uncertain: true });
+    expect((await failure(made.port.submit("task.start", START))).code).toBe("offline");
+    made.time.run(500);
+    serve(made.socket(), [ROUTE, REPO]);
+    expect(made.socket().sent.map((frame) => frame.t)).toEqual(["hello", "ack"]);
+
+    const silent = failure(made.port.submit("task.start", START));
+    made.time.run(30_000);
+    expect((await silent).uncertain).toBe(true);
+  });
+
+  test("malformed, stale and unknown subjects never leave the page", async () => {
+    const made = await paired([ROUTE, REPO, row(deciding())]);
+    const attempts: [string, any, any?][] = [
+      ["task.press", { decision: "t1-d" }, { task: "t1", revision: 1 }],
+      ["task.start", { ...START, extra: 1 }],
+      ["task.start", { ...START, route: "ghost" }],
+      ["task.start", { ...START, branch: "main" }],
+      ["task.revise", { text: "More", route: "opus" }, { task: "t1", revision: 2 }],
+      ["task.stop", {}, { task: "t7", revision: 1 }],
+    ];
+    for (const [tag, payload, expected] of attempts) {
+      expect((await failure(made.port.submit(tag, payload, expected))).uncertain).toBe(false);
+    }
+    expect(made.socket().last("submit")).toBeUndefined();
+  });
+
+  test("a press needs a person, the shown digest and a current page", async () => {
+    const task = deciding();
+    const { id, subject } = task.decision!;
+    const made = await paired([row(task)]);
+    const pressed = made.port.press(id, subject);
+    await until(() => made.socket().last("press"));
+    made.socket().host({ t: "accepted", req: made.socket().last("press").req, run: "t1", seq: 7 });
+    expect(await pressed).toEqual({ task: "t1", seq: 7 });
+    expect((await failure(made.port.press(id, "d".repeat(64)))).code).toBe("stale_subject");
+    made.socket().host({ t: "resync", reason: "gap" });
+    expect((await failure(made.port.press(id, subject))).code).toBe("offline");
+
+    const frame = await paired([row(task)], "frame");
+    expect((await failure(frame.port.press(id, subject))).code).toBe("forbidden");
+    const forged = { ...task, decision: { ...task.decision!, subject: "e".repeat(64) } };
+    const lied = await paired([row(forged)]);
+    expect((await failure(lied.port.press(id, "e".repeat(64)))).code).toBe("stale_subject");
+    expect(lied.socket().last("press")).toBeUndefined();
+  });
+
+  test("blobs are assembled in order and verified", async () => {
+    const made = await paired([]);
+    const socket = made.socket();
+    const answer = async (offset: number, text: string, last: boolean) => {
+      await until(() => socket.last("blob")?.offset === offset);
+      socket.host({ t: "blobPart", req: socket.last("blob").req, offset, bytes: btoa(text), last });
+    };
+    const good = made.port.blob(sha("+added line"));
+    await answer(0, "+added", false);
+    await answer(6, " line", true);
+    expect(await good).toBe("+added line");
+    const bad = failure(made.port.blob(sha("expected")));
+    await answer(0, "tampered", true);
+    expect((await bad).code).toBe("unverified");
+  });
+});
+
+describe("drafts", () => {
+  const draft = (text: string, revision = 0) => ({ text, anchor: 1, head: 2, revision });
+
+  test("they survive a reload and stay hidden until a person pairs", async () => {
+    const made = await paired([]);
+    made.port.save("new", draft("hello"));
+    expect(made.port.draft("new")).toEqual(draft("hello"));
+    made.time.run(250);
+    expect(rig(made.map).port.draft("new")).toBeNull();
+    expect((await paired([], "frame", made.map)).port.draft("new")).toBeNull();
+    expect((await paired([], "person", made.map)).port.draft("new")).toEqual(draft("hello"));
+  });
+
+  test("a conflicting draft or revision is kept and returns later", async () => {
+    const one = await paired([]);
+    one.port.save("new", draft("first"));
+    one.time.run(250);
+    const two = await paired([], "person", one.map);
+    two.port.draft("new");
+    two.port.save("new", draft("from two"));
+    two.time.run(250);
+    one.port.save("new", draft("from one"));
+    one.time.run(250);
+    expect(one.view().notice).toContain("kept");
+    one.port.save("new", null);
+    one.time.run(250);
+    expect(one.view().notice).toBeNull();
+    expect(one.port.draft("new")?.text).toBe("from two");
+
+    for (const [text, revision] of [["old scope", 1], ["new scope", 2]] as const) {
+      one.port.save("task/t1", draft(text, revision));
+      one.time.run(250);
+    }
+    one.port.save("task/t1", null);
+    one.time.run(250);
+    expect(one.port.draft("task/t1")).toEqual(draft("old scope", 1));
+  });
+
+  test("a storage failure is reported and the text stays", () => {
+    const made = rig(undefined, undefined, true);
+    made.port.save("new", draft("keep me"));
+    made.time.run(250);
+    expect(made.view().notice).toContain("could not be saved");
+    expect(made.port.draft("new")?.text).toBe("keep me");
+  });
+});
+
+describe("dictation", () => {
+  function speech(options: { found?: string; permission?: string; missing?: boolean } = {}) {
+    const time = clock();
+    const made: any[] = [];
+    const seen = { checks: [] as any[], opened: 0, released: 0, gesture: true, hide: () => {}, permit: (_: string) => {} };
+    class Fake {
+      processLocally = false;
+      onstart: any; onresult: any; onerror: any; onend: any;
+      started = 0; stopped = 0; aborted = 0;
+      lang = ""; continuous = false; interimResults = false; maxAlternatives = 0;
+      constructor() { made.push(this); }
+      static async available(query: any) { seen.checks.push(query); return options.found ?? "available"; }
+      start() { this.started++; }
+      stop() { this.stopped++; }
+      abort() { this.aborted++; }
+    }
+    const voice = new Dictation({
+      recognizer: options.missing ? null : Fake, secure: true, lang: "en-US", gesture: () => seen.gesture,
+      openMic: async () => { seen.opened++; return [{ stop: () => void seen.released++ }]; },
+      permission: async (changed) => { seen.permit = changed; return options.permission ?? "granted"; },
+      onHidden: (hidden) => { seen.hide = hidden; },
+      now: time.now, later: time.later,
+    });
+    return { voice, time, made, seen };
+  }
+  const said = (...parts: [string, boolean][]) =>
+    ({ results: parts.map(([transcript, isFinal]) => Object.assign([{ transcript }], { isFinal })) });
+
+  test("loading checks local support only, and access is released at once", async () => {
+    const { voice, made, seen } = speech({ permission: "prompt" });
+    await voice.prepare();
+    expect(seen.checks).toEqual([{ langs: ["en-US"], processLocally: true }]);
+    expect([voice.view.state, seen.opened, made.length]).toEqual(["off", 0, 0]);
+    expect((await failure(voice.dictate())).message).toContain("Allow the microphone");
+    seen.gesture = false;
+    expect(await failure(voice.allowMic())).toBeInstanceOf(Error);
+    expect(seen.opened).toBe(0);
+    seen.gesture = true;
+    await voice.allowMic();
+    expect([voice.view.state, seen.opened, seen.released, made.length]).toEqual(["ready", 1, 1, 0]);
+  });
+
+  test("without local recognition there is no fallback service", async () => {
+    for (const options of [{ missing: true }, { found: "downloadable" }]) {
+      const { voice, made } = speech(options);
+      await voice.prepare();
+      expect(voice.view.state).toBe("unavailable");
+      expect((await failure(voice.dictate())).message).toContain("type");
+      expect(made).toHaveLength(0);
+    }
+    expect(findRecognizer({ webkitSpeechRecognition: class {} })).toBeNull();
+  });
+
+  test("a take shows partial text, ends once and ignores late callbacks", async () => {
+    const { voice, time, made } = speech();
+    await voice.prepare();
+    const first = voice.dictate();
+    const [take] = made;
+    const late = take.onresult;
+    expect([take.processLocally, take.started, voice.view.state]).toEqual([true, 1, "requesting"]);
+    take.onstart();
+    take.onresult(said(["fix the", true], [" slu", false]));
+    time.run(2_000);
+    expect(voice.view).toMatchObject({ state: "listening", partial: "fix the slu", seconds: 2 });
+    voice.stop();
+    voice.stop();
+    expect([take.stopped, voice.view.state]).toEqual([1, "ending"]);
+    take.onresult(said(["fix the", true], [" slugs", true]));
+    take.onend();
+    expect(await first).toBe("fix the slugs");
+    const second = failure(voice.dictate());
+    late(said(["delete everything", true]));
+    made[1].onstart();
+    made[1].onend();
+    expect((await second).message).toContain("No speech");
+    expect(voice.view).toMatchObject({ state: "ready", partial: "" });
+  });
+
+  test("hiding, revocation, refusal and time limits all release the microphone", async () => {
+    const { voice, time, made, seen } = speech();
+    await voice.prepare();
+    const hidden = voice.dictate();
+    made[0].onstart();
+    made[0].onresult(said(["kept words", true]));
+    seen.hide();
+    expect([await hidden, made[0].aborted]).toEqual(["kept words", 1]);
+
+    const endless = failure(voice.dictate());
+    made[1].onstart();
+    time.run(VOICE_LIMITS.listenMs + VOICE_LIMITS.endMs + 1_000);
+    expect(await endless).toBeInstanceOf(Error);
+    expect([made[1].stopped, made[1].aborted]).toEqual([1, 1]);
+
+    const revoked = failure(voice.dictate());
+    made[2].onstart();
+    seen.permit("denied");
+    expect((await revoked).message).toContain("removed");
+    expect(voice.view.state).toBe("off");
+    seen.permit("granted");
+    const refused = failure(voice.dictate());
+    made[3].onerror({ error: "service-not-allowed" });
+    expect((await refused).message).toContain("separate from microphone");
+  });
+});
