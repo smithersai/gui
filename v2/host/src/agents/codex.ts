@@ -65,7 +65,7 @@ class CodexSession implements Session {
       case "item/reasoning/summaryTextDelta": case "item/reasoning/textDelta": t.on({ t: "think", s: p.delta }); return
       case "item/commandExecution/outputDelta": t.on({ t: "out", id: p.itemId, s: p.delta }); return
       case "item/started": {
-        if (p.item.type === "agentMessage") { t.text = ""; return }
+        if (p.item.type === "agentMessage") { t.text = ""; t.on({ t: "part" }); return }
         const tool = toolOf(p.item)
         if (tool) t.on({ t: "tool", id: p.item.id, ...tool })
         return
@@ -139,7 +139,7 @@ function toolOf(i: any): { name: string; title: string } | undefined {
 }
 
 export const codex: AgentPort = {
-  id: "codex", name: "Codex",
+  id: "codex", name: "Codex", fenced: false,
   async detect() {
     const program = which("codex")
     if (!program) return { name: "Codex", state: "missing", models: [], why: "Install Codex, then sign in." }

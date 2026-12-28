@@ -104,7 +104,7 @@ test("a session recorded from the real Claude Code comes out as events", async (
   expect(calls.length).toBeGreaterThan(0)
   expect(events.flatMap((e) => e.t === "tool" ? [e.id] : [])).toEqual(calls); expect(events.flatMap((e) => e.t === "end" ? [e.id] : [])).toEqual(calls)
   expect(end).toEqual({ ok: true, text: lines.at(-1).result })
-  expect(events.map((e) => e.t === "text" ? e.s : "").join("")).toEndWith(lines.at(-1).result)
+  expect(events.map((e) => e.t === "text" ? e.s : "").join("")).toEndWith(lines.at(-1).result); expect(events.filter((e) => e.t === "part").length).toBeGreaterThan(1)
   expect(events.find((e) => e.t === "limit")).toMatchObject({ until: expect.any(Number) }); expect(events.find((e) => e.t === "spent")).toMatchObject({ usd: expect.any(Number) })
 })
 

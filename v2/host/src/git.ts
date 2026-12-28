@@ -135,6 +135,18 @@ export class Repo {
     })
   }
 
+  /**
+   * Joins two changes that start from the same commit. `clashes` names the files where both changed the
+   * same lines. Those files hold both versions between conflict marks.
+   */
+  async merge(base: string, ours: string, theirs: string): Promise<{ commit: string; clashes: string[] }> {
+    const r = await this.#exec(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", `--merge-base=${base}`, ours, theirs], { ok: [0, 1] })
+    const [tree, ...clashes] = Buffer.from(r.bytes).toString("utf8").split("\0").filter(Boolean)
+    return { commit: await this.run(["commit-tree", tree!, "-m", "Smithers merge", "-p", ours]), clashes }
+  }
+  /** Makes the folder exactly what a commit holds. Only for a worktree that the host made. */
+  async reset(commit: string): Promise<void> { await this.#exec(["reset", "--hard", "--quiet", commit]); await this.#exec(["clean", "-fdq"]) }
+
   /** Makes a separate folder at a commit. It shares the repository's objects, so it costs only its files. */
   async addWorktree(folder: string, at: string): Promise<Repo> {
     await inTurn(this.dir, () => this.#exec(["worktree", "add", "--detach", "--force", "--quiet", folder, at]))

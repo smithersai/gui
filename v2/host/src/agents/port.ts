@@ -2,6 +2,8 @@
 import type { AgentRow, Fault } from "../wire.ts"
 
 export type AgentEvent =
+  /** A new message of the agent begins. The words before it are complete. */
+  | { t: "part" }
   | { t: "text"; s: string }
   | { t: "think"; s: string }
   | { t: "tool"; id: string; name: string; title: string }
@@ -44,6 +46,8 @@ export interface Session {
 export interface AgentPort {
   readonly id: string
   readonly name: string
+  /** True when the host puts the whole agent in its own sandbox, because the agent has none. */
+  readonly fenced: boolean
   /** Asks the installed program what it can do. It never spends tokens. */
   detect(): Promise<Omit<AgentRow, "at">>
   open(options: Open): Promise<Session>

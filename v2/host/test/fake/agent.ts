@@ -27,6 +27,7 @@ const memory = (id: string) => join(home, `${vendor}-${id}.memory`)
 const recall = (id: string): string[] => existsSync(memory(id)) ? JSON.parse(readFileSync(memory(id), "utf8")) : []
 
 type Out = {
+  part(): void
   text(s: string): void; think(s: string): void; tool(id: string, name: string, input: any): void; end(id: string, ok: boolean, s: string): void
   permit(what: string): Promise<boolean>; done(text: string): void; fault(kind: string): void; stopped(): void
 }
@@ -46,7 +47,7 @@ async function act(session: string, prompt: string, out: Out): Promise<void> {
   const down = outage()
   if (down) return out.fault(down)
   let text = ""
-  const say = async (s: string) => { for (const word of s.match(/\S+\s*/g) ?? [s]) { if (cut.signal.aborted) return; text += word; out.text(word); await Bun.sleep(1) } }
+  const say = async (s: string) => { out.part(); for (const word of s.match(/\S+\s*/g) ?? [s]) { if (cut.signal.aborted) return; text += word; out.text(word); await Bun.sleep(1) } }
   const lines = prompt.split("\n").filter((l) => /^@[a-z]/.test(l))
   if (lines.length === 0) { await say(`ok: ${prompt.trim().split("\n").pop()}`); return cut.signal.aborted ? out.stopped() : out.done(text) }
   for (const line of lines) {
@@ -85,9 +86,10 @@ if (vendor === "claude") {
   const queue: string[] = []; let busy = false
   const result = (x: object) => send({ type: "result", session_id: id, usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: 0.001, ...x })
   const out: Out = {
+    part: () => send({ type: "stream_event", parent_tool_use_id: null, session_id: id, event: { type: "message_start" } }),
     text: (s) => send({ type: "stream_event", parent_tool_use_id: null, session_id: id, event: { type: "content_block_delta", delta: { type: "text_delta", text: s } } }),
     think: (s) => send({ type: "stream_event", parent_tool_use_id: null, session_id: id, event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: s } } }),
-    tool: (t, name, input) => { send({ type: "assistant", parent_tool_use_id: null, session_id: id, message: { content: [{ type: "tool_use", id: t, name, input }] } }); send({ type: "stream_event", parent_tool_use_id: null, session_id: id, event: { type: "message_start" } }) },
+    tool: (t, name, input) => { send({ type: "assistant", parent_tool_use_id: null, session_id: id, message: { content: [{ type: "tool_use", id: t, name, input }] } }) },
     end: (t, ok, s) => send({ type: "user", parent_tool_use_id: null, session_id: id, message: { role: "user", content: [{ type: "tool_result", tool_use_id: t, content: s, is_error: !ok }] } }),
     permit: (what) => new Promise((r) => { const q = crypto.randomUUID(); asks.set(q, r); send({ type: "control_request", request_id: q, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: what } } }) }),
     done: (text) => result({ subtype: "success", is_error: false, stop_reason: "end_turn", result: text }),
@@ -107,6 +109,7 @@ if (vendor === "claude") {
   const note = (method: string, params: object) => send({ method, params: { threadId: thread, turnId: turn, ...params } })
   const finish = (status: string, error: unknown = null) => note("turn/completed", { turn: { id: turn, status, error, items: [] } })
   const out: Out = {
+    part: () => note("item/started", { item: { type: "agentMessage", id: "m", text: "" } }),
     text: (s) => note("item/agentMessage/delta", { itemId: "m", delta: s }), think: (s) => note("item/reasoning/summaryTextDelta", { itemId: "r", delta: s, summaryIndex: 0 }),
     tool: (t, name, input) => note("item/started", { item: { type: "commandExecution", id: t, command: input.command ?? `${name} ${input.file_path ?? ""}`, status: "inProgress" } }),
     end: (t, ok, s) => note("item/completed", { item: { type: "commandExecution", id: t, command: "", status: ok ? "completed" : "failed", exitCode: ok ? 0 : 1, aggregatedOutput: s } }),
@@ -121,7 +124,7 @@ if (vendor === "claude") {
     switch (m.method) {
       case "initialize": return ok({ userAgent: "fake" })
       case "account/read": return ok({ account: { type: "chatgpt", email: "someone@example.com" }, requiresOpenaiAuth: true })
-      case "model/list": return ok({ data: [{ model: "gpt-6.3-astra", displayName: "Astra", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }, { model: "gpt-6-luna", displayName: "Luna", hidden: false, supportedReasoningEfforts: [] }] })
+      case "model/list": return ok({ data: [{ model: "gpt-6.3-astra", displayName: "Astra", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }, { model: "gpt-6.1-sol", displayName: "Sol", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] }, { model: "gpt-6-luna", displayName: "Luna", hidden: false, supportedReasoningEfforts: [] }] })
       case "thread/start": case "thread/resume": { thread = m.params.threadId ?? crypto.randomUUID(); const s = m.params.config?.mcp_servers?.smithers; if (s) mcp = { url: s.url, headers: s.http_headers }; return ok({ thread: { id: thread } }) }
       case "turn/start": turn = crypto.randomUUID(); ok({ turn: { id: turn } }); note("turn/started", { turn: { id: turn } }); void act(thread, m.params.input[0].text, out); return
       case "turn/steer": steered.push(m.params.input[0].text); return ok({ turnId: turn })
@@ -134,6 +137,7 @@ if (vendor === "claude") {
   const update = (u: object) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: id, update: u } })
   const reply = (result: unknown) => send({ jsonrpc: "2.0", id: prompt, result })
   const out: Out = {
+    part: () => {},
     text: (s) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: s } }), think: (s) => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: s } }),
     tool: (t, name, input) => update({ sessionUpdate: "tool_call", toolCallId: t, title: input.command ?? `${name} ${input.file_path ?? ""}`, kind: "execute", status: "pending" }),
     end: (t, ok, s) => update({ sessionUpdate: "tool_call_update", toolCallId: t, status: ok ? "completed" : "failed", content: [{ type: "content", content: { type: "text", text: s } }] }),

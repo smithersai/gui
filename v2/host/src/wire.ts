@@ -41,7 +41,8 @@ export type Ask = {
 export type Fault = "limit" | "busy" | "signin" | "missing" | "network" | "context" | "model" | "refused" | "stopped" | "crash"
 export type AgentRow = {
   name: string; at: number; state: "ready" | "cooling" | "signedout" | "missing" | "checking"
-  until?: number; models: { id: string; name: string; efforts: string[] }[]; why?: string; version?: string
+  /** `used` is the part of the plan's limit that is gone, from 0 to 1. `until` is when a rest or a limit ends. */
+  used?: number; until?: number; models: { id: string; name: string; efforts: string[] }[]; why?: string; version?: string
 }
 export type Use = { agent: string; model: string; effort?: string }
 export type Route = { title: string; at: number; use: Use[]; pinned: boolean }
@@ -72,6 +73,13 @@ export type ClientFrame =
 
 export const MAX_FRAME = 8 * 1024 * 1024
 export const PAGE = 200
+
+/** Who asks the host to do something. The host sets it. A caller cannot claim it. */
+export type Actor =
+  | { kind: "person"; client: string }
+  | { kind: "talk"; space: string }
+  | { kind: "step"; space: string; run: string; step: string }
+  | { kind: "outside"; name: string }
 
 /** A refusal that a person can read. `code` is for programs. */
 export class Refusal extends Error {

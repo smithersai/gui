@@ -75,7 +75,7 @@ class ClaudeSession implements Session {
         if (helper) return
         if (d?.type === "text_delta") { t.text += d.text; t.on({ t: "text", s: d.text }) }
         else if (d?.type === "thinking_delta" && d.thinking) t.on({ t: "think", s: d.thinking })
-        else if (m.event?.type === "message_start") t.text = ""
+        else if (m.event?.type === "message_start") { t.text = ""; t.on({ t: "part" }) }
         return
       }
       case "assistant":
@@ -141,7 +141,7 @@ const textOf = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c?.type === "text" ? c.text : `[${c?.type}]`).join("\n") : ""
 
 export const claude: AgentPort = {
-  id: "claude", name: "Claude",
+  id: "claude", name: "Claude", fenced: false,
   async detect() {
     const program = which("claude")
     if (!program) return { name: "Claude", state: "missing", models: [], why: "Install Claude Code, then sign in." }

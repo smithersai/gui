@@ -115,7 +115,7 @@ const said = (error: unknown): string => {
 
 function acp(maker: Maker): AgentPort {
   return {
-    id: maker.id, name: maker.name,
+    id: maker.id, name: maker.name, fenced: true,
     async detect() {
       const program = which(maker.program)
       if (!program) return { name: maker.name, state: "missing", models: [], why: maker.install }
