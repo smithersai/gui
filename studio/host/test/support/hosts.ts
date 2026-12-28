@@ -1,7 +1,7 @@
 /** Starts whole hosts as processes, so a test can end one with SIGKILL and start the next. */
 import { type ChildProcess, spawn } from "node:child_process"
 import { existsSync, readFileSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { git, makeProject } from "./scripted.ts"
 
 export interface Host {
@@ -15,7 +15,7 @@ export interface Host {
 /** `delay` is how long the scripted model thinks. The caller ends the host with `kill`. */
 export async function launch(home: string, project: string, delay: number): Promise<Host> {
   const child = spawn(process.execPath, ["--no-install", join(import.meta.dir, "host-process.ts"), home, project, String(delay)], {
-    stdio: ["ignore", "pipe", "inherit"], env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: process.env.TMPDIR ?? "/tmp" }
+    stdio: ["ignore", "pipe", "inherit"], env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
   })
   const ended = new Promise<void>((done) => child.once("exit", () => done()))
   const line = await new Promise<string>((done, fail) => {

@@ -2,7 +2,7 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { type ChildProcess, spawn } from "node:child_process"
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fingerprint, makeProject, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
@@ -22,9 +22,10 @@ interface Result {
   readonly err: string
 }
 function begin(home: string, ...words: string[]): { readonly child: ChildProcess; readonly result: Promise<Result>; readonly out: () => string } {
-  // HOME is the fixture too, so no command can find this computer's own accounts.
+  // HOME is a folder of the fixture, so no command can find this computer's own accounts. Bun writes its cache
+  // there before the program runs, so it cannot be the Studio folder.
   const child = spawn(BUN, ["--no-install", MAIN, ...words, "--home", home], {
-    env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: process.env.TMPDIR ?? "/tmp" }
+    env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
   })
   let out = ""
   let err = ""
