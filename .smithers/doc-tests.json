@@ -1,0 +1,5 @@
+{
+  "web/README.md": [
+    "web/scripts/overlay-workbench.test.mjs"
+  ]
+}
