@@ -1,0 +1,6 @@
+node_modules
+zig-out/
+.zig-cache/
+*.tsbuildinfo
+/ui/dist/
+/native/.build/
