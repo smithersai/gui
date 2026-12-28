@@ -1,0 +1,156 @@
+//! The native app. It needs no options.
+//!
+//! `--home PATH` selects another private folder, which tests and demonstrations use.
+
+#[cfg(target_family = "wasm")]
+fn main() {}
+
+#[cfg(unix)]
+fn main() -> std::process::ExitCode {
+    app::run()
+}
+
+#[cfg(unix)]
+mod app {
+    use std::cell::RefCell;
+    use std::env;
+    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
+    use std::rc::Rc;
+
+    use gpui::{App, KeyBinding, Menu, MenuItem, actions};
+    use studio_app::{Host, Limits, Live, Program, show};
+    use studio_ui::window::Assets;
+
+    actions!(studio, [CloseWindow, Quit]);
+
+    pub fn run() -> ExitCode {
+        let Some(home) = home() else {
+            eprintln!("Usage: smithers-studio [--home PATH]");
+            return ExitCode::from(2);
+        };
+        let opened = prepare(&home);
+        let (live, inbox, _lock) = match opened {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                eprintln!("Smithers Studio is already open.");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("The Studio folder cannot be used ({}).", error.kind());
+                return ExitCode::FAILURE;
+            }
+        };
+        gpui_platform::application()
+            .with_assets(Assets)
+            .run(move |cx| {
+                menus(cx);
+                let port = Rc::new(RefCell::new(live));
+                let leaving = port.clone();
+                cx.on_app_quit(move |_| {
+                    leaving.borrow_mut().close();
+                    async {}
+                })
+                .detach();
+                cx.on_window_closed(|cx, _| cx.quit()).detach();
+                let shown = show(cx, port, inbox);
+                cx.spawn(async move |cx| {
+                    if let Err(error) = shown.await {
+                        eprintln!("The Studio window could not be shown: {error}");
+                        cx.update(|cx| cx.quit());
+                    }
+                })
+                .detach();
+                cx.activate(true);
+            });
+        ExitCode::SUCCESS
+    }
+
+    type Opened = (Live, async_channel::Receiver<studio_app::Message>, File);
+
+    fn prepare(home: &Path) -> io::Result<Opened> {
+        let folder = home.join("app");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)?;
+        // Two windows over one draft folder would overwrite each other's text.
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(folder.join("lock"))?;
+        lock.try_lock()?;
+        let (program, helper) = parts();
+        let host = Host {
+            home: home.to_owned(),
+            program,
+        };
+        let (live, inbox) = Live::open(host, folder, helper, Limits::HELPER)?;
+        Ok((live, inbox, lock))
+    }
+
+    fn home() -> Option<PathBuf> {
+        let mut words = env::args_os().skip(1);
+        let home = match (words.next(), words.next(), words.next()) {
+            (None, ..) => env::home_dir()?.join("Library/Application Support/Smithers Studio"),
+            (Some(name), Some(path), None) if name == "--home" => PathBuf::from(path),
+            _ => return None,
+        };
+        home.is_absolute().then_some(home)
+    }
+
+    /// The host and the dictation helper. A bundle carries its own, and a development build uses the
+    /// checkout that it was built from.
+    fn parts() -> (Option<Program>, Option<PathBuf>) {
+        let exists = |path: PathBuf| path.exists().then_some(path);
+        let contents = env::current_exe()
+            .ok()
+            .and_then(|path| Some(path.canonicalize().ok()?.parent()?.parent()?.to_owned()))
+            .filter(|path| path.join("Info.plist").exists());
+        if let Some(contents) = contents {
+            let program = Program {
+                bun: contents.join("Helpers/bun"),
+                entry: contents.join("Resources/studio/host/src/main.ts"),
+            };
+            return (
+                Some(program),
+                exists(contents.join("Helpers/StudioDictation")),
+            );
+        }
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/src/main.ts");
+        let bun = env::home_dir()
+            .map(|home| home.join(".bun/bin/bun"))
+            .and_then(exists);
+        let bun = bun.or_else(|| {
+            let folders = env::var_os("PATH")?;
+            env::split_paths(&folders).find_map(|folder| exists(folder.join("bun")))
+        });
+        let entry = entry.canonicalize().ok();
+        (
+            bun.zip(entry).map(|(bun, entry)| Program { bun, entry }),
+            None,
+        )
+    }
+
+    fn menus(cx: &mut App) {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &CloseWindow, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
+        cx.set_menus([
+            Menu::new("Smithers").items([MenuItem::action("Quit Smithers", Quit)]),
+            Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+        ]);
+    }
+}

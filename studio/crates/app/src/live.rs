@@ -1,0 +1,314 @@
+//! The page's [`Port`] on a real host.
+
+use std::fs::{DirBuilder, File};
+use std::io::{self, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender, unbounded};
+use studio_link::{Local, Lost, Observation, Reason, SendError, Session, Ticket};
+use studio_model::{Command, Model, Status};
+use studio_ui::{Draft, Event, Microphone, Port};
+use studio_wire::Token;
+
+use crate::drafts::Drafts;
+use crate::host::Host;
+use crate::voice::{Limits, Report, Voice};
+
+const BUILD: &str = concat!("native-", env!("CARGO_PKG_VERSION"));
+/// Waits before each automatic try. After the last one the person decides.
+const RETRIES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+/// A connection that lasted this long makes the next loss a new problem.
+const SETTLED: Duration = Duration::from_secs(10);
+
+/// An answer from another thread, for [`Live::handle`].
+pub enum Message {
+    /// The outcome of one search for the host. The number tells a late answer from the current one.
+    Host(u64, Result<(PathBuf, Token), String>),
+    Saved {
+        task: Option<String>,
+        sequence: u64,
+        result: Result<(), String>,
+    },
+    Voice(Report),
+}
+
+pub struct Live {
+    session: Session,
+    host: Host,
+    drafts: Drafts,
+    voice: Voice,
+    inbox: Sender<Message>,
+    client: String,
+    search: u64,
+    searching: bool,
+    retries: usize,
+    live_since: Option<Instant>,
+}
+
+type Events = Vec<Event<Ticket>>;
+
+impl Live {
+    /// Reads the saved drafts. `folder` belongs to this app alone, and `helper` is `StudioDictation`.
+    pub fn open(
+        host: Host,
+        folder: PathBuf,
+        helper: Option<PathBuf>,
+        limits: Limits,
+    ) -> io::Result<(Self, Receiver<Message>)> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)?;
+        // Every sender either follows one press or is coalesced, so this queue stays short.
+        let (inbox, messages) = unbounded();
+        let saved = inbox.clone();
+        let drafts = Drafts::open(
+            folder.join("drafts"),
+            Box::new(move |task, sequence, result| {
+                let _ = saved.try_send(Message::Saved {
+                    task,
+                    sequence,
+                    result,
+                });
+            }),
+        )?;
+        let heard = inbox.clone();
+        let voice = Voice::new(
+            helper,
+            limits,
+            Arc::new(move |report| {
+                let _ = heard.try_send(Message::Voice(report));
+            }),
+        );
+        let live = Self {
+            session: Session::default(),
+            host,
+            drafts,
+            voice,
+            inbox,
+            client: random()?,
+            search: 0,
+            searching: false,
+            retries: 0,
+            live_since: None,
+        };
+        Ok((live, messages))
+    }
+
+    /// Looks for the host and asks what dictation can do. Both answer later.
+    pub fn begin(&mut self) {
+        self.voice.probe();
+        self.look(Duration::ZERO);
+    }
+
+    /// Leaves the host, ends a recording and writes every waiting draft.
+    pub fn close(&mut self) {
+        self.search += 1;
+        let _ = self.session.disconnect();
+        self.voice.close();
+        self.drafts.close();
+    }
+
+    fn look(&mut self, wait: Duration) {
+        self.search += 1;
+        self.searching = true;
+        let (host, inbox, search) = (self.host.clone(), self.inbox.clone(), self.search);
+        thread::spawn(move || {
+            thread::sleep(wait);
+            let _ = inbox.try_send(Message::Host(search, host.reach()));
+        });
+    }
+
+    /// Applies an answer. The page gets the events, and new connection events need a loop of their own.
+    pub fn handle(&mut self, message: Message) -> (Events, Option<studio_link::Events>) {
+        match message {
+            Message::Host(search, _) if search != self.search => (Vec::new(), None),
+            Message::Host(_, found) => {
+                self.searching = false;
+                match found.and_then(|(socket, token)| self.connect(socket, token)) {
+                    Ok((events, lost)) => (forget(lost), Some(events)),
+                    Err(message) => (vec![Event::Notice(message), Event::Updated], None),
+                }
+            }
+            Message::Saved {
+                task,
+                sequence,
+                result,
+            } => (
+                vec![Event::Saved {
+                    task,
+                    sequence,
+                    result,
+                }],
+                None,
+            ),
+            Message::Voice(report) => {
+                let events = match self.voice.accept(report) {
+                    None => Vec::new(),
+                    Some(None) => vec![Event::Updated],
+                    Some(Some((id, event))) => vec![Event::Speech { id, event }],
+                };
+                (events, None)
+            }
+        }
+    }
+
+    fn connect(
+        &mut self,
+        socket: PathBuf,
+        token: Token,
+    ) -> Result<(studio_link::Events, Lost), String> {
+        let problem = "This app could not prepare a connection to the host.";
+        let local = Local {
+            socket,
+            build: BUILD.into(),
+            client: self.client.clone(),
+            token,
+            patience: Local::PATIENCE,
+        };
+        let prefix = random().map_err(|_| problem)?;
+        Ok(self
+            .session
+            .connect(local.connect(&prefix).map_err(|_| problem)?))
+    }
+
+    /// Applies one event of a connection.
+    pub fn receive(&mut self, event: studio_link::Event) -> Events {
+        let seen = self.session.receive(event);
+        if self.session.status() == Status::Live {
+            self.live_since.get_or_insert_with(Instant::now);
+        }
+        match seen {
+            None => Vec::new(),
+            Some(Observation::Updated) => vec![Event::Updated],
+            Some(Observation::Accepted { ticket, task }) => vec![Event::Accepted { ticket, task }],
+            Some(Observation::Refused { ticket, detail, .. }) => {
+                vec![Event::Refused { ticket, detail }]
+            }
+            Some(Observation::Text { ticket, text }) => vec![Event::Text {
+                ticket,
+                result: Ok(text),
+            }],
+            Some(Observation::TextFailed { ticket, error }) => {
+                vec![Event::Text {
+                    ticket,
+                    result: Err(error.to_string()),
+                }]
+            }
+            Some(Observation::Ended { reason, lost }) => {
+                let mut events = forget(lost);
+                events.extend(self.after(&reason).map(Event::Notice));
+                events.push(Event::Updated);
+                events
+            }
+        }
+    }
+
+    /// Decides what follows a lost connection. A sentence means that the person decides.
+    fn after(&mut self, reason: &Reason) -> Option<String> {
+        if self
+            .live_since
+            .take()
+            .is_some_and(|since| since.elapsed() >= SETTLED)
+        {
+            self.retries = 0;
+        }
+        let broken = matches!(
+            reason,
+            Reason::Closed | Reason::Failed(_) | Reason::TimedOut
+        );
+        if !broken {
+            // The host answered and refused, or speaks another protocol. Asking again changes nothing.
+            return Some(reason.to_string());
+        }
+        if *reason == Reason::Closed && !self.host.crashed() {
+            return Some("The Studio host was stopped. Reconnect to start it again.".into());
+        }
+        let Some(wait) = RETRIES.get(self.retries) else {
+            return Some(format!("{reason} Reconnect to try again."));
+        };
+        self.retries += 1;
+        self.look(*wait);
+        None
+    }
+}
+
+/// Tells the page about every request that will get no answer.
+fn forget(lost: Lost) -> Events {
+    let texts = lost.texts.into_iter().map(|ticket| Event::Text {
+        ticket,
+        result: Err("The connection ended while this was loading. Open it again.".into()),
+    });
+    lost.commands
+        .into_iter()
+        .map(Event::Unknown)
+        .chain(texts)
+        .collect()
+}
+
+/// 32 hexadecimal digits that nobody can guess.
+fn random() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn said(error: SendError) -> String {
+    error.to_string()
+}
+
+impl Port for Live {
+    type Ticket = Ticket;
+
+    fn model(&self) -> &Model {
+        self.session.model()
+    }
+
+    fn send(&mut self, command: Command<'_>) -> Result<Ticket, String> {
+        self.session.send(command).map_err(said)
+    }
+
+    fn read_text(&mut self, digest: &str) -> Result<Ticket, String> {
+        self.session.read_text(digest).map_err(said)
+    }
+
+    fn reconnect(&mut self) -> Result<(), String> {
+        if !self.searching {
+            self.retries = 0;
+            self.look(Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    fn restore(&self, task: Option<&str>) -> Option<Draft> {
+        self.drafts.get(&task.map(str::to_owned))
+    }
+
+    fn save(&mut self, task: Option<&str>, draft: &Draft, sequence: u64) -> Result<(), String> {
+        self.drafts.save(task.map(str::to_owned), draft, sequence)
+    }
+
+    fn microphone(&self) -> Microphone {
+        self.voice.microphone()
+    }
+
+    fn request_permission(&mut self) -> Result<(), String> {
+        self.voice.allow()
+    }
+
+    fn start_listening(&mut self, id: u64) -> Result<(), String> {
+        self.voice.listen(id)
+    }
+
+    fn stop_listening(&mut self, id: u64) {
+        self.voice.stop(id);
+    }
+}

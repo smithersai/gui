@@ -1,12 +1,13 @@
 # Studio
 
-Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host runs today and serves the browser surface. The native app is not finished.
+Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host, the browser surface and the native app run from this checkout. There is no signed download yet.
 
 | Path | Contents |
 |---|---|
 | `host/` | The host program and its TypeScript modules for tasks, storage, Git, speech and routing |
 | `web/` | The browser surface that the host serves |
-| `crates/` | Rust code for native and browser targets, including `studio-wire` |
+| `crates/` | The native app and its Rust libraries, which also compile for `wasm32` |
+| `mac/` | The [dictation helper](mac/README.md) for macOS |
 | `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
 | `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
 
@@ -36,6 +37,20 @@ bun src/main.ts serve
 - `logs/host.jsonl` holds identifiers, codes and durations. Requests, source, names and paths never enter it.
 - Every model that `settings.json` allows can read the folders you list there. Models propose text edits and run no commands.
 
+## Run the native app
+
+Write and review the settings with `init` first, as shown above. Then run this from `studio` with the Rust toolchain from [Run the checks](#run-the-checks).
+
+```sh
+cargo run --locked --release -p studio-app
+```
+
+- The app joins the running host or starts one. The host keeps working after you quit the app, and `bun src/main.ts stop` ends it.
+- If the host crashes, the app starts it again. If you stop the host, the app waits until you choose **Reconnect**.
+- Drafts are saved on this Mac as you type and return after a restart.
+- Every step works from the keyboard. Use Tab to move and Return to activate.
+- Dictation needs the `StudioDictation` helper inside an app bundle. A development build shows **Mic off**, and typing works.
+
 ## Tasks
 
 The host accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. The [task rules](protocol/TASKS.md) define every payload and refusal.
@@ -55,7 +70,7 @@ The `git` module gives each attempt its own checkout. Applying an approved chang
 
 ## Run the checks
 
-You need Bun 1.4.1 and rustup. Run each block from the repository root. The first run downloads dependencies.
+You need Bun 1.4.1 and rustup. Run each block from the repository root. The first run downloads dependencies. The Rust tests start the real host, so install the host dependencies first.
 
 ```sh
 cd studio/host
@@ -93,7 +108,8 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ## Limitations
 
-- There is no native app or dictation yet. The browser surface needs the host on the same Mac.
+- There is no app bundle yet, so a development build has no dictation. The browser surface needs the host on the same Mac.
+- `init` is the only way to add a repository. The app has no settings screen.
 - The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio does not switch to another one by itself.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.

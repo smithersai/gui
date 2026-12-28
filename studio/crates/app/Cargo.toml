@@ -1,0 +1,30 @@
+[package]
+name = "studio-app"
+version = "0.1.0"
+description = "The native Smithers Studio application"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "studio_app"
+
+[[bin]]
+name = "smithers-studio"
+path = "src/main.rs"
+
+# The browser surface has its own entry, so this crate is empty for wasm32.
+[target.'cfg(unix)'.dependencies]
+async-channel = "=2.5.0"
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.11.3"
+studio-link = { path = "../link" }
+studio-model = { path = "../model" }
+studio-ui = { path = "../ui" }
+studio-wire = { path = "../wire" }
+
+[target.'cfg(unix)'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

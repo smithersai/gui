@@ -547,7 +547,7 @@ impl<P: Port> WorkingPage<P> {
                     }),
                 ))
                 .child(primary(
-                    button(
+                    control(
                         "review-decision",
                         "Review decision…",
                         enabled,
@@ -581,7 +581,7 @@ impl<P: Port> WorkingPage<P> {
         } else {
             let enabled = ready && task.phase == Phase::Review;
             actions = actions.child(primary(
-                button(
+                control(
                     "propose",
                     "Create branch…",
                     enabled,
@@ -657,7 +657,7 @@ impl<P: Port> WorkingPage<P> {
             body = body.child(note(retry).text_color(rgb(RED)));
         }
         let press = primary(
-            button(
+            control(
                 "confirm-local",
                 "Create local branch",
                 true,

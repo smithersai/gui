@@ -295,7 +295,17 @@ impl<P: Port> WorkingPage<P> {
             }
         })
         .detach();
-        cx.on_focus_lost(window, Self::deactivate).detach();
+        // A control can disappear once it is used. The keyboard then continues from the page.
+        cx.on_focus_lost(window, |page, window, cx| {
+            if page.recording.as_ref().is_some_and(|r| r.stopping) {
+                // The person pressed Stop, so they still wait for their words in this draft.
+                page.editor.focus(window, cx);
+            } else {
+                page.deactivate(window, cx);
+                window.focus(&page.root, cx);
+            }
+        })
+        .detach();
         cx.on_release(|page, _| page.stop_recording()).detach();
         Self {
             port,

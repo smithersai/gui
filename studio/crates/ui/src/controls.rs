@@ -43,7 +43,9 @@ pub(super) fn heading(text: &str) -> Stateful<Div> {
         .child(text.to_owned())
 }
 
-pub(super) fn button(
+/// The shape and behavior of every button. GPUI allows one hover style for each element, so
+/// [`button`] and [`primary`] each add their own.
+pub(super) fn control(
     id: impl Into<ElementId>,
     label: impl Into<String>,
     enabled: bool,
@@ -70,16 +72,28 @@ pub(super) fn button(
             .tab_stop(true)
             .cursor_pointer()
             .on_click(action)
-            .hover(|s| s.bg(rgb(WASH)))
-            .active(|s| s.bg(rgb(RULE)))
             .focus_visible(|s| s.border_2().border_color(rgb(INK)))
     } else {
         base.aria_description("Unavailable").text_color(rgb(DIM))
     }
 }
 
-pub(super) fn primary(button: Stateful<Div>, enabled: bool) -> Stateful<Div> {
-    let base = button.px(px(20.)).flex_none().min_w(px(92.));
+pub(super) fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    enabled: bool,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    control(id, label, enabled, action).when(enabled, |button| {
+        button
+            .hover(|s| s.bg(rgb(WASH)))
+            .active(|s| s.bg(rgb(RULE)))
+    })
+}
+
+/// Turns a [`control`] into the one action that the page recommends.
+pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    let base = control.px(px(20.)).flex_none().min_w(px(92.));
     if enabled {
         base.border_color(rgb(INK))
             .bg(rgb(YELLOW))
@@ -815,7 +829,7 @@ impl<P: Port> WorkingPage<P> {
                         "Allow access, then press Dictate or hold F8 to speak.",
                     ))
                     .child(row().child(primary(
-                        button(
+                        control(
                             "allow",
                             "Allow microphone",
                             ready,
@@ -1104,7 +1118,7 @@ impl<P: Port> WorkingPage<P> {
             None => "Start",
         };
         let enabled = blocked.is_none();
-        let submit = button(
+        let submit = control(
             "submit",
             label,
             enabled,

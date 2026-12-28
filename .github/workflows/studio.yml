@@ -65,6 +65,14 @@ jobs:
         with:
           submodules: false
           persist-credentials: false
+      # The native tests start the real host and use the page against it.
+      - name: Install Bun (pinned)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.1"
+      - name: Install host dependencies
+        working-directory: studio/host
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Install Rust (pinned)
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
       - name: Check Rust formatting
