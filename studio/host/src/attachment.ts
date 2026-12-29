@@ -33,6 +33,8 @@
  *   to another route is out of reach at once.
  * - It cannot confirm or decline a branch, choose a repository, base, route or branch name, or reach
  *   settings, accounts, files or logs. Those tools do not exist here.
+ * - `followup` is a permission of its own, and no other permission includes it. The harness sends only the
+ *   new message. The host adds it to the request and never shows the harness what was asked before.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
  * Revocation closes the connection and stops new work. Work that the host already accepted continues, and
@@ -54,7 +56,7 @@ export const PAGE_SIZE = 20;
 /** The longest answer to one wait. It stays below the time after which common harnesses give up. */
 export const WAIT_MS = 25_000;
 /** What a person may allow in addition to reading status. */
-export const PERMISSIONS = ["text", "start", "revise", "stop", "recheck", "propose"] as const;
+export const PERMISSIONS = ["text", "start", "revise", "followup", "stop", "recheck", "propose"] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 export interface Grant {
@@ -177,6 +179,14 @@ const TOOLS: readonly Tool[] = [
     required: ["key", "task", "text"],
   },
   {
+    name: "followup",
+    title: "Follow up on a task",
+    description: "Adds text to the request of a task and starts its work again on the same route, also while the model " +
+      "is still working. Send only the new message, because Studio keeps everything that was asked before. It is " +
+      "refused after a stop, while the person decides about a branch and after the person approved one.",
+    required: ["key", "task", "text"],
+  },
+  {
     name: "stop",
     title: "Stop a task",
     description: "Asks the running work of a task to stop. Read the status to see when it has ended.",
@@ -286,24 +296,28 @@ const nameOf = (task: string, revision: number): string => `${task}@${revision}`
 const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
 
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
-function nextStep({ blocked, phase, problem }: TaskRow, may: readonly Permission[]): string {
+function nextStep({ applied, blocked, phase, problem }: TaskRow, may: readonly Permission[]): string {
   const revise = may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.";
+  // Named only where the host accepts one, so never after a stop, an open decision or an approval.
+  const canFollowUp = may.includes("followup") && applied === null;
+  const correct = canFollowUp ? "Call task__followup to say what to correct." : revise;
+  const add = canFollowUp ? " To add something to the request, call task__followup." : "";
   switch (phase) {
     case "starting":
     case "working":
-      return "The model is working. Call task__wait.";
+      return `The model is working. Call task__wait.${add}`;
     case "checking":
-      return "The change is being checked. Call task__wait.";
+      return `The change is being checked. Call task__wait.${add}`;
     case "applying":
       return "Studio is creating the branch. Call task__wait.";
     case "stopping":
       return "The work is stopping. Call task__wait.";
     case "review":
-      if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${revise}`;
+      if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
       if (problem !== null) return "The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.";
-      return may.includes("propose")
+      return (may.includes("propose")
         ? "The change is ready and nothing is running. To ask the person for its branch, call task__propose with this candidate."
-        : "The change is ready and nothing is running. The person can create its branch in Studio.";
+        : "The change is ready and nothing is running. The person can create its branch in Studio.") + add;
     case "deciding":
       return "The person decides about the branch in Studio. You cannot. Call task__wait only if you need the decision.";
     case "applied":
@@ -311,7 +325,7 @@ function nextStep({ blocked, phase, problem }: TaskRow, may: readonly Permission
     case "stopped":
       return `The task was stopped. ${revise}`;
     case "failed":
-      return `There is no change. The problem says why. ${revise}`;
+      return `There is no change. The problem says why. ${correct}`;
     case "unknown":
       return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio.";
   }
@@ -397,7 +411,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
 
   /**
    * Submits one command. Everything in it comes from the grant or from the arguments and never from newer
-   * state, so a repeat has the same content and the store returns its first answer.
+   * state, so a repeat has the same content and the store returns its first answer. For the same reason only
+   * the host judges the phase. A check here would refuse the repeat of a follow-up that was accepted.
    */
   async function change(name: Change, args: Arguments): Promise<Answer> {
     const { candidate = "", key = "", task = "", text = "" } = args;
@@ -409,6 +424,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     const payloads: Record<Change, JsonObject> = {
       start: { text, repo, base, route, branch: AUTO_BRANCH },
       revise: { text, route },
+      followup: { text, route },
       stop: {},
       recheck: { candidate },
       propose: { candidate, branch: AUTO_BRANCH },
@@ -429,8 +445,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       return refuse(name, "unavailable", "The outcome is not known. Repeat this call with the same key.", "unknown");
     }
     if (reply.t === "accepted") {
-      const revision = (expect?.revision ?? 0) + (name === "start" || name === "revise" ? 1 : 0);
-      return succeed({ outcome: "accepted", task: nameOf(reply.run, revision) });
+      const isNewRevision = name === "start" || name === "revise" || name === "followup";
+      return succeed({ outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)) });
     }
     let outcome: Outcome = "refused";
     if (reply.code === "unavailable") outcome = "unknown";

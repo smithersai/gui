@@ -29,11 +29,14 @@ import {
   readCommand, type Report, type Run, step, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { ownsBranch, taskBranch } from "./branch.ts";
+import { ContextError, referencesIn } from "./context.ts";
 import { bindRequest, type Cursor, type Flow, type StateStore, StoreError, type Tx } from "./store.ts";
 import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 
 /** Leaves the name to the host. `task.start` accepts nothing else. */
 export const AUTO_BRANCH = "smithers/auto";
+/** A host that takes `task.followup` announces it under the same name. See protocol/FOLLOWUP.md. */
+export const FOLLOWUP_CAPABILITY = "task.followup";
 
 export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
 export type PressFrame = Extract<ClientFrame, { t: "press" }>;
@@ -112,6 +115,7 @@ const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const COMMANDS: Record<Command["t"], { readonly title: string; readonly fields: readonly string[] }> = {
   start: { title: "Start a task", fields: ["text", "repo", "base", "route", "branch"] },
   revise: { title: "Revise a task", fields: ["task", "revision", "text", "route"] },
+  followup: { title: "Add to a task", fields: ["task", "revision", "text", "route"] },
   stop: { title: "Stop a task", fields: ["task", "revision"] },
   recheck: { title: "Run open checks again", fields: ["task", "revision", "candidate"] },
   propose: { title: "Ask to create the branch", fields: ["task", "revision", "candidate", "branch"] },
@@ -197,6 +201,19 @@ function branchAllowed(command: Command): boolean {
   return true;
 }
 
+/**
+ * True when `after`, which continues `before`, points at the same source. A reference decides what a model
+ * receives, so one more could widen or narrow that. A damaged one points nowhere and never passes.
+ */
+function keepsSource(before: string, after: string): boolean {
+  try {
+    return referencesIn(after).length === referencesIn(before).length;
+  } catch (error) {
+    if (error instanceof ContextError) return false;
+    throw error;
+  }
+}
+
 function codeOf(error: unknown): string {
   if (error instanceof Principal.AuthRefused) return "unauthenticated";
   if (error instanceof StoreError) return error.code;
@@ -228,7 +245,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
 
   function planFor(task: Task | null, input: Input): Plan | null {
     if (input.t === "start") return resolve({ repo: input.repo, base: input.base, route: input.route });
-    if (input.t !== "revise" || task === null) return null;
+    if ((input.t !== "revise" && input.t !== "followup") || task === null) return null;
     return resolve({ repo: task.plan.repo, base: task.plan.base, route: input.route });
   }
 
@@ -253,9 +270,13 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     });
     if (!decided.ok) return failed(decided.code);
     if (input.t === "propose" && input.branch !== task?.branch) return failed("stale_subject");
-    const next: Task = input.t === "start" || input.t === "revise"
-      ? { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision, decided.task.text) }
-      : decided.task;
+    if (input.t === "followup" && task !== null && !keepsSource(task.text, decided.task.text)) {
+      return failed("invalid_payload");
+    }
+    // Every new revision gets its own name.
+    const next: Task = decided.task.revision === task?.revision
+      ? decided.task
+      : { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision, decided.task.text) };
     if (!isTask(next)) return failed("bad_context");
     // Every run in `decided.halts` is stored in this task as withdrawn, which is the halt instruction.
     tx.put(TASK_TABLE, next.id, next);

@@ -518,9 +518,10 @@ impl<P: Port> WorkingPage<P> {
             && self.key.as_ref() == Some(&task.id)
             && task.blocked.is_none()
             && draft.bound_to(task)
-            && draft.text == task.text
+            && !draft.has_edits(task)
+            && draft.line.is_none()
             && !self.editor.marked(cx)
-            && self.editor.text(cx) == task.text
+            && self.editor.text(cx) == draft.text
             && !self.busy()
             && self.recording.is_none()
             && self.here.transcript.is_none()

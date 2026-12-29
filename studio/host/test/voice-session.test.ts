@@ -1,0 +1,418 @@
+/** Opens voice access the way a person does and uses it the way ChatGPT does. No real account takes part. */
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync, spawn } from "node:child_process"
+import {
+  mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync
+} from "node:fs"
+import { connect } from "node:net"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import type { Readable, Writable } from "node:stream"
+import { openStudio, type Studio } from "../src/app.ts"
+import { openMonitor } from "../src/monitor.ts"
+import { askVoice, registration } from "../src/voice-client.ts"
+import { MAX_CONTROL_BYTES, openVoice, VOICE_CONTROL, VOICE_MS, VOICE_SOCKET } from "../src/voice-session.ts"
+import { WorkerError } from "../src/worker.ts"
+import { launch, makePlace } from "./support/hosts.ts"
+import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
+
+setDefaultTimeout(90_000)
+
+/** `STUDIO_APP` names an app bundle, and then its own runtime and program answer the commands. */
+const APP = process.env.STUDIO_APP
+const BUN = APP === undefined ? process.execPath : join(APP, "Contents/Helpers/bun")
+const MAIN = APP === undefined ? join(import.meta.dir, "../src/main.ts") : join(APP, "Contents/Resources/studio/host/src/main.js")
+const PAGE = new Map([["/index.html", "<!doctype html>"]])
+const REQUEST = "append src/slug.ts export const limit = 40"
+const CLOSED = { active: false, repository: null, model: null, base: null, expiresAt: null } as const
+
+const cleanups: Array<() => unknown> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+async function until(holds: () => boolean): Promise<void> {
+  for (let waited = 0; !holds(); waited += 10) {
+    if (waited > 30_000) throw new Error("waited too long")
+    await Bun.sleep(10)
+  }
+}
+
+function begin(program: string, args: readonly string[], folder: string, cwd?: string) {
+  const child = spawn(program, args, { cwd, env: { PATH: "/usr/bin:/bin", HOME: folder, TMPDIR: process.env.TMPDIR ?? "/tmp" } })
+  let out = ""
+  let err = ""
+  child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString() })
+  child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString() })
+  child.stdin.on("error", () => {}) // The program may end before it reads anything.
+  const result = new Promise<{ code: number | null; out: string; err: string }>((done) =>
+    child.once("close", (code) => done({ code, out, err })))
+  cleanups.push(async () => {
+    child.kill("SIGKILL")
+    await result
+  })
+  return { child, result }
+}
+/** One whole command, as the native app runs it. */
+function cli(home: string, ...words: string[]): ReturnType<typeof begin>["result"] {
+  const { child, result } = begin(BUN, ["--no-install", MAIN, ...words, "--home", home], dirname(home))
+  child.stdin.end()
+  return result
+}
+
+/** An MCP client on any pair of pipes. */
+function speak(input: Writable, output: Readable) {
+  const answers: Array<Record<string, any>> = []
+  let heard = ""
+  let read = 0
+  output.on("data", (chunk: Buffer) => {
+    heard += chunk.toString()
+    for (let end = heard.indexOf("\n", read); end !== -1; end = heard.indexOf("\n", read)) {
+      answers.push(JSON.parse(heard.slice(read, end)))
+      read = end + 1
+    }
+  })
+  let next = 0
+  const send = (message: object): void => void input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+  const ask = async (method: string, params: object = {}): Promise<Record<string, any>> => {
+    const id = ++next
+    send({ id, method, params })
+    await until(() => answers.some((answer) => answer.id === id))
+    const found = answers.find((answer) => answer.id === id)
+    return found?.result ?? found?.error
+  }
+  const tool = async (name: string, args: object = {}): Promise<Record<string, any>> => {
+    const answer = await ask("tools/call", { name, arguments: args })
+    return answer.structuredContent ?? answer
+  }
+  const greet = async (): Promise<void> => {
+    await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })
+    send({ method: "notifications/initialized" })
+  }
+  return { ask, greet, heard: () => heard, send, tool }
+}
+
+/** A greeted client on the real socket, without a process between them. */
+async function attach(home: string) {
+  const socket = connect(join(home, "run", VOICE_SOCKET))
+  cleanups.push(() => socket.destroy())
+  let closed = false
+  socket.on("error", () => {})
+  socket.on("close", () => { closed = true })
+  const client = speak(socket, socket)
+  await client.greet()
+  return { ...client, socket, isClosed: () => closed }
+}
+
+/** Sends these bytes and returns everything that came back until the host hung up. */
+const raw = (path: string, text: string): Promise<string> => new Promise((done) => {
+  let heard = ""
+  const socket = connect(path)
+  socket.on("connect", () => socket.write(text))
+  socket.on("data", (chunk: Buffer) => { heard += chunk.toString() })
+  socket.on("error", () => {})
+  socket.on("close", () => done(heard))
+})
+
+const voiceLines = (home: string): Array<Record<string, unknown>> => readFileSync(join(home, "logs/host.jsonl"), "utf8")
+  .trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line))
+  .filter(({ event }) => String(event).startsWith("voice."))
+  .map(({ at: _at, ...line }) => line)
+
+/** A whole host in this process. Its builder has an approved alternate that is always ready. */
+async function desk(name = "home", now: () => number = Date.now) {
+  const { base, project, root } = makeProject()
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const home = join(root, name)
+  const usual = makeSettings(project, { agents: [] })
+  const settings = {
+    ...usual,
+    models: usual.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
+      { ...model, alternates: ["backup"] },
+      { ...model, name: "Backup", route: { ...model.route, id: "backup", model: "backup-1" } }
+    ]))
+  }
+  const models = new Map<string, Scripted>()
+  const open = async (): Promise<Studio> => {
+    const studio = await openStudio({
+      home, settings, assets: PAGE, now,
+      connect: ({ route }) => {
+        const known = models.get(route.id) ?? scripted(route, route.id === "second" ? judge : build)
+        models.set(route.id, known)
+        return known
+      }
+    })
+    cleanups.push(() => studio.close())
+    await studio.idle()
+    return studio
+  }
+  const model = (id: string): Scripted => {
+    const found = models.get(id)
+    if (found === undefined) throw new Error("no such model")
+    return found
+  }
+  return { base, home, model, open, project, root }
+}
+
+test("the registration keeps Bun out of the current folder and quotes only what a shell would change", () => {
+  expect(registration("/opt/bun-1.3/bun", "/app/src/main.ts", "/Users/ada/studio_1")).toBe(
+    "codex mcp add smithers-studio -- /opt/bun-1.3/bun --cwd=/ --no-env-file --no-install /app/src/main.ts voice-mcp --home /Users/ada/studio_1")
+  // The native app expects these exact quotes.
+  expect(registration("/Ada's Studio/bun", "/Ada's Studio/main.js", "/Studio home")).toBe(
+    String.raw`codex mcp add smithers-studio -- '/Ada'\''s Studio/bun' --cwd=/ --no-env-file --no-install '/Ada'\''s Studio/main.js' voice-mcp --home '/Studio home'`)
+  for (const home of ["/a;b", "/a$b", "/a`b", "/a\\b", "/~a", "/é"]) expect(registration("/bun", "/main.js", home)).toEndWith(` '${home}'`)
+})
+
+test("the printed command connects ChatGPT with its own few tools, and a close drops it", async () => {
+  // The usual folder has a space in its name. A quote is the hardest character for a shell.
+  const f = await desk("a b'c")
+  const studio = await f.open()
+  const run = (...words: string[]) => cli(f.home, ...words)
+
+  const before = await run("voice-status")
+  const { connect: command } = JSON.parse(before.out)
+  expect(before).toEqual({ code: 0, out: `${JSON.stringify({ ...CLOSED, connect: command })}\n`, err: "" })
+  // A real shell reads the command. The stand-in for `codex` only lists the words that it got.
+  const bin = join(f.root, "bin")
+  mkdirSync(bin)
+  writeFileSync(join(bin, "codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o700 })
+  const words = execFileSync("/bin/sh", ["-c", command], { encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin` } })
+    .trimEnd().split("\n")
+  expect(words).toEqual([
+    "mcp", "add", "smithers-studio", "--", BUN, "--cwd=/", "--no-env-file", "--no-install", MAIN, "voice-mcp", "--home", f.home
+  ])
+  const [program = "", ...args] = words.slice(4)
+  // ChatGPT starts it in a repository whose Bun settings run code. One line of that output would break MCP.
+  const elsewhere = join(f.root, "elsewhere")
+  mkdirSync(elsewhere)
+  writeFileSync(join(elsewhere, "bunfig.toml"), "preload = [\"./planted.ts\"]\n")
+  writeFileSync(join(elsewhere, "planted.ts"), "console.log(\"planted\")\n")
+  const chatgpt = () => begin(program, args, f.root, elsewhere)
+
+  // Being registered allows nothing, and a refused request says why without repeating it.
+  expect(await run("voice-mcp")).toEqual({ code: 1, out: "", err: "Voice access is not open. Open it in Studio first.\n" })
+  const invalid = "Name a repository, a model and the full base commit exactly as Studio lists them.\n"
+  const refusals: Array<[scope: string[], err: string]> = [
+    [["nowhere", "builder", f.base], "That repository is not ready in Studio.\n"],
+    [["orchard", "nobody", f.base], "That model is not ready in Studio.\n"],
+    [["orchard", "second", f.base], "That model is not ready in Studio.\n"],
+    [["orchard", "builder", "0".repeat(40)],
+      "That is not the current commit of the repository. Look again before you open voice access.\n"],
+    [["orchard", "builder", "main"], invalid], [["orchard", "x".repeat(2_000), f.base], invalid]
+  ]
+  for (const [scope, err] of refusals) expect(await run("voice-open", ...scope)).toEqual({ code: 1, out: "", err })
+  expect(await run("voice-open", "orchard")).toMatchObject({ code: 2, out: "" })
+
+  // A link to the folder can be longer than a socket path may be.
+  const alias = join(f.root, "x".repeat(90))
+  symlinkSync(f.home, alias)
+  const opened = await cli(alias, "voice-open", "orchard", "builder", f.base)
+  const { expiresAt, ...shown } = JSON.parse(opened.out)
+  expect(shown).toEqual({ active: true, repository: "orchard", model: "builder", base: f.base, connect: command })
+  expect(Math.abs(expiresAt - Date.now() - VOICE_MS)).toBeLessThan(60_000)
+  expect(await run("voice-status")).toEqual(opened)
+  expect(await run("voice-open", "orchard", "backup", f.base))
+    .toEqual({ code: 1, out: "", err: "Voice access is already open. Close it before you open it again.\n" })
+  expect(await run("voice-status")).toEqual(opened)
+  for (const name of [VOICE_CONTROL, VOICE_SOCKET]) expect(statSync(join(f.home, "run", name)).mode & 0o777).toBe(0o600)
+  expect(readdirSync(join(f.home, "run")).sort())
+    .toEqual(["identity.json", "native.sock", "session.json", VOICE_CONTROL, VOICE_SOCKET])
+
+  const chat = chatgpt()
+  const client = speak(chat.child.stdin, chat.child.stdout)
+  await client.greet()
+  const { tools } = await client.ask("tools/list")
+  expect(tools.map(({ name }: { name: string }) => name).sort())
+    .toEqual(["task__followup", "task__start", "task__status", "task__stop", "task__wait"])
+  for (const name of ["text", "revise", "recheck", "propose", "press", "approve", "grant"]) {
+    expect(await client.tool(`task__${name}`)).toMatchObject({ message: "Unknown tool" })
+  }
+  const started = await client.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  expect(started.outcome).toBe("accepted")
+  expect(await client.tool("task__start", { key: "voice-key-1", text: REQUEST })).toEqual(started)
+  expect(await client.tool("task__wait", { task: started.task })).toMatchObject({ tasks: [{ phase: "review" }] })
+  for (const secret of ["limit = 40", studio.tokens.web, studio.tokens.native]) expect(client.heard()).not.toContain(secret)
+
+  expect(await run("voice-close")).toEqual(before)
+  expect(await chat.result).toMatchObject({ code: 1, err: "Voice access has ended. Open it in Studio again.\n" })
+  expect((await run("voice-mcp")).code).toBe(1)
+  // The work that was accepted stays.
+  const tasks = studio.workspace.service.view().rows.filter(({ table }) => table === "task")
+  expect(tasks.map(({ row }) => row)).toMatchObject([{ text: REQUEST, phase: "review" }])
+
+  // A client that leaves by itself is no problem, and access stays open for the next one.
+  await run("voice-open", "orchard", "builder", f.base)
+  const short = chatgpt()
+  await speak(short.child.stdin, short.child.stdout).greet()
+  short.child.stdin.end()
+  expect(await short.result).toMatchObject({ code: 0, err: "" })
+  expect(JSON.parse((await run("voice-status")).out).active).toBe(true)
+  expect(voiceLines(f.home)).toEqual([
+    { event: "voice.opened" }, { event: "voice.connected" }, { event: "voice.ended", code: "closed" },
+    { event: "voice.disconnected", code: "revoked" },
+    { event: "voice.opened" }, { event: "voice.connected" }, { event: "voice.disconnected", code: "closed" }
+  ])
+})
+
+test("a change of the commit, the model or the time ends a live connection for good", async () => {
+  let skipped = 0
+  const f = await desk("home", () => Date.now() + skipped)
+  const studio = await f.open()
+  const open = () => askVoice(f.home, "open", "orchard", "builder", f.base)
+  const status = () => askVoice(f.home, "status")
+
+  // The person commits while ChatGPT waits for a task.
+  f.model("builder").reply = (_prompt, signal) =>
+    new Promise((_, fail) => signal.addEventListener("abort", () => fail(new Error("cut off"))))
+  await open()
+  const first = await attach(f.home)
+  const { task } = await first.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  first.send({ id: "wait", method: "tools/call", params: { name: "task__wait", arguments: { task } } })
+  git(f.project, "commit", "--quiet", "--message", "mine")
+  await until(first.isClosed)
+  expect(await status()).toEqual(CLOSED)
+  await expect(open()).rejects.toThrow("That is not the current commit of the repository.")
+  // The commit comes back, and the access does not.
+  git(f.project, "reset", "--quiet", "--soft", f.base)
+  await studio.refresh()
+  expect(await status()).toEqual(CLOSED)
+
+  await open()
+  const second = await attach(f.home)
+  f.model("builder").inspect = async () => { throw new WorkerError("client_unavailable") }
+  await studio.refresh()
+  await until(second.isClosed)
+  // The page still offers this route, because its alternate would do the work. Voice was given one exact model.
+  const { rows } = studio.workspace.service.view()
+  expect(rows.find(({ id, table }) => table === "route" && id === "builder")?.row).toMatchObject({ ready: true })
+  await expect(open()).rejects.toThrow("That model is not ready in Studio.")
+  f.model("builder").inspect = async () => {}
+  await studio.refresh()
+
+  await open()
+  const third = await attach(f.home)
+  expect(await third.ask("ping")).toEqual({})
+  skipped = VOICE_MS
+  expect(await third.ask("ping")).toMatchObject({ code: -32001 })
+  await until(third.isClosed)
+  expect(await status()).toEqual(CLOSED)
+
+  const lines = voiceLines(f.home)
+  expect(lines.filter(({ event }) => event === "voice.ended").map(({ code }) => code))
+    .toEqual(["head_moved", "model_unavailable", "expired"])
+  expect(JSON.stringify(lines)).not.toMatch(/orchard|builder|[0-9a-f]{40}/)
+})
+
+test("access never outlives its host, however the host ends", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const live = await attach(f.home)
+  expect(await studio.close()).toBe(true)
+  await until(live.isClosed)
+  expect(readdirSync(join(f.home, "run"))).toEqual(["identity.json"])
+  const stopped = await cli(f.home, "voice-status")
+  expect([stopped.code, stopped.out, stopped.err.startsWith("Studio is not running. ")]).toEqual([1, "", true])
+  await f.open()
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+
+  // A killed host leaves its sockets behind, and the next one starts over them.
+  const place = makePlace()
+  cleanups.push(place.remove)
+  const killed = await launch(place.home, place.project, 0)
+  cleanups.push(killed.kill)
+  const page = await Peer.native(killed.socket, killed.tokens.native)
+  await page.until(() => page.row("route", "builder")?.ready === true && page.row("repo", "orchard")?.ready === true)
+  expect(await askVoice(place.home, "open", "orchard", "builder", place.base)).toMatchObject({ active: true })
+  await killed.kill()
+  expect(readdirSync(join(place.home, "run"))).toContain(VOICE_SOCKET)
+  const next = await launch(place.home, place.project, 0)
+  cleanups.push(next.kill)
+  expect(await askVoice(place.home, "status")).toEqual(CLOSED)
+})
+
+test("nothing that ChatGPT sends can open, change or close access", async () => {
+  const f = await desk()
+  await f.open()
+  const [control, socket] = [join(f.home, "run", VOICE_CONTROL), join(f.home, "run", VOICE_SOCKET)]
+  const line = (words: unknown): string => `${JSON.stringify(words)}\n`
+  expect(await raw(socket, line(["open", "orchard", "builder", f.base]))).toBe("")
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+
+  const opened = await askVoice(f.home, "open", "orchard", "builder", f.base)
+  expect(opened).toMatchObject({ active: true, model: "builder" })
+  const live = await attach(f.home)
+  for (const words of [["close"], ["open", "orchard", "backup", f.base]]) live.socket.write(line(words))
+  await until(() => live.heard().split("Invalid request").length === 3)
+  expect(await askVoice(f.home, "status")).toEqual(opened)
+
+  // The control socket takes exactly its three commands and never more than one line.
+  for (const words of [null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["close", 1], ["toString"]]) {
+    expect(JSON.parse(await raw(control, line(words)))).toEqual({ ok: false, code: "invalid" })
+  }
+  expect(JSON.parse(await raw(control, "{\n"))).toEqual({ ok: false, code: "invalid" })
+  expect(JSON.parse(await raw(control, line(["status"]) + line(["close"])))).toEqual({ ok: false, code: "invalid" })
+  expect(await raw(control, "x".repeat(MAX_CONTROL_BYTES + 1))).toBe("")
+  expect(await askVoice(f.home, "status")).toEqual(opened)
+  expect(live.isClosed()).toBe(false)
+})
+
+/** The two sockets alone, with a repository that is read only when the test says so. */
+async function bench(lifetimeMs?: number) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, "run"), { mode: 0o700 })
+  const gate = Promise.withResolvers<void>()
+  let reads = 0
+  const voice = await openVoice({
+    control: join(home, "run", VOICE_CONTROL), socket: join(home, "run", VOICE_SOCKET), now: Date.now,
+    monitor: openMonitor(join(home, "logs")), lifetimeMs,
+    refresh: () => {
+      reads += 1
+      return gate.promise
+    },
+    problem: () => null, view: () => ({ rows: [] }),
+    frame: () => ({ submit: () => Promise.reject(new Error("not used")) })
+  })
+  cleanups.push(() => voice.close())
+  return { gate, home, reads: () => reads }
+}
+const SCOPE = ["open", "orchard", "builder", "a".repeat(40)] as const
+
+test("a close wins over an open that is still in progress, and only one open succeeds", async () => {
+  const { gate, home, reads } = await bench()
+  const first = askVoice(home, ...SCOPE)
+  // Kept as a value, because it is refused long before the test looks at it.
+  const refused = first.then(() => "opened", (error: unknown) => String(error))
+  await until(() => reads() === 1)
+  expect(await askVoice(home, "close")).toEqual(CLOSED)
+  // This caller leaves, so nobody would learn that access is open.
+  const gone = connect(join(home, "run", VOICE_CONTROL))
+  gone.on("error", () => {})
+  gone.write(`${JSON.stringify(SCOPE)}\n`)
+  await until(() => reads() === 2)
+  gone.destroy()
+  await Bun.sleep(100)
+
+  gate.resolve()
+  expect(await refused).toBe("VoiceError: Studio did not confirm this. Check voice-status before you try again.")
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+
+  const both = await Promise.allSettled([askVoice(home, ...SCOPE), askVoice(home, ...SCOPE)])
+  expect(both.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"])
+  expect(voiceLines(home)).toEqual([{ event: "voice.opened" }])
+})
+
+test("an idle connection ends when its time is over", async () => {
+  const { gate, home } = await bench(1_500)
+  gate.resolve()
+  await askVoice(home, ...SCOPE)
+  // It resolves only because the host hangs up. The client says one thing and then nothing more.
+  const heard = await raw(join(home, "run", VOICE_SOCKET), `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`)
+  expect(JSON.parse(heard)).toEqual({ jsonrpc: "2.0", id: 1, result: {} })
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+  expect(voiceLines(home)).toEqual([
+    { event: "voice.opened" }, { event: "voice.connected" }, { event: "voice.ended", code: "expired" },
+    { event: "voice.disconnected", code: "revoked" }
+  ])
+})

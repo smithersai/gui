@@ -613,6 +613,7 @@ impl<P: Port> WorkingPage<P> {
             || self.sheet.is_some()
             || self.recording.is_some()
             || self.here.draft.oversized()
+            || self.here.draft.follow_up
             || !self.here.draft.selection.is_empty()
             || self.editor.text(cx).len().saturating_add(expected.len()) > MAX_TEXT_BYTES
             || Pin::current(&self.key, &self.here.draft, self.port.borrow().model()).as_ref()
@@ -921,6 +922,7 @@ impl<P: Port> WorkingPage<P> {
             let pin = b.pin.clone();
             let token = self.editor.token(cx);
             let enabled = self.recording.is_none()
+                && !self.here.draft.follow_up
                 && !self.editor.marked(cx)
                 && !src.jumping
                 && self.here.draft.selection.is_empty()
@@ -975,6 +977,12 @@ impl<P: Port> WorkingPage<P> {
         }
         if let Some(message) = &b.error {
             panel = panel.child(note(message).px(px(14.)).text_color(rgb(RED)).flex_none());
+        } else if self.here.draft.follow_up {
+            panel = panel.child(
+                note("Edit the full request to change source references.")
+                    .px(px(14.))
+                    .flex_none(),
+            );
         } else if !self.here.draft.selection.is_empty() {
             panel = panel.child(
                 note("Place the cursor in the request to insert a reference.")
@@ -994,7 +1002,7 @@ impl<P: Port> WorkingPage<P> {
         if src.empty {
             panel = panel.child(note("Empty file").px(px(14.)).py(px(4.)).flex_none());
         }
-        if !src.jumping && self.here.draft.selection.is_empty() {
+        if !src.jumping && !self.here.draft.follow_up && self.here.draft.selection.is_empty() {
             panel = panel.child(
                 note("A reference limits edits to the files you cite.")
                     .px(px(14.))

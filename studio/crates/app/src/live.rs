@@ -351,6 +351,11 @@ impl Port for Live {
         self.drafts.save(task.map(str::to_owned), draft, sequence)
     }
 
+    fn chatgpt_voice(&self) -> Option<&dyn studio_ui::chatgpt::Access> {
+        self.host.program.as_ref()?;
+        Some(&self.host)
+    }
+
     fn microphone(&self) -> Microphone {
         self.voice.microphone()
     }

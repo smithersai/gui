@@ -19,7 +19,7 @@ pub(crate) mod reader;
 #[derive(Default)]
 pub(super) struct Reader {
     digest: Option<String>,
-    revision: Option<u64>,
+    pub(super) revision: Option<u64>,
     file: usize,
     files: UniformListScrollHandle,
     show_files: Option<bool>,
@@ -43,6 +43,21 @@ struct Turn {
     request: String,
     acknowledged: bool,
     note: Option<String>,
+}
+
+// For display only. A person can type the separator, including within a message.
+// Prefer an exact observed prefix. Never derive a command, revision or approval
+// from this split. Activity and the full editor always use the literal scope.
+fn split_turn<'a>(text: &'a str, previous: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let (earlier, latest) = if let Some(previous) = previous {
+        let rest = text
+            .strip_prefix(previous)?
+            .strip_prefix(FOLLOW_UP_SEPARATOR)?;
+        (&text[..previous.len()], rest)
+    } else {
+        text.rsplit_once(FOLLOW_UP_SEPARATOR)?
+    };
+    (!earlier.trim().is_empty() && !latest.trim().is_empty()).then_some((earlier, latest))
 }
 
 struct Output<T> {
@@ -100,6 +115,12 @@ pub(super) struct Workspace<T> {
 }
 
 impl<T> Workspace<T> {
+    fn previous_turn(&self, task: &str, revision: u64) -> Option<&Turn> {
+        self.turns
+            .iter()
+            .find(|turn| turn.task == task && turn.revision == revision.saturating_sub(1))
+    }
+
     pub fn new(cx: &mut App) -> Self {
         Self {
             view: View::Thread,
@@ -576,19 +597,29 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn conversation(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
-        let (long, folds) = request_size(&task.text);
-        let preview = compact_references(&task.text);
+        let previous = self.workspace.previous_turn(&task.id, task.revision);
+        let parts = if task.revision > 1
+            && model.capability(studio_model::FOLLOW_UP_CAPABILITY)
+                == studio_wire::CapabilityState::Proven
+        {
+            split_turn(&task.text, previous.map(|t| t.request.as_str()))
+        } else {
+            None
+        };
+        let latest = parts.map_or(task.text.as_str(), |(_, latest)| latest);
+        let (long, folds) = request_size(latest);
+        let preview = compact_references(latest);
         let has_preview = preview.is_some();
         let shown = preview
             .filter(|_| !self.whole)
-            .unwrap_or_else(|| task.text.clone());
+            .unwrap_or_else(|| latest.to_owned());
         let (size, line) = if long { (15., 22.) } else { (18., 25.) };
         let request = div()
             .id("scope")
             .debug_selector(|| "scope".into())
             .role(Aria::Heading)
             .aria_level(1)
-            .aria_label(task.text.clone())
+            .aria_label(latest.to_owned())
             .min_w_0()
             .text_size(px(size))
             .line_height(px(line))
@@ -600,6 +631,7 @@ impl<P: Port> WorkingPage<P> {
         let apps = self.apps_button(task, model, cx);
         let mut work = column()
             .gap(px(7.))
+            .children(parts.map(|(earlier, _)| self.turn_history(earlier, previous, cx)))
             .child(
                 row()
                     .gap(px(7.))
@@ -789,6 +821,90 @@ impl<P: Port> WorkingPage<P> {
         work
     }
 
+    fn turn_history(&self, earlier: &str, previous: Option<&Turn>, cx: &Cx<P>) -> Div {
+        let open = self.earlier_turns;
+        let mut header = row().child(
+            button(
+                "earlier-turns",
+                if open {
+                    "Hide earlier turns"
+                } else {
+                    "Earlier turns"
+                },
+                true,
+                cx.listener(|p, _, _, cx| {
+                    p.earlier_turns = !p.earlier_turns;
+                    cx.notify();
+                }),
+            )
+            .aria_expanded(open)
+            .px(px(5.))
+            .h(px(26.))
+            .flex_none()
+            .text_color(rgb(DIM))
+            .child(
+                icon(if open {
+                    Glyph::ChevronDown
+                } else {
+                    Glyph::ChevronRight
+                })
+                .size(px(13.)),
+            ),
+        );
+        if !open {
+            let last = earlier
+                .rsplit(FOLLOW_UP_SEPARATOR)
+                .next()
+                .unwrap_or(earlier);
+            let line = last.trim().lines().next().unwrap_or_default();
+            header = header.child(
+                small()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(compact_references(line).unwrap_or_else(|| line.to_owned())),
+            );
+        }
+        let mut turns = column()
+            .gap(px(5.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .pb(px(7.))
+            .child(header);
+        if open {
+            // Walk only adjacent snapshots in the bounded local history. A gap
+            // leaves the full earlier request intact, without a guessed reply.
+            let mut rows = Vec::new();
+            let mut current = previous;
+            while let Some(turn) = current {
+                let prior = self.workspace.previous_turn(&turn.task, turn.revision);
+                let pair = prior.and_then(|t| split_turn(&turn.request, Some(&t.request)));
+                let text = pair.map_or(turn.request.as_str(), |(_, message)| message);
+                let mut row = column()
+                    .id(("earlier-turn", rows.len()))
+                    .gap(px(4.))
+                    .child(note(format!("You · r{}", turn.revision)))
+                    .child(div().child(words(text)));
+                if let Some(reply) = &turn.note {
+                    row = row
+                        .child(note(format!("Before checks · r{}", turn.revision)))
+                        .child(summary_of_model(reply));
+                }
+                rows.push(row);
+                current = prior.filter(|_| pair.is_some());
+            }
+            turns = turns.child(
+                column()
+                    .border_l_2()
+                    .border_color(rgb(RULE))
+                    .pl(px(12.))
+                    .when(rows.is_empty(), |s| s.child(div().child(words(earlier))))
+                    .children(rows.into_iter().rev()),
+            );
+        }
+        turns
+    }
+
     fn running(&self, task: &Task) -> Div {
         use studio_model::{Flow, RunStatus};
         let mut rows = column()
@@ -933,6 +1049,18 @@ pub(crate) fn move_cursor(key: &str, cursor: usize, len: usize) -> Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_preview_keeps_literal_text_and_never_borrows_a_different_reply() {
+        let previous = "First\n\nFollow-up:\nNext";
+        let last = "Keep this literal\n\nFollow-up:\n🌱";
+        let text = format!("{previous}{FOLLOW_UP_SEPARATOR}{last}");
+        assert_eq!(split_turn(&text, Some(previous)), Some((previous, last)));
+        assert_eq!(split_turn(&text, Some("Another request")), None);
+        assert_eq!(split_turn(previous, None), Some(("First", "Next")));
+        assert_eq!(split_turn("Only one", None), None);
+        assert_eq!(split_turn("One\n\nFollow-up:\n ", None), None);
+    }
 
     #[test]
     fn navigating_a_replaced_result_clamps_the_cursor() {

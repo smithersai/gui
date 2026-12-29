@@ -449,6 +449,84 @@ fn commands_are_rejected_with_a_reason() {
 }
 
 #[test]
+fn follow_ups_bind_the_same_route_and_send_only_the_new_message() {
+    fn message<'a>(revision: u64, route: &'a str, text: &'a str) -> Command<'a> {
+        Command::FollowUp {
+            expect: bound(revision),
+            route,
+            text,
+        }
+    }
+
+    let text = "Keep the existing URLs, too 🌱";
+    let send_next = |model: &Model| sent(model, message(3, "opus", text));
+    let frame = stating(Door::Frame, "task.followup", CapabilityState::Proven);
+    assert_eq!(send_next(&frame), Err(Rejection::PersonOnly));
+    for state in [CapabilityState::Absent, CapabilityState::Configured] {
+        let model = stating(Door::Person, "task.followup", state);
+        assert_eq!(send_next(&model), Err(Rejection::FollowUpUnavailable));
+    }
+    let mut model = stating(Door::Person, "task.followup", CapabilityState::Proven);
+    assert_eq!(send_next(&model), Err(Rejection::FollowUpClosed));
+    let edits = json!({ "revision": 3, "updated": 3, "decision": null, "phase": "working" });
+    let rows = vec![
+        task("t1", 6, edits),
+        route("opus", "build"),
+        route("other", "build"),
+    ];
+    assert_eq!(send(&mut model, snapshot("c2", 0, 1, rows)), acked("c2"));
+    assert_eq!(
+        send_next(&model),
+        Ok(json!({
+            "t": "submit", "req": "r1", "tag": "task.followup",
+            "expect": {"task": "t1", "revision": 3},
+            "payload": {"route": "opus", "text": text}
+        }))
+    );
+    let scope = &model.task("t1").unwrap().text;
+    let limit = MAX_TEXT_BYTES - scope.len() - "\n\nFollow-up:\n".len();
+    let fits = "x".repeat(limit);
+    assert!(sent(&model, message(3, "opus", &fits)).is_ok());
+    let over = format!("{}🌱", &fits[..limit - 3]);
+    for (command, why) in [
+        (message(2, "opus", text), Rejection::Changed),
+        (message(3, "other", text), Rejection::Changed),
+        (message(3, "opus", " \u{feff}\n"), Rejection::TextMissing),
+        (message(3, "opus", &over), Rejection::TextTooLong),
+        (message(3, "opus", "[Source x:1"), Rejection::FollowUpSource),
+    ] {
+        assert_eq!(sent(&model, command), Err(why));
+    }
+    let mut changed = model.task("t1").unwrap().clone();
+    changed.phase = Phase::Review;
+    assert!(model.allows_follow_up(&changed));
+    changed.stop_requested = true;
+    assert!(!model.allows_follow_up(&changed));
+    changed.stop_requested = false;
+    changed.applied = Some(studio_model::Applied {
+        revision: 3,
+        candidate: CANDIDATE.into(),
+        branch: "smithers/slugs".into(),
+        commit: BASE.into(),
+        decision: "d1".into(),
+    });
+    assert!(!model.allows_follow_up(&changed));
+    changed.applied.as_mut().unwrap().candidate = SUBJECT.into();
+    assert!(model.allows_follow_up(&changed));
+    for phase in [
+        Phase::Stopped,
+        Phase::Unknown,
+        Phase::Applying,
+        Phase::Applied,
+    ] {
+        changed.phase = phase;
+        assert!(!model.allows_follow_up(&changed));
+    }
+    model.disconnect();
+    assert_eq!(send_next(&model), Err(Rejection::NotLive));
+}
+
+#[test]
 fn a_delegated_connection_cannot_press() {
     let model = live(Door::Frame);
     let pressed = sent(&model, press(1, "d1", SUBJECT));

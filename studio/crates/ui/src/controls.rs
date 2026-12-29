@@ -261,7 +261,7 @@ fn role(role: Role) -> &'static str {
     }
 }
 
-fn terms(route: &Route) -> String {
+pub(super) fn terms(route: &Route) -> String {
     format!(
         "{} · {} · {} · {} pays · {}",
         route.model, route.effort, route.account, route.payer, route.destination
@@ -1323,6 +1323,7 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Repos => "Choose repository",
             Sheet::Work => "Work",
             Sheet::Permission => "Dictation on this device",
+            Sheet::ChatGpt => "ChatGPT Voice",
             Sheet::Confirm(_) => "Create local branch",
         };
         let frame = column().size_full().gap_0().items_center().child(
@@ -1366,15 +1367,22 @@ impl<P: Port> WorkingPage<P> {
         }
         match sheet {
             Sheet::Models => {
+                let pinned = self.current(model).filter(|_| self.here.draft.follow_up);
                 body = body.child(note(if model.routes().is_empty() {
                     "No models listed. Configure a model on the host to start work."
+                } else if pinned.is_some() {
+                    "Follow-ups use the same model. Edit the full request to switch models."
                 } else {
                     "Choose an implementation or interface model. The host reports available routes here."
                 }));
                 for (index, route) in model.routes().iter().enumerate() {
                     let chosen = self.here.draft.route.as_ref();
                     let selected = chosen.is_some_and(|chosen| chosen.is_choice(route));
-                    let available = runnable(route) && model.is_live();
+                    let available = runnable(route)
+                        && model.is_live()
+                        && pinned.is_none_or(|t| {
+                            t.plan.route.id == route.id && t.plan.route.provider == route.provider
+                        });
                     let choice = route.clone();
                     let detail = route.reason.as_deref().unwrap_or(if route.ready {
                         "Ready"
@@ -1468,6 +1476,7 @@ impl<P: Port> WorkingPage<P> {
                     body = body.child(item);
                 }
             }
+            Sheet::ChatGpt => body = body.child(self.chatgpt_sheet(model, cx)),
             Sheet::Permission => {
                 let mic = self.port.borrow().microphone();
                 let ready = mic == Microphone::NeedsPermission;
@@ -1616,6 +1625,11 @@ impl<P: Port> WorkingPage<P> {
                     false,
                     "Insert or discard the previous transcript first.",
                 ),
+                Microphone::Ready if self.busy() => (
+                    "Dictate",
+                    false,
+                    "Waiting for the host to confirm your request.",
+                ),
                 Microphone::Ready if marked => (
                     "Dictate",
                     false,
@@ -1634,6 +1648,11 @@ impl<P: Port> WorkingPage<P> {
                     "Dictate",
                     true,
                     "Click to dictate or hold F8. Your words stay in the draft until you start work.",
+                ),
+                Microphone::Ready if draft.follow_up => (
+                    "Dictate",
+                    true,
+                    "Click or hold F8 to dictate a follow-up. Review it before sending.",
                 ),
                 Microphone::Ready => (
                     "Dictate",
@@ -1821,7 +1840,7 @@ impl<P: Port> WorkingPage<P> {
         }
         if let Some(task) = task {
             if draft.bound_to(task) {
-                let changed = task.text != draft.text;
+                let changed = draft.has_edits(task);
                 let revision = task.revision;
                 let expected = task.binding();
                 if changed {
@@ -1836,7 +1855,7 @@ impl<P: Port> WorkingPage<P> {
                             button(
                                 "restore",
                                 "Discard edits",
-                                true,
+                                self.recording.is_none() && !self.busy(),
                                 cx.listener(move |p, _, w, cx| p.resolve(&expected, false, w, cx)),
                             )
                             .h(px(25.))
@@ -1844,6 +1863,28 @@ impl<P: Port> WorkingPage<P> {
                             .text_size(px(12.))
                             .flex_none(),
                         );
+                } else if draft.follow_up || model.allows_follow_up(task) {
+                    let (action, hint) = if draft.follow_up {
+                        ("Edit request", "Edit the complete instruction instead")
+                    } else {
+                        ("Follow up", "Add a message to the current request")
+                    };
+                    let to_follow_up = !draft.follow_up;
+                    line = line.child(
+                        button(
+                            "switch-composer",
+                            action,
+                            self.can_switch_composer(cx),
+                            cx.listener(move |p, _, w, cx| {
+                                p.switch_composer(&expected, to_follow_up, w, cx);
+                            }),
+                        )
+                        .h(px(25.))
+                        .px(px(5.))
+                        .text_size(px(12.))
+                        .tooltip(tip(hint))
+                        .aria_description(hint),
+                    );
                 } else {
                     line = line.child(
                         button(
@@ -1920,8 +1961,10 @@ impl<P: Port> WorkingPage<P> {
             return body
                 .child(
                     row()
+                        .flex_wrap()
                         .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
-                        .children(self.speaker(cx)),
+                        .children(self.speaker(cx))
+                        .children(self.chatgpt_button(model, narrow, cx)),
                 )
                 .child(words(&draft.text));
         }
@@ -2033,6 +2076,7 @@ impl<P: Port> WorkingPage<P> {
             }
         } else {
             let label = match task {
+                Some(_) if draft.follow_up => "Send follow-up",
                 Some(t)
                     if t.text == draft.text
                         && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
@@ -2073,7 +2117,8 @@ impl<P: Port> WorkingPage<P> {
             .gap(px(4.))
             .px(px(if narrow { 6. } else { 9. }))
             .child(self.microphone_button(model, &mic, narrow, cx))
-            .children(self.speaker(cx));
+            .children(self.speaker(cx))
+            .children(self.chatgpt_button(model, narrow, cx));
         if !narrow
             && task.is_none()
             && let Microphone::Denied(reason) | Microphone::Unavailable(reason) = &mic
@@ -2162,7 +2207,7 @@ impl<P: Port> WorkingPage<P> {
             .child(frame.child(bar))
             .child(self.request_details(model, &mic, narrow, cx));
         let mut notices = Vec::new();
-        if draft.text.contains("[Source ") {
+        if !draft.follow_up && draft.text.contains("[Source ") {
             notices.push(note(
                 "Source references limit edits to the named files. Keep each reference complete.",
             ));
@@ -2198,7 +2243,7 @@ impl<P: Port> WorkingPage<P> {
                 || (model.is_live()
                     && !draft.text.trim().is_empty()
                     && task.is_none_or(|t| {
-                        draft.text != t.text || matches!(t.phase, Phase::Failed | Phase::Stopped)
+                        draft.has_edits(t) || matches!(t.phase, Phase::Failed | Phase::Stopped)
                     }));
             if needs_detail
                 && self.recording.is_none()
@@ -2207,6 +2252,13 @@ impl<P: Port> WorkingPage<P> {
             {
                 notices.push(note(reason));
             }
+        } else if draft.follow_up {
+            let active = task.is_some_and(|t| t.runs.iter().any(|r| !r.withdrawn));
+            notices.push(note(if active {
+                "Restarts active work. Unfinished changes may be lost."
+            } else {
+                "Adds to this request using the same model and file scope."
+            }));
         } else if task.is_some() {
             notices.push(note(
                 "Replaces the full instruction and stops earlier runs.",
@@ -2218,8 +2270,55 @@ impl<P: Port> WorkingPage<P> {
         body
     }
 
+    fn can_switch_composer(&self, cx: &App) -> bool {
+        self.sheet.is_none()
+            && !self.busy()
+            && self.recording.is_none()
+            && self.here.transcript.is_none()
+            && self.here.draft.line.is_none()
+            && !self.editor.marked(cx)
+            && !self.files_marked(cx)
+    }
+
+    fn switch_composer(
+        &mut self,
+        expected: &Subject,
+        follow_up: bool,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        if !self.can_switch_composer(cx) {
+            return;
+        }
+        self.changed(cx);
+        let next = {
+            let live = self.port.borrow();
+            let model = live.model();
+            let Some(task) = self.current(model) else {
+                return;
+            };
+            let draft = &self.here.draft;
+            if task.binding() != *expected
+                || !draft.bound_to(task)
+                || draft.has_edits(task)
+                || draft.follow_up == follow_up
+                || (follow_up && !model.allows_follow_up(task))
+            {
+                return;
+            }
+            Draft::for_mode(task, model, follow_up)
+        };
+        self.interrupt();
+        self.here.fill(next);
+        self.here.message = None;
+        self.editor.load(&self.here.draft, w, cx);
+        self.editor.focus(w, cx);
+        self.save(&self.key.clone());
+        cx.notify();
+    }
+
     fn resolve(&mut self, expected: &Subject, keep: bool, w: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) {
+        if self.editor.marked(cx) || self.recording.is_some() || self.busy() {
             return;
         }
         let given = {
@@ -2229,7 +2328,11 @@ impl<P: Port> WorkingPage<P> {
             if t.binding() != *expected {
                 return;
             }
-            Draft::for_task(t, model)
+            if keep {
+                Draft::for_mode(t, model, self.here.draft.follow_up)
+            } else {
+                Draft::for_task(t, model)
+            }
         };
         self.interrupt();
         if keep {
@@ -2243,6 +2346,7 @@ impl<P: Port> WorkingPage<P> {
         } else {
             self.here.fill(given);
         }
+        self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
         self.save(&self.key.clone());

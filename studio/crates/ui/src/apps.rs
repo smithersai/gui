@@ -43,11 +43,18 @@ pub(super) struct Installed<T> {
     epoch: String,
     pending: Option<T>,
     views: Rc<[AppView]>,
-    selected: Option<usize>,
+    // Keep only the ID across a refresh. The host can reorder or remove every view.
+    selected: Option<String>,
+    damaged: bool,
     pub(super) scroll: ScrollHandle,
 }
 
 impl<T> Installed<T> {
+    fn view(&self) -> Option<&AppView> {
+        let id = self.selected.as_deref()?;
+        self.views.iter().find(|view| view.id == id)
+    }
+
     pub(super) fn matches(&self, task: &Task, model: &Model) -> bool {
         available(model)
             && self.subject.task == task.id
@@ -79,7 +86,8 @@ impl<T> Workspace<T> {
         if self.view != View::Apps {
             return true;
         }
-        if a.views.len() > 1 && a.selected.take().is_some() {
+        if a.views.len() > 1 && a.view().is_some() {
+            a.selected = None;
             a.scroll = ScrollHandle::new();
             return true;
         }
@@ -126,38 +134,44 @@ impl<P: Port> WorkingPage<P> {
         }
         let subject = task.binding();
         let epoch = model.resume()?.epoch.clone();
-        let retry = self.workspace.view == View::Apps;
-        let (id, title) = if retry {
-            ("retry-apps", "Retry apps")
-        } else {
-            ("apps", "Apps")
+        let open = self.workspace.apps.as_ref();
+        let (id, title) = match open {
+            None => ("apps", "Apps"),
+            Some(a) if a.pending.is_some() || !a.matches(task, model) => return None,
+            Some(a) if a.views.is_empty() => ("retry-apps", "Retry apps"),
+            Some(a) if a.view().is_some() => ("refresh-view", "Refresh view"),
+            Some(_) => ("refresh-apps", "Refresh apps"),
         };
+        let origin = open.map(|a| (a.views.clone(), a.selected.clone()));
         Some(
             button(
                 id,
                 title,
-                self.recording.is_none(),
+                self.recording.is_none() && !self.editor.marked(cx),
                 cx.listener(move |p, _, w, cx| {
-                    let current = match p.workspace.view {
-                        View::Thread => !retry,
-                        View::Apps => {
-                            retry
-                                && p.workspace
-                                    .apps
-                                    .as_ref()
-                                    .is_some_and(|a| a.pending.is_none() && a.views.is_empty())
-                        }
-                        _ => false,
-                    };
-                    if !current || !p.apps_ready(w, cx) {
+                    if !p.apps_ready(w, cx) {
                         return;
                     }
+                    // A second click, or a click queued before a selection change,
+                    // cannot start another read or replace a newer view.
+                    let selected = match (&origin, p.workspace.view, &p.workspace.apps) {
+                        (None, View::Thread, None) => None,
+                        (Some((views, id)), View::Apps, Some(a))
+                            if a.pending.is_none()
+                                && Rc::ptr_eq(views, &a.views)
+                                && *id == a.selected =>
+                        {
+                            id.clone()
+                        }
+                        _ => return,
+                    };
                     let mut a = Installed {
                         subject: subject.clone(),
                         epoch: epoch.clone(),
                         pending: None,
                         views: Rc::from([]),
-                        selected: None,
+                        selected,
+                        damaged: false,
                         scroll: ScrollHandle::new(),
                     };
                     let mut port = p.port.borrow_mut();
@@ -172,7 +186,13 @@ impl<P: Port> WorkingPage<P> {
                 }),
             )
             .debug_selector(move || id.to_owned())
-            .child(icon(Glyph::Layers).size(px(14.))),
+            .when(open.is_none(), |s| {
+                s.child(icon(Glyph::Layers).size(px(14.)))
+            })
+            .when(open.is_some(), |s| {
+                s.border_color(rgb(RULE))
+                    .tooltip(tip("Read installed views from the host again"))
+            }),
         )
     }
 
@@ -196,11 +216,17 @@ impl<P: Port> WorkingPage<P> {
             return;
         }
         a.pending = None;
-        if let Ok(Found::Apps { views }) = result
-            && valid(&views)
-        {
-            a.selected = (views.len() == 1).then_some(0);
-            a.views = views.into();
+        match result {
+            Ok(Found::Apps { views }) if valid(&views) => {
+                if a.selected.is_none()
+                    && let [only] = views.as_slice()
+                {
+                    a.selected = Some(only.id.clone());
+                }
+                a.views = views.into();
+            }
+            Ok(_) => a.damaged = true,
+            Err(_) => {}
         }
     }
 
@@ -216,7 +242,7 @@ impl<P: Port> WorkingPage<P> {
         cx: &Cx<P>,
     ) -> Stateful<Div> {
         let views = a.views.clone();
-        let selected = a.selected;
+        let selected = a.selected.clone();
         button(
             ("app-action", index),
             title,
@@ -242,7 +268,7 @@ impl<P: Port> WorkingPage<P> {
                 if target == View::Apps
                     && let Some(open) = &mut p.workspace.apps
                 {
-                    open.selected = Some(index);
+                    open.selected = Some(views[index].id.clone());
                     open.scroll = ScrollHandle::new();
                 }
                 p.inspect(target, w, cx);
@@ -276,18 +302,35 @@ impl<P: Port> WorkingPage<P> {
         };
         let mut body = column().gap(px(12.));
         if a.pending.is_some() {
-            return body.child(note("Opening installed apps…"));
+            return body.child(note(if a.selected.is_some() {
+                "Refreshing view…"
+            } else {
+                "Opening installed apps…"
+            }));
         }
         if a.views.is_empty() {
             return body.child(
                 row()
                     .flex_wrap()
-                    .child(note("Couldn’t read the installed apps."))
+                    .child(note(if a.damaged {
+                        "The host returned a damaged app list."
+                    } else {
+                        "Installed apps are unavailable."
+                    }))
                     .children(self.apps_button(task, model, cx)),
             );
         }
-        let Some(view) = a.selected.and_then(|i| a.views.get(i)) else {
-            body = body.child(label("Installed apps"));
+        let Some(view) = a.view() else {
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .child(label("Installed apps"))
+                    .child(div().flex_1())
+                    .children(self.apps_button(task, model, cx)),
+            );
+            if a.selected.is_some() {
+                body = body.child(note("This view is no longer available."));
+            }
             for (i, view) in a.views.iter().enumerate() {
                 body = body.child(
                     row()
@@ -329,9 +372,14 @@ impl<P: Port> WorkingPage<P> {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(view.title.clone()),
                         )
-                        .child(note(format!("Installed app · {}", view.id))),
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(note(format!("Installed app · {}", view.id)))
+                                .child(label(phase(task))),
+                        ),
                 )
-                .child(label(phase(task))),
+                .children(self.apps_button(task, model, cx)),
         );
         let mut actions = None;
         for (i, block) in view.blocks.iter().enumerate() {

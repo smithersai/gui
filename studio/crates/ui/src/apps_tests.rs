@@ -135,8 +135,10 @@ fn handoff_follows_live_results_and_restores_the_unsent_editor(cx: &mut TestAppC
     assert!(!page.contains("No new merge markers"));
     assert!(page.contains("prior-worker") && page.contains("Withdrawn · Stop unconfirmed"));
 
-    // No diff bytes were returned. Tab must skip the unavailable changes
-    // action, and reveal the next control even below a narrow viewport.
+    // Tab goes to Refresh view, then skips the unavailable changes action
+    // and reveals the next control even below a narrow viewport.
+    press(cx, "tab");
+    cx.run_until_parked();
     press(cx, "tab");
     cx.run_until_parked();
     press(cx, "enter");
@@ -152,6 +154,94 @@ fn handoff_follows_live_results_and_restores_the_unsent_editor(cx: &mut TestAppC
         assert_eq!(p.editor.text(cx), draft);
     });
     assert_eq!(f.port.borrow().actions, [Action::Apps]);
+}
+
+#[gpui::test]
+fn refresh_follows_the_view_id_and_never_reuses_a_removed_manifest(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, person(built_in_pair("a")));
+    let draft = f.page.update_in(cx, |p, w, cx| {
+        assert!(
+            p.editor
+                .append(&p.editor.token(cx), " Still editing.", w, cx)
+        );
+        p.editor.text(cx).to_owned()
+    });
+    let other = AppView {
+        id: "handoff/other".into(),
+        title: "Another view".into(),
+        blocks: vec![AppBlock::Text {
+            text: "Other content".into(),
+        }],
+    };
+    let mut edited = handoff();
+    edited.title = "Updated handoff".into();
+    edited.blocks = vec![AppBlock::Text {
+        text: "New local note".into(),
+    }];
+    click(cx, "apps");
+    f.event(cx, reply(101, vec![handoff(), other.clone()]));
+    click(cx, "app-action-0");
+    assert!(accessible(cx).contains("Refresh view"));
+    f.event(cx, Event::Updated);
+    assert_eq!(f.port.borrow().actions, [Action::Apps]);
+
+    click(cx, "refresh-view");
+    assert_eq!(f.port.borrow().actions, [Action::Apps, Action::Apps]);
+    let loading = accessible(cx);
+    assert!(loading.contains("Refreshing view"));
+    assert!(!loading.contains("Project handoff"));
+    assert!(cx.debug_bounds("refresh-view").is_none());
+    f.event(cx, reply(101, vec![handoff()]));
+    assert!(!accessible(cx).contains("Project handoff"));
+    f.event(cx, reply(102, vec![other.clone(), edited.clone()]));
+    let updated = accessible(cx);
+    assert!(updated.contains("Updated handoff") && updated.contains("New local note"));
+    assert!(!updated.contains("Other content") && !updated.contains("Project handoff"));
+
+    // Even a single remaining app cannot take the place of the selected one.
+    click(cx, "refresh-view");
+    f.event(cx, reply(103, vec![other]));
+    let removed = accessible(cx);
+    assert!(removed.contains("no longer available") && removed.contains("Another view"));
+    assert!(!removed.contains("Other content") && !removed.contains("New local note"));
+    click(cx, "refresh-apps");
+    f.event(cx, reply(104, vec![edited]));
+    assert!(accessible(cx).contains("New local note"));
+    f.page
+        .update(cx, |p, cx| assert_eq!(p.editor.text(cx), draft));
+    assert_eq!(f.port.borrow().actions.len(), 4);
+}
+
+#[gpui::test]
+fn refresh_refusals_drop_the_old_view_and_late_answers_stay_closed(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, person(built_in_pair("a")));
+    click(cx, "apps");
+    f.event(cx, reply(101, vec![handoff()]));
+    press(cx, "tab");
+    cx.run_until_parked();
+    press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(f.port.borrow().actions, [Action::Apps, Action::Apps]);
+    f.event(
+        cx,
+        Event::Found {
+            ticket: 102,
+            result: Err("private detail".into()),
+        },
+    );
+    let refused = accessible(cx);
+    assert!(refused.contains("Retry apps") && refused.contains("unavailable"));
+    assert!(!refused.contains("Project handoff") && !refused.contains("private detail"));
+    click(cx, "retry-apps");
+    f.event(cx, reply(103, vec![handoff(), handoff()]));
+    assert!(accessible(cx).contains("damaged app list"));
+    click(cx, "retry-apps");
+    f.event(cx, reply(104, vec![handoff()]));
+    click(cx, "refresh-view");
+    press(cx, "escape");
+    f.event(cx, reply(105, vec![handoff()]));
+    assert!(!accessible(cx).contains("Project handoff"));
+    assert_eq!(f.port.borrow().actions.len(), 5);
 }
 
 #[gpui::test]

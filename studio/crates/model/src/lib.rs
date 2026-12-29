@@ -72,6 +72,9 @@ pub use rows::{
 pub const AUTO_BRANCH: &str = "smithers/auto";
 /// The largest task scope in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub const FOLLOW_UP_CAPABILITY: &str = "task.followup";
+/// The host joins the previous instruction to the new message with these bytes.
+pub const FOLLOW_UP_SEPARATOR: &str = "\n\nFollow-up:\n";
 /// The most tasks held. Each task row is bounded as well, so this bounds memory.
 pub const MAX_TASKS: usize = 16 * 1024;
 /// The most repositories held, and the most routes.
@@ -146,6 +149,9 @@ pub enum Rejection {
     TextMissing,
     /// The scope exceeds [`MAX_TEXT_BYTES`].
     TextTooLong,
+    FollowUpUnavailable,
+    FollowUpClosed,
+    FollowUpSource,
     /// The filter exceeds [`MAX_FILTER_BYTES`].
     FilterTooLong,
     /// The path does not pass [`is_path`].
@@ -170,6 +176,9 @@ impl fmt::Display for Rejection {
             Self::RouteRole => "This model route cannot carry out a task.",
             Self::TextMissing => "Describe what should change.",
             Self::TextTooLong => "This request is longer than 16 KiB.",
+            Self::FollowUpUnavailable => "This host does not support follow-ups.",
+            Self::FollowUpClosed => "This task cannot accept a follow-up right now.",
+            Self::FollowUpSource => "Edit the full request to change source references.",
             Self::FilterTooLong => "This filter is too long. Use fewer letters.",
             Self::PathInvalid => "This is not a file in the repository.",
             Self::HistoryUnavailable => "This host does not keep earlier requests.",
@@ -196,6 +205,12 @@ pub enum Command<'a> {
     },
     /// Replaces the complete scope.
     Revise {
+        expect: Subject,
+        route: &'a str,
+        text: &'a str,
+    },
+    /// Adds only this message, on the same route and against the exact revision shown.
+    FollowUp {
         expect: Subject,
         route: &'a str,
         text: &'a str,
@@ -389,6 +404,23 @@ impl Model {
         self.view.routes.get(id)
     }
 
+    /// An unavailable route may recover while a person is drafting a follow-up.
+    pub fn allows_follow_up(&self, task: &Task) -> bool {
+        self.capability(FOLLOW_UP_CAPABILITY) == CapabilityState::Proven
+            && self.door() == Some(Door::Person)
+            && !task.stop_requested
+            && task.decision.is_none()
+            && !task.runs.iter().any(|run| run.flow == Flow::Apply)
+            && !matches!(
+                (&task.candidate, &task.applied),
+                (Some(candidate), Some(applied)) if candidate.digest == applied.candidate
+            )
+            && matches!(
+                task.phase,
+                Phase::Starting | Phase::Working | Phase::Checking | Phase::Review | Phase::Failed
+            )
+    }
+
     /// Builds the frame for a command, or says why the current rows rule it out.
     ///
     /// Reuse `req` only to repeat identical content. `studio_wire::encode_client` checks its
@@ -424,6 +456,38 @@ impl Model {
                 self.check_scope(route, text)?;
                 let payload = json!({ "text": text, "route": route });
                 ("task.revise", payload, Some(expect))
+            }
+            Command::FollowUp {
+                expect,
+                route,
+                text,
+            } => {
+                let task = self.bound(&expect)?;
+                if self.door() != Some(Door::Person) {
+                    return Err(Rejection::PersonOnly);
+                }
+                if self.capability(FOLLOW_UP_CAPABILITY) != CapabilityState::Proven {
+                    return Err(Rejection::FollowUpUnavailable);
+                }
+                if !self.allows_follow_up(task) {
+                    return Err(Rejection::FollowUpClosed);
+                }
+                self.check_scope(route, text)?;
+                if task.plan.route.id != route
+                    || self
+                        .route(route)
+                        .is_none_or(|r| r.provider != task.plan.route.provider)
+                {
+                    return Err(Rejection::Changed);
+                }
+                if text.contains("[Source ") {
+                    return Err(Rejection::FollowUpSource);
+                }
+                if task.text.len() + FOLLOW_UP_SEPARATOR.len() + text.len() > MAX_TEXT_BYTES {
+                    return Err(Rejection::TextTooLong);
+                }
+                let payload = json!({ "text": text, "route": route });
+                (FOLLOW_UP_CAPABILITY, payload, Some(expect))
             }
             Command::Stop { expect } => {
                 self.task(&expect.task).ok_or(Rejection::TaskMissing)?;

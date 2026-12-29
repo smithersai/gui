@@ -1,5 +1,5 @@
 import {
-  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine
+  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine, turnSeparator
 } from "./review.mjs"
 import { compactReferences, matchingFiles, visibleSource } from "./diff.mjs"
 
@@ -16,6 +16,12 @@ const roles = {
 }
 const executable = route => route.role === "build" || route.role === "ui"
 const keyFor = id => id == null ? "new" : `task/${id}`
+const turnKey = id => `followup/${id}`
+const dirty = state => state?.editing && (!state.followup || Boolean(state.draft.text))
+const canFollow = task => task && !task.stopRequested && !task.decision &&
+  !(task.candidate && task.applied?.candidate === task.candidate.digest) &&
+  !["unknown", "applying", "stopping", "stopped", "applied", "deciding"].includes(task.phase) &&
+  !task.runs.some(run => run.flow === "apply")
 const short = text => text.replace(/\s+/gu, " ").trim().slice(0, 100)
 const reason = error => error?.message || "The host could not complete this request."
 const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
@@ -116,6 +122,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   let lookup = null
   let app = null
 
+  function taskTitle(task) {
+    if (view.followup && task.revision > 1) {
+      const original = short(task.text.split(turnSeparator, 1)[0])
+      if (original) return original
+    }
+    return short(task.text)
+  }
+
   const brand = node("div", "brand")
   const commandName = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "
   const mark = node("img")
@@ -191,13 +205,20 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const heading = node("h1", "sr", "New work")
   const editorLabel = node("label", "meta")
   editorLabel.htmlFor = "request"
-  const field = node("textarea")
-  field.id = "request"
-  field.rows = 3
-  field.placeholder = "What should change?"
-  field.setAttribute("aria-describedby", "source-scope request-context request-state")
-  field.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter Alt+Space")
-  field.spellcheck = true
+  // Separate native undo histories. Undo in a follow-up must never restore
+  // the entire accepted request as if it were additional instructions.
+  const request = node("textarea")
+  request.id = "request"
+  const followup = node("textarea")
+  followup.id = "followup"
+  followup.hidden = true
+  for (const input of [request, followup]) {
+    input.rows = input === request ? 3 : 1
+    input.setAttribute("aria-describedby", "source-scope request-context request-state")
+    input.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter Alt+Space")
+    input.spellcheck = true
+  }
+  let field = request
   const draftPreview = node("div", "source-preview")
   draftPreview.setAttribute("aria-hidden", "true")
   draftPreview.hidden = true
@@ -222,12 +243,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const sendHint = node("kbd", "send-hint", commandName + "↵")
   sendHint.setAttribute("aria-hidden", "true")
   const footer = node("div", "editor-footer", micRow, sendHint, start)
-  const editor = node("div", "editor", field, draftPreview, partial, footer)
+  const editor = node("div", "editor", request, followup, draftPreview, partial, footer)
   const cancel = button("Cancel edit", cancelEdit, "quiet")
   const edit = button("Edit request", () => beginEdit(), "", "edit")
+  const replace = button("Edit request", () => beginEdit(), "quiet small", "edit")
+  replace.title = "Edit the full request or change the model"
   const repoPicker = node("div", "picker", icon("folder"), repoSelect)
   const routePicker = node("div", "picker", icon("model"), routeSelect)
-  const controls = node("div", "row destination", editorLabel, repoPicker, routePicker, cancel)
+  const controls = node("div", "row destination", editorLabel, repoPicker, routePicker, cancel, replace)
   const context = node("div", "context meta")
   context.id = "request-context"
   const repoInfo = node("div")
@@ -341,7 +364,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const saved = readDraft(key)
     const task = tasks.get(id)
     const state = {
-      key, id, last: task, editing: id == null || Boolean(saved),
+      key, id, last: task, editing: id == null || Boolean(saved), followup: false,
+      savedTurn: id == null ? null : readDraft(turnKey(id)),
       awaitingDraft: !saved && view.status !== "online",
       draft: saved ? { ...saved } : { text: "", anchor: 0, head: 0, revision: 0 },
       route: task?.plan.route.id || "", repo: task?.plan.repo || "",
@@ -358,6 +382,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function restoreDraft(state) {
     if (!state.awaitingDraft || view.status !== "online" || capture?.state === state) return false
     state.awaitingDraft = false
+    if (state.id != null) state.savedTurn = readDraft(turnKey(state.id))
     const saved = readDraft(state.key)
     if (!saved) return false
     state.draft = { ...saved }
@@ -370,8 +395,30 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function remember(state, value = state.draft) {
     // A local edit, even a deletion or a failed write, wins over a late read.
     state.awaitingDraft = false
-    try { port.save(state.key, value ? { ...value } : null) }
+    try { port.save(state.followup ? turnKey(state.id) : state.key, value ? { ...value } : null) }
     catch (error) { state.error = `Draft not saved. Copy your text. ${reason(error)}` }
+  }
+
+  // An idle composer follows the current revision. Never rebase words a
+  // person wrote, or change modes while speech or a send is in flight.
+  function syncFollowup(state, task) {
+    if (!task || (state.editing && !state.followup) || dirty(state) ||
+        capture?.state === state || pending(state) || view.status !== "online") return
+    const offered = Boolean(view.followup && canFollow(task))
+    if (!state.savedTurn && state.followup === offered &&
+        (!offered || state.draft.revision === task.revision)) return
+    state.editing = state.followup = Boolean(state.savedTurn || offered)
+    // The port freezes stored drafts. Selection changes and reconciliation
+    // belong to this editor's copy, just as in a full replacement.
+    state.draft = state.savedTurn ? { ...state.savedTurn } : {
+      text: "", anchor: 0, head: 0, revision: offered ? task.revision : 0
+    }
+    state.savedTurn = null
+    state.route = task.plan.route.id
+    state.routeStamp = choiceOf(routes.get(state.route))
+    state.editorScroll = 0
+    state.version++
+    scheduleList()
   }
 
   function saveSelection() {
@@ -424,6 +471,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
 
   function commitInput() {
     if (composing || !current.editing) return
+    const wasDirty = dirty(current)
     const changed = current.draft.text !== field.value
     Object.assign(current.draft, { text: field.value }, selection(field))
     if (changed) {
@@ -434,14 +482,17 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
     if (changed || !current.awaitingDraft)
       remember(current, current.id == null && !field.value ? null : current.draft)
+    if (wasDirty !== dirty(current)) scheduleList()
     sizeEditor()
     draw()
   }
 
   function beginEdit(focus = true) {
     const task = tasks.get(current.id)
-    if (!task || composing) return
-    if (!current.editing) {
+    if (!task || composing || capture || pending(current)) return
+    if (current.followup || !current.editing) {
+      if (current.followup && current.draft.text) current.savedTurn = current.draft
+      current.followup = false
       current.editing = true
       current.route = task.plan.route.id
       current.routeStamp = choiceOf(routes.get(current.route))
@@ -449,6 +500,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         text: task.text, anchor: task.text.length, head: task.text.length, revision: task.revision
       }
       current.version++
+      current.quote = ""
       current.error = ""
       current.editorScroll = 0
       remember(current)
@@ -467,6 +519,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     state.error = ""
     state.editorScroll = 0
     remember(state, null)
+    state.followup = false
     if (state === current && !composing) {
       draw()
       loadEditor()
@@ -478,17 +531,23 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (composing || capture || pending(current)) return
     const state = current
     const task = tasks.get(state.id)
-    if (task && state.draft.revision === task.revision && state.draft.text === task.text) {
-      discard(state)
-      edit.focus()
+    if (state.followup && !state.draft.text) {
+      reading.focus({ preventScroll: true })
       return
     }
-    const dialog = openSheet("Discard this correction?")
+    const finish = () => {
+      discard(state)
+      if (current === state) (state.followup ? field : edit).focus({ preventScroll: true })
+    }
+    if (!state.followup && task && state.draft.revision === task.revision && state.draft.text === task.text) {
+      finish()
+      return
+    }
+    const dialog = openSheet(state.followup ? "Discard this follow-up?" : "Discard this correction?")
     dialog.body.append(node("p", "", "The accepted request will stay as it is. This draft will be removed."))
     dialog.actions.append(button("Keep editing", dialog.close), button("Discard draft", () => {
       dialog.close()
-      discard(state)
-      edit.focus()
+      finish()
     }, "danger"))
   }
 
@@ -502,7 +561,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     dialog.body.append(
       node("h3", "", `Accepted · r${revision}`), node("div", "prose", task.text),
       node("h3", "", `Your draft · r${state.draft.revision}`), node("div", "prose", state.draft.text),
-      node("p", "meta", "Keep your draft to edit it against the latest revision. Sending it will replace the entire accepted request.")
+      node("p", "meta", state.followup ?
+        "Sending this follow-up will add it to the latest request. Check that it still applies." :
+        "Keep your draft to edit it against the latest revision. Sending it will replace the entire accepted request.")
     )
     dialog.actions.append(button("Cancel", dialog.close), button(`Keep draft for r${revision}`, () => {
       dialog.close()
@@ -512,6 +573,10 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         return
       }
       state.draft.revision = revision
+      if (state.followup) {
+        state.route = latest.plan.route.id
+        state.routeStamp = choiceOf(routes.get(state.route))
+      }
       state.version++
       state.quote = ""
       remember(state)
@@ -522,7 +587,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
 
   function includeLine(task, line, text) {
     const latest = tasks.get(current.id)
-    if (composing || capture || !latest || latest.id !== task.id ||
+    if (composing || capture || pending(current) || !latest || latest.id !== task.id ||
         latest.revision !== task.revision || latest.candidate?.diff !== task.candidate?.diff) return
     if (current.editing && current.draft.revision !== latest.revision) {
       compareDraft()
@@ -557,7 +622,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (current.editing && current.draft.revision !== task.revision)
       return "Compare requests before adding the failure."
     if (current.editing && current.draft.text !== field.value) return "Finish editing the draft first."
-    const text = current.editing ? field.value : task.text
+    const text = current.editing && !current.followup ? field.value : task.text
     if (text.includes(excerpt)) return "Already in request"
     const addition = (text ? "\n\n" : "") + excerpt
     if (text.length + addition.length > limit || encoder.encode(text + addition).length > limit)
@@ -566,7 +631,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (document.hidden || reading.hidden || root.querySelector("dialog[open]")) return null
       closeApps(false)
       if (review.focused) review.focusPanel("", false)
-      if (!current.editing) beginEdit(false)
+      if (!current.editing || current.followup) beginEdit(false)
       const end = field.value.length
       field.setRangeText(addition, end, end, "end")
       commitInput()
@@ -638,9 +703,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     draw()
     // A history button takes focus before its click handler. Restore the
     // destination's actual editor and range, never the departing button.
-    loadEditor(current.editing)
+    // Selecting work on a touch screen should leave room for the change.
+    const reviewFirst = current.followup && !dirty(current) && matchMedia("(pointer: coarse)").matches
+    loadEditor(current.editing && !reviewFirst)
     reading.scrollTop = current.scroll
-    if (!current.editing) reading.focus({ preventScroll: true })
+    if (!current.editing || reviewFirst) reading.focus({ preventScroll: true })
     scheduleList()
   }
 
@@ -732,7 +799,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       rows.push(title)
       const names = new Map()
       for (const task of group) {
-        const name = short(task.text)
+        const name = taskTitle(task)
         names.set(name, (names.get(name) || 0) + 1)
       }
       for (const task of group) {
@@ -745,11 +812,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
           item.firstChild.className = "clip"
           item.append(node("small", "clip"))
         }
-        const name = short(task.text)
+        const name = taskTitle(task)
         const duplicate = names.get(name) > 1
         put(item.firstChild, name)
         const detail = state?.suggestions.length ? "Transcript to review" :
-          state?.editing ? `Unsent · r${state.draft.revision}` :
+          dirty(state) ? `Unsent${state.followup ? " follow-up" : ""} · r${state.draft.revision}` :
           task.phase === "stopping" ? phaseName(task) : taskProblem(task)?.what ?? phaseName(task)
         const subtitle = duplicate ? `${task.id.slice(0, 8)} · ${detail}` : detail
         item.lastChild.classList.toggle("clip", !duplicate)
@@ -802,7 +869,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return dialog
   }
 
-  // One explicit read per visit. Bind it to the person session's live
+  // One read per explicit open or refresh. Bind it to the person session's live
   // capability and request revision, allowing progress within that revision.
   function appsAvailable() {
     return view.status === "online" && view.apps === true && typeof port.apps === "function" &&
@@ -845,7 +912,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (focus && !composing) (current.editing ? field : reading).focus({ preventScroll: true })
   }
 
-  async function openApps(event) {
+  function openApps(event) {
     if (!event.isTrusted || !appsAvailable() || composing || capture || modal || document.hidden) return
     closeDrawer()
     if (app) return closeApps()
@@ -858,17 +925,30 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     apps.setAttribute("aria-expanded", "true")
     const panel = createApps(appPage, () => closeApps(), name => {
       if (activeApp(ticket) && !capture && !composing && !appPage.hidden) review.focusPanel(name)
+    }, event => {
+      if (event.isTrusted && !composing && !capture && !modal && !drawer && !appPage.hidden)
+        loadApps(ticket)
     })
     const task = tasks.get(current.id)
-    const ticket = app = { state: current, revision: task?.revision, scroll, panel }
+    const ticket = app = { state: current, revision: task?.revision, scroll, panel, loading: false }
     panel.update(task)
     panel.exit.focus({ preventScroll: true })
     sizeEditor()
+    loadApps(ticket)
+  }
+
+  async function loadApps(ticket) {
+    if (!activeApp(ticket) || ticket.loading) return
+    ticket.loading = true
+    const { panel } = ticket
+    panel.loading()
     try {
       const items = await port.apps()
       if (activeApp(ticket)) panel.loaded(items)
     } catch {
       if (activeApp(ticket)) panel.failed()
+    } finally {
+      ticket.loading = false
     }
   }
 
@@ -908,7 +988,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       closeSource()
       current.error = "The source is no longer current. Reconnect or check the repository and revision."
     }
-    if (source) source.enable(canReference(source.target))
+    if (source) source.enable(canReference(source.target), current.followup)
   }
 
   function closeSource(focus = true) {
@@ -928,7 +1008,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function referenceLine(target, path, number) {
-    if (!source || source.target !== target || !canReference(target)) return
+    if (!source || current.followup || source.target !== target || !canReference(target)) return
     const token = `[Source ${path}:${number} · ${target.repo}@${target.base}]`
     closeSource(false)
     if (!current.editing) beginEdit(false)
@@ -951,7 +1031,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function checklistDraft(target, text, apply) {
     if (source?.target !== target || !canReference(target) || micBusy())
       return "Wait for the current action to finish."
-    if (!current.editing) return "Edit the request to add these steps."
+    if (!current.editing || current.followup) return "Edit the request to add these steps."
     if (current.draft.text !== field.value) return "Finish editing the draft first."
     const end = field.value.length
     const addition = (end && !field.value.endsWith("\n") ? "\n" : "") + text
@@ -1061,7 +1141,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       source = { target, previous, scroll, ...showSource(inspector, target, path, text,
         () => closeSource(), number => referenceLine(target, path, number),
         checklist, (text, apply) => checklistDraft(target, text, apply)) }
-      source.enable(canReference(target))
+      source.enable(canReference(target), current.followup)
       sizeEditor()
     }
     // Keep at most one list request in flight. Only the most recent input
@@ -1152,7 +1232,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const rows = [
       ["Search work", commandName + "K"],
       ["Back or forward", "Alt + ← / →"],
-      ["Start or review a correction", commandName + "Enter"],
+      [view.followup ? "Start, send a follow-up or review a correction" : "Start or review a correction", commandName + "Enter"],
       ["Focus changes", commandName + "Shift + D"],
       ["Focus evidence", commandName + "Shift + E"],
       ["Move between diff lines", "↑ / ↓"],
@@ -1192,7 +1272,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
             node("div", "meta", destination(route)),
             node("div", route.ready ? "good" : "error",
               route.ready ? "Ready" : route.reason || "Service unavailable"))
-          if (executable(route) && current.editing) {
+          if (executable(route) && current.editing && !current.followup) {
             const choose = button(current.route === route.id ? "Selected" : "Use for this request", () => {
               if (routes.get(route.id) !== route) return
               selectRoute(route.id)
@@ -1275,6 +1355,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function selectRoute(id) {
+    if (current.followup) return
     if (capture) finishVoice(true)
     current.route = id
     current.routeStamp = choiceOf(routes.get(id))
@@ -1357,6 +1438,17 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       "Connect to start work and to see saved drafts."
     if (view.status === "connecting") return "You can keep editing while the host connects."
     if (view.status !== "online") return "Keep drafting. Reconnect to send your request."
+    if (state.followup) {
+      if (!view.followup) return "This host does not accept follow-ups. Your draft is still here."
+      if (!canFollow(task)) return task.decision ?
+        "A branch decision is open. Discard this follow-up to review it, or edit the full request." :
+        "This work is closed. Edit the full request to start a new revision."
+      if (task.plan.route.id !== state.route || route?.provider !== task.plan.route.provider)
+        return "The original model route changed. Edit the request to review the destination."
+      if (/\[Source\s/.test(state.draft.text)) return "Use Edit request to change source references."
+      if (encoder.encode(task.text + turnSeparator + state.draft.text).length > limit)
+        return "The full request would exceed 16 KiB. Shorten your follow-up or edit the request."
+    }
     if (lost(state)) return lost(state)
     if (state.id == null && !view.repos.length) return "Add a repository on the host to start work."
     if (!repo) return state.id == null ? "Choose a repository to start." : "This repository is unavailable on the host."
@@ -1364,6 +1456,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (!route || !executable(route)) return view.routes.some(executable) ?
       "Choose a model for this request." : "No implementation or interface route is configured on the host."
     if (!route.ready) return route.reason || "Choose a ready model."
+    if (state.followup) return state.draft.text.trim() ? "" : "Enter a follow-up before sending."
     if (!state.draft.text.trim()) return "Enter a request before sending."
     if (task && task.text === state.draft.text && task.plan.route.id === state.route &&
         !["failed", "stopped"].includes(task.phase)) return "Edit the full request or choose a different model."
@@ -1371,9 +1464,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function submitDraft() {
-    if (!current.editing || obstacle()) return
+    if (!current.editing || current.draft.text !== field.value || obstacle()) return
     const state = current
     const task = tasks.get(state.id)
+    if (state.followup) {
+      field.focus({ preventScroll: true })
+      dispatch("task.followup", { text: state.draft.text, route: task.plan.route.id }, task)
+      return
+    }
     if (!task) {
       const repo = repos.get(state.repo)
       dispatch("task.start", {
@@ -1454,6 +1552,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const previous = op.task
     switch (op.tag) {
       case "task.start": return true
+      case "task.followup":
       case "task.revise": return row.revision > previous.revision
       case "task.stop": return row.stopRequested || !row.runs.length || row.revision > previous.revision
       case "task.deny":
@@ -1472,23 +1571,31 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (!observed(op, row)) continue
       operations.delete(op)
       const state = op.state
-      if (op.tag === "task.start" || op.tag === "task.revise") {
+      if (op.tag === "task.start" || op.tag === "task.revise" || op.tag === "task.followup") {
         const unchanged = state.version === op.version && state.draft.text === op.text &&
           capture?.state !== state
+        if (op.tag === "task.followup") {
+          const expected = op.task.text + turnSeparator + op.text
+          if (row.text !== expected && !row.text.startsWith(expected + turnSeparator)) {
+            state.error = "Your follow-up was accepted but the request changed again. Compare before sending."
+            scheduleList()
+            continue
+          }
+        }
         if (unchanged) discard(state)
         if (op.tag === "task.start") {
           if (unchanged && state === current && op.navigation === navGeneration && !modal && !drawer) {
             navigate(row.id)
           } else state.accepted = row.id
         }
-        announce(`Request accepted · r${row.revision}. ${row.workersUpdated ? "Workers updated." : "Worker acknowledgement pending."}`)
+        announce(`${op.tag === "task.followup" ? "Follow-up" : "Request"} accepted · r${row.revision}. ${row.workersUpdated ? "Workers updated." : "Worker acknowledgement pending."}`)
       }
       scheduleList()
     }
   }
 
   function requiresAttention(task, state) {
-    return needsAttention(task) || state?.editing || state?.suggestions.length
+    return needsAttention(task) || dirty(state) || state?.suggestions.length
   }
 
   function spokenSummary(recap = false) {
@@ -1537,7 +1644,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function voiceSubject(state) {
     const task = tasks.get(state.id)
     return JSON.stringify([
-      state.key, state.draft.revision, state.repo, state.route,
+      state.key, state.followup, state.draft.revision, state.repo, state.route,
       choiceOf(repos.get(state.repo)), choiceOf(routes.get(state.route)),
       task?.revision, task?.branch, task?.plan.base, task?.candidate?.digest, task?.candidate?.diff,
       task?.decision?.id, state.quote
@@ -1683,7 +1790,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (count > 3) continue
       const why = task.decision ? `Branch decision ${task.decision.id}` :
         state?.suggestions.length ? "Transcript to review" :
-        state?.editing && !needsAttention(task) ? "Unsent correction" : phaseName(task)
+        dirty(state) && !needsAttention(task) ? state.followup ? "Unsent follow-up" : "Unsent correction" : phaseName(task)
       lines.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why}`)
     }
     if (count > lines.length) lines.push(`See ${count - lines.length} more in Needs you.`)
@@ -1837,6 +1944,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     mic.classList.toggle("quiet", !mic.classList.contains("primary"))
     mic.classList.toggle("listening", listening)
     field.placeholder = listening ? "Listening on this device…" :
+      current.followup ? (ready ? "Dictate or type a follow-up…" : "Add a follow-up…") :
       ready ? "Dictate or type a request…" : "What should change?"
     hold.hidden = !ready && capture?.mode !== "pointer" && capture?.mode !== "key"
     hold.disabled = !capture && !ready
@@ -1847,6 +1955,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       ending ? "Ending dictation" : explain || repeated ? "" : voice.reason ||
       (ready ? "On device · Alt+Space" : voice.state === "off" ? "Mic off" : "")
     message(micStatus, status)
+    micStatus.classList.toggle("shortcut", ready && !voice.reason && !capture)
     message(partial, active && current.editing ? voice.partial : "")
     message(closedPartial, active && !current.editing ? voice.partial : "")
     const closedCapture = active && !current.editing
@@ -1869,8 +1978,20 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (!view || !current || signal.aborted || composing) return
     const state = current
     const restored = state.awaitingDraft && field.value === state.draft.text && restoreDraft(state)
-    syncDestinations()
     const task = tasks.get(state.id)
+    syncFollowup(state, task)
+    syncDestinations()
+    const turn = state.followup
+    const swapped = field !== (turn ? followup : request)
+    const leavingInput = swapped && document.activeElement === field
+    if (swapped) {
+      const old = field
+      field = turn ? followup : request
+      editorLabel.htmlFor = field.id
+      old.hidden = true
+      old.value = ""
+      field.hidden = false
+    }
     if (task) {
       if (state.last && state.last.revision < task.revision) {
         const { revision, text } = state.last
@@ -1890,7 +2011,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     syncApps()
     syncReader()
     const ready = view.routes.filter(r => r.ready).length
-    const title = fresh ? "New work" : short(known?.text || state.id)
+    const title = fresh ? "New work" : known ? taskTitle(known) : state.id
     if (title !== lastTitle) {
       document.title = `${title} · Smithers Studio`
       lastTitle = title
@@ -1936,16 +2057,21 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     put(correctionHint, known ? `r${known.revision} · ${phaseName(known)}` : "")
     editorLabel.hidden = !state.editing
     editorLabel.classList.toggle("sr", fresh)
-    put(editorLabel, fresh ? "Request" : `Full replacement · r${state.draft.revision}`)
+    put(editorLabel, fresh ? "Request" : `${turn ? "Follow-up" : "Full replacement"} · r${state.draft.revision}`)
+    composeInner.classList.toggle("following", turn)
     editor.hidden = !state.editing
     repoPicker.hidden = repoSelect.hidden = !fresh || !view.repos.length
-    routePicker.hidden = routeSelect.hidden = !view.routes.some(executable)
+    routePicker.hidden = routeSelect.hidden = turn || !view.routes.some(executable)
     start.hidden = fresh && !connected
     controls.hidden = !state.editing || (fresh && repoSelect.hidden && routeSelect.hidden)
-    cancel.hidden = fresh
+    replace.hidden = !turn
+    replace.disabled = edit.disabled
+    cancel.hidden = fresh || (turn && !state.draft.text)
+    put(cancel.lastChild, turn ? "Discard…" : state.savedTurn ? "Back to follow-up" : "Cancel edit")
     cancel.disabled = Boolean(capture || op)
-    routeSelect.disabled = repoSelect.disabled = Boolean(capture)
-    put(start.lastChild, fresh ? "Start" : "Review correction")
+    routeSelect.disabled = turn || Boolean(capture)
+    repoSelect.disabled = Boolean(capture)
+    put(start.lastChild, fresh ? "Start" : turn ? "Send follow-up" : "Review correction")
     const obstruction = state.editing ? obstacle() : ""
     start.disabled = Boolean(obstruction)
     sendHint.hidden = start.disabled || start.hidden
@@ -1955,14 +2081,21 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     reconcile.disabled = Boolean(capture)
     message(quoteHint, state.checklistAddedAt === state.version ? "Checklist added to your draft." :
       state.quote ? state.quote.split("\n", 1)[0] : "")
-    message(scopeHint, state.editing && state.draft.text.includes("[Source ") ? sourceScope(!fresh) : "")
+    message(scopeHint, !turn && state.editing && state.draft.text.includes("[Source ") ? sourceScope(!fresh) : "")
     message(repoInfo, repo ? `${fresh ? "" : repoLabel(repo) + " · "}Isolated copy${repo.excluded ?
       ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
     message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")
     message(routeInfo, route ? `${roles[route.role]} · ${destination(route)}` : "")
+    if (turn) {
+      repoInfo.hidden = baseInfo.hidden = true
+      message(routeInfo, route && state.draft.text ? `${routeLabel(route)} · ${destination(route)}` : "")
+    }
     context.hidden = !state.editing || (repoInfo.hidden && routeInfo.hidden && baseInfo.hidden)
     let status = obstruction || (fresh ? "Ready to start" :
-      "Unsent correction · Replaces the full request")
+      turn ? (task?.runs.some(run => !run.withdrawn) ?
+        "Adds to this request and restarts the current work." : "Adds to this request in a new revision.") :
+        "Unsent correction · Replaces the full request")
+    if (turn && obstruction === "Enter a follow-up before sending.") status = ""
     if (fresh && connected && (!obstruction || obstruction === "Enter a request before sending.")) status = ""
     if (op) status = op.receipt ? "Host accepted · Waiting for the updated work" :
       connected ? (op.tag === "task.stop" ? "Stop sent · Awaiting host confirmation" : "Waiting for host acceptance") :
@@ -1975,12 +2108,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     drawVoice()
     paintPreview()
     paintReader()
-    if (restored) {
-      loadEditor()
-      announce("Draft restored from this browser.")
-    }
+    if (restored || swapped) loadEditor()
+    if (leavingInput && !state.editing && !modal && !drawer) reading.focus({ preventScroll: true })
+    if (restored) announce("Draft restored from this browser.")
     review.update(known, repo, {
-      online: connected && !missing, busy: Boolean(op), dirty: !fresh && state.editing,
+      online: connected && !missing, busy: Boolean(op), dirty: !fresh && dirty(state), followup: turn,
+      showTurns: view.followup,
       capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts, prior: state.prior
     })
   }
@@ -2064,34 +2197,35 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     draw()
   })
   on(routeSelect, "change", () => selectRoute(routeSelect.value))
-  on(field, "pointerdown", event => {
+  function onEditor(name, handler) {
+    for (const input of [request, followup]) on(input, name, event => {
+      if (input === field && current.editing) handler(event)
+    })
+  }
+  onEditor("pointerdown", event => {
     if (draftPreview.hidden || !event.isPrimary || event.button !== 0) return
     // Coordinates in abbreviated text cannot identify a literal offset.
     event.preventDefault()
     field.focus({ preventScroll: true })
   })
-  on(field, "focus", () => { draftPreview.hidden = true })
-  on(field, "compositionstart", () => {
+  onEditor("focus", () => { draftPreview.hidden = true })
+  onEditor("compositionstart", () => {
     composing = true
     draftPreview.hidden = true
     if (source) syncReader()
     if (capture) capture.changed = true
   })
-  on(field, "compositionend", () => {
+  onEditor("compositionend", () => {
     composing = false
     commitInput()
     settle()
     draw()
     scheduleList()
   })
-  on(field, "input", event => {
+  onEditor("input", event => {
     if (!event.isComposing && !composing) commitInput()
   })
-  on(field, "select", saveSelection)
-  on(field, "selectionchange", saveSelection)
-  on(field, "blur", saveSelection)
-  on(field, "keyup", saveSelection)
-  on(field, "pointerup", saveSelection)
+  for (const name of ["select", "selectionchange", "blur", "keyup", "pointerup"]) onEditor(name, saveSelection)
   on(hold, "pointerdown", event => {
     if (event.button !== 0 || !event.isPrimary || capture || composing) return
     event.preventDefault()
@@ -2276,7 +2410,7 @@ function showSource(parent, target, path, text, back, reference, checklist, edit
     find.disabled = go.disabled = true
     put(range, "Empty file.")
   }
-  const hint = node("p", "meta", "Inserting references limits the worker to those files and prevents file creation.")
+  const hint = node("p", "meta")
   hint.id = "insert-scope"
   insert.setAttribute("aria-describedby", hint.id)
   const head = node("div", "row source-head", exit, title, insert)
@@ -2347,8 +2481,10 @@ function showSource(parent, target, path, text, back, reference, checklist, edit
   if (lines.length) block.firstChild.firstChild.focus({ preventScroll: true })
   else exit.focus({ preventScroll: true })
   return {
-    enable(value) {
-      insert.disabled = !value || !lines.length
+    enable(value, followup) {
+      insert.disabled = followup || !value || !lines.length
+      put(hint, followup ? "Follow-ups keep the current file scope. Choose Edit request to insert a reference." :
+        "Inserting references limits the worker to those files and prevents file creation.")
       app?.refresh()
     },
     back() { if (!app?.leave()) back() },

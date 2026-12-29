@@ -31,14 +31,15 @@ const count = `
   }
 `;
 
-async function journey(installed: boolean, run: (tab: Tab, release: () => Promise<void>) => Promise<void>) {
+async function journey(installed: boolean, run: (tab: Tab, release: () => Promise<void>, manifest: string) => Promise<void>) {
   const place = makePlace();
   const cleanup: Array<() => unknown> = [place.remove];
   try {
+    const manifest = join(place.home, "apps", "handoff.json");
     if (installed) {
       const directory = join(place.home, "apps");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
-      writeFileSync(join(directory, "handoff.json"), readFileSync(example), { mode: 0o600 });
+      writeFileSync(manifest, readFileSync(example), { mode: 0o600 });
     }
     const host = await launch(place.home, place.project, "held");
     cleanup.push(host.kill);
@@ -62,13 +63,43 @@ async function journey(installed: boolean, run: (tab: Tab, release: () => Promis
         if (Date.now() > end) throw new Error("The held builder did not start");
       }
       expect(host.child.kill("SIGUSR2")).toBe(true);
-    });
+    }, manifest);
     expect(branches(place.project)).toEqual(["main"]);
     expect(tab.problems).toEqual([]);
   } finally {
     for (const action of cleanup.reverse()) await action();
   }
 }
+
+test("refresh reads an edited view only on request, retires unsafe copy and retries in place", () =>
+  journey(true, async (tab, _release, manifest) => {
+    await tab.type("#request", "Keep this draft");
+    await tab.read('document.querySelector("#request").setSelectionRange(2, 6, "backward")');
+    const before = await draft(tab);
+    expect(await tab.text()).not.toContain("Refresh view");
+    await tab.click("Apps");
+    await tab.shows("Project handoff");
+    const original = readFileSync(example, "utf8");
+    writeFileSync(manifest, original.replace("Project handoff", "Daily handoff"));
+    await tab.read('document.querySelector(".app-toolbar button[title^=Read]").click()');
+    expect(await tab.read("appReads")).toBe(1);
+    await tab.click("Refresh view");
+    await tab.shows("Daily handoff");
+    expect(await tab.read("appReads")).toBe(2);
+    expect(await tab.text()).not.toContain("Project handoff");
+    writeFileSync(manifest, "{}");
+    await tab.click("Refresh view");
+    await tab.shows("Apps could not be loaded.");
+    expect(await tab.read(`${app}.textContent`)).not.toContain("Daily handoff");
+    expect(await tab.read(`${app}.querySelectorAll(".app-links, .app-copy, .app-data").length`)).toBe(0);
+    writeFileSync(manifest, original);
+    await tab.click("Retry");
+    await tab.shows("Project handoff");
+    expect(await tab.read("appReads")).toBe(4);
+    await tab.click("Back to request");
+    expect(await draft(tab)).toEqual(before);
+    expect(await tab.text()).not.toContain("Refresh view");
+  }), 90_000);
 
 test("installed handoff follows the live task, returns to the draft and stays closed on reload", () =>
   journey(true, async (tab, release) => {
@@ -172,6 +203,9 @@ const installFixture = `(async () => {
       const extra = { ...appView, title: "Second", id: "notes/second" }
       pending.shift().resolve(many ? [extra, appView] : [appView])
     },
+    reorder() {
+      pending.shift().resolve([{ ...appView, title: "Edited brief" }, { ...appView, title: "Second", id: "notes/second" }])
+    },
     limited() {
       publish({ ...view, tasks: [{ ...task, rev: 2, phase: "review", runs: [], blocked: null,
         evidence: { checks: 1, passed: 0, consistent: 1, failures: 2 },
@@ -207,6 +241,12 @@ test("unavailable apps take no space, late replies are dropped, and a view canno
     expect(await tab.read('document.querySelector(".app-heading h1").textContent')).toBe("<strong>Brief</strong>");
     expect(await tab.read('document.querySelector(".app-copy").textContent')).toBe(literal);
     expect(await tab.read(`${app}.querySelectorAll("img,a,iframe,script,.literal *").length`)).toBe(0);
+    await tab.click("Refresh view");
+    await tab.shows("Refreshing…");
+    expect(await tab.read("fixture.pending.length")).toBe(1);
+    await tab.read("fixture.reorder()");
+    await tab.shows("Edited brief");
+    expect(await tab.read('document.querySelector(".app-heading .mono").textContent')).toBe("notes/brief");
     await tab.read("fixture.limited()");
     await tab.shows("Passed · Limited coverage");
     await tab.shows("2 recorded failures");
@@ -225,6 +265,8 @@ test("unavailable apps take no space, late replies are dropped, and a view canno
     expect(await tab.text()).not.toContain("Wait for the host to establish");
 
     await tab.click("Apps");
+    await tab.read("fixture.answer()");
+    await tab.click("Refresh view");
     await tab.read("fixture.revise(); fixture.answer()");
     await tab.shows("Current task");
     expect(await tab.read(`${app}.childElementCount`)).toBe(0);

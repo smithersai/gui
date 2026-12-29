@@ -40,6 +40,7 @@ fn complete() -> Draft {
     Draft {
         // The last character takes two UTF-16 units, and the selection counts those.
         text: "Fix the caf\u{e9} \"menu\"\n\u{1f600}".into(),
+        follow_up: false,
         selection: 3..20,
         reversed: true,
         revision: Some(4),
@@ -77,6 +78,22 @@ fn a_draft_survives_a_restart_completely() {
             (Some("json"), 0o600)
         );
     }
+}
+
+#[test]
+fn a_saved_follow_up_never_reopens_as_a_full_replacement() {
+    let folder = Folder::new();
+    let (mut drafts, saved) = open(&folder);
+    let key = Some("task".to_owned());
+    let follow_up = Draft {
+        follow_up: true,
+        ..complete()
+    };
+    drafts.save(key.clone(), &follow_up, 1).unwrap();
+    assert_eq!(saved.recv().unwrap(), (key.clone(), 1, Ok(())));
+    drop(drafts);
+    let (drafts, _saved) = open(&folder);
+    assert!(drafts.get(&key) == Some(follow_up));
 }
 
 #[test]

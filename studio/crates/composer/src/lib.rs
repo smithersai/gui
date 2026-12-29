@@ -55,6 +55,7 @@ use paint::Surface;
 pub enum Mode {
     Request,
     Correction,
+    FollowUp,
     /// Return chooses a result. Unmodified Up and Down navigate in the parent.
     Search,
     /// Search the files in the current repository.
@@ -75,36 +76,22 @@ impl Mode {
     }
 
     fn font_size(self) -> Pixels {
-        match self {
-            Self::Request => px(17.),
-            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
-                px(14.)
-            }
-        }
+        px(if self == Self::Request { 17. } else { 14. })
     }
 
     fn line_height(self) -> Pixels {
-        match self {
-            Self::Request => px(25.),
-            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
-                px(21.)
-            }
-        }
+        px(if self == Self::Request { 25. } else { 21. })
     }
 
     fn minimum_rows(self) -> usize {
-        match self {
-            Self::Request => 3,
-            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
-                1
-            }
-        }
+        if self == Self::Request { 3 } else { 1 }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Request => "Work request",
             Self::Correction => "Correction to running work",
+            Self::FollowUp => "Follow-up message",
             Self::Search => "Search work",
             Self::FileSearch => "Search files",
             Self::LineNumber => "Go to line",
@@ -691,7 +678,7 @@ impl Render for Composer {
                 Mode::Search | Mode::FileSearch => Role::SearchInput,
                 Mode::Email => Role::EmailInput,
                 Mode::LineNumber => Role::TextInput,
-                Mode::Request | Mode::Correction => Role::MultilineTextInput,
+                Mode::Request | Mode::Correction | Mode::FollowUp => Role::MultilineTextInput,
             })
             .aria_label(self.mode.label())
             .aria_placeholder(self.placeholder.clone())

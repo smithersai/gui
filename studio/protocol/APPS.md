@@ -18,7 +18,11 @@ install -m 600 ../examples/handoff.json "$home/apps/handoff.json"
 
 On Linux the folder is `~/.local/share/smithers-studio`. With `--home PATH` it is that path.
 
-Then restart the host. Use `bun src/main.ts stop` and choose **Reconnect** in the native app, or run `bun src/main.ts serve`. The host reads the folder once at each start, so installing, changing and removing an app all need a restart. To remove an app, delete its file.
+Restart the host after you install the first app. Use `bun src/main.ts stop` and choose **Reconnect** in the native app, or run `bun src/main.ts serve`. A host that finds no valid app at its start never shows Apps, whatever is installed later.
+
+After that no restart is needed. The host reads the folder again each time someone opens **Apps**, so close and open Apps to see an app that you added, edited or removed. To remove an app, delete its file. An open view does not change by itself, and nothing watches the folder.
+
+An editor that writes a file in place can be caught halfway. The app is then missing until you open Apps again. To avoid that, write the new version under a name that starts with a dot in the same folder, with mode 0600, and rename it over the old one.
 
 | Rule | Value |
 |---|---|
@@ -33,6 +37,8 @@ Names that start with a dot and files without `.json` are ignored. Links are nev
 
 No problem with an app stops the host or another app. A refused file is refused as a whole, and the log gets one line with a fixed code. The line never holds text from the file.
 
+Every rule on this page is checked again each time. An app that breaks one after an edit is gone at the next opening, and its last good version is never shown instead. It returns once the file is repaired. The log gets a line when a problem appears and no more while it stays the same, so opening Apps again does not repeat it.
+
 ```
 {"at":1767000000000,"event":"fault","where":"apps/handoff","code":"not_private"}
 ```
@@ -42,7 +48,7 @@ No problem with an app stops the host or another app. A refused file is refused 
 | Code | What to do |
 |---|---|
 | `folder_unsafe` | Make `apps` a real folder of your own and run `chmod 700` on it |
-| `folder_unreadable`, `unreadable` | Check that you can open it, then start again |
+| `folder_unreadable`, `unreadable` | Check that you can open it, then open Apps again |
 | `too_many_entries` | Keep only apps in the folder |
 | `loader_failed` | The host is incomplete. Install its dependencies again |
 | `name_invalid` | Rename the file. The log does not repeat its name |
@@ -103,7 +109,7 @@ Its text stays on this computer. It is never in a snapshot, a delta, a prompt, a
 
 ## Query
 
-A host with at least one valid view lists the capability `studio.apps` as `proven` in `welcome`. Any other host lists nothing and refuses the query with `unknown_tag`. The query uses the `read` and `rows` frames of [PROTOCOL.md](PROTOCOL.md), so `proto` stays 1. Only an authenticated person session has `read` frames.
+A host with at least one valid view at its start lists the capability `studio.apps` as `proven` in `welcome` until it stops, also when the last view is removed. Any other host lists nothing and refuses the query with `unknown_tag`. The query uses the `read` and `rows` frames of [PROTOCOL.md](PROTOCOL.md), so `proto` stays 1. Only an authenticated person session has `read` frames.
 
 | Field | Value |
 |---|---|
@@ -116,19 +122,23 @@ A host with at least one valid view lists the capability `studio.apps` as `prove
 {"req":"r1","rows":[{"id":"local","rev":1,"row":{"views":[{"blocks":[{"kind":"request"}],"id":"handoff/project","title":"Project handoff"}]},"table":"views"}],"t":"rows"}
 ```
 
-The answer has exactly one row and never `next`. `views` holds 1 to 8 views with different ids, and each has only `id`, `title` and `blocks`. The answer stays the same until the host restarts.
+The answer has exactly one row and never `next`. `views` holds 1 to 8 views with different ids, and each has only `id`, `title` and `blocks`.
+
+Each valid query reads the folder again, and the answer never shows a state from before the query arrived. Queries that wait at the same time may share one reading. `rev` is always 1, also after a change, so it says nothing about whether the views are new. The host never announces a change. Ask again to see one.
 
 | Answer | Meaning |
 |---|---|
 | `invalid_payload` | `args` or `limit` is wrong. Fix the client |
-| `unknown_tag` | This host has no installed view |
+| `not_found` | The folder holds no valid view now. A later query can succeed |
+| `unknown_tag` | This host had no valid view at its start |
 | `over_limit` | Eight queries of this connection already wait |
 
 ## Client rules
 
 - Ask only when `studio.apps` is `proven` and the person opens Apps. Never load the views ahead, and show no control for them otherwise.
 - Check every rule of this page again. If one view, block or text breaks a rule, discard the whole answer and say that it was damaged.
-- Discard a late answer when the host, the session, the task or its revision has changed. Drop the views when the person closes them.
+- Discard a late answer when the host, the session, the task or its revision has changed. Drop the views when the person closes them, and ask again at the next opening.
+- After a refusal show no earlier view. Keep the way to Apps, because the next query can succeed.
 - Draw text literally. Fill the other blocks from the current task, and never leave out a failure, a limit or a withdrawn run.
 - Do not call an app proof, and do not pass a view to a frame.
 

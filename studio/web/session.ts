@@ -47,6 +47,7 @@ const AUTO_BRANCH = "smithers/auto";
 const PAIRING = "studio.pairing.v1";
 /** A host that keeps earlier requests lists this capability as proven. No other host is asked. */
 const HISTORY = "task.history";
+const FOLLOWUP = "task.followup";
 /** A host with at least one installed view lists this capability as proven. No other host is asked. */
 const APPS = "studio.apps";
 /** The live parts of a task that an installed view can name. This page draws or opens each itself. */
@@ -73,6 +74,8 @@ export type View = Readonly<{
   tasks: readonly TaskRow[]; voice: VoiceView;
   /** True only while a person is online with a host that has installed views. Show no way to them otherwise. */
   apps?: boolean;
+  /** Appending a turn is independent of the older, full replacement command. */
+  followup?: boolean;
 }>;
 /** revision is the task revision the text edits, and zero under the key "new". */
 export type Draft = Readonly<{ text: string; anchor: number; head: number; revision: number }>;
@@ -335,7 +338,8 @@ class Table<T extends object> {
   }
 }
 
-const DRAFT_KEY = /^(?:new|task\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/;
+// Keep appended text out of the full-replacement slot, including on downgrade.
+const DRAFT_KEY = /^(?:new|(?:task|followup)\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/;
 type Kept = { id: string; draft: Draft };
 const fieldsOf = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? { ...value } : {};
@@ -491,6 +495,7 @@ type Link = {
   epoch: string | null;
   door: "person" | "frame" | null;
   history: boolean;
+  followup: boolean;
   apps: boolean;
   cursor: string | null;
   acked: string | null;
@@ -568,6 +573,7 @@ export class Session {
       status: this.#status, notice: notice === "" ? null : notice,
       repos: repo.rows, routes: route.rows, tasks: task.rows, voice: this.#deps.voice.view,
       apps: this.#status === "online" && this.#link?.door === "person" && this.#link.apps,
+      followup: this.#status === "online" && this.#link?.door === "person" && this.#link.followup,
     });
   }
 
@@ -653,7 +659,7 @@ export class Session {
       return done;
     }
     const link: Link = {
-      socket, epoch: null, door: null, history: false, apps: false, cursor: null, acked: null, parts: null,
+      socket, epoch: null, door: null, history: false, apps: false, followup: false, cursor: null, acked: null, parts: null,
       pending: new Map(), cancel: () => {},
     };
     this.#link = link;
@@ -723,6 +729,7 @@ export class Session {
         link.door = frame.door;
         const proven = (name: string) => frame.capabilities.some(({ id, state }) => id === name && state === "proven");
         link.history = proven(HISTORY);
+        link.followup = proven(FOLLOWUP);
         link.apps = proven(APPS);
         return;
       }
@@ -848,7 +855,10 @@ export class Session {
   /** Checks the command against the rows on screen. The host still decides. */
   #objection(command: Command): StudioError | null {
     const { repo: repos, route: routes, task: tasks } = this.#tables;
-    if (command.t === "start" || command.t === "revise") {
+    if (command.t === "followup" && !this.#view.followup) {
+      return new StudioError("unknown_tag", "This host does not accept follow-ups.");
+    }
+    if (command.t === "start" || command.t === "revise" || command.t === "followup") {
       const route = routes.rows.find((row) => row.id === command.route);
       if (route === undefined || !route.ready || (route.role !== "build" && route.role !== "ui")) {
         return new StudioError("unavailable", "That model is not available for this work. Choose another.");
@@ -862,6 +872,12 @@ export class Session {
     const task = tasks.rows.find((row) => row.id === command.task);
     if (task === undefined) return new StudioError("not_found", "That task is no longer on this host.");
     if (command.t === "stop") return null;
+    if (command.t === "followup") {
+      if (task.stopRequested || task.phase === "applied" || task.decision || task.phase === "unknown" ||
+          task.runs.some(run => run.flow === "apply") || command.route !== task.plan.route.id) return changed();
+      if (/\[Source\s/.test(command.text) ||
+          !within(task.text + "\n\nFollow-up:\n" + command.text, LIMITS.requestBytes)) return invalid();
+    }
     const current = command.revision === task.revision &&
       (!("candidate" in command) || command.candidate === task.candidate?.digest) &&
       (!("decision" in command) || command.decision === task.decision?.id) &&

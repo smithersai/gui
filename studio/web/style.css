@@ -359,6 +359,11 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .destination { gap: 4px; margin-inline: -3px }
 .destination label { margin-right: auto; font-weight: 540 }
 .destination button { margin-inline-start: auto }
+.following .destination { margin: 0 }
+.following .destination button { margin-inline-start: 0 }
+.following .editor { padding-block: 10px 7px }
+.following .editor-footer { margin-top: 6px }
+.following .context { font-size: 12px }
 .destination .picker { display: flex; position: relative; max-width: 100%; min-width: 0 }
 .picker .icon { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); pointer-events: none }
 .destination select {
@@ -404,6 +409,20 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .unfold { justify-self: start }
 .stamp { font: 12px/1.6 var(--mono); color: var(--muted) }
 .annotated { display: flex; align-items: baseline; gap: 14px; border-top: 0; padding-top: 0 }
+.request-body { grid-template-columns: minmax(0, 1fr); flex: 1 }
+.turns > summary { color: var(--muted) }
+.turns[open] > summary { color: var(--ink) }
+.turn-preview {
+  display: inline-block;
+  max-width: min(42ch, 100% - 10em);
+  margin-inline-start: 12px;
+  font-weight: 400;
+  vertical-align: bottom;
+}
+.turns[open] .turn-preview { display: none }
+.turn-list { border-inline-start: 2px solid var(--line); padding-inline-start: 14px; margin-bottom: 8px }
+.turn + .turn { margin-top: 12px }
+.turn .literal { margin-top: 2px; font-size: 14px }
 .prior-item { padding-block: 8px }
 .prior-item p { margin-top: 5px }
 .status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
@@ -749,6 +768,7 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 @media (max-width: 760px) {
   .app-block { grid-template-columns: minmax(0, 1fr); padding-block: 12px }
   .app-toolbar .meta { font-size: 12px }
+  .app-toolbar button:not(:first-child) .icon { display: none }
   .app-heading { padding-block: 8px 12px }
   .crumb, .top .connection.online { display: none }
   .top { flex-wrap: wrap; padding-inline: 12px }
@@ -791,6 +811,19 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .mic-row button { font-size: 13px; padding-inline: 8px }
   .mic-row .meta { font-size: 12px }
   .editor-footer { gap: 4px }
+  .following .destination button { padding-inline: 7px }
+  .following .mic-row { flex: 1 1 144px }
+  .following .mic-row .hold { min-width: 44px }
+  .following .mic-row .hold span, .following .mic-row .shortcut {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .following .mic-row > .meta:not(.mic-unavailable) { flex-basis: 100% }
+  .following .mic-row > .dictate:first-child { margin-left: 0 }
+  .following .editor-footer .primary.end { padding-inline: 8px }
   .send-hint { display: none }
   .correction { gap: 4px }
   .correction .meta { flex-basis: 10em }
@@ -821,6 +854,9 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .fresh:not(.inspecting) .composer { padding-top: 20px }
   .reading > article { padding-top: 12px }
   .editor { padding-top: 8px }
+  .following .destination button { padding-block: 2px }
+  .following .editor { padding-block: 6px }
+  .following .editor-footer { margin-top: 4px }
   .next { position: static }
 }
 @media (forced-colors: active) {

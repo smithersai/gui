@@ -19,6 +19,8 @@
  *   them opens another workspace. The earlier folder stays as it is and opens again with the earlier
  *   settings. A person's own commit is no such change.
  * - The journal keeps the last requests of each task for the person alone. See history.ts.
+ * - Access for ChatGPT voice is opened by the person while the host runs and never outlives it. See
+ *   voice-session.ts.
  *
  * Recovery
  * - `kill -9` at any point loses no accepted command. The next host reports work that was cut off as
@@ -39,7 +41,7 @@ import { createServer, type Server, type Socket } from "node:net"
 import { isAbsolute, join } from "node:path"
 import { openApps } from "./apps.ts"
 import { openAttachment, scopedTasks } from "./attachment.ts"
-import type { FrameCredential } from "./catalog.ts"
+import { FOLLOWUP_CAPABILITY, type FrameCredential } from "./catalog.ts"
 import { commandSpec } from "./checks.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
 import type { Launch } from "./domain.ts"
@@ -54,6 +56,7 @@ import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
 import { openSource } from "./source.ts"
 import { StateStore } from "./store.ts"
+import { openVoice, VOICE_ACTOR, VOICE_CONTROL, VOICE_SOCKET } from "./voice-session.ts"
 import type { Row } from "./wire.ts"
 import { createClaudeMaxWorker, type TextWorker } from "./worker.ts"
 import { openWorkspace, type Workspace } from "./workspace.ts"
@@ -407,6 +410,11 @@ async function assemble(
       kind: "gui", door: "frame", plugin: id, subject: OWNER, session: `agent-${id}`, capabilities: []
     }
   }
+  // Voice has a frame of its own. It is new for every host, never leaves it and does nothing without a grant.
+  const voiceFrame: FrameCredential = { session: secret(), plugin: VOICE_ACTOR, actor: VOICE_ACTOR }
+  sessions[voiceFrame.session] = {
+    kind: "gui", door: "frame", plugin: VOICE_ACTOR, subject: OWNER, session: VOICE_ACTOR, capabilities: []
+  }
 
   const { enact, resolve } = await openEnactment({
     grant, git, stateDir, evidence, now, onRequest: monitor.request,
@@ -428,7 +436,7 @@ async function assemble(
     store, directory, person, rows: rows(), resolve, now,
     ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
     credentials: Principal.make({
-      verify: Principal.sessions(sessions, Object.fromEntries(settings.agents.map(({ id }) => [id, []])))
+      verify: Principal.sessions(sessions, Object.fromEntries([VOICE_ACTOR, ...frames.keys()].map((id) => [id, []])))
     }),
     readBlob: (digest) => evidence.read(digest),
     enact: async (launch, signal, accept, channel) => {
@@ -584,7 +592,8 @@ async function assemble(
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
     // The server announces the capability of its reader. The history and the apps answer through the same one.
-    capabilities: [history, ...(apps === null ? [] : [apps])].map(({ capability }) => ({ id: capability, state: "proven" as const })),
+    capabilities: [FOLLOWUP_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])]
+      .map((id) => ({ id, state: "proven" as const })),
     reader: {
       capability: source.capability,
       read: async (request, signal) =>
@@ -656,6 +665,23 @@ async function assemble(
     undo.push(() => listener.close())
   }
 
+  const voice = await openVoice({
+    control: clearSocket(join(run, VOICE_CONTROL)), socket: clearSocket(join(run, VOICE_SOCKET)), now, monitor,
+    refresh: readRepositories,
+    problem: ({ base, model, repository }) => {
+      const place = places.find(({ settings: { id } }) => id === repository)
+      if (place === undefined || place.head === null || place.reason !== null) return "repository_unavailable"
+      if (place.head !== base) return "head_moved"
+      // The person named exactly this model, so an alternate that stands in for it does not count here.
+      const seat = seats.find(({ model: { role, route } }) => route.id === model && role !== "review")
+      return seat === undefined || seat.reason !== null ? "model_unavailable" : null
+    },
+    frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view()
+  })
+  undo.push(() => voice.close())
+  // Also called when a repository or a model changes, so a connection that says nothing ends as well.
+  workspace.onCommit(voice.check)
+
   publish(join(run, SESSION_FILE), JSON.stringify({ version: 1, pid: process.pid, url, socket, workspace: workspaceId, startedAt: now() }))
   monitor.record("host.started", { workspace: workspaceId, repositories: places.length, models: seats.length })
   workspace.start()
@@ -688,6 +714,7 @@ async function assemble(
       for (const watcher of watchers) watcher.close()
       unlisten()
       for (const listener of listeners) listener.close()
+      await voice.close()
       await server.stop()
       const ended = await workspace.close()
       await Promise.allSettled([...pending, ...connected])

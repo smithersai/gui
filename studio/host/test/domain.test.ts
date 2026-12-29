@@ -66,6 +66,7 @@ const proposal = (task: Task): Input =>
 const press = (task: Task): Input =>
   ({ t: "press", task: task.id, decision: task.decision?.id ?? "none", subject: task.decision?.subject ?? hex("0") });
 const revise = (task: Task): Input => ({ t: "revise", ...at(task), text: "Unique per tenant", route: "opus" });
+const followup = (task: Task): Input => ({ t: "followup", ...at(task), text: "Also per tenant", route: "opus" });
 const settle = (task: Task, run: string, outcome: "ended" | "unknown", reason = "exited") =>
   ok(task, { t: "settled", task: task.id, run, outcome, code: reason }, "host").task;
 
@@ -249,6 +250,7 @@ const S = { task: "x0-0", revision: 1 };
 const samples: Input[] = [
   start,
   { t: "revise", ...S, text: "Unique per tenant", route: "opus" },
+  { t: "followup", ...S, text: "Also per tenant", route: "opus" },
   { t: "stop", ...S },
   { t: "recheck", ...S, candidate: A.digest },
   { t: "propose", ...S, candidate: A.digest, branch: "smithers/slugs" },
@@ -264,7 +266,8 @@ const samples: Input[] = [
 ];
 const asking: Door[] = ["person", "frame"];
 const allowed: Record<Input["t"], Door[]> = {
-  start: asking, revise: asking, stop: asking, recheck: asking, propose: asking, deny: asking, press: ["person"],
+  start: asking, revise: asking, followup: asking, stop: asking, recheck: asking, propose: asking, deny: asking,
+  press: ["person"],
   acknowledge: ["worker"], progress: ["worker"],
   candidate: ["host"], edited: ["host"], proved: ["host"], applied: ["host"], settled: ["host"],
 };
@@ -299,7 +302,7 @@ test("validators accept exact shapes only", () => {
       expect(isInput(Object.fromEntries(Object.entries(sample).filter(([name]) => name !== key)))).toBe(false);
     }
   }
-  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(6);
+  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(7);
   expect(samples.filter((sample) => isReport(sample))).toHaveLength(7);
 
   const branches = (names: string[]) => names.map((branch) => isCommand({ ...start, branch }));
@@ -351,11 +354,14 @@ function freeze<T>(value: T): T {
   return value;
 }
 
-/** Names a state without its counters, so equal states reached by different paths meet. */
+/**
+ * Names a state without its counters, so equal states reached by different paths meet. A revision and a
+ * follow-up differ only in the text, which decides no later step.
+ */
 function key(task: Task): string {
   const names: string[] = [];
   const decision = task.decision === null ? null : { ...task.decision, subject: "" };
-  return canonical({ ...task, rev: 0, decision }).replace(/x\d+-\d+/g, (found) => {
+  return canonical({ ...task, rev: 0, text: "", decision }).replace(/x\d+-\d+/g, (found) => {
     if (!names.includes(found)) names.push(found);
     return `x${names.indexOf(found)}`;
   });
@@ -367,6 +373,7 @@ function inputs(task: Task): Input[] {
   const found: Input[] = [
     revise(task),
     { t: "revise", task: task.id, revision: task.revision - 1, text: "Old", route: "opus" },
+    followup(task),
     { t: "stop", ...at(task) },
     { t: "recheck", ...at(task), candidate },
     proposal(task),
@@ -414,7 +421,14 @@ function audit(before: Task, input: Input, door: Door, { task, launches }: Accep
         ((run.status !== "unknown" || next.status === "unknown") && (!run.withdrawn || next.withdrawn));
     }),
     "only a correction advances the revision":
-      task.revision === before.revision + (input.t === "revise" ? 1 : 0),
+      task.revision === before.revision + (input.t === "revise" || input.t === "followup" ? 1 : 0),
+    "a follow-up adds to open work and starts one attempt": input.t !== "followup" || (
+      task.text === `${before.text}\n\nFollow-up:\n${input.text}` &&
+      task.seed === (before.candidate?.digest ?? before.seed) &&
+      !before.stopRequested && before.decision === null && before.runs.every((run) => run.flow !== "apply") &&
+      (before.candidate === null || before.applied?.candidate !== before.candidate.digest) &&
+      launches.map((launch) => launch.flow).join() === "attempt" &&
+      task.runs.filter((run) => !run.withdrawn).length === 1),
     "workers update only by acknowledgement": task.updated === before.updated ||
       (door === "worker" && input.t === "acknowledge" && task.updated === task.revision),
     "a decision opens only by proposal":

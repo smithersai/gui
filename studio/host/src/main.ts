@@ -9,6 +9,13 @@
  *   bun src/main.ts status                tells whether the host runs and what it recorded last
  *   bun src/main.ts stop                  ends the host and keeps all work
  *
+ * Access for ChatGPT voice, which CHATGPT.md explains. The first three print one line of JSON.
+ *
+ *   bun src/main.ts voice-status                    tells whether it is open, for what and until when
+ *   bun src/main.ts voice-open REPO MODEL BASE      opens it for one repository, model and commit
+ *   bun src/main.ts voice-close                     ends it and drops its connections
+ *   bun src/main.ts voice-mcp                       connects ChatGPT over standard input and output
+ *
  * `--home PATH` selects another private folder. Exit codes are 0 for success, 1 for a problem that the
  * message explains and 2 for a wrong command.
  */
@@ -22,6 +29,8 @@ import { parseArgs } from "node:util"
 import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
 import { loadBrowser } from "./assets.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
+import { askVoice, bridgeVoice, registration } from "./voice-client.ts"
+import { VoiceError } from "./voice-session.ts"
 
 const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
 /** Studio installs no command of its own, so a next step repeats the way that the person started this one. */
@@ -31,14 +40,23 @@ const PROGRAM = [process.argv0, near.startsWith("..") ? process.argv[1] ?? "" : 
 const HOME = join(homedir(), process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio")
 const next = (home: string, command: string): string =>
   `${PROGRAM} ${command}${home === HOME ? "" : ` --home ${quoted(home)}`}`
-const USAGE = `Usage: ${PROGRAM} <init|check|serve|pair|mcp|status|stop> [--home PATH]
+const USAGE = `Usage: ${PROGRAM} <command> [--home PATH]
   init --repo PATH   write a settings file for one repository, then review it
   check              explain the settings and test every account
   serve              run the host until it is stopped
   pair               print the browser address and its pairing code
   mcp AGENT          connect an agent from settings over standard input and output
   status             show whether the host runs
-  stop               end the host and keep all work`
+  stop               end the host and keep all work
+
+ChatGPT voice, explained in CHATGPT.md
+  voice-status       print whether access is open, and the command that registers Studio once
+  voice-open REPO MODEL BASE
+                     let ChatGPT start, follow up and stop tasks there for up to 60 minutes
+  voice-close        end that access and drop its connections
+  voice-mcp          connect ChatGPT over standard input and output while access is open`
+/** How many words a command takes, including its own name. Every other one stands alone. */
+const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4 }
 
 /** Carries a message for the person who typed the command. */
 class Stop extends Error {}
@@ -108,6 +126,20 @@ async function mcp(home: string, agent: string): Promise<void> {
   process.stdin.pipe(socket)
   socket.pipe(process.stdout)
   await done.promise
+}
+
+/** The folder as the host names it. Links are resolved, so `--home /tmp/x` finds the same sockets. */
+async function voiceHome(home: string): Promise<string> {
+  await requireSession(home)
+  return realpathSync(home)
+}
+
+/** Prints one line for the native app. Only the person runs its `connect`, once, and nothing here ever does. */
+async function voice(home: string, ...words: readonly string[]): Promise<void> {
+  const folder = await voiceHome(home)
+  const { active, base, expiresAt, model, repository } = await askVoice(folder, ...words)
+  const register = registration(process.execPath, resolve(process.argv[1] ?? ""), folder)
+  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register }))
 }
 
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
@@ -220,7 +252,7 @@ async function main(): Promise<number> {
   }
   const [command, name] = words
   const home = resolve(values.home ?? HOME)
-  if (words.length !== (command === "mcp" ? 2 : 1) || (values.repo !== undefined && command !== "init")) {
+  if (words.length !== (WORDS[command ?? ""] ?? 1) || (values.repo !== undefined && command !== "init")) {
     process.stderr.write(`${USAGE}\n`)
     return 2
   }
@@ -233,13 +265,18 @@ async function main(): Promise<number> {
       case "mcp": await mcp(home, name ?? ""); break
       case "status": await status(home); break
       case "stop": await stop(home); break
+      case "voice-status": await voice(home, "status"); break
+      case "voice-open": await voice(home, "open", ...words.slice(1)); break
+      case "voice-close": await voice(home, "close"); break
+      case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
       default:
         process.stderr.write(`${USAGE}\n`)
         return 2
     }
     return 0
   } catch (error) {
-    const known = error instanceof Stop || error instanceof SettingsError || error instanceof AppError
+    const known = error instanceof Stop || error instanceof SettingsError || error instanceof AppError ||
+      error instanceof VoiceError
     process.stderr.write(`${known ? error.message : "Studio stopped because of an unexpected problem."}\n`)
     if (!known && process.env.STUDIO_DEBUG === "1") console.error(error)
     return 1

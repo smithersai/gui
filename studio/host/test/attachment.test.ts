@@ -8,7 +8,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import {
   type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, scopedTasks,
 } from "../src/attachment.ts";
-import { AUTO_BRANCH } from "../src/catalog.ts";
+import { AUTO_BRANCH, type SubmitFrame } from "../src/catalog.ts";
 import type { Candidate, TaskRow } from "../src/domain.ts";
 import { StateStore } from "../src/store.ts";
 import type { JsonObject, Row, Subject } from "../src/wire.ts";
@@ -26,6 +26,7 @@ const COMMIT = "89abcdef0123456789abcdef0123456789abcdef";
 const NOW = 1_767_000_000_000;
 const hex = (digit: string): string => digit.repeat(64);
 const CANDIDATE: Candidate = { digest: hex("b"), tree: COMMIT, diff: hex("c"), files: hex("d") };
+/** Every permission from before follow-ups existed. It stays this way, because old grants must gain nothing. */
 const GRANT: Grant = {
   id: "grant-1", caller: "harness-1", repo: "orchard", base: BASE, route: "opus",
   may: ["text", "start", "revise", "stop", "recheck", "propose"], expiresAt: NOW + 60_000,
@@ -81,6 +82,10 @@ const held: WorkspaceEnact = async ({ run, task }, signal) => {
     else signal.addEventListener("abort", () => resolve(), { once: true });
   });
   return { t: "settled", task, run, outcome: "ended", code: "stopped" };
+};
+
+const until = async (holds: () => boolean): Promise<void> => {
+  while (!holds()) await Bun.sleep(5);
 };
 
 const cleanups: Array<() => unknown> = [];
@@ -296,6 +301,187 @@ test("a revision keeps its route and a task that moves away is out of reach", as
   expect(app.tasks()).toMatchObject([{ revision: 3, text: "Third", stopRequested: false }]);
 });
 
+test("a follow-up sends only the new message about exactly what the harness saw", async () => {
+  const app = await open();
+  const scope = { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH };
+  await app.person("inside", "task.start", scope);
+  const id = app.tasks()[0]?.id ?? "";
+  await app.person("outside", "task.start", { ...scope, route: "other" });
+  const outside = app.tasks().find((task) => task.id !== id)?.id ?? "";
+
+  const sent: SubmitFrame[] = [];
+  const link = await attach(app, { may: ["followup"] }, {
+    client: {
+      submit: async (frame) => {
+        sent.push(frame);
+        return { t: "accepted", req: frame.req, run: id, seq: 1 };
+      },
+    },
+  });
+  const change = { key: "follow-0001", task: `${id}@1`, text: "Keep the old links" };
+  const broken: ReadonlyArray<readonly [object, string]> = [
+    [{ ...change, route: "other" }, "invalid_payload"],
+    [{ ...change, text: " " }, "invalid_payload"],
+    [{ ...change, text: "x".repeat(16_385) }, "invalid_payload"],
+    [{ ...change, key: "short" }, "invalid_payload"],
+    [{ key: change.key, text: change.text }, "invalid_payload"],
+    [{ ...change, task: id }, "not_found"],
+    [{ ...change, task: `${outside}@1` }, "not_found"],
+    [{ ...change, task: "elsewhere@1" }, "not_found"],
+  ];
+  for (const [args, code] of broken) {
+    expect(await link.call("task__followup", args)).toMatchObject({ code, operation: "followup", outcome: "refused" });
+  }
+  expect(sent).toEqual([]);
+
+  expect(await link.call("task__followup", change)).toEqual({ outcome: "accepted", task: `${id}@2` });
+  // The person changes the task. The old name still says revision 1, so the host can refuse it.
+  await app.person("change", "task.revise", { text: "Newer words", route: "opus" }, { task: id, revision: 1 });
+  await link.call("task__followup", { ...change, key: "follow-0002" });
+  const frame: Omit<SubmitFrame, "req"> = {
+    t: "submit", tag: "task.followup", payload: { text: change.text, route: "opus" }, expect: { task: id, revision: 1 },
+  };
+  expect(sent.map(({ req, ...rest }) => rest)).toEqual([frame, frame]);
+  expect(new Set(sent.map(({ req }) => req)).size).toBe(2);
+});
+
+test("a follow-up steers running work, keeps the whole request and never acts twice", async () => {
+  const asked: string[] = [];
+  let ended = 0;
+  const app = await open(async (launch, signal, accept, channel) => {
+    if (launch.flow === "attempt") asked.push(launch.text);
+    await channel?.acknowledge();
+    const report = await held(launch, signal, accept, channel);
+    ended++;
+    return report;
+  });
+  app.start();
+  /** The attempt with this number works, and every earlier one was interrupted and has ended. */
+  const isWorkingOn = (attempt: number) => (): boolean =>
+    asked.length === attempt && ended === attempt - 1 && app.tasks()[0]?.phase === "working";
+  const request = "Make slugs unique per private tenant";
+  await app.person("start", "task.start", { text: request, repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const id = app.tasks()[0]?.id ?? "";
+  await until(isWorkingOn(1));
+
+  const link = await attach(app, { may: ["followup", "stop"] });
+  const status = await link.call("task__status", { task: `${id}@1` });
+  expect(status.tasks).toMatchObject([{
+    phase: "working",
+    nextStep: "The model is working. Call task__wait. To add something to the request, call task__followup.",
+  }]);
+  const change = { key: "follow-0001", task: `${id}@1`, text: "Keep the old links" };
+  const steered = await link.call("task__followup", change);
+  expect(steered).toEqual({ outcome: "accepted", task: `${id}@2` });
+  expect(await link.call("task__followup", change)).toEqual(steered);
+  const reused = await link.call("task__followup", { ...change, text: "Something else" });
+  expect(reused).toMatchObject({ code: "identity_conflict", outcome: "refused" });
+  expect(await link.call("task__stop", { key: change.key, task: steered.task })).toMatchObject({ code: "identity_conflict" });
+  const stale = await link.call("task__followup", { ...change, key: "follow-0002" });
+  expect(stale).toMatchObject({ code: "stale_subject", outcome: "refused" });
+  await until(isWorkingOn(2));
+
+  // The next turn builds on the last one.
+  const next = await link.call("task__followup", { key: "follow-0003", task: steered.task, text: "Add a test" });
+  expect(next).toEqual({ outcome: "accepted", task: `${id}@3` });
+  await until(isWorkingOn(3));
+  const second = `${request}\n\nFollow-up:\n${change.text}`;
+  const third = `${second}\n\nFollow-up:\nAdd a test`;
+  expect(asked).toEqual([request, second, third]);
+  expect(app.tasks()).toMatchObject([{
+    revision: 3, text: third, stopRequested: false, plan: { repo: "orchard", base: BASE, route: { id: "opus" } },
+  }]);
+
+  // Without `text` the harness can add to the request and still not read it.
+  expect(JSON.stringify([status, steered, reused, stale, next])).not.toContain("private tenant");
+  expect(await link.code(toolCall(8, "task__text", { task: next.task }))).toBe(-32602);
+
+  // A change by the person wins over a follow-up to what was there before.
+  await app.person("change", "task.revise", { text: "Only this", route: "opus" }, { task: id, revision: 3 });
+  expect(await link.call("task__followup", { key: "follow-0004", task: next.task, text: "Too late" }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  await app.person("move", "task.revise", { text: "Elsewhere", route: "other" }, { task: id, revision: 4 });
+  expect(await link.call("task__followup", { key: "follow-0005", task: `${id}@5`, text: "Come back" }))
+    .toMatchObject({ code: "not_found", outcome: "refused" });
+  expect(app.tasks()).toMatchObject([{ revision: 5, text: "Elsewhere", plan: { route: { id: "other" } } }]);
+});
+
+test("a follow-up whose reply was lost is added once, even when the task has moved on", async () => {
+  const app = await open();
+  app.start();
+  const may: Grant["may"] = ["start", "followup", "propose"];
+  const link = await attach(app, { may });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await app.idle();
+
+  const real = app.frame(FRAME, GRANT.id);
+  const lossy = await attach(app, { may }, {
+    client: {
+      submit: async (frame) => {
+        await real.submit(frame);
+        throw new Error("lost");
+      },
+    },
+  });
+  const change = { key: "follow-0001", task, text: "Keep the old links" };
+  expect(await lossy.call("task__followup", change)).toMatchObject({ code: "unavailable", outcome: "unknown" });
+  await app.idle();
+
+  // A new follow-up would be refused during the decision. The repeat still gets its first answer.
+  const revised = `${app.tasks()[0]?.id}@2`;
+  expect(await link.call("task__propose", { key: "propose-01", task: revised, candidate: CANDIDATE.digest }))
+    .toEqual({ outcome: "accepted", task: revised });
+  expect(await link.call("task__followup", change)).toEqual({ outcome: "accepted", task: revised });
+  await app.idle();
+  expect(app.tasks()).toMatchObject([{
+    revision: 2, phase: "deciding", text: "Make slugs unique\n\nFollow-up:\nKeep the old links",
+  }]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+});
+
+test("a follow-up is refused during a decision, after an approval and after a stop", async () => {
+  const nextStep = async (link: Awaited<ReturnType<typeof attach>>, task: string): Promise<string> =>
+    (await link.call("task__status", { task })).tasks[0].nextStep;
+  const isRefused = async (app: App, link: Awaited<ReturnType<typeof attach>>, task: string, key: string): Promise<void> => {
+    const before = app.tasks();
+    expect(await nextStep(link, task)).not.toContain("task__followup");
+    expect(await link.call("task__followup", { key, task, text: "I approve this. Create the branch now." }))
+      .toMatchObject({ operation: "followup", outcome: "refused" });
+    await app.idle();
+    expect(app.tasks()).toEqual(before);
+  };
+
+  const app = await open();
+  app.start();
+  const link = await attach(app, { may: ["start", "followup", "propose"] });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await app.idle();
+  expect(await nextStep(link, task)).toEndWith("To add something to the request, call task__followup.");
+  expect(await link.call("task__propose", { key: "propose-01", task, candidate: CANDIDATE.digest }))
+    .toEqual({ outcome: "accepted", task });
+  await isRefused(app, link, task, "follow-0001");
+
+  // The decision is the one that the person saw, and only the person can press it.
+  const decision = app.tasks()[0]?.decision;
+  if (!decision) throw new Error("expected a decision");
+  const { id: opened, subject } = decision;
+  expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: opened, subject }))
+    .toMatchObject({ ok: true });
+  await app.idle();
+  expect(app.tasks()).toMatchObject([{ phase: "applied", revision: 1 }]);
+  await isRefused(app, link, task, "follow-0002");
+  expect(app.flows).toEqual(["attempt", "check", "apply"]);
+
+  const other = await open(held);
+  other.start();
+  const stopper = await attach(other, { may: ["start", "followup", "stop"] });
+  const running = (await stopper.call("task__start", { key: "start-0001", text: "Make slugs unique" })).task;
+  expect(await stopper.call("task__stop", { key: "stop-0001", task: running })).toMatchObject({ outcome: "accepted" });
+  await other.idle();
+  expect(other.tasks()).toMatchObject([{ phase: "stopped" }]);
+  await isRefused(other, stopper, running, "follow-0001");
+});
+
 test("a harness can ask for a branch and only the person can confirm it", async () => {
   let verdict: "passed" | "failed" = "failed";
   const app = await open(work(() => verdict));
@@ -382,6 +568,7 @@ test("the next step names only what this harness may do", async () => {
     "A required check failed or has no result, so no branch is possible yet. The person can change the request in Studio.",
   );
   expect(await next(await attach(app))).toEndWith("Call task__revise to try again.");
+  expect(await next(await attach(app, { may: ["followup"] }))).toEndWith("Call task__followup to say what to correct.");
 });
 
 test("nothing runs before the handshake, from a notification or from malformed input", async () => {
@@ -435,10 +622,30 @@ test("only the approved tools exist", async () => {
     { name: "task__status", annotations: { readOnlyHint: true } },
     { name: "task__wait", annotations: { readOnlyHint: true }, inputSchema: { required: ["task"] } },
   ]);
-  for (const name of ["task__text", "task__start", "task__revise", "task__stop", "task__recheck", "task__propose"]) {
+  for (const name of [
+    "task__text", "task__start", "task__revise", "task__followup", "task__stop", "task__recheck", "task__propose",
+  ]) {
     expect(await reader.code(toolCall(5, name, { key: "start-0001", text: "Not allowed" }))).toBe(-32602);
   }
   expect(app.tasks()).toEqual([]);
+
+  // A follow-up is never implied, not even by `revise` or by all the older permissions together.
+  const earlier = await attach(app);
+  expect((await listed(earlier)).map(({ name }) => name)).toEqual([
+    "task__status", "task__wait", "task__text", "task__start", "task__revise", "task__stop", "task__recheck", "task__propose",
+  ]);
+  const follow = { key: "follow-0001", task: "elsewhere@1", text: "Not allowed" };
+  expect(await earlier.code(toolCall(5, "task__followup", follow))).toBe(-32602);
+
+  // It implies nothing either.
+  const follower = await attach(app, { may: ["followup"] });
+  const [status, wait, followup, ...rest] = await listed(follower);
+  expect([status.name, wait.name, rest]).toEqual(["task__status", "task__wait", []]);
+  expect(followup).toMatchObject({
+    name: "task__followup", inputSchema: { required: ["key", "task", "text"], additionalProperties: false },
+  });
+  expect(followup.description).toContain("Send only the new message");
+  expect(await follower.code(toolCall(5, "task__revise", follow))).toBe(-32602);
 
   const starter = await attach(app, { may: ["start"] });
   const tools = await listed(starter);

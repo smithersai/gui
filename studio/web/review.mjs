@@ -1,7 +1,20 @@
 import { indexDiff, diffPage, redundantHeader, requestSize, compactReferences, splitNames, visibleSource, sourceParts } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
+export const turnSeparator = "\n\nFollow-up:\n"
+
+// The host sends one literal request. A person can type the separator too,
+// so this split is for reading only. Commands, full editing and approvals
+// always use task.text, and revision numbers only ever come from the host.
+function displayTurns(task) {
+  if (task.revision < 2) return null
+  const parts = task.text.split(turnSeparator)
+  if (parts.length < 2 || parts.length > task.revision || parts.some(part => !part.trim())) return null
+  return parts
+}
+
 const paths = {
+  refresh: "M20 3v6h-6M4 21v-6h6M4 9a8 8 0 0 1 14-3l2 3M20 15a8 8 0 0 1-14 3l-2-3",
   apps: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   speaker: "M3 9h4l6-5v16l-6-5H3ZM16 9a4.5 4.5 0 0 1 0 6M19 6a8.5 8.5 0 0 1 0 12",
   silence: "M3 9h4l6-5v16l-6-5H3ZM17 10l4 4m0-4-4 4",
@@ -910,16 +923,18 @@ function earlierRequests(article, port, announce) {
 
 // Installed views are data. Only Studio supplies controls, navigation targets
 // and live values. App copy is always literal and distinct from task results.
-export function createApps(parent, leave, inspect) {
+export function createApps(parent, leave, inspect, reload) {
   const exit = button("Back to request", leave, "small quiet", "back")
   exit.title = "Back to request (Escape)"
   const other = button("All apps", list, "small quiet", "apps")
   other.hidden = true
+  const refreshView = button("Refresh view", reload, "small quiet", "refresh")
+  refreshView.title = "Read the installed views again from this host"
   const status = node("span", "meta")
   status.setAttribute("role", "status")
   const body = node("div", "app-body")
   const content = node("div", "app-content")
-  const toolbar = node("div", "app-toolbar row", exit, other,
+  const toolbar = node("div", "app-toolbar row", exit, other, refreshView,
     node("span", "end meta", "Personal app · Read only"))
   const title = node("h1", "literal", "Apps")
   title.tabIndex = -1
@@ -931,9 +946,11 @@ export function createApps(parent, leave, inspect) {
   let task
   let render = []
   let choice = 0
+  let selected = null
   status.textContent = "Loading apps…"
 
   function list() {
+    selected = null
     other.hidden = true
     render = []
     put(title, "Apps")
@@ -958,6 +975,7 @@ export function createApps(parent, leave, inspect) {
   function show(index) {
     choice = index
     const item = views[index]
+    selected = item.id
     other.hidden = views.length < 2
     put(title, item.title)
     put(origin, item.id)
@@ -1036,14 +1054,42 @@ export function createApps(parent, leave, inspect) {
       task = row
       if (render.length) refresh()
     },
+    loading() {
+      refreshView.disabled = true
+      put(refreshView.lastChild, "Refreshing…")
+      body.setAttribute("aria-busy", "true")
+    },
     loaded(items) {
+      body.removeAttribute("aria-busy")
+      refreshView.disabled = false
+      put(refreshView.lastChild, "Refresh view")
+      // Array position can change when an app is added or removed.
+      const index = items.findIndex(item => item.id === selected)
+      const removed = selected !== null && index < 0
       views = items
-      if (items.length === 1) show(0)
-      else list()
+      if (index >= 0) show(index)
+      else if (items.length === 1 && !removed) show(0)
+      else {
+        choice = 0
+        list()
+        if (removed) put(status, "The previous view is no longer installed.")
+      }
     },
     failed() {
+      // A failed read can mean the user removed the last trusted manifest.
+      // Retire its copy and live bindings together, leaving a way to retry.
+      views = []
+      render = []
+      other.hidden = true
+      parent.scrollTop = 0
+      body.removeAttribute("aria-busy")
+      refreshView.disabled = false
+      put(refreshView.lastChild, "Retry")
+      put(title, "Apps")
+      put(origin, "")
       put(status, "Apps could not be loaded.")
-      content.replaceChildren(node("p", "meta", "Go back and open Apps to try again."))
+      content.replaceChildren(node("p", "meta", "Check the installed views on the host, then retry."))
+      if (document.activeElement === document.body) refreshView.focus({ preventScroll: true })
     }
   }
 }
@@ -1075,7 +1121,14 @@ export function createReview(article, port, actions) {
     renderRequest()
   }, "small unfold")
   const prior = earlierRequests(article, port, actions.announce)
-  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold, prior.details))
+  const earlier = node("summary")
+  const previousTurns = node("div", "turn-list")
+  const turns = node("details", "turns", earlier, previousTurns)
+  turns.ontoggle = () => { if (!turns.open && prior.details.parentNode === turns) prior.close() }
+  const latest = node("span", "meta", "Latest follow-up")
+  const requestBody = node("div", "stack request-body", latest, request, unfold, turns, prior.details)
+  const scope = node("section", "section annotated", stamp, requestBody)
+  let shownText = ""
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
   // The attempt may combine a host routing notice with the model's own note.
@@ -1253,17 +1306,35 @@ export function createReview(article, port, actions) {
   }
 
   function renderRequest() {
-    const { long, folds } = requestSize(task.text)
-    const preview = compactReferences(task.text)
-    put(request, whole ? task.text : preview ?? task.text)
-    if (preview) request.setAttribute("aria-label", task.text)
+    const text = shownText
+    const { long, folds } = requestSize(text)
+    const preview = compactReferences(text)
+    put(request, whole ? text : preview ?? text)
+    if (preview) request.setAttribute("aria-label", text)
     else request.removeAttribute("aria-label")
     request.classList.toggle("long", long)
     request.classList.toggle("folded", folds && !whole)
     unfold.hidden = !folds && !preview
     unfold.setAttribute("aria-expanded", String(whole))
-    put(unfold.lastChild, folds ? (whole ? "Show less" : "Show the whole request") :
+    put(unfold.lastChild, folds ? (whole ? "Show less" : turns.hidden ? "Show the whole request" : "Show the whole follow-up") :
       (whole ? "Hide source IDs" : "Show source IDs"))
+  }
+
+  function renderTurns() {
+    const parts = flags.showTurns && displayTurns(task)
+    shownText = parts ? parts.pop() : task.text
+    latest.hidden = turns.hidden = !parts
+    turns.open = false
+    previousTurns.replaceChildren()
+    if (parts) {
+      const preview = parts[0].replace(/\s+/gu, " ").trim()
+      earlier.replaceChildren("Earlier turns", node("span", "meta", ` · ${parts.length}`),
+        node("span", "clip turn-preview", preview))
+      previousTurns.append(...parts.map((text, i) => node("div", "turn",
+        node("span", "meta", i ? "Follow-up" : "Request"), node("p", "literal", text))))
+      turns.append(prior.details)
+    } else requestBody.append(prior.details)
+    renderRequest()
   }
 
   function renderNote() {
@@ -1419,7 +1490,7 @@ export function createReview(article, port, actions) {
       diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Sealed change.` :
       `Loading the diff for r${task.revision} before branch review.`
     const otherReason = flags.dirty ?
-      "Send or discard the unsent correction before creating a branch." :
+      `Send or discard the unsent ${flags.followup ? "follow-up" : "correction"} before creating a branch.` :
       flags.capture ? "Finish dictation before reviewing the decision." :
       !repo?.ready ? repo?.reason || "The destination is unavailable." :
       !flags.online ? "Reconnect to review this decision." :
@@ -1429,6 +1500,7 @@ export function createReview(article, port, actions) {
 
   function update(next, nextRepo, nextFlags) {
     const previous = task
+    const turnsChanged = flags.showTurns !== nextFlags.showTurns
     const changed = previous?.id !== next?.id
     const candidateChanged = changed || previous?.revision !== next?.revision ||
       previous?.candidate?.digest !== next?.candidate?.digest ||
@@ -1463,7 +1535,7 @@ export function createReview(article, port, actions) {
     prior.update(task, flags)
     if (!task) return
     put(stamp, `r${task.revision}`)
-    renderRequest()
+    if (changed || turnsChanged || previous?.revision !== task.revision || previous?.text !== task.text) renderTurns()
     put(phase, phaseName(task))
     put(assigned, `Assigned · ${task.plan.route.id}`)
     state.dataset.phase = task.phase

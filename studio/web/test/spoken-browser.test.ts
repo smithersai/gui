@@ -90,6 +90,105 @@ const draft = (tab: Tab) => tab.read(`["value","selectionStart","selectionEnd","
 const response = (tab: Tab) => tab.read<string>('document.querySelector(".voice-answer").textContent');
 const phrases = (tab: Tab) => tab.read<string[]>("speechSynthesis.phrases");
 
+test("dictate a follow-up during a run, then reconcile another turn after a reload", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, "held");
+    cleanup.push(host.kill);
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    await peer.until(() => peer.row("route", "builder")?.ready === true && peer.row("repo", "orchard")?.ready === true);
+    const first = "append src/slug.ts export const first = 1";
+    const id = await peer.start(first, place.base);
+    await peer.until(() => place.prompts().length === 1);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await pair(chrome, host.url, host.tokens.web);
+    await tab.click(first);
+    await tab.shows("Send follow-up");
+    const field = 'document.querySelector("#followup")';
+    const send = 'document.querySelector(".editor-footer button.end")';
+    const label = 'document.querySelector("label[for=followup]")?.textContent';
+    const latest = 'document.querySelector("h1.scope")?.textContent';
+    expect(await tab.read(`[${field}.value, ${send}.disabled, ${label}]`)).toEqual(["", true, "Follow-up · r1"]);
+    await tab.shows("Needs you · 0");
+    await tab.click("Open file");
+    await tab.type(".file-picker input", "slug.ts");
+    await tab.until("the original source file is listed", 'document.querySelectorAll(".source-option").length === 1');
+    await tab.click("Open");
+    await tab.shows("Follow-ups keep the current file scope.");
+    expect(await tab.read('document.querySelector(".source-head button:last-child").disabled')).toBe(true);
+    await tab.click("Back to request");
+    await tab.type("#followup", `[Source src/slug.ts:1 · orchard@${place.base}]`);
+    await tab.shows("Use Edit request to change source references.");
+    expect(await tab.read(`${send}.disabled`)).toBe(true);
+    await tab.type("#followup", "🍏".repeat(4094));
+    await tab.shows("The full request would exceed 16 KiB.");
+    expect(await tab.read(`${send}.disabled`)).toBe(true);
+    await tab.type("#followup", "");
+    const dictated = "Keep the first line.";
+    await speak(tab, dictated);
+    await tab.until("dictation becomes an editable follow-up", `${field}.value === ${JSON.stringify(dictated)}`);
+    expect(await tab.read("effects")).toEqual([]);
+    await tab.click("Edit request");
+    expect(await tab.read('document.querySelector("#request").value')).toBe(first);
+    await tab.click("Back to follow-up");
+    expect(await tab.read(`[document.activeElement.id, ${field}.value]`)).toEqual(["followup", dictated]);
+    for (const type of ["keyDown", "keyUp"]) {
+      await tab.call("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", modifiers: 2, windowsVirtualKeyCode: 13 });
+    }
+    const accepted = first + "\n\nFollow-up:\n" + dictated;
+    await peer.until(() => peer.task(id).revision === 2);
+    expect(peer.task(id).text).toBe(accepted);
+    await tab.until("the composer is ready for another turn", `${label} === "Follow-up · r2" && !${field}.value`);
+    expect(await tab.read(`[document.activeElement.id, ${latest}, effects]`)).toEqual(["followup", dictated, ["submit"]]);
+
+    // Let the withdrawn worker answer late, then finish the replacement.
+    expect(host.child.kill("SIGUSR2")).toBe(true);
+    await peer.until(() => place.prompts().length === 2 && !peer.task(id).runs.some(run => run.revision === 1));
+    expect(host.child.kill("SIGUSR2")).toBe(true);
+    await peer.until(() => peer.task(id).phase === "review");
+    await tab.until("an empty follow-up allows review", 'document.querySelector(".next .primary").disabled === false');
+    const draft = "append src/slug.ts export const second = 2";
+    await tab.type("#followup", draft);
+    await tab.read(`${field}.setSelectionRange(1, 5, "backward")`);
+    await tab.until("the new words are saved", `JSON.stringify(localStorage).includes(${JSON.stringify(draft)})`);
+    expect(await tab.read('document.querySelector(".next .primary").disabled')).toBe(true);
+    await tab.call("Page.reload");
+    await tab.until("reloaded r2", `${label} === "Follow-up · r2" && ${field}.value === ${JSON.stringify(draft)}`);
+    expect(await tab.read(`[${field}.selectionStart, ${field}.selectionEnd, ${field}.selectionDirection]`))
+      .toEqual([1, 5, "backward"]);
+    const remote = "Check <strong>literal</strong> text.";
+    const result = await peer.ask({
+      t: "submit", tag: "task.followup", payload: { route: "builder", text: remote }, expect: { task: id, revision: 2 },
+    });
+    expect(result.t).toBe("accepted");
+    await tab.shows("Compare requests");
+    expect(await tab.read(`[${latest}, ${send}.disabled, ${field}.value, effects]`)).toEqual([remote, true, draft, []]);
+    expect(await tab.read('document.querySelector("h1.scope").childElementCount')).toBe(0);
+    await tab.click("Earlier turns");
+    expect(await tab.read('[...document.querySelectorAll(".turn-list p")].map(p => p.textContent)')).toEqual([first, dictated]);
+    await tab.click("Compare requests");
+    await tab.click("Keep draft for r3");
+    expect(tab.problems).toEqual([]);
+    expect(await tab.read(`[${label}, ${send}.disabled, ${field}.value, document.activeElement.id]`))
+      .toEqual(["Follow-up · r3", false, draft, "followup"]);
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
+    expect(await tab.read("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
+    await tab.click("Send follow-up");
+    await peer.until(() => peer.task(id).revision === 4);
+    expect(peer.task(id).text).toBe(accepted + "\n\nFollow-up:\n" + remote + "\n\nFollow-up:\n" + draft);
+    await tab.until("the latest turn is visible", `${latest} === ${JSON.stringify(draft)} && !${field}.value`);
+    expect(await tab.read("effects")).toEqual(["submit"]);
+    expect(peer.tasks()).toHaveLength(1);
+    expect(branches(place.project)).toEqual(["main"]);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
 test("final local questions preserve the editor, and incomplete or late speech cannot navigate", async () => {
   const place = makePlace();
   const cleanup: Array<() => unknown> = [place.remove];

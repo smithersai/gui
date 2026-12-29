@@ -1,12 +1,14 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync,
+  writeFileSync
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStudio, type Studio } from "../src/app.ts"
 import { APP_LIMITS, APPS_CAPABILITY, APPS_QUERY, type AppView, openApps } from "../src/apps.ts"
+import { StudioRefusal, type StudioReader } from "../src/server.ts"
 import type { HostFrame, Json } from "../src/wire.ts"
 import { build, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
 
@@ -248,6 +250,159 @@ test("the views of several apps have a fixed order and a shared limit", async ()
   expect(eight.views).toHaveLength(APP_LIMITS.views)
 })
 
+// A reader that stays open while the folder changes
+
+const titled = (id: string, title: string) => app(id, {}, view(`${id}/main`, { title }))
+const shown = (id: string, title = "Main"): AppView => ({ id: `${id}/main`, title, blocks: [{ kind: "request" }] })
+/** Replaces a file in one step, as an editor does. The draft has a name that the host ignores. */
+const swap = (folder: string, name: string, content: unknown): void => {
+  put(folder, ".draft", content)
+  renameSync(join(folder, ".draft"), join(folder, name))
+}
+/** The views that the folder gives now, or the code of the refusal. */
+async function ask(reader: StudioReader | null, signal = new AbortController().signal) {
+  if (reader === null) throw new Error("expected an installed app")
+  try {
+    const page = await reader.read({ query: APPS_QUERY, args: {}, limit: 1 }, signal)
+    expect(page).toEqual({ rows: [{ table: "views", id: "local", rev: 1, row: { views: expect.any(Array) } }] })
+    return page?.rows[0]?.row.views as unknown as AppView[]
+  } catch (error) {
+    if (error instanceof StudioRefusal) return error.message
+    throw error
+  }
+}
+
+test("every question shows the folder as it is now", async () => {
+  const folder = makeFolder()
+  put(folder, "handoff.json", EXAMPLE)
+  const { problems, reader } = await load(folder)
+  put(folder, ".draft", titled("one", "First"))
+  expect(await ask(reader)).toEqual([HANDOFF])
+  renameSync(join(folder, ".draft"), join(folder, "one.json"))
+  expect(await ask(reader)).toEqual([HANDOFF, shown("one", "First")])
+  swap(folder, "one.json", titled("one", "Other"))
+  expect(await ask(reader)).toEqual([HANDOFF, shown("one", "Other")])
+  // An edit in place that keeps the size counts as well.
+  put(folder, "one.json", titled("one", "Third"))
+  expect(await ask(reader)).toEqual([HANDOFF, shown("one", "Third")])
+  rmSync(join(folder, "handoff.json"))
+  expect(await ask(reader)).toEqual([shown("one", "Third")])
+
+  // Without a view the question is refused, and the same reader recovers.
+  rmSync(join(folder, "one.json"))
+  expect(await ask(reader)).toBe("not_found")
+  rmSync(folder, { recursive: true })
+  expect(await ask(reader)).toBe("not_found")
+  expect(existsSync(folder)).toBe(false)
+  mkdirSync(folder, { mode: 0o700 })
+  put(folder, "handoff.json", EXAMPLE)
+  expect(await ask(reader)).toEqual([HANDOFF])
+  expect(problems).toEqual([])
+})
+
+test("an app that turns unsafe or asks for more is gone at the next question and returns once it is repaired", async () => {
+  const folder = makeFolder()
+  const outside = join(folder, "../outside.json")
+  writeFileSync(outside, JSON.stringify(app("one")), { mode: 0o600 })
+  const path = join(folder, "one.json")
+  put(folder, "one.json", app("one"))
+  const { problems, reader } = await load(folder)
+  const render = { kind: "view", module: "view.ts" }
+  const changes: Array<[change: () => void, problem: string]> = [
+    [() => put(folder, "one.json", `{"id":"${BROKEN_WORDS}`), "apps/one manifest_invalid"],
+    [() => swap(folder, "one.json", app("one", { capabilities: ["net:example.invalid"] })), "apps/one capability_requested"],
+    [() => swap(folder, "one.json", app("one", { flows: ["flows/a.ts"] })), "apps/one unsupported_field"],
+    [() => swap(folder, "one.json", app("one", {}, view("one/main", { render }))), "apps/one code_refused"],
+    [() => swap(folder, "one.json", says(`${BROKEN_WORDS}\n`)), "apps/one text_invalid"],
+    [() => swap(folder, "one.json", " ".repeat(APP_LIMITS.fileBytes + 1)), "apps/one too_large"],
+    [() => chmodSync(path, 0o644), "apps/one not_private"],
+    [() => {
+      rmSync(path)
+      symlinkSync(outside, path)
+    }, "apps/one not_regular"],
+    [() => {
+      rmSync(path)
+      linkSync(outside, path)
+    }, "apps/one linked"],
+    [() => swap(folder, "two.json", app("one")), "apps/one id_conflict,apps/two id_conflict"],
+    [() => chmodSync(folder, 0o755), "apps folder_unsafe"],
+    [() => {
+      renameSync(folder, join(folder, "../moved"))
+      symlinkSync(join(folder, "../moved"), folder)
+    }, "apps folder_unsafe"]
+  ]
+  for (const [change, problem] of changes) {
+    change()
+    // The refusal is only its code, and asking twice reports the problem once.
+    expect([await ask(reader), await ask(reader)], problem).toEqual(["not_found", "not_found"])
+    expect(problems.splice(0).join()).toBe(problem)
+    rmSync(folder, { recursive: true, force: true })
+    rmSync(join(folder, "../moved"), { recursive: true, force: true })
+    mkdirSync(folder, { mode: 0o700 })
+    put(folder, "one.json", app("one"))
+    expect(await ask(reader), problem).toEqual([shown("one")])
+    expect(problems).toEqual([])
+  }
+  // Neither a removed link nor a removed second name touched the file outside.
+  expect(readFileSync(outside, "utf8")).toBe(JSON.stringify(app("one")))
+})
+
+test("a problem is reported when it appears, and again only after it was gone", async () => {
+  const folder = makeFolder()
+  put(folder, "handoff.json", EXAMPLE)
+  put(folder, "one.json", "broken")
+  const { problems, reader } = await load(folder)
+  const asked = async () => {
+    // Many questions at once are no reason for many lines either.
+    for (const views of await Promise.all(Array.from({ length: 16 }, () => ask(reader)))) expect(views).toContainEqual(HANDOFF)
+    return problems.splice(0)
+  }
+  expect(await asked()).toEqual(["apps/one manifest_invalid"])
+  expect(await asked()).toEqual([])
+  swap(folder, "one.json", app("run"))
+  put(folder, "two.json", "broken")
+  expect(await asked()).toEqual(["apps/one id_reserved", "apps/two manifest_invalid"])
+  rmSync(join(folder, "two.json"))
+  swap(folder, "one.json", app("one"))
+  expect(await asked()).toEqual([])
+  swap(folder, "one.json", app("run"))
+  expect(await asked()).toEqual(["apps/one id_reserved"])
+})
+
+test("a question never gets a view that was replaced before it was asked", async () => {
+  const folder = makeFolder()
+  for (let index = 0; index < APP_LIMITS.files; index += 1) put(folder, `app-${index}.json`, app(`app-${index}`))
+  const { reader } = await load(folder)
+  // Each round changes the first file at another moment of the look that already runs.
+  for (let turns = 0; turns <= APP_LIMITS.files; turns += 1) {
+    const early = ask(reader)
+    for (let turn = 0; turn < turns; turn += 1) await new Promise<void>((next) => setImmediate(next))
+    swap(folder, "app-0.json", titled("app-0", `Round ${turns}`))
+    const late = await Promise.all([ask(reader), ask(reader)])
+    for (const views of late) expect(views[0]).toEqual(shown("app-0", `Round ${turns}`))
+    expect(await early).toHaveLength(APP_LIMITS.views)
+  }
+})
+
+test("a question that is cancelled ends alone", async () => {
+  const folder = makeFolder()
+  put(folder, "handoff.json", EXAMPLE)
+  const { problems, reader } = await load(folder)
+  const endOf = (question: Promise<unknown>) => question.then(() => "answered", (error: Error) => error.name)
+  // Nobody waits for this one, so it does not even open the folder.
+  put(folder, "one.json", "broken")
+  expect(await endOf(ask(reader, AbortSignal.abort()))).toBe("AbortError")
+  expect(problems).toEqual([])
+
+  const leaving = new AbortController()
+  const [left, stayed] = [endOf(ask(reader, leaving.signal)), ask(reader)]
+  leaving.abort()
+  expect(await left).toBe("AbortError")
+  expect(await stayed).toEqual([HANDOFF])
+  expect(await ask(reader)).toEqual([HANDOFF])
+  expect(problems).toEqual(["apps/one manifest_invalid"])
+})
+
 // A whole host with real connections
 
 const REQUEST = "append src/slug.ts export const limit = 40"
@@ -321,26 +476,47 @@ test("a real host serves an installed app to both clients until it is removed", 
     expect(JSON.stringify([...peer.rows.values()])).not.toContain(words)
     expect(f.log()).not.toContain(words)
   }
-  const faults = f.log().trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line))
-  expect(faults.filter(({ where }) => String(where).startsWith("apps"))).toEqual([{ at: expect.any(Number), event: "fault", where: "apps/broken", code: "text_invalid" }])
+  const faults = () => f.log().trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line))
+    .filter(({ where }) => /^(?:apps|server)/.test(String(where)))
+  const broken = { at: expect.any(Number), event: "fault", where: "apps/broken", code: "text_invalid" }
+  expect(faults()).toEqual([broken])
 
-  // A change of the folder counts from the next start.
+  // The running host follows the folder. Both clients keep their connection and only ask again.
+  const second = shown("second")
+  const bothGet = async (answer: HostFrame) => {
+    for (const each of peers) expect(await each.ask(read())).toEqual(answer)
+  }
   put(f.folder, "second.json", app("second"))
-  expect(await peer.ask(read())).toEqual(rows(HANDOFF))
+  await bothGet(rows(HANDOFF, second))
+  rmSync(join(f.folder, "handoff.json"))
+  await bothGet(rows(second))
+  rmSync(f.folder, { recursive: true })
+  await bothGet(refused("not_found"))
+  expect(existsSync(f.folder)).toBe(false)
+  mkdirSync(f.folder, { mode: 0o700 })
+  put(f.folder, "handoff.json", EXAMPLE)
+  await bothGet(rows(HANDOFF))
+  // All these questions added nothing to the log, and a refusal is no fault of the server.
+  expect(faults()).toEqual([broken])
   await studio.close()
-  const second: AppView = { id: "second/main", title: "Main", blocks: [{ kind: "request" }] }
+
   const again = await f.open()
-  for (const back of await f.enter(again)) expect(await back.ask(read())).toEqual(rows(HANDOFF, second))
+  for (const back of await f.enter(again)) expect(await back.ask(read())).toEqual(rows(HANDOFF))
   await again.close()
 
   rmSync(f.folder, { recursive: true })
   const bare = await f.open()
-  for (const back of await f.enter(bare)) {
-    expect(announced(back).sort()).toEqual(["repo.read proven", "task.history proven"])
+  const late = await f.enter(bare)
+  for (const back of late) {
+    expect(announced(back).sort()).toEqual(["repo.read proven", "task.followup proven", "task.history proven"])
     expect(await back.ask(read())).toEqual(refused("unknown_tag"))
     expect(back.task(id).phase).toBe("review")
   }
   expect(existsSync(f.folder)).toBe(false)
+  // A host that announced no apps never starts to serve them.
+  mkdirSync(f.folder, { mode: 0o700 })
+  put(f.folder, "handoff.json", EXAMPLE)
+  for (const back of late) expect(await back.ask(read())).toEqual(refused("unknown_tag"))
 })
 
 test("no state of the apps folder keeps a host from starting", async () => {

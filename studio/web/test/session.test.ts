@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { applySubject, step, taskRow, type Context, type Input, type Task } from "../../host/src/domain.ts";
-import { canonical, decodeClient, encodeHost, type ClientFrame, type HostFrame, type Row } from "../../host/src/wire.ts";
+import { canonical, decodeClient, encodeHost, type Capability, type ClientFrame, type HostFrame, type Row } from "../../host/src/wire.ts";
 import { Dictation, findRecognizer, VOICE_LIMITS } from "../dictation.ts";
 import { Session, socketUrl, type View } from "../session.ts";
 
@@ -81,9 +81,9 @@ function rig(map = new Map<string, string>(), origin = "http://127.0.0.1:4000", 
   return { session, port: session.port, time, sockets, views, map, tab, view: () => views.at(-1)!, socket: () => sockets.at(-1)! };
 }
 
-function serve(socket: FakeSocket, rows: Row[], door: "person" | "frame" = "person") {
+function serve(socket: FakeSocket, rows: Row[], door: "person" | "frame" = "person", capabilities: Capability[] = []) {
   socket.onopen?.();
-  socket.host({ t: "welcome", proto: 1, epoch: "e1", door, capabilities: [] });
+  socket.host({ t: "welcome", proto: 1, epoch: "e1", door, capabilities });
   socket.host({ t: "snapshot", epoch: "e1", cursor: "c1", part: 0, parts: 1, rows });
 }
 async function paired(rows: Row[], door: "person" | "frame" = "person", map?: Map<string, string>) {
@@ -256,6 +256,58 @@ describe("connection", () => {
 });
 
 describe("commands", () => {
+  test("only a person with proven follow-up support submits the new words to the original route", async () => {
+    const subject = { task: "t1", revision: 1 };
+    const payload = { text: "Also keep 🍏.", route: "opus" };
+    const ready = { ...deciding(), decision: null };
+    const another = { ...ROUTE, id: "other", row: { ...ROUTE.row, id: "other" } };
+    const supported: Capability[] = [{ id: "task.followup", state: "proven" }];
+    async function connected(task: Task, capabilities = supported, door: "person" | "frame" = "person") {
+      const made = rig();
+      const paired = made.port.connect(TOKEN);
+      serve(made.socket(), [REPO, ROUTE, another, row(task)], door, capabilities);
+      await paired;
+      return made;
+    }
+    for (const made of [
+      await connected(ready, []),
+      await connected(ready, [{ id: "task.followup", state: "configured" }]),
+      await connected(ready, supported, "frame"),
+    ]) {
+      expect(made.view().followup).toBe(false);
+      expect((await failure(made.port.submit("task.followup", payload, subject))).code).toBe("unknown_tag");
+      expect(made.socket().last("submit")).toBeUndefined();
+    }
+    const applied = { revision: 1, branch: ready.branch, candidate: CANDIDATE.digest, decision: "d", commit: BASE };
+    for (const task of [deciding(), { ...ready, stopRequested: true }, { ...ready, applied }]) {
+      const made = await connected(task);
+      expect((await failure(made.port.submit("task.followup", payload, subject))).code).toBe("stale_subject");
+      expect(made.socket().last("submit")).toBeUndefined();
+    }
+    const made = await connected(ready);
+    expect(made.view().followup).toBe(true);
+    const socket = made.socket();
+    for (const bad of [
+      { ...payload, route: "other" },
+      { ...payload, text: `[Source src/slug.ts:1 · orchard@${BASE}]` },
+      { ...payload, text: "🍏".repeat(4094) },
+    ]) {
+      expect((await failure(made.port.submit("task.followup", bad, subject))).uncertain).toBe(false);
+    }
+    expect((await failure(made.port.submit("task.followup", payload, { ...subject, revision: 2 }))).code).toBe("stale_subject");
+    expect(socket.last("submit")).toBeUndefined();
+    const answer = made.port.submit("task.followup", payload, subject);
+    const sent = socket.last("submit");
+    expect(sent).toEqual({ t: "submit", req: sent.req, tag: "task.followup", expect: subject, payload });
+    socket.host({ t: "accepted", req: sent.req, run: "t1", seq: 6 });
+    expect(await answer).toEqual({ task: "t1", seq: 6 });
+    socket.onclose();
+    expect(made.view().followup).toBe(false);
+    made.time.run(500);
+    serve(made.socket(), [REPO, ROUTE, row(ready)]);
+    expect(made.view().followup).toBe(false);
+  });
+
   test("acceptance, refusal and a lost answer stay distinct, and nothing is resent", async () => {
     const made = await paired([ROUTE, REPO]);
     const socket = made.socket();
@@ -336,6 +388,20 @@ describe("commands", () => {
 
 describe("drafts", () => {
   const draft = (text: string, revision = 0) => ({ text, anchor: 1, head: 2, revision });
+
+  test("a follow-up never replaces a saved full correction on reload", async () => {
+    const made = await paired([]);
+    made.port.save("task/t1", draft("Replace the entire request", 4));
+    made.port.save("followup/t1", draft("More words", 3));
+    made.session.flush();
+    expect((await paired([], "frame", made.map)).port.draft("followup/t1")).toBeNull();
+    const next = await paired([], "person", made.map);
+    expect(next.port.draft("followup/t1")).toEqual(draft("More words", 3));
+    expect(next.port.draft("task/t1")).toEqual(draft("Replace the entire request", 4));
+    next.port.save("followup/t1", null);
+    next.session.flush();
+    expect((await paired([], "person", made.map)).port.draft("task/t1")).toEqual(draft("Replace the entire request", 4));
+  });
 
   test("they survive a reload and stay hidden until a person pairs", async () => {
     const made = await paired([]);

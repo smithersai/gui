@@ -48,6 +48,10 @@ struct Stored {
     version: u8,
     task: Key,
     text: String,
+    // Older drafts contained complete instructions. Older clients deny unknown fields,
+    // so a new message can never be loaded there as a replacement instruction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    follow_up: bool,
     selection: (usize, usize),
     reversed: bool,
     revision: Option<u64>,
@@ -104,6 +108,7 @@ impl Drafts {
             version: 1,
             task: key.clone(),
             text: draft.text.clone(),
+            follow_up: draft.follow_up,
             selection: (draft.selection.start, draft.selection.end),
             reversed: draft.reversed,
             revision: draft.revision,
@@ -199,11 +204,16 @@ fn load(path: &Path) -> Option<(Key, Draft)> {
     let stored: Stored = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let end = stored.text.encode_utf16().count();
     let (from, to) = stored.selection;
-    if stored.version != 1 || from > to || to > end {
+    if stored.version != 1
+        || from > to
+        || to > end
+        || (stored.follow_up && (stored.task.is_none() || stored.revision.is_none()))
+    {
         return None;
     }
     let draft = Draft {
         text: stored.text,
+        follow_up: stored.follow_up,
         selection: from..to,
         reversed: stored.reversed,
         revision: stored.revision,

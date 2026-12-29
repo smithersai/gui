@@ -1,5 +1,5 @@
 // The task state machine. step() is pure and synchronous. It decides and the host acts.
-// protocol/TASKS.md documents every shape, host duty and refusal.
+// protocol/TASKS.md documents every shape, host duty and refusal, and protocol/FOLLOWUP.md the follow-up.
 import type { Subject } from "./wire.ts";
 
 export const TASK_TABLE = "task";
@@ -13,6 +13,8 @@ export const LIMITS = {
   requirements: 8,
   runs: 32,
 } as const;
+/** Stands between the request so far and a message that continues it. */
+const FOLLOWUP = "\n\nFollow-up:\n";
 
 type Guard<T> = (value: unknown) => value is T;
 type Infer<G> = G extends Guard<infer T> ? T : never;
@@ -131,6 +133,7 @@ const subject = { task: id, revision };
 export const isCommand = anyOf(
   record({ t: oneOf("start"), text: words, repo: id, base: oid, route: id, branch }),
   record({ t: oneOf("revise"), ...subject, text: words, route: id }),
+  record({ t: oneOf("followup"), ...subject, text: words, route: id }),
   record({ t: oneOf("stop"), ...subject }),
   record({ t: oneOf("recheck"), ...subject, candidate: digest }),
   record({ t: oneOf("propose"), ...subject, candidate: digest, branch }),
@@ -177,7 +180,7 @@ export const isLaunch = anyOf(
 export type Launch = Infer<typeof isLaunch>;
 
 export type Refusal =
-  | "bad_context" | "forbidden" | "task_exists" | "not_found" | "stale_subject" | "plan_mismatch"
+  | "bad_context" | "forbidden" | "invalid_payload" | "task_exists" | "not_found" | "stale_subject" | "plan_mismatch"
   | "outcome_unknown" | "busy" | "over_limit" | "stopped" | "nothing_running" | "nothing_to_check"
   | "no_candidate" | "already_applied" | "proof_failed" | "proof_missing" | "decision_open"
   | "decision_closed" | "stale_run" | "not_acknowledged" | "invalid_verdict";
@@ -188,6 +191,7 @@ export type Step =
 const DOORS: Record<Input["t"], readonly Door[]> = {
   start: ["person", "frame"],
   revise: ["person", "frame"],
+  followup: ["person", "frame"],
   stop: ["person", "frame"],
   recheck: ["person", "frame"],
   propose: ["person", "frame"],
@@ -327,6 +331,15 @@ function launchBlock(task: Task): Refusal | null {
   return task.runs.length + LIMITS.requirements < LIMITS.runs ? null : "over_limit";
 }
 
+/** Why a message may not continue this task, or null. A stop, a decision and a branch wait for a clear choice. */
+function followupBlock(task: Task): Refusal | null {
+  const blocked = launchBlock(task);
+  if (blocked !== null) return blocked;
+  if (task.stopRequested) return "stopped";
+  if (task.decision !== null) return "decision_open";
+  return task.candidate !== null && task.applied?.candidate === task.candidate.digest ? "already_applied" : null;
+}
+
 /** Records each launch as a requested run, so the task and its outbox change together. */
 function dispatch(task: Task, launches: Launch[], context: Context, halts: string[] = []): Step {
   const runs = launches.map((launch): Run => ({
@@ -398,6 +411,16 @@ function start(input: Extract<Input, { t: "start" }>, context: Context): Step {
   }, run, context);
 }
 
+/** Starts the next revision from the last sealed change. Everything that still runs is withdrawn. */
+function advance(task: Task, text: string, route: string, context: Context): Step {
+  const plan = agreed(context.plan, task.plan.repo, task.plan.base, route);
+  if (plan === null) return refuse("plan_mismatch");
+  return attempt({
+    ...withdraw(task), revision: task.revision + 1, text, plan,
+    seed: task.candidate?.digest ?? task.seed, stopRequested: false, candidate: null, proofs: [],
+  }, context.ids[0], context, runIds(task));
+}
+
 /** Decides one input. A refusal changes nothing. The task passed in is never modified. */
 export function step(task: Task | null, input: Input, context: Context): Step {
   if (!isContext(context)) return refuse("bad_context");
@@ -411,13 +434,14 @@ export function step(task: Task | null, input: Input, context: Context): Step {
   switch (input.t) {
     case "revise": {
       const blocked = launchBlock(task);
+      return blocked === null ? advance(task, input.text, input.route, context) : refuse(blocked);
+    }
+    case "followup": {
+      const blocked = followupBlock(task);
       if (blocked !== null) return refuse(blocked);
-      const plan = agreed(context.plan, task.plan.repo, task.plan.base, input.route);
-      if (plan === null) return refuse("plan_mismatch");
-      return attempt({
-        ...withdraw(task), revision: task.revision + 1, text: input.text, plan,
-        seed: task.candidate?.digest ?? task.seed, stopRequested: false, candidate: null, proofs: [],
-      }, context.ids[0], context, runIds(task));
+      if (input.route !== task.plan.route.id) return refuse("plan_mismatch");
+      const text = `${task.text}${FOLLOWUP}${input.text}`;
+      return words(text) ? advance(task, text, input.route, context) : refuse("invalid_payload");
     }
     case "stop":
       if (task.runs.length === 0) return refuse("nothing_running");

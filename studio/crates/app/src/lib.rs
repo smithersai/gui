@@ -9,6 +9,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+mod chatgpt;
 mod drafts;
 mod host;
 mod live;

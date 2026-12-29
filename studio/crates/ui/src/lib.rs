@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chatgpt;
 mod controls;
 mod editor;
 mod files;
@@ -23,7 +24,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use gpui::{
     App, Context, FocusHandle, Focusable, ScrollHandle, UniformListScrollHandle, Window, prelude::*,
 };
-use studio_model::{Command, MAX_TEXT_BYTES, Model, Phase, Role, Route, Task};
+use studio_model::{Command, FOLLOW_UP_SEPARATOR, MAX_TEXT_BYTES, Model, Phase, Role, Route, Task};
 use studio_wire::{Door, Subject};
 
 use editor::Editor;
@@ -54,6 +55,11 @@ pub trait Port: 'static {
     /// Coalesce by task, preserve write order and report Saved after storage acknowledges.
     fn save(&mut self, task: Option<&str>, draft: &Draft, sequence: u64) -> Result<(), String>;
 
+    /// The native, person-only ChatGPT Voice setup surface. No browser or dictation fallback.
+    fn chatgpt_voice(&self) -> Option<&dyn chatgpt::Access> {
+        None
+    }
+
     /// Expose only on-device recognition. Permission never starts a recording.
     fn microphone(&self) -> Microphone;
     fn request_permission(&mut self) -> Result<(), String>;
@@ -76,11 +82,13 @@ pub trait Port: 'static {
     fn silence(&mut self) {}
 }
 
-/// Restorable full instruction. Offsets are ordered UTF-16 code unit offsets.
+/// Restorable instruction or follow-up. Offsets are ordered UTF-16 code unit offsets.
 /// The selected route records the exact catalog terms the person saw.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub text: String,
+    /// The text is only a new message. Never send it as a replacement, even after reconnecting.
+    pub follow_up: bool,
     pub selection: Range<usize>,
     pub reversed: bool,
     pub revision: Option<u64>,
@@ -160,6 +168,8 @@ struct Place {
     draft: Draft,
     /// The instruction that the page filled in by itself.
     given: Draft,
+    /// Offer Retry once per failed revision. The person can still choose Follow up.
+    failed_revision: Option<u64>,
     surface: ScrollHandle,
     dock: ScrollHandle,
     reader: Reader,
@@ -182,11 +192,15 @@ enum Storage {
 impl Place {
     fn open(port: &impl Port, key: &Key) -> Self {
         let task = key.as_deref().and_then(|id| port.model().task(id));
-        let given = task.map_or_else(Draft::default, |t| Draft::for_task(t, port.model()));
         // Every edit of a task names its revision. See `WorkingPage::save` for one that does not.
-        let edited = port
-            .restore(key.as_deref())
-            .filter(|kept| key.is_none() || kept.revision.is_some());
+        let edited = port.restore(key.as_deref()).filter(|kept| match key {
+            Some(_) => kept.revision.is_some(),
+            None => !kept.follow_up,
+        });
+        let given = task.map_or_else(Draft::default, |t| match &edited {
+            Some(saved) => Draft::for_mode(t, port.model(), saved.follow_up),
+            None => Draft::for_task(t, port.model()),
+        });
         Self {
             draft: edited.unwrap_or_else(|| given.clone()),
             given,
@@ -222,6 +236,7 @@ impl Place {
     fn edited(&self) -> bool {
         let (now, given) = (&self.draft, &self.given);
         now.text != given.text
+            || now.follow_up != given.follow_up
             || now.revision != given.revision
             || now.target != given.target
             || now.route != given.route
@@ -235,17 +250,32 @@ impl Draft {
     }
 
     fn for_task(task: &Task, model: &Model) -> Self {
-        let end = task.text.encode_utf16().count();
+        let follow_up = task.phase != Phase::Failed && model.allows_follow_up(task);
+        Self::for_mode(task, model, follow_up)
+    }
+
+    fn for_mode(task: &Task, model: &Model, follow_up: bool) -> Self {
+        let text = if follow_up { "" } else { &task.text };
+        let end = text.encode_utf16().count();
         Self {
             revision: Some(task.revision),
             target: Some((task.plan.repo.clone(), task.plan.base.clone())),
-            text: task.text.clone(),
+            follow_up,
+            text: text.to_owned(),
             selection: end..end,
             route: model
                 .route(&task.plan.route.id)
                 .filter(|r| r.provider == task.plan.route.provider)
                 .cloned(),
             ..Self::default()
+        }
+    }
+
+    fn has_edits(&self, task: &Task) -> bool {
+        if self.follow_up {
+            !self.text.is_empty()
+        } else {
+            self.text != task.text
         }
     }
 
@@ -291,6 +321,7 @@ enum Sheet {
     Repos,
     Models,
     Permission,
+    ChatGpt,
     Confirm(Box<Confirmation>),
 }
 
@@ -383,6 +414,7 @@ pub struct WorkingPage<P: Port> {
     blob: Option<(P::Ticket, String)>,
     failed_blob: Option<String>,
     diff: Option<Diff>,
+    chatgpt: chatgpt::Panel,
     recording: Option<Recording>,
     reading: Option<spoken::Playback>,
     speaker_focus: FocusHandle,
@@ -390,6 +422,7 @@ pub struct WorkingPage<P: Port> {
     notice: Option<String>,
     /// The person opened the folded request of this task.
     whole: bool,
+    earlier_turns: bool,
 }
 
 impl<P: Port> WorkingPage<P> {
@@ -454,12 +487,14 @@ impl<P: Port> WorkingPage<P> {
             blob: None,
             failed_blob: None,
             diff: None,
+            chatgpt: chatgpt::Panel::default(),
             recording: None,
             reading: None,
             speaker_focus: cx.focus_handle().tab_stop(true),
             sequence: 0,
             notice: None,
             whole: false,
+            earlier_turns: false,
         }
     }
 
@@ -528,6 +563,7 @@ impl<P: Port> WorkingPage<P> {
                 self.reconcile(window, cx);
                 self.check_context(window, cx);
                 self.check_playback();
+                self.chatgpt.check_host(self.port.borrow().model());
             }
             Event::Accepted { ticket, task } => {
                 if let Some(pending) = self.requests.iter_mut().find(|p| p.ticket == ticket) {
@@ -696,6 +732,7 @@ impl<P: Port> WorkingPage<P> {
         self.files = None;
         self.workspace.close();
         self.whole = false;
+        self.earlier_turns = false;
         self.editor.load(&self.here.draft, window, cx);
         self.show(None, window, cx);
         self.check_context(window, cx);
@@ -720,9 +757,26 @@ impl<P: Port> WorkingPage<P> {
             if self.key.is_none() && model.is_live() {
                 self.here.choose_only(model);
             }
-            self.current(model)
-                .filter(|task| !self.here.draft.bound_to(task) && !self.here.edited())
-                .map(|task| Draft::for_task(task, model))
+            let current = self.current(model);
+            // Recovery can go through Unknown or arrive directly at Failed.
+            // Give both paths the same default without undoing a later mode switch.
+            let offer_retry = match current {
+                Some(task) if model.is_live() && task.phase == Phase::Failed => {
+                    self.here.failed_revision.replace(task.revision) != Some(task.revision)
+                }
+                _ => false,
+            };
+            current.and_then(|task| {
+                let draft = &self.here.draft;
+                let closed = model.is_live()
+                    && draft.follow_up
+                    && (offer_retry || !model.allows_follow_up(task));
+                if (draft.bound_to(task) && !closed) || self.here.edited() {
+                    return None;
+                }
+                // Someone editing the whole instruction stays in that mode across remote edits.
+                Some(Draft::for_mode(task, model, draft.follow_up && !closed))
+            })
         };
         if let Some(mut next) = next {
             next.keep_caret(&self.here.draft);
@@ -738,6 +792,11 @@ impl<P: Port> WorkingPage<P> {
         let model = live.model();
         let task = self.current(model);
         self.check_files(model, window, cx);
+        if self.here.reader.revision != task.map(|t| t.revision) {
+            self.whole = false;
+            self.earlier_turns = false;
+            self.here.surface.set_offset(Default::default());
+        }
         self.workspace.follow(task, model, &mut self.here);
         let digest = task
             .and_then(|t| t.candidate.as_ref())
@@ -825,8 +884,16 @@ impl<P: Port> WorkingPage<P> {
         if self.busy() {
             return Some("Waiting for the host…");
         }
-        if draft.text.trim().is_empty() {
-            return Some("Describe what should change.");
+        if draft
+            .text
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .is_empty()
+        {
+            return Some(if draft.follow_up {
+                "Dictate or type a follow-up."
+            } else {
+                "Describe what should change."
+            });
         }
         if draft.text.len() > MAX_TEXT_BYTES {
             return Some("Shorten this request to 16 KiB.");
@@ -850,7 +917,24 @@ impl<P: Port> WorkingPage<P> {
                     },
                 );
             }
-            if task.text == draft.text && !matches!(task.phase, Phase::Failed | Phase::Stopped) {
+            if draft.follow_up {
+                if !model.allows_follow_up(task) {
+                    return Some("Follow-ups are unavailable. Your message is still here.");
+                }
+                if draft.text.contains("[Source ") {
+                    return Some("Edit the full request to change source references.");
+                }
+                if task.text.len() + FOLLOW_UP_SEPARATOR.len() + draft.text.len() > MAX_TEXT_BYTES {
+                    return Some("Shorten the follow-up or edit the full request to fit 16 KiB.");
+                }
+                if draft.route.as_ref().is_some_and(|route| {
+                    route.id != task.plan.route.id || route.provider != task.plan.route.provider
+                }) {
+                    return Some("Use the same model for a follow-up.");
+                }
+            } else if task.text == draft.text
+                && !matches!(task.phase, Phase::Failed | Phase::Stopped)
+            {
                 return Some("Edit the full instruction to change this work.");
             }
             if matches!(task.phase, Phase::Applying | Phase::Stopping) {
@@ -896,15 +980,24 @@ impl<P: Port> WorkingPage<P> {
             return;
         };
         let command = if let (Some(task), Some(revision)) = (&self.key, draft.revision) {
-            Command::Revise {
-                expect: Subject {
-                    task: task.clone(),
-                    revision,
-                },
-                route: &route.id,
-                text: &draft.text,
+            let expect = Subject {
+                task: task.clone(),
+                revision,
+            };
+            if draft.follow_up {
+                Command::FollowUp {
+                    expect,
+                    route: &route.id,
+                    text: &draft.text,
+                }
+            } else {
+                Command::Revise {
+                    expect,
+                    route: &route.id,
+                    text: &draft.text,
+                }
             }
-        } else if self.key.is_none() {
+        } else if self.key.is_none() && !draft.follow_up {
             Command::Start {
                 repo,
                 base,
@@ -1010,6 +1103,7 @@ impl<P: Port> WorkingPage<P> {
             };
             let draft = &place.draft;
             if draft.text != sent.text
+                || draft.follow_up != sent.follow_up
                 || draft.revision != sent.revision
                 || draft.target != sent.target
                 || draft.route != sent.route
@@ -1028,6 +1122,9 @@ impl<P: Port> WorkingPage<P> {
             self.save(&pending.key);
             if current {
                 self.editor.load(&self.here.draft, window, cx);
+                if pending.key.is_some() && self.sheet.is_none() && self.files.is_none() {
+                    self.editor.focus(window, cx);
+                }
                 if pending.key.is_none() && self.sheet.is_none() {
                     self.go(Some(id), window, cx);
                 }
@@ -1037,6 +1134,7 @@ impl<P: Port> WorkingPage<P> {
 
     fn start_recording(&mut self, held: bool, window: &mut Window, cx: &mut Cx<P>) {
         if self.sheet.is_some()
+            || self.busy()
             || self.recording.is_some()
             || self.here.transcript.is_some()
             || self.editor.marked(cx)

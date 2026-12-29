@@ -92,7 +92,7 @@ test("every problem names its field and never repeats the value", () => {
     [settings({ port: 80 }), "settings.port must be a whole number from 1024 to 65535"],
     [agent({ repository: "other" }), "settings.agents[0].repository is not listed in repositories"],
     [agent({ model: "judge" }), "settings.agents[0].model is not a build or ui model in models"],
-    [agent({ may: ["start", "approve"] }), "settings.agents[0].may[1] must be one of text, start, revise, stop, recheck, propose"],
+    [agent({ may: ["start", "approve"] }), "settings.agents[0].may[1] must be one of text, start, revise, followup, stop, recheck, propose"],
     [agent({ may: ["start", "start"] }), "settings.agents[0].may must not repeat an entry"],
     [agent({ hours: 0.5 }), "settings.agents[0].hours must be a whole number from 1 to 168"]
   ]

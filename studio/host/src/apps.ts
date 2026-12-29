@@ -4,14 +4,15 @@
  * the blocks and every code below.
  *
  *   const apps = await openApps(join(home, "apps"), monitor.fault)   // once, before the server starts
- *   const page = await apps?.read({ query: APPS_QUERY, args: {}, limit: 1 }, signal)
+ *   const page = await apps?.read({ query: APPS_QUERY, args: {}, limit: 1 }, signal)   // reads the folder again
  *
  * What it never does
  * - Run code, follow a link, open an address or read a second file. A manifest that asks for any of it is
  *   refused as a whole, because showing the rest would hide what it wanted.
  * - Stop the host. A missing folder is normal, and every other problem is one fixed code for the log.
  *   A code never carries text from the file.
- * - Look at the folder again. A change counts from the next start.
+ * - Answer from memory. Every question repeats every check, so a view ends with its file. Nothing watches
+ *   the folder in between.
  *
  * The manifest parser of the core is loaded only when there is a file for it. Give the reader only to
  * StudioServer, whose peers are all the authenticated person.
@@ -67,28 +68,49 @@ class Refused extends Error {
   }
 }
 
-/** Returns the reader, or null when there is no app to show. It never rejects. */
-export async function openApps(
-  folder: string, onProblem: (where: string, code: AppProblem) => void
-): Promise<StudioReader | null> {
+type OnProblem = (where: string, code: AppProblem) => void
+
+/**
+ * Returns the reader, or null when there is no app to show now. It never rejects, and `onProblem` must not
+ * throw. A problem is reported when it appears and not again until a look at the folder no longer meets it.
+ */
+export async function openApps(folder: string, onProblem: OnProblem): Promise<StudioReader | null> {
+  let known = new Set<string>()
+  const look = async (): Promise<AppView[]> => {
+    const met = new Set<string>()
+    const views = await viewsIn(folder, (where, code) => {
+      const problem = `${where} ${code}`
+      met.add(problem)
+      if (!known.has(problem)) onProblem(where, code)
+    })
+    known = met
+    return views
+  }
+  return (await look()).length === 0 ? null : readerOf(look)
+}
+
+/** Every view that the folder holds now. It never rejects. */
+async function viewsIn(folder: string, onProblem: OnProblem): Promise<AppView[]> {
   let names: string[]
   try {
     names = listFiles(folder)
   } catch (error) {
     onProblem("apps", error instanceof Refused ? error.code : "folder_unreadable")
-    return null
+    return []
   }
-  if (names.length === 0) return null
+  if (names.length === 0) return []
   let core: typeof Manifest
   try {
     core = await import("@smthrs/plugin/Manifest")
   } catch {
     onProblem("apps", "loader_failed")
-    return null
+    return []
   }
 
   const found: Array<{ where: string; id: string; views: AppView[] }> = []
   for (const [index, name] of names.entries()) {
+    // The host serves its other work between two files.
+    if (index > 0) await new Promise<void>((next) => setImmediate(next))
     const named = FILE_NAME.test(name)
     // Only a plain name can enter the log.
     const where = named ? `apps/${name.slice(0, -".json".length)}` : "apps"
@@ -114,17 +136,35 @@ export async function openApps(
     else if (views.length + own.length > APP_LIMITS.views) onProblem(where, "over_limit")
     else views.push(...own)
   }
-  return views.length === 0 ? null : readerOf(views)
+  return views
 }
 
-function readerOf(views: AppView[]): StudioReader {
-  const row: Row = { table: "views", id: "local", rev: 1, row: { views } }
+function readerOf(look: () => Promise<AppView[]>): StudioReader {
+  let running: Promise<unknown> = Promise.resolve()
+  let next: Promise<AppView[]> | null = null
+  // One look runs at a time. Questions that arrive meanwhile share the one after it, because the running
+  // look may already have passed a file that changed since.
+  const fresh = (): Promise<AppView[]> => {
+    next ??= running.then(() => {
+      next = null
+      const views = look()
+      running = views
+      return views
+    })
+    return next
+  }
   return {
     capability: APPS_CAPABILITY,
-    read: async ({ args, limit, query }) => {
+    read: async ({ args, limit, query }, signal) => {
       if (query !== APPS_QUERY) return null
       const isEmpty = typeof args === "object" && args !== null && !Array.isArray(args) && Object.keys(args).length === 0
       if (!isEmpty || limit !== 1) throw new StudioRefusal("invalid_payload")
+      signal.throwIfAborted()
+      const views = await fresh()
+      signal.throwIfAborted()
+      if (views.length === 0) throw new StudioRefusal("not_found")
+      // Both clients accept no other revision than 1, also after a change.
+      const row: Row = { table: "views", id: "local", rev: 1, row: { views } }
       return { rows: [row] }
     }
   }

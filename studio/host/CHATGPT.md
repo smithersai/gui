@@ -1,0 +1,107 @@
+# Use Studio from ChatGPT voice
+
+Talk to [ChatGPT voice](https://learn.chatgpt.com/docs/features/voice) in the ChatGPT desktop app and let it start, follow up and stop coding tasks in Studio. ChatGPT reaches Studio through a [local MCP server](https://learn.chatgpt.com/docs/extend/mcp) that you register once. It works only while you have opened access.
+
+| ChatGPT desktop owns | Studio owns |
+|---|---|
+| The microphone, the audio and the conversation | Which repository, commit and model may be used, and for how long |
+| Its list of MCP servers | The tasks, the checks and the evidence |
+| | Every decision about a branch, which only you can make |
+
+Studio needs no API key for this and never calls the OpenAI API for it. The conversation uses your ChatGPT plan.
+
+## Register Studio once
+
+Start the host, then ask for the command. These examples run from `studio/host`. In the app bundle, replace `bun --no-install src/main.ts` with the [paths of its own copy](../README.md#pair-a-browser-with-the-mac-app).
+
+```sh
+bun --no-install src/main.ts voice-status
+```
+
+The value of `connect` is a complete command for your terminal. It looks like this.
+
+```sh
+codex mcp add smithers-studio -- /path/to/bun --cwd=/ --no-env-file --no-install /path/to/main.ts voice-mcp --home /path/to/home
+```
+
+ChatGPT may start the server inside any repository. `--cwd=/` and `--no-env-file` keep Bun from reading the `bunfig.toml` and `.env` files there, and `--no-install` keeps it from downloading packages. In the app bundle the file is `main.js`. A path with a space or another special character appears in single quotes.
+
+1. Run `codex mcp list` first. If `smithers-studio` is already there, adding it again can overwrite that entry. Compare the two before you continue.
+2. Run the command yourself. Studio only prints it. It never runs it and never edits the settings of Codex or ChatGPT.
+3. Restart ChatGPT if the server does not show up there.
+
+The value is JSON text. If your paths contain a quote or a backslash, copy the command from the app or decode the JSON first.
+
+Registering allows nothing by itself. The command holds no token. If you move or rename the app, its paths change, so remove the old entry and register again. Do the same if your entry lacks `--cwd=/` or `--no-env-file`.
+
+## Open access, talk, close it
+
+```sh
+bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app rev-parse HEAD)"
+```
+
+| Command | Result |
+|---|---|
+| `voice-status` | Shows whether access is open |
+| `voice-open REPO MODEL BASE` | Opens access for 60 minutes. `REPO` and `MODEL` are ids from `settings.json`. `BASE` is the full current commit |
+| `voice-close` | Ends access and drops every connection. Without open access it changes nothing |
+| `voice-mcp` | Connects ChatGPT over standard input and output. ChatGPT starts this one |
+
+Open access before you start the conversation, because the server ends at once when access is closed. `--home PATH` selects another private folder.
+
+`voice-status`, `voice-open` and `voice-close` print exactly one line of JSON with these fields.
+
+| Field | Value |
+|---|---|
+| `active` | `true` while access is open |
+| `repository`, `model`, `base` | What it is open for, or `null` |
+| `expiresAt` | When it ends, in UTC milliseconds since 1970, or `null` |
+| `connect` | The command that registers Studio. It is always present |
+
+A problem prints one sentence to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
+
+## What ChatGPT can do
+
+| Tool | Use |
+|---|---|
+| `task__status` | Read the state of the tasks |
+| `task__wait` | Wait up to 25 seconds until a task needs somebody |
+| `task__start` | Start a task from a complete description |
+| `task__followup` | Continue a task on the same model |
+| `task__stop` | Stop a task |
+
+- It sees every task on that repository, commit and model, including those you started, and it can follow up or stop them.
+- It has no tool that reads the text of a request, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. Once a branch exists, it also holds the branch name, which contains words of the request.
+
+## When access ends
+
+Access ends at the first of these, and every connection is dropped.
+
+- 60 minutes have passed.
+- You close it.
+- The host stops or crashes. Access is never written to disk, so a new host always starts without it.
+- The current commit of the repository changes, or Studio cannot read the repository.
+- The model becomes unavailable. A configured alternate does not take its place here. Open access for the alternate instead.
+
+Access that ended stays closed, even if the old commit or model comes back. To change anything, close it and open it again. Tasks that Studio already accepted continue.
+
+`voice-mcp` exits when access ends, so ChatGPT has to start the server again after you open new access. A new conversation or a restart of ChatGPT does that.
+
+## Limits
+
+- Only ChatGPT desktop tasks that support local MCP servers can use this. OpenAI decides which ones do, and other ChatGPT apps cannot reach your computer this way.
+- The microphone inside Studio is separate. It writes into your draft and is not ChatGPT voice.
+- Every program that runs as you can run `voice-open`, just as it can read your other private files. Do not give an agent an unrestricted shell on this account if it must not be able to do that.
+
+## In the host log
+
+`logs/host.jsonl` records these events and names no repository, model, commit or task in them.
+
+| Event | Meaning |
+|---|---|
+| `voice.opened` | You opened access |
+| `voice.connected`, `voice.disconnected` | A client came or left. `code` is `closed`, `revoked`, `expired` or `too_large` |
+| `voice.ended` | Access ended. `code` is `closed`, `expired`, `host_stopped`, `head_moved`, `repository_unavailable` or `model_unavailable` |
+
+[`src/voice-session.ts`](src/voice-session.ts) holds the rules and [`src/voice-client.ts`](src/voice-client.ts) the command line side.

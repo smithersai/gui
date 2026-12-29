@@ -125,7 +125,9 @@ impl Editor {
                 head: draft.selection.end,
             }
         };
-        let (mode, hint) = if draft.revision.is_some() {
+        let (mode, hint) = if draft.follow_up {
+            (Mode::FollowUp, "Dictate or type a follow-up…")
+        } else if draft.revision.is_some() {
             (Mode::Correction, "Edit the complete instruction")
         } else {
             (Mode::Request, "What should change?")

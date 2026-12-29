@@ -356,15 +356,45 @@ fn a_crashed_host_comes_back_and_never_repeats_the_prompt(cx: &mut TestAppContex
     app.arrive(Phase::Failed);
     assert_ne!(place.pid(), first);
     app.ready();
+    app.reach("Retry work");
+    assert_eq!((place.prompts(), app.text().as_str()), (1, REQUEST));
+    assert_eq!(app.task().unwrap().revision, 1);
+    // Switching to a new message and back is not a retry.
+    app.choose("Follow up");
+    assert_eq!(app.text(), "");
+    app.choose("Edit request");
     assert_eq!((place.prompts(), app.text().as_str()), (1, REQUEST));
 
     app.press("left");
     app.choose("Retry work");
-    app.arrive(Phase::Review);
+    assert_eq!(app.arrive(Phase::Review).revision, 2);
     // Nobody edited anything, so the page has nothing to say about edits.
     assert!(!app.page().contains("Your edits"), "{}", app.page());
     assert_eq!((place.prompts(), place.branches().as_str()), (3, "main"));
     assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn host_recovery_keeps_an_unsent_follow_up_without_replaying_it(cx: &mut TestAppContext) {
+    let place = Place::new("crash-draft");
+    let mut app = App::open(place.held(), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.until("the first worker starts", |_| place.prompts() == 1);
+    app.reach("Edit request");
+    let draft = "Keep the old URLs working.";
+    app.rewrite(draft);
+    place.host(0);
+    assert!(place.signal("-9"));
+    let failed = app.arrive(Phase::Failed);
+    app.ready();
+    assert_eq!((failed.revision, failed.text.as_str()), (1, REQUEST));
+    assert_eq!(app.text(), draft);
+    app.reach("Send follow-up");
+    assert_eq!(place.prompts(), 1);
+    app.choose("Discard edits");
+    app.reach("Retry work");
+    assert_eq!((place.prompts(), app.text().as_str()), (1, REQUEST));
 }
 
 #[gpui::test]
@@ -448,6 +478,138 @@ fn quitting_keeps_the_draft_and_the_work(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_spoken_follow_up_steers_work_and_another_turn_keeps_the_sealed_change(
+    cx: &mut TestAppContext,
+) {
+    let place = Place::new("follow-up");
+    let before = place.untouched();
+    let helper = place.root.join("StudioDictation");
+    let script = r#"#!/bin/sh
+case $1 in
+  probe) echo '{"type":"ready"}' ;;
+  listen)
+    echo '{"type":"listening"}'
+    echo '{"type":"partial","text":"Add a label"}'
+    dd bs=1 count=1 2>/dev/null >/dev/null
+    echo '{"type":"ending"}'
+    echo '{"type":"final","text":"append src/slug.ts export const label = 2"}' ;;
+esac
+"#;
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut app = App::with_voice(place.held(), Some(helper), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.until("the first prompt is held", |_| place.prompts() == 1);
+    app.reach("Edit request");
+    assert_eq!(app.text(), "");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "MultilineTextInput" && c.label == "Follow-up message")
+    );
+    app.choose("Dictate");
+    app.choose("Stop listening");
+    let message = "append src/slug.ts export const label = 2";
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.text() != message {
+        assert!(Instant::now() < until, "no follow-up:\n{}", app.page());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((place.prompts(), app.task().unwrap().revision), (1, 1));
+    assert!(!app.page().contains("Edit request"));
+    app.choose("Send follow-up");
+    app.until("follow-up accepted", |live| {
+        live.model().tasks()[0].revision == 2
+    });
+    let scope = format!("{REQUEST}\n\nFollow-up:\n{message}");
+    assert_eq!(app.task().unwrap().text, scope);
+    assert_eq!(app.runs(), [(1, true), (2, false)]);
+    place.release();
+    app.until("the replacement worker starts", |_| place.prompts() == 2);
+    place.release();
+    let task = app.arrive(Phase::Review);
+    let seed = task.candidate.unwrap().digest;
+    assert_eq!(app.text(), "");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Heading" && c.label == message)
+    );
+    app.choose("Earlier turns");
+    assert!(app.page().contains(REQUEST));
+    app.choose("Hide earlier turns");
+    app.choose("Edit request");
+    assert_eq!(app.text(), scope);
+    app.choose("Follow up");
+    assert_eq!(app.text(), "");
+
+    // A saved message neither approves the old result nor becomes a replacement on restart.
+    app.reach("Create branch");
+    let last = "append src/slug.ts export const size = 3";
+    app.rewrite(last);
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| { c.label.starts_with("Create branch") && c.description == "Unavailable" })
+    );
+    app.quit();
+    let mut app = App::open(place.held(), cx);
+    app.ready();
+    app.open_task();
+    assert_eq!(app.text(), last);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(390.), gpui::px(760.)));
+    app.choose("Send follow-up");
+    app.until("third revision", |live| {
+        live.model().tasks()[0].revision == 3
+    });
+    let third = app.task().unwrap();
+    assert_eq!(third.seed, Some(seed));
+    assert_eq!(third.text, format!("{scope}\n\nFollow-up:\n{last}"));
+    assert_eq!(third.plan, task.plan);
+    assert_eq!(app.live.borrow().model().tasks().len(), 1);
+    assert_eq!(place.untouched(), before);
+    assert_eq!(place.branches(), "main");
+}
+
+#[gpui::test]
+fn follow_up_edits_wait_for_a_choice_when_another_surface_changes_the_request(
+    cx: &mut TestAppContext,
+) {
+    let place = Place::new("stale-turn");
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.arrive(Phase::Review);
+    app.rewrite(&format!("[Source src/slug.ts:1 · orchard@{}]", place.base));
+    assert!(
+        app.page()
+            .contains("Edit the full request to change source references.")
+    );
+    app.press("cmd-enter");
+    assert_eq!(app.task().unwrap().revision, 1);
+    app.choose("Discard edits");
+    let message = "append src/slug.ts export const next = 2";
+    app.rewrite(message);
+    let changed = "append src/slug.ts export const limit = 90";
+    app.revise_elsewhere(changed);
+    assert_eq!(app.text(), message);
+    assert!(app.page().contains("Draft for r1 · Now r2"));
+    app.choose("Keep my edits for r2");
+    assert_eq!(app.text(), message);
+    app.choose("Send follow-up");
+    app.until("the newer task accepts the message", |live| {
+        live.model().tasks()[0].revision == 3
+    });
+    assert_eq!(
+        app.task().unwrap().text,
+        format!("{changed}\n\nFollow-up:\n{message}")
+    );
+    assert_eq!(place.branches(), "main");
+}
+
+#[gpui::test]
 fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppContext) {
     let place = Place::new("change");
     let mut app = App::open(place.held(), cx);
@@ -461,6 +623,7 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
         "append src/slug.ts export const limit = 80\n{}",
         "because of this ".repeat(40)
     );
+    app.choose("Edit request");
     app.rewrite(&long);
     app.choose("Update scope");
     app.until("the host records the correction", |live| {
@@ -521,6 +684,7 @@ fn the_instruction_follows_other_surfaces_until_a_person_edits_it(cx: &mut TestA
         live.model().tasks().len() == 1
     });
     // Moving the caret is not an edit.
+    app.choose("Edit request");
     app.press("left");
     app.revise_elsewhere("append src/slug.ts export const limit = 80");
     let text = app.task().unwrap().text;
@@ -545,6 +709,7 @@ fn the_instruction_follows_other_surfaces_until_a_person_edits_it(cx: &mut TestA
     app.ready();
     app.revise_elsewhere("append src/slug.ts export const limit = 100");
     app.open_task();
+    app.choose("Edit request");
     assert_eq!(app.text(), "append src/slug.ts export const limit = 100");
     assert!(!app.page().contains("Draft for"), "{}", app.page());
 }
@@ -594,6 +759,7 @@ esac
     // instruction is the new one, because nobody edited the old one.
     app.choose("Start");
     app.until("the prompt is sent", |_| place.prompts() == 1);
+    app.choose("Edit request");
     app.choose("Dictate");
     let correction = "append src/slug.ts export const limit = 90";
     app.revise_elsewhere(correction);
@@ -656,6 +822,7 @@ fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestApp
     let task = app.arrive(Phase::Review);
     let diff = task.candidate.unwrap().diff;
 
+    app.choose("Edit request");
     app.choose("Focus changes");
     // A focused diff drops the conversation wrapper. Both file controls must retain
     // distinct accessibility nodes even when the release renderer omits duplicate IDs.
@@ -941,6 +1108,7 @@ fn source_ids_are_exact_for_editing_copy_and_approval(cx: &mut TestAppContext) {
     app.ready();
     app.start(&request);
     assert_eq!(app.arrive(Phase::Review).text, request);
+    app.choose("Edit request");
 
     // The shortened heading still speaks the complete request. Toggling it
     // while the composer is idle neither edits the draft nor sends anything.
@@ -1115,6 +1283,7 @@ esac
     });
     app.start(REQUEST);
     app.arrive(Phase::Review);
+    app.choose("Edit request");
     app.reach("Focus changes");
     let (toggle, focus) = if app.cx.update(|_, cx| cx.platform_info().is_mac()) {
         ("cmd-shift-m", "cmd-l")
@@ -1207,12 +1376,14 @@ fn an_earlier_request_is_read_only_and_survives_a_new_window(cx: &mut TestAppCon
     app.ready();
     app.start(&first);
     app.arrive(Phase::Review);
+    app.choose("Edit request");
     app.rewrite(second);
     app.choose("Update scope");
     app.until("the host accepts revision two", |live| {
         live.model().tasks()[0].revision == 2
     });
     assert_eq!(app.arrive(Phase::Review).text, second);
+    app.choose("Edit request");
     let prompts = place.prompts();
     let copies = |app: &mut App| {
         app.controls()
@@ -1242,6 +1413,7 @@ fn an_earlier_request_is_read_only_and_survives_a_new_window(cx: &mut TestAppCon
     let mut app = App::open(place.host(0), cx);
     app.ready();
     app.open_task();
+    app.choose("Edit request");
     assert_eq!(app.text(), second);
     app.cx
         .simulate_resize(gpui::size(gpui::px(390.), gpui::px(760.)));
@@ -1285,6 +1457,7 @@ fn add_failure_keeps_edits_and_only_prepares_a_correction(cx: &mut TestAppContex
     app.start(&request);
     let task = app.arrive(Phase::Review);
     assert_eq!(task.blocked.as_deref(), Some("proof_failed"));
+    app.choose("Edit request");
     let inspect = |app: &mut App| {
         app.choose("Evidence");
         app.choose("View log for merge-markers");
