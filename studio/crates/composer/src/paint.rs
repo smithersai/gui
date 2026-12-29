@@ -308,7 +308,14 @@ impl Surface {
         self.layout
             .as_ref()
             .map_or(mode.minimum_rows(), |l| l.rows.len())
-            .clamp(mode.minimum_rows(), MAX_ROWS)
+            .clamp(
+                mode.minimum_rows(),
+                match mode {
+                    // Keep the correction and its actions together on small windows.
+                    Mode::Correction => 3,
+                    Mode::Request | Mode::Search => MAX_ROWS,
+                },
+            )
     }
 
     fn max_scroll(&self) -> Pixels {

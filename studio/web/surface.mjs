@@ -89,6 +89,7 @@ export function mount(root, port) {
   let current
   let composing = false
   let capture = null
+  let tucked = false
   let drawer = null
   let modal = null
   let listFrame = 0
@@ -107,21 +108,37 @@ export function mount(root, port) {
   let previouslyFocused = null
 
   const brand = node("div", "brand")
+  const commandName = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "
   const mark = node("img")
   mark.src = "/paper/mark.svg"
   mark.alt = ""
   brand.append(mark, node("span", "", "Smithers"))
-  const workButton = button("Work", openWork, "quiet work-toggle", "menu")
+  const workButton = button("Work", () => {
+    if (narrow.matches) openWork()
+    else {
+      tucked = !tucked
+      syncRail()
+      sizeEditor()
+    }
+  }, "quiet square work-toggle", "panel")
+  workButton.lastChild.className = "sr"
   const back = button("Back", () => travel(history, forward), "quiet square history", "back")
   const next = button("Forward", () => travel(forward, history), "quiet square history", "forward")
   for (const b of [back, next]) {
     b.lastChild.className = "sr"
     b.title = b.textContent
   }
-  const crumb = node("div", "crumb")
-  const models = button("Models", openModels, "quiet models")
+  const workspaceName = node("strong", "clip")
+  const branchName = node("span", "clip")
+  const crumb = node("div", "crumb", icon("folder"), workspaceName, icon("branch"), branchName)
+  const models = button("Models", openModels, "quiet models", "model")
   const connection = button("Connect host", connect, "quiet")
   const online = node("span", "connection online", "Online")
+  const shortcuts = button("Keyboard shortcuts", openShortcuts, "quiet square small", "keyboard")
+  shortcuts.lastChild.className = "sr"
+  shortcuts.title = "Keyboard shortcuts"
+  const device = node("span", "clip grow")
+  const hostInfo = node("div", "rail-footer", device, shortcuts)
   const stop = button("Stop work", stopWork, "danger", "stop")
   const top = node("header", "top", brand, workButton, back, next, crumb, models, online, connection, stop)
   const banner = node("div", "banner")
@@ -136,24 +153,26 @@ export function mount(root, port) {
   search.placeholder = "Search work"
   search.setAttribute("aria-label", "Search work")
   search.setAttribute("aria-keyshortcuts", "Meta+K Control+K")
-  const searchBox = node("div", "search", icon("search"), search)
+  const searchBox = node("div", "search", icon("search"), search, node("kbd", "", commandName + "K"))
   const attention = button("Needs you", () => {
     filter = !filter
     pageSize = 60
     renderList()
-  }, "quiet small")
+  }, "quiet small attention", "inbox")
   const taskList = node("div", "rail-list")
   const emptyWork = node("p", "meta")
   emptyWork.id = "work-empty"
   emptyWork.setAttribute("role", "status")
-  const rail = node("nav", "rail", newWork, searchBox, attention, taskList)
+  const rail = node("nav", "rail", newWork, searchBox, attention, taskList, hostInfo)
+  rail.id = "work-list"
+  workButton.setAttribute("aria-controls", rail.id)
   rail.setAttribute("aria-label", "Work")
 
   const article = node("article")
   const reading = node("div", "reading", article)
   reading.tabIndex = 0
   reading.setAttribute("aria-label", "Request, activity and evidence")
-  const heading = node("h1", "", "New work")
+  const heading = node("h1", "sr", "New work")
   const editorLabel = node("label", "meta")
   editorLabel.htmlFor = "request"
   const field = node("textarea")
@@ -165,7 +184,7 @@ export function mount(root, port) {
   field.spellcheck = true
   const partial = node("div", "partial")
   partial.setAttribute("aria-live", "off")
-  const mic = button("Turn on microphone", toggleVoice, "quiet", "mic")
+  const mic = button("Turn on microphone", toggleVoice, "quiet dictate", "mic")
   const hold = button("Hold to talk", () => {}, "quiet hold", "hold")
   hold.setAttribute("aria-keyshortcuts", "Alt+Space")
   hold.title = "Hold Alt+Space while editing"
@@ -174,13 +193,18 @@ export function mount(root, port) {
   const unavailable = node("details", "mic-unavailable meta",
     node("summary", "", icon("mic"), "Mic unavailable", icon("forward")), micReason)
   const micRow = node("div", "row mic-row", mic, hold, micStatus, unavailable)
-  const editor = node("div", "editor", field, partial, micRow)
   const repoSelect = picker("Repository")
   const routeSelect = picker("Model for this request")
   const start = button("Start", submitDraft, "primary end", "arrow")
+  const sendHint = node("kbd", "send-hint", commandName + "↵")
+  sendHint.setAttribute("aria-hidden", "true")
+  const footer = node("div", "editor-footer", micRow, sendHint, start)
+  const editor = node("div", "editor", field, partial, footer)
   const cancel = button("Cancel edit", cancelEdit, "quiet")
   const edit = button("Edit request", () => beginEdit(), "", "edit")
-  const controls = node("div", "row destination", repoSelect, routeSelect, cancel, start)
+  const repoPicker = node("div", "picker", icon("folder"), repoSelect)
+  const routePicker = node("div", "picker", icon("model"), routeSelect)
+  const controls = node("div", "row destination", editorLabel, repoPicker, routePicker, cancel)
   const context = node("div", "context meta")
   context.id = "request-context"
   const repoInfo = node("div")
@@ -198,9 +222,15 @@ export function mount(root, port) {
   }, "quiet small")
   const quoteHint = node("div", "bracket meta")
   const suggestions = node("div", "suggestions stack")
-  const closed = node("div", "row", edit, node("span", "meta", "Change the full request"))
-  const composeInner = node("div", "compose-inner", heading, closed, editorLabel, quoteHint,
-    editor, controls, context, statusRow, problem, reconcile, recover, suggestions)
+  const dictateEdit = button("Dictate correction", () => {
+    if (composing || capture || pending(current) || !tasks.has(current.id)) return
+    beginEdit()
+    toggleVoice()
+  }, "quiet", "mic")
+  const correctionHint = node("span", "meta grow")
+  const closed = node("div", "row correction", correctionHint, dictateEdit, edit)
+  const composeInner = node("div", "compose-inner", heading, closed, controls, quoteHint,
+    editor, statusRow, context, problem, reconcile, recover, suggestions)
   const composer = node("section", "composer", composeInner)
   composer.setAttribute("aria-label", "Request editor")
   const page = node("main", "page", reading, composer)
@@ -255,7 +285,7 @@ export function mount(root, port) {
       route: task?.plan.route.id || "", repo: task?.plan.repo || "",
       routeStamp: "", repoStamp: "", version: 0, error: "", accepted: null,
       scroll: 0, editorScroll: 0, quote: "", suggestions: [], artifacts: new Map(),
-      focus: "request"
+      focus: "request", prior: []
     }
     sessions.set(key, state)
     return state
@@ -476,21 +506,22 @@ export function mount(root, port) {
   function syncRail() {
     // Capture focus before hiding either side of the responsive navigation.
     const focused = document.activeElement
-    const inline = !drawer && !narrow.matches && view.tasks.length > 0
+    const inline = !drawer && !narrow.matches && !tucked
     workspace.classList.toggle("alone", !inline)
     rail.hidden = !drawer && !inline
-    workButton.hidden = !narrow.matches || (!view.tasks.length && current.id == null)
+    workButton.setAttribute("aria-expanded", String(!rail.hidden))
+    workButton.title = rail.hidden ? "Show work" : "Hide work"
     attention.hidden = !view.tasks.length
     if (signal.aborted) return
-    if (inline && focused === workButton) search.focus({ preventScroll: true })
-    else if (rail.hidden && !workButton.hidden && rail.contains(focused)) workButton.focus({ preventScroll: true })
+    if (rail.hidden && rail.contains(focused)) workButton.focus({ preventScroll: true })
   }
 
   function openWork() {
     if (composing || modal) return
     if (drawer && !drawer.dialog.open) closeDrawer()
     if (!drawer && root.querySelector("dialog[open]")) return
-    if (!drawer && (narrow.matches || !view.tasks.length)) {
+    if (!narrow.matches) tucked = false
+    if (!drawer && narrow.matches) {
       drawer = sheet(root, "Work", () => {
         workspace.prepend(rail)
         drawer = null
@@ -548,9 +579,9 @@ export function mount(root, port) {
     const rows = []
     for (const [repo, group] of groups) {
       const groupKey = `group/${repo}`
-      const title = existing.get(groupKey) || node("h3", "group")
+      const title = existing.get(groupKey) || node("h3", "group", icon("folder"), node("span", "clip"))
       title.dataset.key = groupKey
-      put(title, repos.get(repo)?.name || repo)
+      put(title.lastChild, repos.get(repo)?.name || repo)
       rows.push(title)
       const names = new Map()
       for (const task of group) {
@@ -577,6 +608,7 @@ export function mount(root, port) {
         item.lastChild.classList.toggle("clip", !duplicate)
         put(item.lastChild, subtitle)
         item.title = `${name} · ${subtitle}`
+        item.dataset.phase = task.phase
         if (current.id === task.id) item.setAttribute("aria-current", "page")
         else item.removeAttribute("aria-current")
         rows.push(item)
@@ -584,10 +616,10 @@ export function mount(root, port) {
     }
     if (!matching) {
       put(emptyWork, view.tasks.length ? "No matching work." :
-        view.status === "online" ? "No work yet on this host. Start a request in New work to see it here." :
+        view.status === "online" ? "Your requests will appear here." :
         view.status === "connecting" ? "Connecting to the host to load its work." :
         view.status === "offline" ? "Reconnect to see work from your host." :
-        "Connect a host to see its work here. Choose New work to draft a request.")
+        "Connect a host to see your work.")
       rows.push(emptyWork)
       search.setAttribute("aria-describedby", emptyWork.id)
     } else search.removeAttribute("aria-describedby")
@@ -620,6 +652,25 @@ export function mount(root, port) {
     })
     modal = dialog
     return dialog
+  }
+
+  function openShortcuts() {
+    if (composing) return
+    closeDrawer()
+    const dialog = openSheet("Keyboard shortcuts")
+    const rows = [
+      ["Search work", commandName + "K"],
+      ["Back or forward", "Alt + ← / →"],
+      ["Start or review a correction", commandName + "Enter"],
+      ["Focus changes", commandName + "Shift + D"],
+      ["Focus evidence", commandName + "Shift + E"],
+      ["Move between diff lines", "↑ / ↓"],
+      ["Select a diff line", "Enter"],
+      ["Finish dictation, leave focus or cancel edit", "Esc"]
+    ]
+    if (view.voice.state === "ready") rows.splice(2, 0, ["Hold to talk in the editor", "Alt + Space"])
+    dialog.body.append(facts(rows))
+    dialog.actions.append(button("Done", dialog.close))
   }
 
   function openModels() {
@@ -1098,7 +1149,11 @@ export function mount(root, port) {
       voice.state === "requesting" || permissionPending ? "Requesting access…" :
       voice.state === "unavailable" ? "Mic unavailable" : "Dictate")
     mic.disabled = Boolean(ending || permissionPending || (!capture && !ready && voice.state !== "off"))
+    mic.classList.toggle("primary", !mic.disabled && !capture && !current.draft.text.trim())
+    mic.classList.toggle("quiet", !mic.classList.contains("primary"))
     mic.classList.toggle("listening", listening)
+    field.placeholder = listening ? "Listening on this device…" :
+      ready ? "Dictate or type a request…" : "What should change?"
     hold.hidden = !ready && capture?.mode !== "pointer" && capture?.mode !== "key"
     hold.disabled = !capture && !ready
     hold.setAttribute("aria-pressed", String(Boolean(capture && capture.mode !== "toggle")))
@@ -1119,7 +1174,13 @@ export function mount(root, port) {
     const restored = state.awaitingDraft && field.value === state.draft.text && restoreDraft(state)
     syncDestinations()
     const task = tasks.get(state.id)
-    if (task) state.last = task
+    if (task) {
+      if (state.last && state.last.revision < task.revision) {
+        const { revision, text } = state.last
+        state.prior = [{ revision, text }, ...state.prior.slice(0, 7)]
+      }
+      state.last = task
+    }
     const fresh = state.id == null
     const repo = repos.get(state.repo)
     const route = routes.get(state.route)
@@ -1141,11 +1202,20 @@ export function mount(root, port) {
     back.disabled = !history.length
     next.disabled = !forward.length
     back.hidden = next.hidden = back.disabled && next.disabled
-    message(crumb, fresh ? "" : `${repo?.name || known?.plan.repo || state.id} · ${known?.branch || ""}`)
+    const project = repo?.name || known?.plan.repo || state.id
+    const branch = known?.branch || (repo && hasCommit(repo) ? repo.branch ?? "Detached" : "")
+    put(workspaceName, project || "New work")
+    message(branchName, branch)
+    branchName.previousSibling.classList.toggle("absent", !branch)
+    crumb.title = [project, branch].filter(Boolean).join(" / ")
+    if (fresh) newWork.setAttribute("aria-current", "page")
+    else newWork.removeAttribute("aria-current")
     put(models.lastChild, view.routes.length ? `Models · ${ready}/${view.routes.length} ready` :
       connected ? "Models · Set up" : "Models")
     online.hidden = !connected
-    if (fresh && connection.parentNode !== statusRow) statusRow.append(connection)
+    put(device, connected ? `Host connected · ${view.repos.length} ${view.repos.length === 1 ? "repository" : "repositories"}`
+      : view.status === "connecting" ? "Connecting…" : view.status === "offline" ? "Host offline" : "No host connected")
+    if (fresh && connection.parentNode !== footer) footer.append(connection)
     if (!fresh && connection.parentNode !== top) top.insertBefore(connection, stop)
     connection.className = fresh ? "primary" : "quiet"
     connection.hidden = connected
@@ -1163,32 +1233,37 @@ export function mount(root, port) {
     heading.hidden = !fresh
     closed.hidden = fresh || state.editing
     edit.disabled = !task || Boolean(op)
+    dictateEdit.hidden = !["off", "ready"].includes(view.voice.state)
+    dictateEdit.disabled = edit.disabled || Boolean(capture) || permissionPending
+    put(correctionHint, known ? `r${known.revision} · ${phaseName(known)}` : "")
     editorLabel.hidden = !state.editing
     editorLabel.classList.toggle("sr", fresh)
     put(editorLabel, fresh ? "Request" : `Full replacement · r${state.draft.revision}`)
     editor.hidden = !state.editing
-    repoSelect.hidden = !fresh || !view.repos.length
-    routeSelect.hidden = !view.routes.some(executable)
+    repoPicker.hidden = repoSelect.hidden = !fresh || !view.repos.length
+    routePicker.hidden = routeSelect.hidden = !view.routes.some(executable)
     start.hidden = fresh && !connected
-    controls.hidden = !state.editing || (start.hidden && repoSelect.hidden && routeSelect.hidden)
+    controls.hidden = !state.editing || (fresh && repoSelect.hidden && routeSelect.hidden)
     cancel.hidden = fresh
     cancel.disabled = Boolean(capture || op)
     routeSelect.disabled = repoSelect.disabled = Boolean(capture)
     put(start.lastChild, fresh ? "Start" : "Review correction")
     const obstruction = state.editing ? obstacle() : ""
     start.disabled = Boolean(obstruction)
+    sendHint.hidden = start.disabled || start.hidden
     start.title = obstruction || "Command or Control + Enter"
     recover.hidden = !state.accepted || !tasks.has(state.accepted)
     reconcile.hidden = !stale || Boolean(op)
     reconcile.disabled = Boolean(capture)
     message(quoteHint, state.quote ? state.quote.split("\n", 1)[0] : "")
-    message(repoInfo, repo ? `${repoLabel(repo)} · Isolated copy${repo.excluded ?
+    message(repoInfo, repo ? `${fresh ? "" : repoLabel(repo) + " · "}Isolated copy${repo.excluded ?
       ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
     message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")
-    message(routeInfo, route ? `${roles[route.role]} · ${routeLabel(route)} · ${destination(route)}` : "")
+    message(routeInfo, route ? `${roles[route.role]} · ${destination(route)}` : "")
     context.hidden = !state.editing || (repoInfo.hidden && routeInfo.hidden && baseInfo.hidden)
-    let status = obstruction || (fresh ? "Ready to start · Command or Control + Enter" :
+    let status = obstruction || (fresh ? "Ready to start" :
       "Unsent correction · Replaces the full request")
+    if (fresh && connected && (!obstruction || obstruction === "Enter a request before sending.")) status = ""
     if (op) status = op.receipt ? "Host accepted · Waiting for the updated work" :
       connected ? (op.tag === "task.stop" ? "Stopping · Awaiting confirmation" : "Waiting for host acceptance") :
       "Interrupted · Host acceptance unknown. Reconnect before taking further action."
@@ -1204,7 +1279,7 @@ export function mount(root, port) {
     }
     review.update(known, repo, {
       online: connected && !missing, busy: Boolean(op), dirty: !fresh && state.editing,
-      capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts
+      capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts, prior: state.prior
     })
   }
 
@@ -1308,6 +1383,8 @@ export function mount(root, port) {
     const command = (event.metaKey || event.ctrlKey) && !event.altKey
     const findWork = command && event.key.toLowerCase() === "k"
     if (root.querySelector("dialog[open]") && !(findWork && drawer?.dialog.open)) return
+    if (!capture && !(event.key === "Escape" && event.target === field)) review.handleKey(event)
+    if (event.defaultPrevented) return
     if (findWork) {
       event.preventDefault()
       if (!event.repeat) openWork()
@@ -1353,7 +1430,7 @@ export function mount(root, port) {
       const focused = document.activeElement
       const inWork = drawer.dialog.contains(focused)
       closeDrawer()
-      if (inWork && view.tasks.length) {
+      if (inWork && !tucked) {
         const target = rail.contains(focused) ? focused : search
         target.focus({ preventScroll: true })
       }

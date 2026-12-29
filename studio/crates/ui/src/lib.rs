@@ -9,7 +9,9 @@
 
 mod controls;
 mod editor;
+mod patch;
 mod review;
+mod workspace;
 pub use review::{code, evidence, runs, summary_of_model};
 pub mod window;
 
@@ -22,7 +24,9 @@ use studio_model::{Command, MAX_TEXT_BYTES, Model, Phase, Role, Route, Task};
 use studio_wire::{Door, Subject};
 
 use editor::Editor;
-use review::{Confirmation, Diff};
+use patch::Diff;
+use review::Confirmation;
+use workspace::{Reader, Workspace};
 
 /// Every call is synchronous and nonblocking. Return only display-safe errors.
 /// A successful enqueue is not a receipt. Always report the terminal event,
@@ -127,6 +131,8 @@ struct Place {
     /// The instruction that the page filled in by itself.
     given: Draft,
     surface: ScrollHandle,
+    reader: Reader,
+    details_open: bool,
     diff: UniformListScrollHandle,
     diff_cursor: usize,
     message: Option<String>,
@@ -322,6 +328,9 @@ pub struct WorkingPage<P: Port> {
     forward: Vec<Key>,
     rail: UniformListScrollHandle,
     rail_cursor: usize,
+    rail_hidden: bool,
+    waiting: usize,
+    workspace: Workspace<P::Ticket>,
     needs_you: bool,
     filtered: Option<Vec<usize>>,
     requests: Vec<Pending<P::Ticket>>,
@@ -382,6 +391,9 @@ impl<P: Port> WorkingPage<P> {
             forward: Vec::new(),
             rail: UniformListScrollHandle::new(),
             rail_cursor: 0,
+            rail_hidden: false,
+            waiting: 0,
+            workspace: Workspace::new(cx),
             needs_you: false,
             filtered: None,
             requests: Vec::new(),
@@ -419,17 +431,7 @@ impl<P: Port> WorkingPage<P> {
                 self.failed(ticket, detail.into());
                 self.follow(window, cx);
             }
-            Event::Text { ticket, result } => {
-                if let Some((_, digest)) = self.blob.take_if(|(id, _)| *id == ticket) {
-                    match result {
-                        Ok(text) => self.diff = Some(Diff::new(digest, text)),
-                        Err(error) => {
-                            self.failed_blob = Some(digest);
-                            self.here.message = Some(error);
-                        }
-                    }
-                }
-            }
+            Event::Text { ticket, result } => self.received_text(ticket, result, cx),
             Event::Saved {
                 task,
                 sequence,
@@ -529,6 +531,9 @@ impl<P: Port> WorkingPage<P> {
         if self.editor.marked(cx) || self.search.marked(cx) || self.sheet.is_some() {
             return;
         }
+        if back && self.leave_reader(window, cx) {
+            return;
+        }
         let (from, to) = if back {
             (&mut self.back, &mut self.forward)
         } else {
@@ -551,6 +556,7 @@ impl<P: Port> WorkingPage<P> {
             std::mem::replace(&mut self.key, key),
             std::mem::replace(&mut self.here, place),
         );
+        self.workspace.close();
         self.whole = false;
         self.editor.load(&self.here.draft, window, cx);
         self.show(None, window, cx);
@@ -593,6 +599,7 @@ impl<P: Port> WorkingPage<P> {
         let live = port.borrow();
         let model = live.model();
         let task = self.current(model);
+        self.workspace.follow(task, model, &mut self.here);
         let digest = task
             .and_then(|t| t.candidate.as_ref())
             .map(|c| c.diff.as_str());
@@ -610,6 +617,14 @@ impl<P: Port> WorkingPage<P> {
             .is_some_and(|(_, d)| Some(d.as_str()) != digest)
         {
             self.blob = None;
+            self.workspace.indexing = None;
+        }
+        if self
+            .diff
+            .as_ref()
+            .is_some_and(|d| Some(d.digest.as_str()) != digest)
+        {
+            self.diff = None;
         }
         let request = digest.filter(|d| {
             model.is_live()

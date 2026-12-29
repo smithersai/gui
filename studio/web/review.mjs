@@ -1,7 +1,22 @@
-import { readDiffLine, requestSize, splitNames } from "./diff.mjs"
+import { indexDiff, diffPage, redundantHeader, requestSize, splitNames } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
+  keyboard: "M2 5h20v14H2zM6 9h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M6 12h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M8 15h8",
+  file: "M6 3h8l5 5v13H6zM14 3v6h5M9 13h7m-7 4h5",
+  files: "M8 3h8l4 4v10H8zM15 3v5h5M4 7v14h12",
+  folder: "M3 6a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18",
+  expand: "M4 10V4h6M14 4h6v6m0 4v6h-6m-4 0H4v-6",
+  check: "m5 12 5 5L20 6",
+  evidence: "M12 2 4 5v7q0 6 8 10 8-4 8-10V5ZM8 11l3 3 5-5",
+  activity: "M2 12h5l3-9 4 18 3-9h5",
+  model: "m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5",
+  panel: "M3 4h18v16H3zM9 4v16",
+  target: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18Zm0 5a4 4 0 1 0 0 8 4 4 0 1 0 0-8Z",
+  log: "M3 5h18v14H3zM6 9l3 3-3 3m6 0h5",
+  quote: "M4 5h16v12H9l-5 4zM8 9h8m-8 4h5",
+  inbox: "M3 13 6 5h12l3 8v6H3ZM3 13h5l2 3h4l2-3h5",
+  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM12 7v5l3 2",
   mic: "M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6",
   hold: "M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4",
   stop: "M6 5h12a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z",
@@ -166,13 +181,13 @@ function time(at) {
 }
 
 function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
-  const details = node("details", "artifact")
+  const details = node("details", isDiff ? "artifact patch" : "artifact")
   const summary = node("summary", "", label)
   const status = node("div", "meta")
   status.setAttribute("role", "status")
   const retry = button("Try again", load, "small")
-  const previous = button("Previous lines", () => move(-1), "small", "back")
-  const next = button("Next lines", () => move(1), "small", "forward")
+  const previous = button("Previous lines", () => move(-1), "quiet small", "back")
+  const next = button("Next lines", () => move(1), "quiet small", "forward")
   const range = node("span", "meta grow")
   const tools = node("div", "row artifact-tools", range, previous, next)
   const viewport = node("div", "code-view")
@@ -182,11 +197,11 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   const excerpt = node("code")
   const include = button("Include line in request", () => {
     if (!disposed && allowQuote && selected) onQuote(selected.number, selected.text)
-  }, "small")
+  }, "small", "quote")
   const clear = button("Clear selection", () => choose(null), "quiet small")
   const quote = node("div", "quote stack bracket", excerpt, node("div", "row", include, clear))
   const key = `${isDiff ? "diff" : "blob"}/${digest}`
-  const saved = memory.get(key) || { open: isDiff, page: 0, top: 0, left: 0, selected: null }
+  const saved = memory.get(key) || { open: isDiff, file: 0, page: 0, top: 0, left: 0, selected: null, exact: false }
   let content = null
   let generation = 0
   let loadState = "unread"
@@ -195,8 +210,46 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   let selected = saved.selected
   let activeLine = null
   let allowQuote = true
-  const pages = [{ offset: 0, number: 1, heading: false }]
-  details.append(summary, status, retry, tools, viewport, quote)
+  let files = []
+  let file = 0
+  let pages = []
+  const fileTitle = node("span", "path grow")
+  const added = node("span", "good mono")
+  const removed = node("span", "error mono")
+  const previousFile = button("Previous file", () => showFile(file - 1), "quiet small", "back")
+  const nextFile = button("Next file", () => showFile(file + 1), "quiet small", "forward")
+  for (const jump of [previousFile, nextFile]) {
+    jump.title = jump.lastChild.textContent
+    jump.lastChild.className = "sr"
+  }
+  const list = node("div", "file-list")
+  const filter = node("input")
+  filter.type = "search"
+  filter.placeholder = "Find a file"
+  filter.setAttribute("aria-label", "Find a file")
+  filter.oninput = () => renderFiles()
+  const filesPanel = node("nav", "file-panel", filter, list)
+  filesPanel.setAttribute("aria-label", "Files in this patch")
+  const showList = button("Files", () => {
+    filesPanel.hidden = !filesPanel.hidden
+    showList.setAttribute("aria-expanded", String(!filesPanel.hidden))
+    if (!filesPanel.hidden) {
+      renderFiles()
+      if (!filter.hidden) filter.focus()
+    }
+  }, "quiet small", "files")
+  const exact = button("Exact patch", () => {
+    saved.exact = !saved.exact
+    renderPage(true)
+  }, "quiet small")
+  const toolbar = node("div", "patch-bar", showList, previousFile, nextFile,
+    icon("file"), fileTitle, added, removed, exact)
+  const source = node("div", "source", viewport, tools, quote)
+  if (isDiff) {
+    const layout = node("div", "patch-layout", filesPanel, source)
+    toolbar.hidden = filesPanel.hidden = true
+    details.append(summary, status, retry, toolbar, layout)
+  } else details.append(summary, status, retry, source)
   retry.hidden = tools.hidden = viewport.hidden = quote.hidden = true
   details.open = saved.open
 
@@ -205,6 +258,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     saved.open = details.open
     if (content !== null) {
       saved.page = page
+      saved.file = file
       saved.selected = selected
       saved.top = viewport.scrollTop
       saved.left = viewport.scrollLeft
@@ -226,26 +280,71 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     }
     quote.hidden = !item
     include.disabled = !allowQuote
-    if (item) put(excerpt, `Diff line ${item.number}\n${item.text}`)
+    if (item) put(excerpt, `Diff line ${item.number}${item.path ? " · " + item.path : ""}\n${item.text}`)
     remember()
   }
 
-  function readPage(index) {
-    const start = pages[index]
-    let offset = start.offset
-    let number = start.number
-    let heading = start.heading
-    const lines = []
-    while (offset < content.length && lines.length < 160 && offset - start.offset < 65536) {
-      const end = content.indexOf("\n", offset)
-      const stop = end < 0 ? content.length : end
-      const text = content.slice(offset, stop)
-      const read = readDiffLine(text, heading)
-      heading = read.heading
-      lines.push({ number: number++, text, kind: read.kind })
-      offset = end < 0 ? content.length : end + 1
+  function renderFiles(start = null) {
+    if (filesPanel.hidden) return
+    const query = filter.value.trim().toLowerCase()
+    const matching = files.map((_, i) => i).filter(i => files[i].path.toLowerCase().includes(query))
+    const limit = 60
+    const offset = start ?? Math.max(0, Math.floor(matching.indexOf(file) / limit) * limit)
+    const items = []
+    if (offset) items.push(button("Earlier files", () => renderFiles(offset - limit), "quiet small", "back"))
+    for (const i of matching.slice(offset, offset + limit)) {
+      const item = files[i]
+      const row = button(item.path || `Patch ${i + 1}`, () => showFile(i), "file-link quiet small", "file")
+      row.title = `${row.lastChild.textContent} · +${item.added} −${item.removed}`
+      if (i === file) row.setAttribute("aria-current", "true")
+      items.push(row)
     }
-    if (offset < content.length) pages[index + 1] = { offset, number, heading }
+    if (offset + limit < matching.length)
+      items.push(button("More files", () => renderFiles(offset + limit), "quiet small", "forward"))
+    if (!items.length) items.push(node("p", "meta", "No matching files."))
+    list.replaceChildren(...items)
+    list.scrollTop = 0
+    if (start !== null) list.querySelector("button")?.focus()
+    else {
+      const active = list.querySelector("[aria-current]")
+      if (active) list.scrollTop = active.offsetTop - list.clientHeight / 2
+    }
+  }
+
+  function showFile(index, restore = false) {
+    if (disposed || !files[index]) return
+    file = index
+    page = 0
+    const entry = files[index]
+    pages = [entry]
+    if (restore) {
+      while (page < saved.page) {
+        readPage(page)
+        if (!pages[page + 1]) break
+        page++
+      }
+    }
+    if (isDiff) {
+      toolbar.hidden = false
+      previousFile.disabled = file === 0
+      nextFile.disabled = file === files.length - 1
+      previousFile.hidden = nextFile.hidden = showList.hidden = files.length < 2
+      put(showList.lastChild, `Files (${files.length})`)
+      showList.setAttribute("aria-expanded", String(!filesPanel.hidden))
+      put(fileTitle, entry.path || (entry.raw ? "Exact patch" : `Patch ${file + 1}`))
+      fileTitle.title = fileTitle.textContent
+      message(added, entry.raw ? "" : "+" + entry.added)
+      message(removed, entry.raw ? "" : "−" + entry.removed)
+      if (!restore) choose(null)
+      renderFiles()
+    }
+    renderPage(restore)
+    if (!restore) viewport.focus()
+  }
+
+  function readPage(index) {
+    const { lines, next } = diffPage(content, pages[index], files[file].end)
+    if (next) pages[index + 1] = next
     return lines
   }
 
@@ -254,15 +353,33 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     const block = node("div", "lines")
     activeLine = null
     if (isDiff) {
-      const hasSelection = lines.some(item => item.number === selected?.number)
-      for (const item of lines) {
+      const path = files[file].path
+      const compact = lines.filter(item => !redundantHeader(item, path))
+      const visible = saved.exact || !compact.length ? lines : compact
+      exact.hidden = !path
+      exact.setAttribute("aria-pressed", String(saved.exact))
+      const hasSelection = visible.some(item => item.number === selected?.number)
+      for (const item of visible) {
         const line = item.text
-        const gutter = button(String(item.number), () => {
-          choose(selected?.number === item.number ? null : item)
-        }, "gutter")
-        gutter.setAttribute("aria-label", `Select diff line ${item.number}`)
+        const selectLine = () => choose(selected?.number === item.number ? null : { ...item, path })
+        const gutter = button(String(item.number), selectLine, "gutter")
+        // Handle Enter at keydown, even on keyboards that omit keypress.
+        // Cancel native activation so a single press selects exactly once.
+        gutter.addEventListener("keydown", event => {
+          if (event.key !== "Enter" || event.isComposing || event.ctrlKey || event.metaKey ||
+              event.shiftKey || event.altKey) return
+          event.preventDefault()
+          if (!event.repeat) selectLine()
+        })
+        const location = [item.before && "Old line " + item.before, item.after && "New line " + item.after].filter(Boolean)
+        const gutterLabel = [`Select diff line ${item.number}`, ...location].join(" · ")
+        gutter.setAttribute("aria-label", gutterLabel)
+        gutter.title = gutterLabel
+        if (!saved.exact && location.length) {
+          gutter.replaceChildren(node("span", "", item.before), node("span", "", item.after))
+        }
         gutter.setAttribute("aria-pressed", "false")
-        gutter.tabIndex = (hasSelection ? selected.number === item.number : item === lines[0]) ? 0 : -1
+        gutter.tabIndex = (hasSelection ? selected.number === item.number : item === visible[0]) ? 0 : -1
         const code = node("code", "", line)
         const row = node("div", `line ${item.kind}`, gutter, code)
         row.dataset.line = String(item.number)
@@ -286,7 +403,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
       }
     } else {
       const start = pages[page].offset
-      const end = pages[page + 1]?.offset ?? content.length
+      const end = pages[page + 1]?.offset ?? files[file].end
       block.append(node("pre", "", content.slice(start, end)))
     }
     viewport.replaceChildren(block)
@@ -296,7 +413,10 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     previous.disabled = page === 0
     next.disabled = !pages[page + 1]
     put(range, lines.length ? `Lines ${lines[0].number}–${lines.at(-1).number}${pages[page + 1] ? " · More available" : ""}` : "")
-    message(status, !lines.length ? "Empty file." : isDiff ? "Select a line number to quote it. Use the arrow keys to move between lines." : "")
+    message(status, !lines.length ? "Empty file." : "")
+    if (isDiff && lines.length) {
+      put(range, `${files.length > 1 ? `File ${file + 1} of ${files.length} · ` : ""}Patch lines ${lines[0].number}–${lines.at(-1).number} · Select a line number to quote`)
+    }
     const top = restore ? saved.top : 0
     const left = restore ? saved.left : 0
     viewport.scrollTop = top
@@ -322,14 +442,15 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     try {
       const result = await port.blob(digest)
       if (disposed || generation !== request) return
+      files = isDiff ? await indexDiff(result, () => disposed || generation !== request) : []
+      if (disposed || generation !== request) return
+      if (!files.length) files = [{ offset: 0, number: 1, end: result.length, raw: true }]
       content = result
-      const wanted = saved.page
-      while (page < wanted) {
-        readPage(page)
-        if (!pages[page + 1]) break
-        page++
+      if (isDiff) {
+        filesPanel.hidden = files.length < 2 || matchMedia("(max-width: 900px)").matches
+        filter.hidden = files.length <= 8
       }
-      renderPage(true)
+      showFile(saved.file, true)
       // The port verifies the digest. A response received while collapsed
       // still needs to be shown before this particular diff is ready.
       loadState = details.open ? "ready" : "unread"
@@ -357,6 +478,11 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   if (details.open) queueMicrotask(load)
   return {
     element: details,
+    focus() {
+      details.open = true
+      if (!viewport.hidden) viewport.focus({ preventScroll: true })
+      else summary.focus({ preventScroll: true })
+    },
     get state() {
       return details.open || loadState === "ready" ? loadState : "closed"
     },
@@ -531,6 +657,9 @@ export function createReview(article, port, actions) {
   let paintDispose = null
   let painted = null
   let whole = false
+  let focus = ""
+  let restore = null
+  let priorStamp = null
   const logs = new Map()
 
   const stamp = node("div", "stamp")
@@ -539,7 +668,8 @@ export function createReview(article, port, actions) {
     whole = !whole
     renderRequest()
   }, "small unfold")
-  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold))
+  const prior = node("details", "prior", node("summary", "", "Earlier requests"))
+  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold, prior))
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
   const progress = node("p", "prose")
@@ -547,12 +677,18 @@ export function createReview(article, port, actions) {
   const problem = node("p", "error")
   const blocked = node("p", "meta")
   const stale = node("p", "stale", "Last known state · Reconnect to refresh the evidence.")
-  const runList = node("div")
-  const activity = node("details", "", node("summary", "", "Activity and assignment"), runList)
+  const runList = node("div", "runs")
+  const activity = node("details", "assignment", node("summary", "", "Activity and assignment"))
   const assignment = node("div", "stack")
   activity.append(assignment)
-  const status = node("section", "section stack", stale, node("div", "status", phase, acknowledgement),
-    progress, problem, blocked, activity)
+  const assigned = node("span", "meta assigned")
+  const state = node("div", "status", icon("activity"), phase, acknowledgement, assigned)
+  const status = node("section", "section stack live-run", stale, state, progress, problem, blocked, runList, activity)
+  const exit = button("Back to request", () => focusPanel(""), "quiet small", "back")
+  exit.title = "Back to request (Escape)"
+  const focusTitle = node("strong", "grow")
+  const focusBar = node("div", "focus-bar row", exit, focusTitle)
+  focusBar.hidden = true
   const snapshot = node("div", "stack")
   const frame = node("div", "frame")
   frame.inert = true
@@ -560,16 +696,24 @@ export function createReview(article, port, actions) {
   const paintStatus = node("p", "meta")
   const flow = node("details", "", node("summary", "", "Visual flow"), paintStatus, frame)
   flow.hidden = typeof port.paint !== "function"
-  const change = node("section", "section stack", node("h2", "", "Sealed change"), snapshot, flow)
+  const expand = button("Focus changes", () => focusPanel("changes"), "quiet small", "expand")
+  expand.setAttribute("aria-keyshortcuts", "Control+Shift+D Meta+Shift+D")
+  expand.title = "Focus changes (Command or Control + Shift + D)"
+  const change = node("section", "section stack changes",
+    node("div", "row", node("h2", "grow", "Sealed change"), expand), snapshot, flow)
   const evidence = node("p")
   const proofs = node("div")
   const recheck = button("Recheck", () => {
     if (task && canRecheck()) actions.command("task.recheck", { candidate: task.candidate.digest }, task)
   })
-  const proofSection = node("section", "section stack", node("div", "row",
-    node("h2", "grow", "Evidence"), recheck), evidence, proofs)
+  const inspect = button("Focus evidence", () => focusPanel("evidence"), "quiet small", "expand")
+  inspect.setAttribute("aria-keyshortcuts", "Control+Shift+E Meta+Shift+E")
+  inspect.title = "Focus evidence (Command or Control + Shift + E)"
+  const proofSection = node("section", "section stack evidence", node("div", "row",
+    node("h2", "grow", "Evidence"), recheck, inspect), evidence, proofs)
+  proofSection.tabIndex = -1
   const result = node("div", "stack")
-  const destination = node("div", "stack")
+  const destination = node("details", "branch-info")
   const create = button("Create branch…", requestBranch, "primary", "branch")
   const deny = button("Deny request", () => {
     if (task?.decision && flags.online && !flags.busy)
@@ -582,7 +726,45 @@ export function createReview(article, port, actions) {
   const branch = node("section", "section stack", result, destination)
   // The next step stays in view however long the change is.
   const next = node("div", "next row", actionReason, deny, create)
-  article.append(scope, status, change, proofSection, branch, next)
+  article.append(focusBar, scope, status, change, proofSection, branch, next)
+
+  // Expand the existing artifact. Keep the original controls, scroll and
+  // line selection alive and leave the request editor mounted throughout.
+  function focusPanel(name, returnToRequest = true) {
+    if (name && !task?.candidate) return
+    const reading = article.parentElement
+    if (name && !focus) restore = { element: document.activeElement, top: reading.scrollTop }
+    focus = name
+    focusBar.hidden = !focus
+    article.dataset.focus = focus
+    if (focus) {
+      put(focusTitle, `${name === "changes" ? "Sealed change" : "Evidence"} · r${task.revision} · ${task.plan.repo}`)
+      reading.scrollTop = 0
+      if (name === "changes") diff.focus()
+      else proofSection.focus({ preventScroll: true })
+    } else {
+      if (returnToRequest && restore) {
+        reading.scrollTop = restore.top
+        const target = restore.element?.isConnected && !restore.element.disabled ? restore.element : reading
+        target.focus({ preventScroll: true })
+      }
+      restore = null
+    }
+  }
+
+  function handleKey(event) {
+    if (event.key === "Escape" && focus && event.target.tagName !== "INPUT") {
+      event.preventDefault()
+      focusPanel("")
+      return
+    }
+    if (!task?.candidate || !event.shiftKey || !(event.metaKey || event.ctrlKey) || event.altKey) return
+    const name = { d: "changes", e: "evidence" }[event.key.toLowerCase()]
+    if (name) {
+      event.preventDefault()
+      if (!event.repeat) focusPanel(name === focus ? "" : name)
+    }
+  }
 
   function releasePaint() {
     try { paintDispose?.() }
@@ -673,21 +855,32 @@ export function createReview(article, port, actions) {
   }
 
   function renderActivity() {
-    const signature = JSON.stringify(task.runs)
+    const signature = JSON.stringify([task.runs, task.revision])
     if (runStamp !== signature) {
       runStamp = signature
+      const existing = new Map(Array.from(runList.children, row => [row.dataset.id, row]))
       const rows = task.runs.map(run => {
         const state = run.status === "unknown" ? "Outcome unknown" :
           run.withdrawn ? "Withdrawn · Awaiting stop confirmation" :
           run.status === "acknowledged" ? "Acknowledged" : "Requested"
-        return node("div", `run stack${run.revision !== task.revision ? " stale" : ""}`,
-          node("strong", "", `${run.flow} · r${run.revision} · ${state}`),
-          facts([["Run", run.id], ["Reference", run.ref], ["Candidate", run.candidate], ["Requested", time(run.at)]]))
+        const label = { attempt: "Implementation", check: "Check", review: "Review", apply: "Create branch" }[run.flow]
+        const row = existing.get(run.id) || node("details", "run", node("summary"))
+        row.dataset.id = run.id
+        row.classList.toggle("stale", run.revision !== task.revision)
+        row.firstChild.replaceChildren(node("span", "run-name", `${label} · ${run.ref ?? run.id.slice(0, 8)}`),
+          node("span", "meta", `r${run.revision} · ${state}`))
+        row.querySelector(".facts")?.remove()
+        row.append(facts([["Flow", run.flow], ["Run", run.id], ["Reference", run.ref],
+          ["Candidate", run.candidate], ["Requested", time(run.at)]]))
+        return row
       })
-      if (!rows.length) rows.push(node("p", "meta", "No outstanding runs."))
-      runList.replaceChildren(...rows)
+      for (const row of existing.values()) if (!rows.includes(row)) row.remove()
+      rows.forEach((row, i) => {
+        if (row !== runList.children[i]) runList.insertBefore(row, runList.children[i] ?? null)
+      })
+      runList.hidden = !rows.length
     }
-    const plan = JSON.stringify([task.id, task.plan, task.seed, task.branch])
+    const plan = JSON.stringify([task.id, task.plan, task.seed, task.branch, !!task.candidate, task.runs.length])
     if (planStamp !== plan) {
       planStamp = plan
       assignment.replaceChildren(facts([
@@ -698,6 +891,7 @@ export function createReview(article, port, actions) {
       if (!task.candidate && task.plan.requirements.length) {
         assignment.append(node("p", "meta", `Required work · ${task.plan.requirements.map(r => r.id).join(", ")}`))
       }
+      if (!task.runs.length) assignment.prepend(node("p", "meta", "No outstanding runs."))
     }
   }
 
@@ -750,7 +944,7 @@ export function createReview(article, port, actions) {
       }
       destination.replaceChildren()
       if (task.candidate && task.blocked !== "already_applied") {
-        destination.append(node("h2", "", task.decision ? "Review the branch decision" : "Local branch"),
+          destination.append(node("summary", "", task.decision ? "Review the branch decision" : "Local branch"),
           facts([["Destination", `${repo?.name || task.plan.repo}${repo ? ` · ${repo.where}` : ""}`],
             ["Branch", task.branch], ["Base", task.plan.base], ["Candidate", task.candidate.digest],
             ["Decision", task.decision?.id], ["Subject", task.decision?.subject]]),
@@ -758,6 +952,7 @@ export function createReview(article, port, actions) {
       }
     }
     branch.hidden = !task.applied && !task.candidate
+    destination.hidden = !destination.childElementCount
     deny.hidden = !task.decision
     deny.disabled = !flags.online || flags.busy
     create.hidden = !task.candidate || task.blocked === "already_applied" ||
@@ -788,7 +983,15 @@ export function createReview(article, port, actions) {
       previous?.candidate?.files !== next?.candidate?.files
     const sameFlags = Object.keys(nextFlags).every(key => flags[key] === nextFlags[key])
     if (previous === next && repo === nextRepo && sameFlags) return
-    if (candidateChanged) releaseArtifacts()
+    if (candidateChanged) {
+      if (focus) focusPanel("", false)
+      if (previous && !changed) {
+        article.parentElement.scrollTop = 0
+        actions.announce("The request or change was updated. Review the latest revision.")
+      }
+      destination.open = false
+      releaseArtifacts()
+    }
     task = next
     repo = nextRepo
     flags = nextFlags
@@ -803,9 +1006,20 @@ export function createReview(article, port, actions) {
     }
     article.hidden = !task
     if (!task) return
+    if (priorStamp !== flags.prior) {
+      priorStamp = flags.prior
+      prior.open = false
+      prior.hidden = !flags.prior.length
+      prior.replaceChildren(node("summary", "", `Earlier requests (${flags.prior.length})`),
+        node("div", "meta", "Earlier revisions seen in this window."),
+        ...flags.prior.map(item => node("section", "prior-item", node("strong", "mono", `r${item.revision}`),
+          node("p", "literal", item.text))))
+    }
     put(stamp, `r${task.revision}`)
     renderRequest()
     put(phase, phaseName(task))
+    put(assigned, `Assigned · ${task.plan.route.id}`)
+    state.dataset.phase = task.phase
     const ack = task.workersUpdated ? `Workers updated · r${task.revision}` :
       task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :
       `Worker acknowledgement pending · r${task.revision}`
@@ -814,9 +1028,9 @@ export function createReview(article, port, actions) {
     message(problem, problemText(task))
     message(blocked, blocker(task))
     stale.hidden = !flags.stale
-    const state = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
-    if (lastStatus !== state && !flags.stale) {
-      lastStatus = state
+    const stampKey = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
+    if (lastStatus !== stampKey && !flags.stale) {
+      lastStatus = stampKey
       actions.announce(`${phaseName(task)}. ${ack}. ${problemText(task)} ${blocker(task)}`)
     }
     renderActivity()
@@ -833,8 +1047,7 @@ export function createReview(article, port, actions) {
           })
         diff = currentDiff
         files = artifact(port, "Changed files", task.candidate.files, flags.memory, false)
-        snapshot.replaceChildren(node("div", "meta", `r${task.revision} · ${task.plan.repo} · ${task.branch}`),
-          diff.element, files.element,
+        snapshot.replaceChildren(diff.element, files.element,
           node("details", "", node("summary", "", "Snapshot identifiers"),
             facts([["Base", task.plan.base], ["Tree", task.candidate.tree],
               ["Candidate", task.candidate.digest], ["Diff", task.candidate.diff], ["Files", task.candidate.files]])))
@@ -851,6 +1064,7 @@ export function createReview(article, port, actions) {
 
   return {
     update,
+    handleKey,
     remember,
     dispose() {
       decision?.close()

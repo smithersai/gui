@@ -62,15 +62,15 @@ pub enum Mode {
 impl Mode {
     fn font_size(self) -> Pixels {
         match self {
-            Self::Request => px(20.),
-            Self::Correction | Self::Search => px(16.),
+            Self::Request => px(17.),
+            Self::Correction | Self::Search => px(14.),
         }
     }
 
     fn line_height(self) -> Pixels {
         match self {
-            Self::Request => px(30.),
-            Self::Correction | Self::Search => px(25.),
+            Self::Request => px(25.),
+            Self::Correction | Self::Search => px(21.),
         }
     }
 
@@ -641,10 +641,6 @@ impl Render for Composer {
         let entity = cx.entity();
         let input_focus = self.focus.clone();
         let accessible_focus = self.focus.clone();
-        let border = match self.mode {
-            Mode::Request | Mode::Search => rgba(0x85877eff),
-            Mode::Correction => rgba(0x00000000),
-        };
 
         div()
             .id("studio-composer")
@@ -667,10 +663,23 @@ impl Render for Composer {
             })
             .w_full()
             .flex_none()
-            .border_2()
-            .border_color(border)
-            .focus(|style| style.border_color(rgb(0x20211e)))
-            .p(px(8.))
+            .bg(rgb(0xfffefa))
+            .when(self.mode == Mode::Search, |s| {
+                s.rounded(px(6.))
+                    .p(px(10.))
+                    .border_1()
+                    .border_color(rgb(0x85877e))
+                    .focus(|s| s.border_color(rgb(0x20211e)))
+            })
+            .when(self.mode != Mode::Search, |s| {
+                // The surrounding frame owns the tools and outline. The
+                // insertion column stays still when keyboard focus changes.
+                s.px(px(if self.mode == Mode::Request { 14. } else { 10. }))
+                    .py(px(if self.mode == Mode::Request { 5. } else { 2. }))
+                    .border_l_2()
+                    .border_color(rgba(0))
+                    .focus(|s| s.border_color(rgb(0xffcf29)))
+            })
             .font_family("Geist")
             .text_size(self.mode.font_size())
             .line_height(self.mode.line_height())

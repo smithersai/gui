@@ -1,0 +1,823 @@
+//! One conversation with a focused reader. Only projected host rows can supply a read target.
+//! The reader can inspect work; it cannot dispatch a flow or approve a decision.
+
+use super::*;
+use crate::controls::*;
+use crate::review::{FOLDED_LINES, request_size, summary};
+use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
+use std::collections::VecDeque;
+use studio_model::{ProofKind, Verdict};
+
+#[path = "reader.rs"]
+pub(crate) mod reader;
+
+#[derive(Default)]
+pub(super) struct Reader {
+    digest: Option<String>,
+    revision: Option<u64>,
+    file: usize,
+    files: UniformListScrollHandle,
+    show_files: Option<bool>,
+    exact: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Thread,
+    Activity,
+    Change,
+    Evidence,
+    Output,
+}
+
+struct Turn {
+    task: String,
+    revision: u64,
+    request: String,
+    acknowledged: bool,
+    note: Option<String>,
+}
+
+struct Output<T> {
+    id: String,
+    digest: String,
+    ticket: Option<T>,
+    error: Option<String>,
+    data: Option<Diff>,
+    scroll: UniformListScrollHandle,
+    cursor: usize,
+    indexing: Option<gpui::Task<()>>,
+}
+
+pub(super) struct Workspace<T> {
+    view: View,
+    epoch: Option<String>,
+    turns: VecDeque<Turn>,
+    details: ScrollHandle,
+    output: Option<Output<T>>,
+    file_focus: FocusHandle,
+    output_focus: FocusHandle,
+    pub indexing: Option<gpui::Task<()>>,
+}
+
+impl<T> Workspace<T> {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            view: View::Thread,
+            epoch: None,
+            turns: VecDeque::new(),
+            details: ScrollHandle::new(),
+            output: None,
+            file_focus: cx.focus_handle().tab_stop(true),
+            output_focus: cx.focus_handle().tab_stop(true),
+            indexing: None,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.view = View::Thread;
+        self.output = None;
+        self.details = ScrollHandle::new();
+    }
+
+    // Fold accepted updates of the same task and revision. Never infer a missing revision
+    // from an unsent editor draft, or treat a gap in the observed rows as a finished run.
+    fn remember(&mut self, task: &Task) {
+        if let Some(old) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.task == task.id && t.revision == task.revision)
+        {
+            old.acknowledged = task.workers_updated;
+            if old.note != task.note {
+                old.note.clone_from(&task.note);
+            }
+            return;
+        }
+        if self.turns.len() == 32 {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(Turn {
+            task: task.id.clone(),
+            revision: task.revision,
+            request: task.text.clone(),
+            acknowledged: task.workers_updated,
+            note: task.note.clone(),
+        });
+    }
+
+    pub fn follow(&mut self, task: Option<&Task>, model: &Model, place: &mut Place) {
+        if let Some(resume) = model.resume()
+            && self.epoch.as_ref() != Some(&resume.epoch)
+        {
+            self.close();
+            self.turns.clear();
+            self.epoch = Some(resume.epoch.clone());
+        }
+        let Some(task) = task else {
+            self.close();
+            return;
+        };
+        self.remember(task);
+        let digest = task.candidate.as_ref().map(|c| &c.diff);
+        if digest != place.reader.digest.as_ref() || place.reader.revision != Some(task.revision) {
+            place.reader = Reader {
+                digest: digest.cloned(),
+                revision: Some(task.revision),
+                ..Reader::default()
+            };
+            place.diff = UniformListScrollHandle::new();
+            place.diff_cursor = 0;
+            if self.view != View::Activity {
+                self.close();
+            }
+        }
+        if self.output.as_ref().is_some_and(|out| {
+            !task
+                .proofs
+                .iter()
+                .any(|p| p.id == out.id && p.log.as_ref() == Some(&out.digest))
+        }) {
+            self.output = None;
+            self.view = View::Evidence;
+        }
+    }
+}
+
+fn label(text: impl Into<String>) -> Div {
+    div()
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(words(text))
+}
+
+impl<P: Port> WorkingPage<P> {
+    /// Both readers use verified text from the port. For large replies, build the index off
+    /// the UI thread. A closed view drops its task and rejects any late ticket as well.
+    pub(super) fn received_text(
+        &mut self,
+        ticket: P::Ticket,
+        result: Result<String, String>,
+        cx: &mut Cx<P>,
+    ) {
+        let (digest, plain) =
+            if let Some((_, digest)) = self.blob.as_ref().filter(|(t, _)| *t == ticket) {
+                (digest.clone(), false)
+            } else if let Some(out) = self
+                .workspace
+                .output
+                .as_ref()
+                .filter(|o| o.ticket == Some(ticket))
+            {
+                (out.digest.clone(), true)
+            } else {
+                return;
+            };
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                if plain {
+                    if let Some(out) = self.workspace.output.as_mut() {
+                        out.ticket = None;
+                        out.error = Some(error);
+                    }
+                } else {
+                    self.blob = None;
+                    self.failed_blob = Some(digest);
+                    self.here.message = Some(error);
+                }
+                return;
+            }
+        };
+        let index = if plain { Diff::output } else { Diff::new };
+        if text.len() < 64 * 1024 {
+            self.indexed(ticket, index(digest, text));
+            return;
+        }
+        let background = cx
+            .background_executor()
+            .spawn(async move { index(digest, text) });
+        let job = cx.spawn(async move |page, cx| {
+            let data = background.await;
+            let _ = page.update(cx, |page, cx| {
+                page.indexed(ticket, data);
+                cx.notify();
+            });
+        });
+        if plain {
+            if let Some(out) = &mut self.workspace.output {
+                out.indexing = Some(job);
+            }
+        } else {
+            self.workspace.indexing = Some(job);
+        }
+    }
+
+    fn indexed(&mut self, ticket: P::Ticket, data: Diff) {
+        if self
+            .blob
+            .take_if(|(t, d)| *t == ticket && *d == data.digest)
+            .is_some()
+        {
+            self.diff = Some(data);
+        } else if let Some(out) = &mut self.workspace.output
+            && out.ticket == Some(ticket)
+            && out.digest == data.digest
+        {
+            out.ticket = None;
+            out.data = Some(data);
+        }
+    }
+
+    fn inspect(&mut self, view: View, w: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.sheet.is_some() || self.recording.is_some() {
+            return;
+        }
+        if view == View::Thread {
+            self.workspace.close();
+            self.editor.focus(w, cx);
+        } else {
+            if self.workspace.view != View::Output && self.workspace.view != view {
+                self.workspace.details = ScrollHandle::new();
+            }
+            if view != View::Output {
+                self.workspace.output = None;
+            }
+            self.workspace.view = view;
+            let focus = match view {
+                View::Change => &self.diff_focus,
+                View::Output => &self.workspace.output_focus,
+                _ => &self.heading,
+            };
+            w.focus(focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn leave_reader(&mut self, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        if self.workspace.view == View::Thread {
+            return false;
+        }
+        self.back_to_work(w, cx);
+        true
+    }
+
+    fn back_to_work(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let target = if self.workspace.view == View::Output {
+            View::Evidence
+        } else {
+            View::Thread
+        };
+        self.inspect(target, w, cx);
+    }
+
+    fn open_log(&mut self, id: String, digest: String, w: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.sheet.is_some() || self.recording.is_some() {
+            return;
+        }
+        let live = self.port.borrow();
+        let model = live.model();
+        if !model.is_live()
+            || !self.current(model).is_some_and(|task| {
+                task.candidate.is_some()
+                    && task
+                        .proofs
+                        .iter()
+                        .any(|p| p.id == id && p.log.as_ref() == Some(&digest))
+            })
+        {
+            return;
+        }
+        drop(live);
+        let ticket = self.port.borrow_mut().read_text(&digest);
+        self.workspace.output = Some(Output {
+            id,
+            digest,
+            ticket: ticket.as_ref().ok().copied(),
+            error: ticket.err(),
+            data: None,
+            scroll: UniformListScrollHandle::new(),
+            cursor: 0,
+            indexing: None,
+        });
+        self.inspect(View::Output, w, cx);
+    }
+
+    pub(super) fn workspace_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) -> bool {
+        if self.sheet.is_some()
+            || self.key.is_none()
+            || self.editor.marked(cx)
+            || self.recording.is_some()
+        {
+            return false;
+        }
+        let key = e.keystroke.key.as_str();
+        let m = e.keystroke.modifiers;
+        if !e.is_held
+            && self.workspace.view != View::Thread
+            && ((key == "escape" && !m.modified()) || (key == "[" && m.secondary(cx)))
+        {
+            self.back_to_work(w, cx);
+            return true;
+        }
+        if m.secondary(cx) && m.shift && !e.is_held {
+            let view = match key {
+                "e" => View::Evidence,
+                "d" if self.diff.is_some() => View::Change,
+                _ => return false,
+            };
+            self.inspect(view, w, cx);
+            return true;
+        }
+        if !m.modified() && self.workspace.file_focus.is_focused(w) {
+            return self.file_key(key, w, cx);
+        }
+        if !m.modified()
+            && self.workspace.output_focus.is_focused(w)
+            && let Some(out) = &mut self.workspace.output
+            && let Some(data) = &out.data
+        {
+            let Some(row) = move_cursor(key, out.cursor, data.len()) else {
+                return false;
+            };
+            out.cursor = row;
+            out.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            return true;
+        }
+        false
+    }
+
+    fn inspect_button(
+        &self,
+        id: &'static str,
+        title: impl Into<String>,
+        view: View,
+        cx: &Cx<P>,
+    ) -> Stateful<Div> {
+        button(
+            id,
+            title,
+            self.recording.is_none(),
+            cx.listener(move |p, _, w, cx| {
+                p.inspect(view, w, cx);
+            }),
+        )
+        .child(icon(Glyph::ChevronRight).size(px(13.)))
+    }
+
+    pub(super) fn review(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
+        let inset = px(if wide { 24. } else { 14. });
+        let view = self.workspace.view;
+        let mut page = column().flex_1().min_h_0().gap_0();
+        if view != View::Thread {
+            let title = match view {
+                View::Activity => "Activity",
+                View::Evidence => "Evidence",
+                View::Change => "Changes",
+                View::Output => "Output",
+                View::Thread => unreachable!(),
+            };
+            let heading = row()
+                .flex_none()
+                .h(px(42.))
+                .px(inset)
+                .border_b_1()
+                .border_color(rgb(RULE))
+                .child(
+                    button(
+                        "leave-reader",
+                        "‹  Back",
+                        true,
+                        cx.listener(|p, _, w, cx| {
+                            p.back_to_work(w, cx);
+                        }),
+                    )
+                    .aria_label("Back to previous view")
+                    .aria_keyshortcuts("Escape"),
+                )
+                .child(
+                    div()
+                        .id("reader-heading")
+                        .track_focus(&self.heading)
+                        .role(Aria::Heading)
+                        .aria_label(title)
+                        .aria_level(1)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(note(format!("r{}", task.revision)))
+                .child(
+                    note(task.text.lines().next().unwrap_or_default())
+                        .truncate()
+                        .min_w_0()
+                        .flex_1(),
+                );
+            page = page.child(heading);
+        }
+        if view == View::Output {
+            return page.child(self.output_view(model, cx));
+        }
+        if view == View::Change
+            && let Some(diff) = self.diff.as_ref()
+        {
+            page = page.child(self.change(diff, wide, true, cx));
+        } else {
+            let content = match view {
+                View::Activity => self.activity(task),
+                View::Evidence => self.results(task, model, cx),
+                _ => self.conversation(task, model, wide, cx),
+            };
+            let scroll = if view == View::Thread {
+                &self.here.surface
+            } else {
+                &self.workspace.details
+            };
+            page = page.child(
+                column()
+                    .id("surface")
+                    .role(Aria::Group)
+                    .aria_label("Current work")
+                    .track_scroll(scroll)
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .px(inset)
+                    .py(px(16.))
+                    .child(content.w_full().max_w(px(1200.)).flex_none()),
+            );
+        }
+        if task.candidate.is_some()
+            && view == View::Thread
+            && !matches!(task.phase, Phase::Applying | Phase::Applied)
+        {
+            page = page.child(
+                column()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .px(inset)
+                    .py(px(7.))
+                    .flex_none()
+                    .child(
+                        self.review_actions(task, model, cx)
+                            .w_full()
+                            .max_w(px(1200.)),
+                    ),
+            );
+        }
+        page
+    }
+
+    fn conversation(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
+        let (long, folds) = request_size(&task.text);
+        let (size, line) = if long { (15., 22.) } else { (18., 25.) };
+        let request = div()
+            .id("scope")
+            .debug_selector(|| "scope".into())
+            .role(Aria::Heading)
+            .aria_level(1)
+            .aria_label(task.text.clone())
+            .min_w_0()
+            .text_size(px(size))
+            .line_height(px(line))
+            .when(folds && !self.whole, |s| {
+                s.line_clamp(FOLDED_LINES)
+                    .max_h(px(line * FOLDED_LINES as f32))
+            })
+            .child(task.text.clone());
+        let mut work = column()
+            .gap(px(7.))
+            .child(
+                row()
+                    .gap(px(7.))
+                    .child(label("You"))
+                    .child(note(format!("r{}", task.revision)))
+                    .child(div().flex_1())
+                    .child(self.inspect_button("activity", "Activity", View::Activity, cx)),
+            )
+            .child(request)
+            .when(folds, |s| {
+                s.child(
+                    row().child(
+                        button(
+                            "whole",
+                            if self.whole {
+                                "Show less"
+                            } else {
+                                "Show the whole request"
+                            },
+                            true,
+                            cx.listener(|p, _, _, cx| {
+                                p.whole = !p.whole;
+                                cx.notify();
+                            }),
+                        )
+                        .aria_expanded(self.whole)
+                        .border_color(rgb(EDGE)),
+                    ),
+                )
+            });
+        let acknowledged = if task.workers_updated {
+            format!("Worker acknowledged r{}", task.revision)
+        } else if task.updated > 0 {
+            format!("Last acknowledged r{}", task.updated)
+        } else {
+            "No acknowledgement yet".into()
+        };
+        let color = match task.phase {
+            Phase::Unknown | Phase::Failed => RED,
+            Phase::Review | Phase::Applied => GREEN,
+            _ => DIM,
+        };
+        let status = row()
+            .mt(px(6.))
+            .flex_wrap()
+            .child(label("Smithers"))
+            .child(note(acknowledged).text_color(rgb(color)));
+        work = work.child(status);
+        if let Some(note) = &task.note {
+            work = work.child(summary_of_model(note).line_height(px(22.)));
+        }
+        if let Some(problem) = task.problem_text() {
+            work = work.child(note(problem).text_color(rgb(RED)));
+        }
+        if let Some(applied) = &task.applied {
+            work = work.child(
+                column()
+                    .gap(px(2.))
+                    .child(
+                        label(format!("Local branch created · r{}", applied.revision))
+                            .text_color(rgb(GREEN)),
+                    )
+                    .child(code().child(words(&applied.branch)))
+                    .child(code().child(words(&applied.commit))),
+            );
+        }
+        if let Some(candidate) = &task.candidate {
+            let digest = candidate.diff.clone();
+            let shown = self.diff.as_ref().filter(|d| d.digest == digest);
+            if !task.runs.is_empty() {
+                work = work.child(self.running(task));
+            }
+            let counts = task.proofs.iter().map(|p| p.verdict);
+            let failed = counts
+                .clone()
+                .filter(|v| *v == Some(Verdict::Failed))
+                .count();
+            let passed = counts
+                .clone()
+                .filter(|v| *v == Some(Verdict::Passed))
+                .count();
+            let total = task.proofs.len();
+            let (status, tint) = if total == 0 {
+                ("No checks required".to_owned(), DIM)
+            } else if failed > 0 {
+                (format!("{failed} failed"), RED)
+            } else if task.evidence.consistent > 0 {
+                ("Definition changed".to_owned(), DIM)
+            } else if passed == total && wide {
+                let checks = task.evidence.passed;
+                let reviews = task.evidence.reviews;
+                let check = if checks == 1 { "check" } else { "checks" };
+                let review = if reviews == 1 { "review" } else { "reviews" };
+                (
+                    format!("Passed · {checks} {check} · {reviews} {review}"),
+                    GREEN,
+                )
+            } else if passed == total {
+                (format!("Passed {passed}/{total}"), GREEN)
+            } else {
+                (format!("{passed}/{total} passed"), DIM)
+            };
+            work = work.child(
+                row()
+                    .mt(px(4.))
+                    .flex_wrap()
+                    .child(label("Changes"))
+                    .when(wide, |s| {
+                        s.child(note(format!(
+                            "{} → r{}",
+                            &task.plan.base[..8],
+                            task.revision
+                        )))
+                    })
+                    .child(div().flex_1())
+                    .child(note(status).text_color(rgb(tint)))
+                    .child(
+                        self.inspect_button("evidence", "Evidence", View::Evidence, cx)
+                            .aria_keyshortcuts("Meta+Shift+E"),
+                    ),
+            );
+            work = work.child(if let Some(diff) = shown {
+                self.change(diff, wide, false, cx)
+            } else if self.blob.is_some() {
+                note("Loading change…")
+            } else {
+                row().child(button(
+                    "fetch",
+                    "Load change",
+                    model.is_live(),
+                    cx.listener(move |p, _, _, cx| {
+                        p.load_diff(digest.clone());
+                        cx.notify();
+                    }),
+                ))
+            });
+        } else {
+            // The task snapshot includes only outstanding runs. Leave finished runs out.
+            work = work.child(self.running(task));
+        }
+        work
+    }
+
+    fn running(&self, task: &Task) -> Div {
+        use studio_model::{Flow, RunStatus};
+        let mut rows = column()
+            .mt(px(10.))
+            .gap_0()
+            .border_l_2()
+            .border_color(rgb(RULE))
+            .pl(px(14.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(label(phase(task)))
+                    .child(note(format!(
+                        "Requested {} / {}",
+                        task.plan.route.provider, task.plan.route.id
+                    ))),
+            );
+        for (i, run) in task.runs.iter().enumerate() {
+            let kind = match run.flow {
+                Flow::Attempt => "Worker",
+                Flow::Check => "Check",
+                Flow::Review => "Review",
+                Flow::Apply => "Branch",
+            };
+            let (state, tint) = match run.status {
+                RunStatus::Unknown => ("Outcome unknown", RED),
+                _ if run.withdrawn => ("Stop not confirmed", RED),
+                RunStatus::Requested => ("Requested", DIM),
+                RunStatus::Acknowledged => ("Acknowledged", GREEN),
+            };
+            rows = rows.child(
+                row()
+                    .id(("live", i))
+                    .py(px(5.))
+                    .flex_wrap()
+                    .child(note(format!("r{}", run.revision)))
+                    .child(label(kind))
+                    .child(
+                        note(run.reference.as_deref().unwrap_or(&run.id))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(note(state).text_color(rgb(tint))),
+            );
+        }
+        if !task.plan.requirements.is_empty() {
+            let after = task
+                .plan
+                .requirements
+                .iter()
+                .map(|r| r.id())
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            rows = rows.child(note(format!("Required checks and reviews   {after}")));
+        }
+        rows
+    }
+
+    fn activity(&self, task: &Task) -> Div {
+        let mut list = column()
+            .gap(px(12.))
+            .child(label(format!("Current request · r{}", task.revision)))
+            .child(div().child(words(&task.text)))
+            .child(runs(task))
+            .child(note(format!("Task {} · Host update {}", task.id, task.rev)))
+            .child(code().child(words(format!("Base {}", task.plan.base))));
+        if let Some(candidate) = &task.candidate {
+            list = list.child(code().child(words(format!("Change {}", candidate.digest))));
+        }
+        let previous = self
+            .workspace
+            .turns
+            .iter()
+            .rev()
+            .filter(|turn| turn.task == task.id && turn.revision < task.revision);
+        for (index, turn) in previous.enumerate() {
+            if index == 0 {
+                list = list.child(label("Earlier requests seen in this window"));
+            }
+            let status = if turn.acknowledged {
+                "Worker acknowledged"
+            } else {
+                "No acknowledgement observed"
+            };
+            list = list.child(
+                column()
+                    .id(("earlier-turn", index))
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .pt(px(12.))
+                    .child(note(format!("r{} · {status}", turn.revision)))
+                    .child(div().child(words(&turn.request)))
+                    .children(turn.note.as_ref().map(|text| summary_of_model(text))),
+            );
+        }
+        list
+    }
+
+    fn results(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
+        let mut body = column().gap(px(12.)).child(label(phase(task)));
+        if task.candidate.is_none() {
+            return body
+                .child(note("Results appear when the worker returns a change."))
+                .child(self.running(task));
+        }
+        body = body.child(note(summary(task)));
+        for (i, proof) in task.proofs.iter().enumerate() {
+            let kind = match proof.kind {
+                ProofKind::Check => "Check",
+                ProofKind::Review if proof.independent => "Independent review",
+                ProofKind::Review => "Shared-provider review",
+            };
+            let (state, color) = match proof.verdict {
+                Some(Verdict::Passed) => ("Passed", GREEN),
+                Some(Verdict::Consistent) => ("Passed · Definition changed", DIM),
+                Some(Verdict::Failed) => ("Failed", RED),
+                None => ("Pending", DIM),
+            };
+            let mut result = row()
+                .id(("result", i))
+                .flex_wrap()
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(135.))
+                        .child(label(&proof.id))
+                        .child(note(kind))
+                        .when(proof.failures > 0, |s| {
+                            s.child(note(format!("Earlier failures · {}", proof.failures)))
+                        }),
+                )
+                .child(note(state).text_color(rgb(color)));
+            if let Some(digest) = &proof.log {
+                let (id, log) = (proof.id.clone(), digest.clone());
+                result = result.child(
+                    button(
+                        "log",
+                        "View log",
+                        model.is_live() && self.recording.is_none(),
+                        cx.listener(move |p, _, w, cx| p.open_log(id.clone(), log.clone(), w, cx)),
+                    )
+                    .aria_label(format!("View log for {}", proof.id))
+                    .border_color(rgb(RULE)),
+                );
+            }
+            body = body.child(result);
+        }
+        body
+    }
+}
+
+fn move_cursor(key: &str, cursor: usize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let cursor = cursor.min(last);
+    Some(match key {
+        "up" => cursor.saturating_sub(1),
+        "down" => (cursor + 1).min(last),
+        "pageup" => cursor.saturating_sub(10),
+        "pagedown" => (cursor + 10).min(last),
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigating_a_replaced_result_clamps_the_cursor() {
+        assert_eq!(move_cursor("up", 8000, 0), None);
+        assert_eq!(move_cursor("end", 0, 16), Some(15));
+        assert_eq!(move_cursor("down", 400, 9), Some(8));
+        assert_eq!(move_cursor("pageup", 9, 3), Some(0));
+        assert_eq!(move_cursor("enter", 1, 3), None);
+    }
+}

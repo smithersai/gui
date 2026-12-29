@@ -4,9 +4,23 @@ use std::panic::Location;
 use super::*;
 use gpui::{
     ClickEvent, ClipboardItem, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria,
-    ScrollStrategy, Stateful, Text, div, img, px, rgb, svg, uniform_list,
+    ScrollStrategy, Stateful, Text, div, img, px, rgb, uniform_list,
 };
 use studio_model::{Problem, Repo, Status};
+
+#[path = "glyphs.rs"]
+mod glyphs;
+pub(super) use glyphs::{Glyph, icon};
+
+const RAIL: u32 = 0xf1f0eb;
+const HOVER: u32 = 0xe8e7e0;
+const SELECTED: u32 = 0xe3e2d9;
+const SHEET: u32 = 0xfffefa;
+const GOLD: u32 = 0x8b5604;
+const RAIL_WIDTH: f32 = 236.;
+const RAIL_MIN: f32 = 940.;
+const TITLE_HEIGHT: f32 = 44.;
+const LIGHTS: f32 = if cfg!(target_os = "macos") { 82. } else { 14. };
 
 pub(super) const PAPER: u32 = 0xfaf9f6;
 pub(super) const INK: u32 = 0x20211e;
@@ -55,15 +69,15 @@ pub(super) fn heading(text: &str) -> Stateful<Div> {
         .role(Aria::Heading)
         .aria_label(text.to_owned())
         .aria_level(1)
-        .text_size(px(32.))
-        .line_height(px(39.))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(22.))
+        .line_height(px(30.))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(text.to_owned())
 }
 
 /// The shape and behavior of every button. GPUI allows one hover style for each element, so
 /// [`button`] and [`primary`] each add their own.
-pub(super) fn control(
+fn hit(
     id: impl Into<ElementId>,
     label: impl Into<String>,
     enabled: bool,
@@ -73,18 +87,18 @@ pub(super) fn control(
     let base = row()
         .id(id)
         .role(Aria::Button)
-        .aria_label(label.clone())
-        .px(px(10.))
-        .h(px(44.))
-        .min_w(px(44.))
+        .aria_label(label)
+        .gap(px(6.))
+        .px(px(9.))
+        .h(px(32.))
+        .min_w(px(32.))
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(5.))
         .border_1()
         .border_color(gpui::transparent_black())
         .font_weight(FontWeight::MEDIUM)
-        .text_size(px(14.))
-        .line_height(px(20.))
-        .child(div().min_w_0().truncate().child(label));
+        .text_size(px(13.))
+        .line_height(px(18.));
     if enabled {
         base.focusable()
             .tab_stop(true)
@@ -94,6 +108,16 @@ pub(super) fn control(
     } else {
         base.aria_description("Unavailable").text_color(rgb(DIM))
     }
+}
+
+pub(super) fn control(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    enabled: bool,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label = label.into();
+    hit(id, label.clone(), enabled, action).child(div().min_w_0().truncate().child(label))
 }
 
 pub(super) fn button(
@@ -111,7 +135,7 @@ pub(super) fn button(
 
 /// Turns a [`control`] into the one action that the page recommends.
 pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
-    let base = control.px(px(20.)).flex_none().min_w(px(92.));
+    let base = control.px(px(14.)).flex_none().min_w(px(80.));
     if enabled {
         base.border_color(rgb(INK))
             .bg(rgb(YELLOW))
@@ -183,21 +207,100 @@ fn terms(route: &Route) -> String {
 fn brand() -> Div {
     row()
         .flex_none()
-        .gap(px(9.))
-        .text_size(px(18.))
+        .gap(px(6.))
+        .text_size(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(img("mark.svg").size(px(27.)))
+        .child(img("mark.svg").size(px(23.)))
         .child("Smithers")
+}
+
+/// Only the empty stretch and the wordmark initiate a drag. Keep the native
+/// traffic lights, and avoid AppKit delaying clicks on header controls.
+fn drag_area() -> Div {
+    row()
+        .h_full()
+        .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
+}
+
+struct Help(String);
+impl Render for Help {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(5.))
+            .bg(rgb(INK))
+            .text_color(rgb(PAPER))
+            .font_family("Geist")
+            .text_size(px(12.))
+            .line_height(px(17.))
+            .px(px(9.))
+            .py(px(5.))
+            .max_w(px(300.))
+            .child(self.0.clone())
+    }
+}
+
+fn tip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Help(text.clone())).into()
+}
+
+fn tool(
+    id: &'static str,
+    label: &'static str,
+    symbol: Glyph,
+    enabled: bool,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    hit(id, label, enabled, action)
+        .size(px(30.))
+        .min_w(px(30.))
+        .p_0()
+        .flex_none()
+        .child(icon(symbol).text_color(rgb(if enabled { INK } else { 0xb3b4ac })))
+        .when(enabled, |s| {
+            s.hover(|s| s.bg(rgb(HOVER))).active(|s| s.bg(rgb(RULE)))
+        })
+}
+
+fn keycap(shortcut: &'static str) -> Div {
+    div()
+        .flex_none()
+        .rounded(px(4.))
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(gpui::rgba(0x20211e30))
+        .px(px(4.))
+        .child(shortcut)
+}
+
+fn phase_icon(task: &Task) -> gpui::Svg {
+    let (glyph, color) = match task.phase {
+        Phase::Review | Phase::Deciding => (Glyph::Review, GOLD),
+        Phase::Failed | Phase::Unknown => (Glyph::Alert, RED),
+        Phase::Applied => (Glyph::Check, GREEN),
+        Phase::Stopped => (Glyph::Stop, DIM),
+        _ => (Glyph::Clock, DIM),
+    };
+    icon(glyph).size(px(15.)).text_color(rgb(color))
 }
 
 impl<P: Port> Render for WorkingPage<P> {
     fn render(&mut self, window: &mut Window, cx: &mut Cx<P>) -> impl IntoElement {
         let live = self.port.borrow();
         let model = live.model();
-        let width = window.viewport_size().width;
-        let narrow = width < px(600.);
-        let compact = narrow && window.viewport_size().height < px(560.);
-        let rail = width >= px(1024.) && !model.tasks().is_empty();
+        let viewport = window.viewport_size();
+        let rail = viewport.width >= px(RAIL_MIN) && !self.rail_hidden;
+        let available = viewport.width - px(if rail { RAIL_WIDTH } else { 0. });
+        let narrow = available < px(646.);
+        let margin = available > px(800.);
         let mut page = row()
             .id("studio")
             .role(Aria::Application)
@@ -227,23 +330,22 @@ impl<P: Port> Render for WorkingPage<P> {
         }
         let mut pane = column()
             .flex_1()
+            .min_h_0()
             .h_full()
             .gap_0()
-            .child(self.header(model, narrow, rail, cx));
+            .child(self.header(model, available, rail, cx));
         if !model.is_live() {
             let status = match model.status() {
                 Status::Syncing => "Syncing · Read only",
-                Status::Stale(_) if narrow => "Out of date · Read only",
-                Status::Stale(_) => "Snapshot out of date · Read only",
-                _ if narrow => "Offline · Drafts editable",
-                _ => "Offline · Drafts remain editable",
+                Status::Stale(_) => "Out of date · Read only",
+                _ => "Offline · Drafts editable",
             };
             pane = pane.child(
                 row()
-                    .px(px(20.))
-                    .bg(rgb(WASH))
+                    .px(px(14.))
+                    .bg(rgb(0xfff1cb))
                     .flex_none()
-                    .child(note(status).min_w_0().flex_1())
+                    .child(note(status).min_w_0().flex_1().text_color(rgb(INK)))
                     .child(
                         button(
                             "connect",
@@ -260,79 +362,117 @@ impl<P: Port> Render for WorkingPage<P> {
         }
         if let Some(message) = &self.notice {
             pane = pane.child(
-                row()
-                    .px(px(20.))
-                    .child(note(message).min_w_0().flex_1().text_color(rgb(RED)))
-                    .children(message.split_once("Run: ").map(|(_, command)| {
-                        let command = command.to_owned();
-                        button("copy", "Copy command", true, move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                        })
-                        .flex_none()
-                    }))
+                column()
+                    .id("host-notice")
+                    .max_h(viewport.height * 0.23)
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .py(px(5.))
+                    .bg(rgb(0xffede7))
                     .child(
-                        button(
-                            "dismiss",
-                            "Dismiss",
-                            true,
-                            cx.listener(|page, _, _, cx| {
-                                page.notice = None;
-                                cx.notify();
-                            }),
-                        )
-                        .flex_none(),
+                        row()
+                            .flex_none()
+                            .when(narrow, |s| s.flex_col().items_start().gap(px(2.)))
+                            .child(
+                                note(message)
+                                    .min_w_0()
+                                    .when(!narrow, |s| s.flex_1())
+                                    .text_color(rgb(RED)),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .children(message.split_once("Run: ").map(|(_, command)| {
+                                        let command = command.to_owned();
+                                        button("copy", "Copy command", true, move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                command.clone(),
+                                            ));
+                                        })
+                                        .border_color(rgb(EDGE))
+                                    }))
+                                    .child(button(
+                                        "dismiss",
+                                        "Dismiss",
+                                        true,
+                                        cx.listener(|page, _, _, cx| {
+                                            page.notice = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
                     ),
             );
         }
-        let inset = if narrow { 20. } else { 40. };
-        let dock = self.composer(model, live.microphone(), narrow, cx);
+        let mic = live.microphone();
+        let invitation = match (&mic, &self.recording) {
+            (_, Some(r)) if r.stopping => "Finishing dictation",
+            (_, Some(r)) if r.listening => "Listening",
+            (_, Some(_)) => "Starting microphone",
+            (Microphone::Ready, _) if self.here.transcript.is_none() => "Hold F8 to speak",
+            (Microphone::NeedsPermission, _) => "Speak or type a request",
+            _ => "New work",
+        };
+        let show_voice = matches!(mic, Microphone::Ready | Microphone::NeedsPermission);
+        let dock = self.composer(model, mic, narrow, cx);
+        let inset = px(if margin { 24. } else { 14. });
         if let Some(task) = self.current(model) {
-            let margin = width >= px(1200.);
             pane = pane.child(self.review(task, model, margin, cx)).child(
                 column()
                     .id("dock")
                     .overflow_y_scroll()
                     .flex_none()
-                    .max_h(window.viewport_size().height * 0.49)
+                    .max_h(viewport.height * 0.46)
                     .border_t_1()
                     .border_color(rgb(RULE))
                     .items_center()
-                    .px(px(inset))
-                    .py(px(12.))
-                    .child(
-                        column()
-                            .w_full()
-                            .max_w(px(1024.))
-                            .when(margin, |s| s.pl(px(112.)))
-                            .child(dock),
-                    ),
+                    .px(inset)
+                    .py(px(9.))
+                    .child(column().flex_none().w_full().max_w(px(1200.)).child(dock)),
             );
         } else {
-            let top = if compact {
+            // Anchor to the viewport rather than the editor's current height.
+            // Typing or receiving a transcript never shifts the insertion point.
+            let short = viewport.height < px(565.);
+            let top = if short || self.notice.is_some() {
                 12.
             } else {
-                (f32::from(window.viewport_size().height) * 0.28 - 72.).max(24.)
+                (f32::from(viewport.height) * 0.39 - 124.).max(18.)
             };
             pane = pane.child(
                 column()
                     .id("opening")
                     .overflow_y_scroll()
+                    .min_h_0()
                     .flex_1()
                     .items_center()
-                    .px(px(inset))
+                    .px(inset)
                     .pt(px(top))
-                    .pb(px(if compact { 12. } else { 40. }))
+                    .pb(px(24.))
                     .child(
                         column()
                             .flex_none()
                             .w_full()
-                            .max_w(px(912.))
-                            .gap(px(if compact { 12. } else { 24. }))
-                            .child(heading(if self.key.is_some() {
-                                "Unlisted work"
-                            } else {
-                                "New work"
-                            }))
+                            .max_w(px(720.))
+                            .gap(px(if short { 10. } else { 22. }))
+                            .when(self.key.is_some(), |s| s.child(heading("Unlisted work")))
+                            .when(!short && self.key.is_none(), |s| {
+                                s.child(
+                                    row()
+                                        .justify_center()
+                                        .gap(px(10.))
+                                        .when(show_voice, |s| {
+                                            s.child(row().gap(px(3.)).children(
+                                                [8., 17., 25., 13., 20., 8.].into_iter().map(|h| {
+                                                    div().w(px(3.)).h(px(h)).rounded(px(2.)).bg(
+                                                        rgb(if h > 18. { 0xe2ad0b } else { INK }),
+                                                    )
+                                                }),
+                                            ))
+                                        })
+                                        .child(heading(invitation).font_weight(FontWeight::MEDIUM)),
+                                )
+                            })
                             .child(dock),
                     ),
             );
@@ -342,88 +482,197 @@ impl<P: Port> Render for WorkingPage<P> {
 }
 
 impl<P: Port> WorkingPage<P> {
-    fn header(&self, model: &Model, narrow: bool, rail: bool, cx: &Cx<P>) -> Div {
+    fn toggle_rail(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.rail_focus.is_focused(w) {
+            self.editor.focus(w, cx);
+        }
+        self.rail_hidden = !self.rail_hidden;
+        cx.notify();
+    }
+
+    fn header(&self, model: &Model, width: gpui::Pixels, rail: bool, cx: &Cx<P>) -> Div {
+        let narrow = width < px(646.);
         let task = self.current(model);
         let mut line = row()
             .gap(px(2.))
-            .h(px(60.))
-            .when(!rail && (!narrow || model.tasks().is_empty()), |s| {
-                s.child(brand())
-            });
-        if !rail && (!model.tasks().is_empty() || self.key.is_some()) {
-            line = line.child(button(
-                "work",
-                "Work",
-                true,
-                cx.listener(|p, _, w, cx| {
-                    p.show(Some(Sheet::Work), w, cx);
-                }),
-            ));
+            .pl(px(if rail { 10. } else { LIGHTS }))
+            .pr(px(10.))
+            .h(px(TITLE_HEIGHT))
+            .flex_none();
+        if rail || width >= px(RAIL_MIN) {
+            let title = if rail { "Hide sidebar" } else { "Show sidebar" };
+            line = line.child(
+                tool(
+                    "sidebar",
+                    title,
+                    Glyph::Sidebar,
+                    true,
+                    cx.listener(|p, _, w, cx| p.toggle_rail(w, cx)),
+                )
+                .aria_keyshortcuts("Meta+B")
+                .tooltip(tip(format!("{title}   ⌘B"))),
+            );
+        }
+        if !rail {
+            line = line.child(
+                tool(
+                    "work",
+                    "Work",
+                    Glyph::Search,
+                    true,
+                    cx.listener(|p, _, w, cx| p.show(Some(Sheet::Work), w, cx)),
+                )
+                .aria_keyshortcuts("Meta+K")
+                .tooltip(tip("Search work   ⌘K")),
+            );
+            if width >= px(365.) {
+                line = line.child(
+                    tool(
+                        "new",
+                        "+   New work",
+                        Glyph::New,
+                        true,
+                        cx.listener(|p, _, w, cx| p.go(None, w, cx)),
+                    )
+                    .aria_keyshortcuts("Meta+N")
+                    .tooltip(tip("New work   ⌘N")),
+                );
+            }
         }
         if !self.back.is_empty() || !self.forward.is_empty() {
             line = line
                 .child(
-                    button(
+                    tool(
                         "back",
-                        "‹",
+                        "Back",
+                        Glyph::ChevronLeft,
                         !self.back.is_empty(),
-                        cx.listener(|page, _, w, cx| page.travel(true, w, cx)),
+                        cx.listener(|p, _, w, cx| p.travel(true, w, cx)),
                     )
-                    .aria_label("Back")
-                    .text_size(px(24.)),
+                    .tooltip(tip("Back   ⌘[")),
                 )
                 .child(
-                    button(
+                    tool(
                         "forward",
-                        "›",
+                        "Forward",
+                        Glyph::ChevronRight,
                         !self.forward.is_empty(),
-                        cx.listener(|page, _, w, cx| page.travel(false, w, cx)),
+                        cx.listener(|p, _, w, cx| p.travel(false, w, cx)),
                     )
-                    .aria_label("Forward")
-                    .text_size(px(24.)),
+                    .tooltip(tip("Forward   ⌘]")),
                 );
         }
-        if let Some(task) = task
-            && !narrow
-        {
-            let repo = model.repo(&task.plan.repo);
-            line = line.child(
-                note(format!(
-                    "{} / {} · {}",
-                    repo.map_or(task.plan.repo.as_str(), |r| r.name.as_str()),
-                    &task.plan.base[..8],
-                    repo.map_or("Host", |r| r.location.as_str())
-                ))
-                .truncate(),
+        let mut context = row()
+            .gap(px(5.))
+            .max_w(if narrow { px(480.) } else { width * 0.55 });
+        if let Some(task) = task {
+            let name = model
+                .repo(&task.plan.repo)
+                .map_or(&task.plan.repo, |r| &r.name);
+            context = context
+                .child(icon(Glyph::Folder).text_color(rgb(DIM)))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(if narrow { 85. } else { 170. }))
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(words(name)),
+                )
+                .child(icon(Glyph::Branch).size(px(14.)).text_color(rgb(DIM)))
+                .child(
+                    small()
+                        .min_w_0()
+                        .truncate()
+                        .font_family("Geist Mono")
+                        .text_size(px(12.))
+                        .child(words(&task.branch)),
+                );
+        } else if self.key.is_none() {
+            let target = self.here.draft.target.as_ref();
+            let repo = target.and_then(|(id, _)| model.repo(id));
+            let label = repo.map_or_else(|| "Choose repository".into(), repo_label);
+            let mut select = hit(
+                "repo",
+                label.clone(),
+                true,
+                cx.listener(|p, _, w, cx| p.show(Some(Sheet::Repos), w, cx)),
+            )
+            .tooltip(tip(label))
+            .hover(|s| s.bg(rgb(WASH)))
+            .child(icon(Glyph::Folder).text_color(rgb(DIM)))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(if narrow { 148. } else { 180. }))
+                    .truncate()
+                    .child(
+                        repo.map_or("Choose repository", |r| r.name.as_str())
+                            .to_owned(),
+                    ),
             );
+            if let Some(repo) = repo
+                && repo.base.bytes().any(|digit| digit != b'0')
+            {
+                select = select
+                    .child(icon(Glyph::Branch).size(px(14.)).text_color(rgb(DIM)))
+                    .child(
+                        small()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("Geist Mono")
+                            .text_size(px(12.))
+                            .child(repo.branch.as_deref().unwrap_or("Detached").to_owned()),
+                    );
+            }
+            context = context
+                .child(select.child(icon(Glyph::ChevronDown).size(px(12.)).text_color(rgb(DIM))));
         }
-        let model_label = match self.here.draft.chosen(model) {
-            Some(route) if !narrow => format!("Models · {}", route.name),
-            None if !narrow && model.routes().is_empty() => "Models · Set up".into(),
-            None if !narrow => "Models · Choose".into(),
-            _ => "Models".into(),
-        };
-        let models = button(
+        let mut second = row().pl(px(11.)).pr(px(10.)).pb(px(5.)).gap(px(4.));
+        if narrow {
+            second = second.child(context);
+        } else {
+            line = line.child(context.ml(px(4.)));
+        }
+        let route = self.here.draft.chosen(model);
+        let name = route.map_or_else(
+            || {
+                if model.routes().is_empty() {
+                    "Set up models"
+                } else {
+                    "Choose model"
+                }
+            },
+            |r| r.name.as_str(),
+        );
+        let model_label = format!("Models · {name}");
+        let models = hit(
             "models",
-            model_label,
+            model_label.clone(),
             true,
             cx.listener(|p, _, w, cx| p.show(Some(Sheet::Models), w, cx)),
-        );
+        )
+        .tooltip(tip(model_label))
+        .max_w(px(if narrow { 185. } else { 250. }))
+        .hover(|s| s.bg(rgb(WASH)))
+        .child(icon(Glyph::Layers).text_color(rgb(DIM)))
+        .child(div().min_w_0().truncate().child(name.to_owned()))
+        .child(icon(Glyph::ChevronDown).size(px(12.)).text_color(rgb(DIM)));
         line = line
-            .child(div().flex_1())
-            .child(models.max_w(px(if narrow { 96. } else { 260. })));
-        let mut top = column()
-            .gap_0()
-            .px(px(if narrow { 12. } else { 24. }))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(RULE));
+            .child(drag_area().min_w(px(16.)).flex_1())
+            .child(models);
         if let Some(task) = task {
             let subject = task.binding();
             let stop = task.runs.iter().any(|r| !r.withdrawn)
                 && !task.stop_requested
                 && task.phase != Phase::Applying;
-            let mut state = row().child(note(phase(task)).text_color(rgb(INK)));
+            let mut state = row().gap(px(4.)).flex_none();
+            if !narrow || !stop {
+                state = state
+                    .child(phase_icon(task))
+                    .child(note(phase(task)).text_size(px(12.)).text_color(rgb(INK)));
+            }
             if stop {
                 let available = model.is_live()
                     && !self
@@ -445,22 +694,26 @@ impl<P: Port> WorkingPage<P> {
                             )
                         }),
                     )
+                    .flex_row_reverse()
+                    .gap(px(5.))
+                    .child(icon(Glyph::Stop).size(px(13.)).text_color(rgb(RED)))
                     .flex_none()
                     .text_color(rgb(RED)),
                 );
             }
             if narrow {
-                top = top.child(line);
-                line = row()
-                    .h(px(44.))
-                    .justify_between()
-                    .child(note(&task.plan.repo).truncate())
-                    .child(state);
+                second = second.child(div().flex_1()).child(state);
             } else {
-                line = line.child(state.ml(px(16.)));
+                line = line.child(state.ml(px(10.)));
             }
         }
-        top.child(line)
+        column()
+            .gap_0()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .child(line)
+            .when(narrow, |s| s.child(second))
     }
 
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) {
@@ -488,10 +741,26 @@ impl<P: Port> WorkingPage<P> {
             && !m.control
             && !m.shift
         {
-            self.start_recording(true, w, cx);
-        } else if self.sheet.is_none() && m.secondary(cx) && !e.is_held {
+            let mic = self.port.borrow().microphone();
+            match mic {
+                Microphone::NeedsPermission => self.show(Some(Sheet::Permission), w, cx),
+                Microphone::Ready => self.start_recording(true, w, cx),
+                Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
+                    self.here.details_open = true;
+                    if reason.trim().is_empty() {
+                        self.here.message = Some("Dictation is unavailable.".into());
+                    }
+                }
+                Microphone::Requesting => {}
+            }
+        } else if self.sheet.is_none() && self.workspace_key(e, w, cx) {
+            // Consumed by the focused surface. Suppress the platform default below.
+        } else if self.sheet.is_none() && m.secondary(cx) && !e.is_held && !m.alt && !m.shift {
             match key {
                 "k" => self.show(Some(Sheet::Work), w, cx),
+                "l" if !self.here.draft.oversized() => self.editor.focus(w, cx),
+                "n" => self.go(None, w, cx),
+                "b" if w.viewport_size().width >= px(RAIL_MIN) => self.toggle_rail(w, cx),
                 "[" | "]" => self.travel(key == "[", w, cx),
                 _ => return,
             }
@@ -526,6 +795,9 @@ impl<P: Port> WorkingPage<P> {
     pub(super) fn filter(&mut self, cx: &mut Cx<P>) {
         let live = self.port.borrow();
         let model = live.model();
+        // Host updates and navigation refresh this count. Rendering a draft
+        // should only touch the visible rows, even at the 16k task limit.
+        self.waiting = model.tasks().iter().filter(|task| waits(task)).count();
         let query = if matches!(self.sheet, Some(Sheet::Work)) {
             self.search.text(cx).trim().to_lowercase()
         } else {
@@ -583,47 +855,69 @@ impl<P: Port> WorkingPage<P> {
         let mut rail = column()
             .min_h_0()
             .h_full()
-            .gap(px(4.))
+            .gap_0()
             .when(!sheet, |s| {
-                s.w(px(224.))
+                s.w(px(RAIL_WIDTH))
                     .flex_none()
+                    .bg(rgb(RAIL))
                     .border_r_1()
                     .border_color(rgb(RULE))
-                    .child(row().h(px(60.)).pl(px(22.)).child(brand()))
+                    .child(
+                        drag_area()
+                            .h(px(TITLE_HEIGHT))
+                            .flex_none()
+                            .pl(px(LIGHTS))
+                            .child(brand()),
+                    )
             })
-            .when(sheet, |s| s.child(self.search.element()))
-            .child(
-                button(
-                    "new",
-                    "+   New work",
-                    true,
-                    cx.listener(|p, _, w, cx| p.go(None, w, cx)),
-                )
-                .justify_start()
-                .mx(px(10.)),
-            );
+            .when(sheet, |s| s.child(self.search.element()));
+        let mut nav = column().gap(px(2.)).p(px(8.)).flex_none().child(
+            hit(
+                "new",
+                "+   New work",
+                true,
+                cx.listener(|p, _, w, cx| p.go(None, w, cx)),
+            )
+            .aria_keyshortcuts("Meta+N")
+            .justify_start()
+            .h(px(34.))
+            .gap(px(10.))
+            .when(!sheet && self.key.is_none(), |s| s.bg(rgb(SELECTED)))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(icon(Glyph::New))
+            .child("New work")
+            .child(div().flex_1())
+            .child(small().text_size(px(12.)).child("⌘N")),
+        );
         if !sheet {
-            rail = rail.child(
-                button(
+            nav = nav.child(
+                hit(
                     "search",
-                    "Search       ⌘K",
+                    "Search work",
                     true,
                     cx.listener(|p, _, w, cx| p.show(Some(Sheet::Work), w, cx)),
                 )
+                .aria_keyshortcuts("Meta+K")
                 .justify_start()
-                .mx(px(10.))
-                .aria_keyshortcuts("Meta+K"),
+                .h(px(34.))
+                .gap(px(10.))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(icon(Glyph::Search))
+                .child("Search")
+                .child(div().flex_1())
+                .child(small().text_size(px(12.)).child("⌘K")),
             );
         }
-        rail = rail.child(
-            button(
+        let filtering = self.needs_you;
+        let prompt = if filtering {
+            "Show all work"
+        } else {
+            "Needs you"
+        };
+        nav = nav.child(
+            hit(
                 "needs",
-                if self.needs_you {
-                    "Show all work".into()
-                } else {
-                    let waiting = model.tasks().iter().filter(|task| waits(task));
-                    format!("Needs you · {}", waiting.count())
-                },
+                format!("{prompt} · {}", self.waiting),
                 true,
                 cx.listener(|p, _, _, cx| {
                     p.needs_you = !p.needs_you;
@@ -633,96 +927,197 @@ impl<P: Port> WorkingPage<P> {
                 }),
             )
             .justify_start()
-            .mx(px(10.)),
+            .h(px(34.))
+            .gap(px(10.))
+            .when(filtering, |s| s.bg(rgb(SELECTED)))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(icon(Glyph::Inbox))
+            .child(prompt)
+            .child(div().flex_1())
+            .child(
+                small()
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .text_size(px(12.))
+                    .when(self.waiting > 0, |s| s.bg(rgb(YELLOW)).text_color(rgb(INK)))
+                    .child(self.waiting.to_string()),
+            ),
+        );
+        rail = rail.child(nav);
+        let list_title = if sheet {
+            "Results"
+        } else if filtering {
+            "Needs you"
+        } else {
+            "Work"
+        };
+        rail = rail.child(
+            row()
+                .mx(px(16.))
+                .pt(px(13.))
+                .pb(px(8.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .justify_between()
+                .child(
+                    small()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(list_title),
+                )
+                .child(small().text_size(px(12.)).child(count.to_string())),
         );
         if count == 0 {
-            return rail.child(note("No matching work").m(px(20.)));
+            let message = if sheet {
+                "No matching work"
+            } else if filtering {
+                "Nothing needs your attention"
+            } else if model.is_live() {
+                "No work yet"
+            } else {
+                "No work loaded"
+            };
+            rail = rail
+                .child(note(message).mx(px(16.)).mt(px(6.)))
+                .child(div().flex_1());
+        } else {
+            rail = rail.child(
+                div()
+                    .id("rail")
+                    .role(Aria::List)
+                    .aria_label("Work")
+                    .track_focus(&self.rail_focus)
+                    .mx(px(8.))
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        uniform_list(
+                            "tasks",
+                            count,
+                            cx.processor(move |page, range: Range<usize>, w, cx| {
+                                let live = page.port.borrow();
+                                let model = live.model();
+                                let searching = sheet && page.search.focused(w, cx);
+                                let choosing = page.rail_focus.is_focused(w) || searching;
+                                range
+                                    .filter_map(|ix| {
+                                        let task = page.rail_task(model, ix)?;
+                                        let id = task.id.clone();
+                                        let active = page.key.as_ref() == Some(&id);
+                                        let focused = choosing && page.rail_cursor == ix;
+                                        let title = task
+                                            .text
+                                            .lines()
+                                            .find(|s| !s.trim().is_empty())
+                                            .unwrap_or(&task.id);
+                                        let repo = model
+                                            .repo(&task.plan.repo)
+                                            .map_or(&task.plan.repo, |r| &r.name);
+                                        let status = task.problem.as_deref().map_or_else(
+                                            || phase(task).into(),
+                                            |code| Problem::of(code).what,
+                                        );
+                                        let detail = format!("{repo} · {status}");
+                                        Some(
+                                            row()
+                                                .id(format!("task-{id}"))
+                                                .h(px(54.))
+                                                .gap(px(8.))
+                                                .role(Aria::ListItem)
+                                                .aria_label(format!("{title}, {detail}"))
+                                                .aria_selected(if searching {
+                                                    focused
+                                                } else {
+                                                    active
+                                                })
+                                                .aria_position_in_set(ix + 1)
+                                                .aria_size_of_set(count)
+                                                .px(px(8.))
+                                                .rounded(px(5.))
+                                                .border_1()
+                                                .border_color(gpui::transparent_black())
+                                                .when(active, |s| s.bg(rgb(SELECTED)))
+                                                .when(focused, |s| {
+                                                    s.border_color(rgb(INK))
+                                                        .aria_active_descendant()
+                                                })
+                                                .cursor_pointer()
+                                                .tooltip(tip(title.to_owned()))
+                                                .hover(|s| s.bg(rgb(HOVER)))
+                                                .child(phase_icon(task))
+                                                .child(
+                                                    column()
+                                                        .flex_1()
+                                                        .gap(px(1.))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(13.))
+                                                                .line_height(px(18.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .child(title.to_owned()),
+                                                        )
+                                                        .child(
+                                                            small()
+                                                                .truncate()
+                                                                .text_size(px(12.))
+                                                                .line_height(px(17.))
+                                                                .child(detail),
+                                                        ),
+                                                )
+                                                .on_click(cx.listener(move |page, _, w, cx| {
+                                                    page.rail_cursor = ix;
+                                                    page.go(Some(id.clone()), w, cx);
+                                                })),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .size_full()
+                        .track_scroll(&self.rail),
+                    ),
+            );
         }
-        rail.child(
-            div()
-                .id("rail")
-                .role(Aria::List)
-                .aria_label("Work")
-                .track_focus(&self.rail_focus)
-                .min_h_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(
-                    uniform_list(
-                        "tasks",
-                        count,
-                        cx.processor(move |page, range: Range<usize>, w, cx| {
-                            let live = page.port.borrow();
-                            let model = live.model();
-                            range
-                                .filter_map(|ix| {
-                                    let task = page.rail_task(model, ix)?;
-                                    let id = task.id.clone();
-                                    let active = page.key.as_ref() == Some(&id);
-                                    let searching = sheet && page.search.focused(w, cx);
-                                    let focused = (page.rail_focus.is_focused(w) || searching)
-                                        && page.rail_cursor == ix;
-                                    let title = task
-                                        .text
-                                        .lines()
-                                        .find(|s| !s.trim().is_empty())
-                                        .unwrap_or(&task.id);
-                                    let repo = model
-                                        .repo(&task.plan.repo)
-                                        .map_or(&task.plan.repo, |r| &r.name);
-                                    let detail = format!(
-                                        "{} · {}",
-                                        repo,
-                                        task.problem
-                                            .as_deref()
-                                            .map_or(phase(task).into(), |code| {
-                                                Problem::of(code).what
-                                            })
-                                    );
-                                    Some(
-                                        column()
-                                            .id(format!("task-{id}"))
-                                            .h(px(64.))
-                                            .gap(px(3.))
-                                            .role(Aria::ListItem)
-                                            .aria_label(format!("{title}, {detail}"))
-                                            .aria_selected(if searching { focused } else { active })
-                                            .aria_position_in_set(ix + 1)
-                                            .aria_size_of_set(count)
-                                            .justify_center()
-                                            .px(px(18.))
-                                            .border_l_2()
-                                            .border_color(rgb(PAPER))
-                                            .when(active, |s| {
-                                                s.border_color(rgb(INK)).bg(rgb(WASH))
-                                            })
-                                            .when(focused, |s| {
-                                                s.border_2()
-                                                    .border_color(rgb(INK))
-                                                    .aria_active_descendant()
-                                            })
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(WASH)))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(title.to_owned()),
-                                            )
-                                            .child(small().truncate().child(detail))
-                                            .on_click(cx.listener(move |page, _, w, cx| {
-                                                page.rail_cursor = ix;
-                                                page.go(Some(id.clone()), w, cx);
-                                            })),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        }),
+        if !sheet {
+            let host = match model.status() {
+                Status::Syncing => "Connecting",
+                Status::Stale(_) => "Out of date",
+                Status::Live => "Connected",
+                _ => "Offline",
+            };
+            let target = self
+                .here
+                .draft
+                .target
+                .as_ref()
+                .and_then(|(id, _)| model.repo(id));
+            rail = rail.child(
+                row()
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(16.))
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .child(icon(Glyph::Device).text_color(rgb(DIM)))
+                    .child(
+                        note(target.map_or("Host", |repo| repo.location.as_str()))
+                            .text_size(px(12.))
+                            .truncate(),
                     )
-                    .size_full()
-                    .track_scroll(&self.rail),
-                ),
-        )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded(px(3.))
+                            .bg(rgb(if model.is_live() { GREEN } else { DIM })),
+                    )
+                    .child(note(host).text_size(px(12.)).flex_none()),
+            );
+        }
+        rail
     }
 
     fn sheet_view(&self, sheet: &Sheet, model: &Model, cx: &Cx<P>) -> Div {
@@ -733,23 +1128,39 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Permission => "Dictation on this device",
             Sheet::Confirm(_) => "Create local branch",
         };
-        let mut body = column().gap(px(16.)).w_full().max_w(px(744.)).child(
+        let frame = column().size_full().gap_0().items_center().child(
+            drag_area()
+                .h(px(TITLE_HEIGHT))
+                .w_full()
+                .flex_none()
+                .pl(px(LIGHTS))
+                .border_b_1()
+                .border_color(rgb(RULE))
+                .child(brand()),
+        );
+        let mut body = column().gap(px(16.)).w_full().max_w(px(710.)).child(
             row()
                 .justify_between()
                 .flex_wrap()
                 .child(heading(title).track_focus(&self.heading))
-                .child(button(
-                    "close",
-                    "Back",
-                    true,
-                    cx.listener(|page, _, w, cx| {
-                        page.show(None, w, cx);
-                    }),
-                )),
+                .child(
+                    button(
+                        "close",
+                        "Back",
+                        true,
+                        cx.listener(|page, _, w, cx| {
+                            page.show(None, w, cx);
+                        }),
+                    )
+                    .aria_keyshortcuts("Escape")
+                    .child(keycap("Esc")),
+                ),
         );
         if matches!(sheet, Sheet::Work) {
-            return column().size_full().p(px(20.)).items_center().child(
-                body.h_full()
+            return frame.child(
+                body.flex_1()
+                    .min_h_0()
+                    .p(px(18.))
                     .child(self.rail_view(model, true, cx).flex_1()),
             );
         }
@@ -884,28 +1295,316 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Confirm(open) => body = body.child(self.confirmation(open, cx)),
             Sheet::Work => {}
         }
-        column().size_full().items_center().child(
+        frame.child(
             column()
                 .id("sheet")
                 .role(Aria::Dialog)
                 .aria_label(title)
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h_0()
                 .items_center()
                 .overflow_y_scroll()
-                .px(px(20.))
-                .py(px(40.))
+                .px(px(18.))
+                .py(px(24.))
                 .child(body.flex_none()),
         )
+    }
+
+    /// The host is the source of truth for microphone permission and capture.
+    /// A key release stops only a capture begun by holding that key.
+    fn microphone_button(
+        &self,
+        model: &Model,
+        mic: &Microphone,
+        narrow: bool,
+        cx: &Cx<P>,
+    ) -> Stateful<Div> {
+        let marked = self.editor.marked(cx);
+        let draft = &self.here.draft;
+        let task = self.current(model);
+        let listening = self.recording.is_some();
+        let permission = *mic == Microphone::NeedsPermission;
+        let off = matches!(mic, Microphone::Unavailable(_) | Microphone::Denied(_));
+        let (title, enabled, hint) = if let Some(r) = &self.recording {
+            if r.stopping {
+                ("Ending…", false, "Waiting for the microphone to stop.")
+            } else {
+                (
+                    "Stop listening",
+                    true,
+                    if r.held {
+                        "Release F8 or activate to finish dictation."
+                    } else {
+                        "Finish dictation and review the draft."
+                    },
+                )
+            }
+        } else {
+            match mic {
+                Microphone::NeedsPermission => (
+                    "Turn on microphone",
+                    !marked,
+                    if marked {
+                        "Finish editing this phrase before requesting access."
+                    } else {
+                        "Review on-device dictation before granting microphone access."
+                    },
+                ),
+                Microphone::Ready if self.here.transcript.is_some() => (
+                    "Dictate",
+                    false,
+                    "Insert or discard the previous transcript first.",
+                ),
+                Microphone::Ready if marked => (
+                    "Dictate",
+                    false,
+                    "Finish editing this phrase before dictating.",
+                ),
+                Microphone::Ready
+                    if self.key.is_some() && task.is_none_or(|t| !draft.bound_to(t)) =>
+                {
+                    (
+                        "Dictate",
+                        false,
+                        "Review the current revision before dictating.",
+                    )
+                }
+                Microphone::Ready => (
+                    "Dictate",
+                    true,
+                    "Click to dictate or hold F8. Review the draft before sending.",
+                ),
+                Microphone::Requesting => {
+                    ("Requesting…", false, "Waiting for microphone permission.")
+                }
+                Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
+                    let reason = if !reason.trim().is_empty() {
+                        reason.as_str()
+                    } else if matches!(mic, Microphone::Denied(_)) {
+                        "Microphone access was denied."
+                    } else {
+                        "Dictation is unavailable."
+                    };
+                    ("Mic off", false, reason)
+                }
+            }
+        };
+        let glyph = if listening {
+            Glyph::Stop
+        } else if off {
+            Glyph::MicOff
+        } else {
+            Glyph::Mic
+        };
+        let color = if listening {
+            RED
+        } else if enabled {
+            INK
+        } else {
+            DIM
+        };
+        let text = match (title, narrow) {
+            ("Turn on microphone", true) => "Enable mic",
+            ("Stop listening", true) => "Stop mic",
+            _ => title,
+        };
+        let mic = hit(
+            "dictate",
+            title,
+            enabled,
+            cx.listener(move |p, _, w, cx| {
+                if listening {
+                    p.stop_recording();
+                    cx.notify();
+                } else if permission {
+                    p.show(Some(Sheet::Permission), w, cx);
+                } else {
+                    p.start_recording(false, w, cx);
+                }
+            }),
+        )
+        .flex_none()
+        .px(px(if narrow { 7. } else { 10. }))
+        .aria_description(hint.to_owned())
+        .tooltip(tip(hint.to_owned()))
+        .child(icon(glyph).size(px(18.)).text_color(rgb(color)))
+        .child(text)
+        .when(!listening && enabled, |s| s.aria_keyshortcuts("F8"))
+        .when(!listening && enabled && !permission, |s| {
+            s.child(keycap(if narrow { "F8" } else { "Hold F8" }))
+        });
+        if listening {
+            mic.text_color(rgb(RED))
+                .bg(rgb(0xffe6df))
+                .border_color(rgb(RED))
+                .hover(|s| s.bg(rgb(0xffd6cb)))
+        } else if enabled && task.is_none() && draft.text.trim().is_empty() {
+            primary(mic, true).px(px(11.)).h(px(35.))
+        } else if enabled {
+            mic.bg(rgb(0xffefae))
+                .border_color(rgb(0xead17c))
+                .hover(|s| s.bg(rgb(YELLOW)))
+        } else {
+            mic.text_color(rgb(DIM)).bg(rgb(WASH))
+        }
+    }
+
+    fn request_details(&self, model: &Model, mic: &Microphone, narrow: bool, cx: &Cx<P>) -> Div {
+        let draft = &self.here.draft;
+        let task = self.current(model);
+        let mut summary = String::from("Details");
+        let mut details = Vec::new();
+        if let Some((id, base)) = &draft.target {
+            if let Some(repo) = model.repo(id) {
+                if task.is_none() && repo.base == *base {
+                    summary = if repo.excluded == 0 {
+                        "Isolated copy".to_owned()
+                    } else if narrow {
+                        format!("{} excluded", repo.excluded)
+                    } else {
+                        format!("Isolated copy · {}", left_out(repo))
+                    };
+                }
+                details.push(format!("{} · {} · Base {base}", repo.name, repo.location));
+                if task.is_none() && repo.base == *base && repo.excluded != 0 {
+                    details.push(left_out(repo));
+                }
+            } else {
+                details.push(format!("{id} · Base {base}"));
+            }
+        }
+        if let Some(t) = task {
+            details.push(format!("Branch · {}", t.branch));
+        }
+        if let Some(route) = draft.chosen(model) {
+            details.push(terms(route));
+        }
+        if let Microphone::Denied(reason) | Microphone::Unavailable(reason) = mic
+            && !reason.trim().is_empty()
+        {
+            details.push(reason.clone());
+        }
+        let open = self.here.details_open;
+        let mut line = row().gap(px(4.)).justify_between();
+        if !details.is_empty() {
+            let label = if open { "Hide details" } else { "Show details" };
+            let full = details.join("\n");
+            let detail = hit(
+                "details",
+                label,
+                true,
+                cx.listener(|p, _, _, cx| {
+                    p.here.details_open = !p.here.details_open;
+                    cx.notify();
+                }),
+            )
+            .aria_expanded(open)
+            .aria_description(full.clone())
+            .tooltip(tip(full))
+            .px(px(4.))
+            .h(px(25.))
+            .gap(px(4.))
+            .text_color(rgb(DIM))
+            .text_size(px(12.))
+            .hover(|s| s.bg(rgb(WASH)))
+            .child(
+                icon(if open {
+                    Glyph::ChevronDown
+                } else {
+                    Glyph::ChevronRight
+                })
+                .size(px(13.))
+                .text_color(rgb(DIM)),
+            )
+            .child(div().truncate().min_w_0().child(summary));
+            line = line.child(detail);
+        }
+        if let Some(task) = task {
+            if draft.bound_to(task) {
+                let changed = task.text != draft.text;
+                let revision = task.revision;
+                let expected = task.binding();
+                if changed {
+                    line = line
+                        .child(
+                            note(format!("Unsent · r{revision}"))
+                                .text_size(px(12.))
+                                .text_color(rgb(GOLD))
+                                .flex_none(),
+                        )
+                        .child(
+                            button(
+                                "restore",
+                                "Discard edits",
+                                true,
+                                cx.listener(move |p, _, w, cx| p.resolve(&expected, false, w, cx)),
+                            )
+                            .h(px(25.))
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .flex_none(),
+                        );
+                } else {
+                    line = line.child(
+                        button(
+                            "edit-request",
+                            format!("r{revision} · Full instruction"),
+                            true,
+                            cx.listener(|p, _, w, cx| p.editor.focus(w, cx)),
+                        )
+                        .h(px(25.))
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .aria_keyshortcuts("Meta+L")
+                        .tooltip(tip("Edit the complete instruction   ⌘L"))
+                        .child(keycap("⌘L")),
+                    );
+                }
+            }
+        } else if matches!(self.here.storage, Some((_, Storage::Saved))) && !draft.text.is_empty() {
+            line = line.child(
+                row()
+                    .gap(px(3.))
+                    .flex_none()
+                    .child(icon(Glyph::Check).size(px(14.)).text_color(rgb(GREEN)))
+                    .child(
+                        note(if narrow {
+                            "Saved"
+                        } else {
+                            "Saved on this device"
+                        })
+                        .text_size(px(12.)),
+                    ),
+            );
+        } else if !narrow && matches!(mic, Microphone::Ready | Microphone::NeedsPermission) {
+            line = line.child(note("On-device dictation").text_size(px(12.)));
+        }
+        let mut panel = column().gap(px(3.)).child(line);
+        if open && !details.is_empty() {
+            panel = panel.child(
+                column()
+                    .gap(px(3.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(4.))
+                    .bg(rgb(WASH))
+                    .children(
+                        details
+                            .into_iter()
+                            .map(|detail| note(detail).text_size(px(12.))),
+                    ),
+            );
+        }
+        panel
     }
 
     fn composer(&self, model: &Model, mic: Microphone, narrow: bool, cx: &Cx<P>) -> Div {
         let task = self.current(model);
         let draft = &self.here.draft;
         let blocked = self.blocked(model, cx);
-        let mut body = column()
-            .gap(px(if task.is_some() || narrow { 8. } else { 16. }))
-            .w_full()
-            .flex_none();
+        let mut body = column().gap(px(5.)).w_full().flex_none();
         if draft.oversized() {
             return body
                 .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
@@ -942,42 +1641,11 @@ impl<P: Port> WorkingPage<P> {
                             ))
                         }),
                 );
-            } else {
-                let changed = task.text != draft.text;
-                let label = if changed {
-                    "Correction · Not sent yet"
-                } else {
-                    "Full instruction"
-                };
-                let expected = task.binding();
-                body = body.child(
-                    row()
-                        .justify_between()
-                        .child(
-                            note(format!("r{revision}   /   {label}"))
-                                .min_w_0()
-                                .flex_1(),
-                        )
-                        .when(changed, |s| {
-                            s.child(
-                                button(
-                                    "restore",
-                                    "Discard edits",
-                                    true,
-                                    cx.listener(move |p, _, w, cx| {
-                                        p.resolve(&expected, false, w, cx)
-                                    }),
-                                )
-                                .flex_none(),
-                            )
-                        }),
-                );
             }
             if let Some(reference) = &draft.line {
                 body = body.child(self.reference(reference, task, cx));
             }
         }
-        body = body.child(self.editor.element());
         if let Some(transcript) = &self.here.transcript {
             body = body.child(
                 column()
@@ -985,7 +1653,13 @@ impl<P: Port> WorkingPage<P> {
                     .border_color(rgb(INK))
                     .pl(px(12.))
                     .child(note("Transcript · Review before inserting"))
-                    .child(words(transcript))
+                    .child(
+                        div()
+                            .id("transcript")
+                            .max_h(px(100.))
+                            .overflow_y_scroll()
+                            .child(words(transcript)),
+                    )
                     .child(
                         row()
                             .flex_wrap()
@@ -1015,138 +1689,6 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
-        let mut bar = row().flex_wrap().w_full().gap(px(6.));
-        if self.key.is_none() {
-            let label = draft
-                .target
-                .as_ref()
-                .and_then(|(id, _)| model.repo(id))
-                .map_or_else(|| "Choose repository".to_owned(), repo_label);
-            let select = button(
-                "repo",
-                label,
-                true,
-                cx.listener(|p, _, w, cx| {
-                    p.show(Some(Sheet::Repos), w, cx);
-                }),
-            )
-            .border_color(rgb(EDGE))
-            .max_w_full();
-            if narrow {
-                body = body.child(select);
-            } else {
-                bar = bar.child(select);
-            }
-        }
-        let mut mic_note = None;
-        let permission = mic == Microphone::NeedsPermission;
-        let (label, enabled, guidance) = if let Some(r) = &self.recording {
-            let state = if r.stopping {
-                "Ending dictation"
-            } else if r.listening {
-                "Listening on this device"
-            } else {
-                "Starting microphone"
-            };
-            mic_note = Some(if r.partial.is_empty() || r.moved {
-                state.into()
-            } else {
-                format!("{state} · {}", r.partial)
-            });
-            if r.stopping {
-                ("Ending…", false, "Waiting for the microphone to stop.")
-            } else {
-                let help = if r.held {
-                    "Release F8 or activate to finish dictation."
-                } else {
-                    "Activate to finish dictation and review the draft."
-                };
-                (
-                    if narrow { "Stop mic" } else { "Stop listening" },
-                    true,
-                    help,
-                )
-            }
-        } else {
-            match &mic {
-                Microphone::NeedsPermission => (
-                    if narrow {
-                        "Enable mic"
-                    } else {
-                        "Turn on microphone"
-                    },
-                    !self.editor.marked(cx),
-                    if self.editor.marked(cx) {
-                        "Finish editing this phrase before requesting access."
-                    } else {
-                        "Review on-device dictation before granting microphone access."
-                    },
-                ),
-                Microphone::Ready if self.here.transcript.is_some() => (
-                    "Dictate",
-                    false,
-                    "Insert or discard the previous transcript first.",
-                ),
-                Microphone::Ready if self.editor.marked(cx) => (
-                    "Dictate",
-                    false,
-                    "Finish editing this phrase before dictating.",
-                ),
-                Microphone::Ready
-                    if self.key.is_some() && task.is_none_or(|t| !draft.bound_to(t)) =>
-                {
-                    (
-                        "Dictate",
-                        false,
-                        "Review the current revision before dictating.",
-                    )
-                }
-                Microphone::Ready => (
-                    if narrow {
-                        "Dictate"
-                    } else {
-                        "Dictate   ·   Hold F8"
-                    },
-                    true,
-                    "Activate to start dictation or hold F8 to speak.",
-                ),
-                Microphone::Requesting => (
-                    if narrow {
-                        "Requesting…"
-                    } else {
-                        "Waiting for access"
-                    },
-                    false,
-                    "Waiting for microphone permission.",
-                ),
-                Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
-                    let reason = if !reason.trim().is_empty() {
-                        reason.as_str()
-                    } else if matches!(mic, Microphone::Denied(_)) {
-                        "Microphone access was denied."
-                    } else {
-                        "Dictation is unavailable."
-                    };
-                    mic_note = Some(reason.to_owned());
-                    ("Mic off", false, reason)
-                }
-            }
-        };
-        let listening = self.recording.is_some();
-        let microphone = button("dictate", label, enabled, cx.listener(move |p, _, w, cx| {
-            if listening {
-                p.stop_recording();
-                cx.notify();
-            } else if permission {
-                p.show(Some(Sheet::Permission), w, cx);
-            } else {
-                p.start_recording(false, w, cx);
-            }
-        })).flex_row_reverse().flex_none().aria_description(guidance.to_owned())
-            .when(!listening && enabled && !permission, |s| s.aria_keyshortcuts("F8"))
-            .child(svg().size(px(19.)).text_color(rgb(if listening { RED } else if enabled { INK } else { DIM }))
-                .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="black" stroke-width="1.85" stroke-linecap="round" fill="none"><rect x="8.5" y="2" width="7" height="12" rx="3.5"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6"/></svg>"#))
-            .when(listening, |s| s.text_color(rgb(RED)).border_color(rgb(RED)));
         let label = match task {
             Some(t)
                 if t.text == draft.text && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
@@ -1161,40 +1703,99 @@ impl<P: Port> WorkingPage<P> {
             "submit",
             label,
             enabled,
-            cx.listener(|page, _, _, cx| page.submit(cx)),
+            cx.listener(|p, _, _, cx| p.submit(cx)),
         )
-        .aria_keyshortcuts("Meta+Enter");
+        .aria_keyshortcuts("Meta+Enter")
+        .when(!narrow, |s| s.child(keycap("⌘↵")))
+        .when(narrow && task.is_none(), |s| {
+            s.child(icon(Glyph::ArrowUp).text_color(rgb(if enabled { INK } else { DIM })))
+        });
         let submit = if let Some(reason) = blocked {
-            submit.aria_description(reason)
-        } else {
             submit
-        };
-        let submit = if enabled || task.is_none() {
-            primary(submit, enabled)
+                .aria_description(reason.to_owned())
+                .tooltip(tip(reason.to_owned()))
         } else {
-            submit.text_color(rgb(DIM))
+            submit.tooltip(tip(format!("{label}   ⌘↵")))
         };
-        body = body.child(
-            bar.child(div().flex_1())
-                .child(microphone)
-                .child(submit.flex_none()),
-        );
-        let mut notices = Vec::new();
-        if let Some((_, status)) = &self.here.storage {
-            match status {
-                Storage::Failed(message) => {
-                    notices.push(note(format!("Draft not saved · {message}")).text_color(rgb(RED)))
-                }
-                Storage::Saved
-                    if !draft.text.is_empty() && task.is_none_or(|t| t.text != draft.text) =>
-                {
-                    notices.push(note("Saved on this device"))
-                }
-                _ => {}
-            }
+        let submit = if enabled {
+            primary(submit, true)
+        } else {
+            submit.text_color(rgb(DIM)).bg(rgb(WASH)).flex_none()
+        };
+        let mut bar = row()
+            .w_full()
+            .flex_wrap()
+            .gap(px(4.))
+            .px(px(if narrow { 6. } else { 9. }))
+            .child(self.microphone_button(model, &mic, narrow, cx));
+        if !narrow
+            && task.is_none()
+            && let Microphone::Denied(reason) | Microphone::Unavailable(reason) = &mic
+        {
+            bar = bar.child(
+                note(reason)
+                    .text_size(px(12.))
+                    .min_w_0()
+                    .truncate()
+                    .flex_1(),
+            );
+        } else {
+            bar = bar.child(div().flex_1());
         }
-        if let Some(status) = mic_note {
-            notices.push(note(status).when(listening, |s| s.text_color(rgb(RED))));
+        bar = bar.child(
+            submit
+                .when(narrow, |s| s.px(px(8.)))
+                .when(task.is_none(), |s| s.h(px(35.))),
+        );
+        let mut frame = column()
+            .w_full()
+            .flex_none()
+            .gap(px(if task.is_some() { 6. } else { 10. }))
+            .pt(px(if task.is_some() { 8. } else { 12. }))
+            .pb(px(if task.is_some() { 7. } else { 9. }))
+            .rounded(px(if task.is_some() { 7. } else { 10. }))
+            .bg(rgb(SHEET))
+            .border_1()
+            .border_color(rgb(if self.recording.is_some() { RED } else { EDGE }))
+            .child(self.editor.element());
+        if let Some(r) = &self.recording {
+            let state = if r.stopping {
+                "Ending dictation"
+            } else if r.listening && r.held {
+                "Listening · Release F8 to finish"
+            } else if r.listening {
+                "Listening on this device"
+            } else {
+                "Starting microphone"
+            };
+            let mut status = column().gap(px(3.)).px(px(12.)).child(
+                row()
+                    .gap(px(6.))
+                    .child(div().flex_none().size(px(7.)).rounded(px(4.)).bg(rgb(RED)))
+                    .child(
+                        note(state)
+                            .text_color(rgb(RED))
+                            .font_weight(FontWeight::MEDIUM),
+                    ),
+            );
+            if !r.partial.is_empty() && !r.moved {
+                // Preserve the full transcript in the speech state. Keep the
+                // most recent words beside Stop during long utterances.
+                let limit = if narrow { 68 } else { 150 };
+                let latest = match r.partial.char_indices().rev().nth(limit) {
+                    Some((i, _)) => format!("…{}", &r.partial[i..]),
+                    None => r.partial.clone(),
+                };
+                status = status.child(div().line_clamp(2).child(words(latest)));
+            }
+            frame = frame.child(status);
+        }
+        body = body
+            .child(frame.child(bar))
+            .child(self.request_details(model, &mic, narrow, cx));
+        let mut notices = Vec::new();
+        if let Some((_, Storage::Failed(message))) = &self.here.storage {
+            notices.push(note(format!("Draft not saved · {message}")).text_color(rgb(RED)));
         }
         if let Some(message) = &self.here.message {
             notices.push(
@@ -1226,25 +1827,17 @@ impl<P: Port> WorkingPage<P> {
                     && task.is_none_or(|t| {
                         draft.text != t.text || matches!(t.phase, Phase::Failed | Phase::Stopped)
                     }));
-            if needs_detail && self.here.message.as_deref() != Some(reason) {
+            if needs_detail
+                && self.recording.is_none()
+                && self.here.transcript.is_none()
+                && self.here.message.as_deref() != Some(reason)
+            {
                 notices.push(note(reason));
             }
         } else if task.is_some() {
             notices.push(note(
                 "Replaces the full instruction and stops earlier runs.",
             ));
-        }
-        if let Some((id, base)) = &draft.target
-            && task.is_none()
-            && let Some(repo) = model.repo(id)
-        {
-            notices.push(note(format!(
-                "Isolated copy · Base {base} · {}",
-                left_out(repo)
-            )));
-        }
-        if let Some(route) = draft.chosen(model) {
-            notices.push(note(terms(route)));
         }
         if !notices.is_empty() {
             body = body.child(column().gap(px(4.)).children(notices));

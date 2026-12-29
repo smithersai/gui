@@ -1,0 +1,689 @@
+//! Native, bounded readers for one file, the exact patch, and a check or review log.
+
+use super::*;
+use crate::patch::{File, Kind};
+use gpui::{HighlightStyle, ListHorizontalSizingBehavior, StyledText, uniform_list};
+
+const ROW: f32 = 23.;
+const CANVAS: u32 = 0xfffefa;
+const PLUS: u32 = 0xe6f4e9;
+const MINUS: u32 = 0xfbe9e5;
+const FOCUS: u32 = 0xffefb6;
+
+fn counts(file: &File) -> Div {
+    row()
+        .gap(px(6.))
+        .flex_none()
+        .text_size(px(12.))
+        .font_family("Geist Mono")
+        .child(
+            div()
+                .text_color(rgb(GREEN))
+                .child(words(format!("+{}", file.added))),
+        )
+        .child(
+            div()
+                .text_color(rgb(RED))
+                .child(words(format!("−{}", file.removed))),
+        )
+}
+
+fn number(n: u32) -> String {
+    if n == 0 {
+        "    ".into()
+    } else {
+        format!("{n:>4}")
+    }
+}
+
+// Text is never passed to a terminal interpreter. Make carriage returns, escape and direction
+// controls visible instead of allowing them to reorder a line or conceal part of a file name.
+pub(crate) fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\r' => out.push('␍'),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => out.extend(c.escape_unicode()),
+            _ if c.is_control() => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// A small lexer for single-row source hints. A token can only affect foreground color, never
+// spelling, byte offsets or the next line. The retained exact patch is the source of citations.
+fn tokens(text: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+    let bytes = text.as_bytes();
+    let mut highlights = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        i += 1;
+        let tint = match b {
+            b'/' if bytes.get(i) == Some(&b'/') => {
+                i = bytes.len();
+                DIM
+            }
+            b'"' | b'\'' | b'`' => {
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    i += 1;
+                    if c == b'\\' && i < bytes.len() {
+                        i += 1;
+                    } else if c == b {
+                        break;
+                    }
+                }
+                0x87530a
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_hexdigit() || matches!(bytes[i], b'.' | b'_' | b'x'))
+                {
+                    i += 1;
+                }
+                0x8f3b1b
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                match &text[start..i] {
+                    "async" | "await" | "class" | "const" | "def" | "else" | "enum" | "export"
+                    | "false" | "fn" | "for" | "from" | "function" | "if" | "impl" | "import"
+                    | "in" | "interface" | "let" | "match" | "mod" | "mut" | "new" | "null"
+                    | "pub" | "return" | "self" | "static" | "struct" | "true" | "type" | "use"
+                    | "var" | "while" | "yield" => 0x6a4488,
+                    _ if bytes.get(i) == Some(&b'(') => 0x175990,
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        highlights.push((
+            start..i,
+            HighlightStyle {
+                color: Some(rgb(tint).into()),
+                ..Default::default()
+            },
+        ));
+    }
+    highlights
+}
+
+impl<P: Port> WorkingPage<P> {
+    pub(super) fn change(&self, diff: &Diff, wide: bool, focused: bool, cx: &Cx<P>) -> Div {
+        if diff.len() == 0 {
+            return note("No diff lines.");
+        }
+        let reader = &self.here.reader;
+        let exact = reader.exact;
+        let selected = reader.file.min(diff.files.len().saturating_sub(1));
+        let file = diff.files.get(selected);
+        let many = diff.files.len() > 1;
+        let files = many && reader.show_files.unwrap_or(wide);
+        let mut tools = row()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(3.))
+            .flex_wrap()
+            .bg(rgb(WASH))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .flex_none();
+        if many {
+            tools = tools.child(
+                button(
+                    "files",
+                    format!("Files ({})", diff.files.len()),
+                    true,
+                    cx.listener(move |p, _, w, cx| {
+                        p.here.reader.show_files = Some(!files);
+                        w.focus(
+                            if files {
+                                &p.diff_focus
+                            } else {
+                                &p.workspace.file_focus
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }),
+                )
+                .aria_expanded(files)
+                .child(
+                    icon(if files {
+                        Glyph::ChevronDown
+                    } else {
+                        Glyph::ChevronRight
+                    })
+                    .size(px(13.)),
+                ),
+            );
+        }
+        let path = file.map_or("Exact patch".into(), |f| visible(&f.path));
+        tools = tools.child(
+            row()
+                .gap(px(6.))
+                .flex_1()
+                .min_w(px(110.))
+                .child(icon(Glyph::File).size(px(15.)))
+                .child(
+                    code()
+                        .text_size(px(13.))
+                        .min_w_0()
+                        .truncate()
+                        .child(words(path)),
+                )
+                .children(file.map(counts)),
+        );
+        if !focused {
+            tools = tools.child(
+                self.inspect_button(
+                    "focus-change",
+                    if wide { "Focus changes" } else { "Focus" },
+                    View::Change,
+                    cx,
+                )
+                .aria_label("Focus changes")
+                .aria_keyshortcuts("Meta+Shift+D"),
+            );
+        }
+        tools = tools.child(button(
+            "exact-patch",
+            if exact { "Source view" } else { "Exact patch" },
+            true,
+            cx.listener(move |p, _, w, cx| {
+                p.here.reader.exact = !exact;
+                p.jump_file(p.here.reader.file, w, cx);
+            }),
+        ));
+        let range = diff.range(selected, exact);
+        let width_from = file.filter(|_| !exact).map_or(diff.widest, |f| f.widest);
+        let idx = width_from
+            .saturating_sub(range.start)
+            .min(range.len().saturating_sub(1));
+        let viewport = self.diff_view(range.clone(), idx, cx);
+        let mut content = row()
+            .items_start()
+            .gap_0()
+            .min_h_0()
+            .when(focused, |s| s.flex_1())
+            .when(!focused, |s| {
+                s.flex_none().h(px(
+                    ROW * range.len().clamp(if many { 6 } else { 1 }, 14) as f32
+                ))
+            });
+        if files && wide {
+            content = content.child(self.files_view(diff, true, cx));
+        }
+        content = content.child(viewport);
+        column()
+            .gap_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(CANVAS))
+            .when(focused, |s| s.flex_1())
+            .when(!focused, |s| {
+                s.flex_none()
+                    .border_1()
+                    .border_color(rgb(RULE))
+                    .rounded(px(7.))
+            })
+            .child(tools)
+            .when(files && !wide, |s| {
+                s.child(self.files_view(diff, false, cx))
+            })
+            .child(content)
+            .when(focused, |s| {
+                s.child(
+                    row()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .flex_wrap()
+                        .border_t_1()
+                        .border_color(rgb(RULE))
+                        .child(note("Select a line to refer to it"))
+                        .when(wide, |s| {
+                            s.child(div().flex_1())
+                                .child(note("← →  File     P / N  Hunk     ↵  Select"))
+                        }),
+                )
+            })
+    }
+
+    fn files_view(&self, diff: &Diff, wide: bool, cx: &Cx<P>) -> Div {
+        let count = diff.files.len();
+        div()
+            .min_h_0()
+            .flex_none()
+            .border_color(rgb(RULE))
+            .when(wide, |s| s.w(px(210.)).h_full().border_r_1())
+            .when(!wide, |s| s.h(px(count.min(4) as f32 * 32.)).border_b_1())
+            .child(
+                div()
+                    .id("file-picker")
+                    .size_full()
+                    .overflow_hidden()
+                    .track_focus(&self.workspace.file_focus)
+                    .role(Aria::List)
+                    .aria_label("Changed files")
+                    .child(
+                        uniform_list(
+                            "file-rows",
+                            count,
+                            cx.processor(move |p, range: Range<usize>, w, cx| {
+                                let Some(d) = &p.diff else { return Vec::new() };
+                                range
+                                    .filter_map(|i| {
+                                        let file = d.files.get(i)?;
+                                        let active = i == p.here.reader.file;
+                                        let focused =
+                                            active && p.workspace.file_focus.is_focused(w);
+                                        let path = visible(&file.path);
+                                        let digest = d.digest.clone();
+                                        Some(
+                                            row()
+                                                .id(("file", i))
+                                                .role(Aria::ListItem)
+                                                .aria_label(format!(
+                                                    "{path}, {} added, {} removed",
+                                                    file.added, file.removed
+                                                ))
+                                                .aria_selected(active)
+                                                .aria_position_in_set(i + 1)
+                                                .aria_size_of_set(count)
+                                                .px(px(9.))
+                                                .h(px(32.))
+                                                .text_size(px(13.))
+                                                .gap(px(6.))
+                                                .cursor_pointer()
+                                                .when(active, |s| {
+                                                    s.bg(rgb(WASH))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .when(focused, |s| {
+                                                    s.aria_active_descendant().bg(rgb(FOCUS))
+                                                })
+                                                .hover(|s| s.bg(rgb(WASH)))
+                                                .child(
+                                                    div().flex_1().min_w_0().truncate().child(path),
+                                                )
+                                                .child(counts(file))
+                                                .on_click(cx.listener(move |p, _, w, cx| {
+                                                    if p.here.reader.digest.as_ref()
+                                                        == Some(&digest)
+                                                    {
+                                                        if !wide {
+                                                            p.here.reader.show_files = Some(false);
+                                                        }
+                                                        p.jump_file(i, w, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.here.reader.files)
+                        .size_full(),
+                    ),
+            )
+    }
+
+    fn jump_file(&mut self, index: usize, w: &mut Window, cx: &mut Cx<P>) {
+        let Some(d) = &self.diff else { return };
+        let Some(file) = d.files.get(index) else {
+            return;
+        };
+        self.here.reader.file = index;
+        self.here.diff = UniformListScrollHandle::new();
+        self.here.diff_cursor = if self.here.reader.exact {
+            file.first
+        } else {
+            file.code
+        };
+        if self.here.reader.exact {
+            self.here
+                .diff
+                .scroll_to_item_strict(file.first, ScrollStrategy::Top);
+        }
+        self.here
+            .reader
+            .files
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        w.focus(&self.diff_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn file_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        let Some(d) = &self.diff else { return false };
+        if matches!(key, "enter" | "space" | "right") {
+            w.focus(&self.diff_focus, cx);
+            return true;
+        }
+        let Some(i) = move_cursor(key, self.here.reader.file, d.files.len()) else {
+            return false;
+        };
+        self.jump_file(i, w, cx);
+        w.focus(&self.workspace.file_focus, cx);
+        true
+    }
+
+    pub(crate) fn diff_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        let Some(d) = &self.diff else { return false };
+        let key = e.keystroke.key.as_str();
+        let reader = &self.here.reader;
+        let range = d.range(reader.file, reader.exact);
+        if range.is_empty() {
+            return false;
+        }
+        let cursor = self.here.diff_cursor.clamp(range.start, range.end - 1);
+        let next = match key {
+            "left" | "right" if d.files.len() > 1 => {
+                let delta = if key == "left" { -1 } else { 1 };
+                let index = reader
+                    .file
+                    .saturating_add_signed(delta)
+                    .min(d.files.len() - 1);
+                self.jump_file(index, w, cx);
+                return true;
+            }
+            "p" | "n" => {
+                let i = d.hunks.partition_point(|&at| {
+                    (at as usize) < cursor || (key == "n" && at as usize == cursor)
+                });
+                let Some(&next) = (if key == "p" {
+                    i.checked_sub(1).and_then(|i| d.hunks.get(i))
+                } else {
+                    d.hunks.get(i)
+                })
+                .filter(|&&at| range.contains(&(at as usize))) else {
+                    return true;
+                };
+                next as usize
+            }
+            "enter" | "space" if !e.is_held => {
+                self.select_line(&d.digest.clone(), cursor, w, cx);
+                return true;
+            }
+            _ => {
+                let Some(n) = move_cursor(key, cursor - range.start, range.len()) else {
+                    return false;
+                };
+                n + range.start
+            }
+        };
+        self.here.diff_cursor = next;
+        self.here
+            .diff
+            .scroll_to_item(next - range.start, ScrollStrategy::Nearest);
+        true
+    }
+
+    fn diff_view(&self, range: Range<usize>, width_from: usize, cx: &Cx<P>) -> Div {
+        let count = range.len();
+        let exact = self.here.reader.exact;
+        let first = range.start;
+        let cursor = self.here.diff_cursor.clamp(first, range.end - 1);
+        let expected = (self.key.clone(), self.here.reader.revision);
+        div().h_full().flex_1().min_w_0().overflow_hidden().child(
+            column()
+                .id("change")
+                .track_focus(&self.diff_focus)
+                .size_full()
+                .role(Aria::List)
+                .aria_label("Exact change. Use arrows to move, Return to refer to a line.")
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "diff",
+                        count,
+                        cx.processor(move |p, rows: Range<usize>, w, cx| {
+                            let Some(d) = &p.diff else { return Vec::new() };
+                            rows.filter_map(|ix| {
+                                let index = first + ix;
+                                let source = visible(d.piece(index)?);
+                                let kind = *d.kinds.get(index)?;
+                                let (logical, continued) = d.logical(index);
+                                let selected =
+                                    p.here.draft.line.as_ref().is_some_and(|r| {
+                                        r.digest == d.digest && r.line == logical + 1
+                                    });
+                                let focused = p.diff_focus.is_focused(w) && cursor == index;
+                                let (bg, fg) = match kind {
+                                    Kind::Added => (PLUS, GREEN),
+                                    Kind::Removed => (MINUS, RED),
+                                    Kind::Hunk => (0xeff1f5, 0x425675),
+                                    Kind::File => (WASH, INK),
+                                    Kind::Heading | Kind::Marker => (CANVAS, DIM),
+                                    Kind::Same => (CANVAS, INK),
+                                };
+                                let digest = d.digest.clone();
+                                let expected = expected.clone();
+                                let numbers = d.numbers(index);
+                                let gutter = if continued {
+                                    "   ↳".into()
+                                } else if exact {
+                                    format!("{:>5}", logical + 1)
+                                } else {
+                                    format!("{} {}", number(numbers.old), number(numbers.new))
+                                };
+                                let hints = if !exact
+                                    && matches!(kind, Kind::Added | Kind::Removed | Kind::Same)
+                                {
+                                    tokens(&source)
+                                } else {
+                                    Vec::new()
+                                };
+                                Some(
+                                    row()
+                                        .min_w(gpui::relative(1.))
+                                        .id(("diff-line", index))
+                                        .role(Aria::ListItem)
+                                        .aria_label(format!("Diff line {}. {source}", logical + 1))
+                                        .aria_selected(selected)
+                                        .aria_position_in_set(ix + 1)
+                                        .aria_size_of_set(count)
+                                        .h(px(ROW))
+                                        .gap(px(9.))
+                                        .pr(px(18.))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .bg(rgb(bg))
+                                        .border_l_2()
+                                        .border_color(rgb(bg))
+                                        .when(focused, |s| {
+                                            s.aria_active_descendant()
+                                                .border_color(rgb(INK))
+                                                .bg(rgb(FOCUS))
+                                        })
+                                        .when(selected, |s| s.bg(rgb(FOCUS)).border_color(rgb(INK)))
+                                        .hover(|s| s.border_color(rgb(INK)))
+                                        .child(
+                                            code()
+                                                .text_size(px(12.))
+                                                .flex_none()
+                                                .text_color(rgb(DIM))
+                                                .w(px(if exact { 62. } else { 86. }))
+                                                .text_right()
+                                                .child(gutter),
+                                        )
+                                        .child(
+                                            code()
+                                                .text_size(px(13.))
+                                                .flex_none()
+                                                .text_color(rgb(fg))
+                                                .child(
+                                                    StyledText::new(source).with_highlights(hints),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |p, _, w, cx| {
+                                            if p.key == expected.0
+                                                && p.here.reader.revision == expected.1
+                                            {
+                                                p.select_line(&digest, index, w, cx);
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                        }),
+                    )
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .with_width_from_item(Some(width_from))
+                    .track_scroll(&self.here.diff)
+                    .size_full(),
+                ),
+        )
+    }
+
+    pub(super) fn output_view(&self, model: &Model, cx: &Cx<P>) -> Div {
+        let Some(out) = &self.workspace.output else {
+            return note("No output selected.");
+        };
+        let panel = column().flex_1().min_h_0().gap_0().child(
+            row()
+                .flex_none()
+                .flex_wrap()
+                .px(px(14.))
+                .py(px(8.))
+                .child(label(&out.id))
+                .child(
+                    note(format!("Log {}", out.digest))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                ),
+        );
+        if let Some(error) = &out.error {
+            let (id, digest) = (out.id.clone(), out.digest.clone());
+            return panel.child(
+                row()
+                    .px(px(14.))
+                    .flex_wrap()
+                    .child(note(error).text_color(rgb(RED)))
+                    .child(button(
+                        "retry-log",
+                        "Load log again",
+                        model.is_live(),
+                        cx.listener(move |p, _, w, cx| {
+                            p.open_log(id.clone(), digest.clone(), w, cx);
+                        }),
+                    )),
+            );
+        }
+        let Some(doc) = out.data.as_ref() else {
+            return panel.child(note("Loading verified output…").px(px(14.)));
+        };
+        if doc.len() == 0 {
+            return panel.child(note("The log is empty.").px(px(14.)));
+        }
+        let count = doc.len();
+
+        panel.child(
+            div()
+                .bg(rgb(0x20211e))
+                .text_color(rgb(0xf5f4ee))
+                .id("log-output")
+                .track_focus(&self.workspace.output_focus)
+                .role(Aria::List)
+                .aria_label("Verified output lines")
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "log-lines",
+                        count,
+                        cx.processor(move |p, rows: Range<usize>, w, _| {
+                            let Some(output) = &p.workspace.output else {
+                                return Vec::new();
+                            };
+                            let Some(doc) = &output.data else {
+                                return Vec::new();
+                            };
+                            rows.filter_map(|ix| {
+                                let text = visible(doc.piece(ix)?);
+                                let (logical, continued) = doc.logical(ix);
+                                let gutter = if continued {
+                                    "    ↳".into()
+                                } else {
+                                    format!("{:>5}", logical + 1)
+                                };
+                                let focused =
+                                    p.workspace.output_focus.is_focused(w) && output.cursor == ix;
+                                Some(
+                                    row()
+                                        .min_w(gpui::relative(1.))
+                                        .id(("output-line", ix))
+                                        .role(Aria::ListItem)
+                                        .aria_label(format!("Output line {}. {text}", logical + 1))
+                                        .aria_position_in_set(ix + 1)
+                                        .aria_size_of_set(count)
+                                        .h(px(ROW))
+                                        .whitespace_nowrap()
+                                        .px(px(12.))
+                                        .gap(px(14.))
+                                        .when(focused, |s| {
+                                            s.aria_active_descendant().bg(rgb(0x393b35))
+                                        })
+                                        .child(
+                                            code()
+                                                .text_size(px(12.))
+                                                .flex_none()
+                                                .text_color(rgb(0xb6b8ae))
+                                                .child(gutter),
+                                        )
+                                        .child(code().text_size(px(13.)).flex_none().child(text)),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                        }),
+                    )
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .with_width_from_item(Some(doc.widest))
+                    .track_scroll(&out.scroll)
+                    .size_full(),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_ranges_are_ordered_utf8_boundaries() {
+        for line in [
+            "+export const answer = fn(40) // αβ",
+            "-print('你好 \\'🌏')",
+            " let 说明 = \"x\\λ🦀\";",
+            "+\u{202e}direction \u{1b}[2J",
+        ] {
+            let line = visible(line);
+            let mut at = 0;
+            for (token, _) in tokens(&line) {
+                assert!(token.start >= at);
+                assert!(!line[token.clone()].is_empty());
+                at = token.end;
+            }
+        }
+    }
+
+    #[test]
+    fn no_terminal_or_direction_control_can_hide_source() {
+        let safe = visible("safe\r\u{1b}[2J\u{202e}hidden");
+        assert_eq!(safe, "safe␍\\u{1b}[2J\\u{202e}hidden");
+        assert!(!safe.chars().any(char::is_control));
+    }
+}

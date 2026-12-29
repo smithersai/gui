@@ -1,0 +1,89 @@
+/** The same local Chrome, scripted workers and real host as the host's browser suite. */
+import { expect, test } from "bun:test";
+import { Chrome } from "../../host/test/support/chrome.ts";
+import { branches, launch, makePlace } from "../../host/test/support/hosts.ts";
+
+test("focus a second file, inspect the exact patch and carry its line back to a correction", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url);
+    await tab.click("Connect host");
+    await tab.type("#pairing-token", host.tokens.web);
+    await tab.click("Connect");
+    // While the pairing modal owns focus, #request is visible but inert.
+    await tab.until("pairing is complete and Orchard is selected", `
+      !document.querySelector("dialog[open]") &&
+      document.querySelector(".online")?.checkVisibility() &&
+      document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
+      document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
+    `);
+    const request = "append src/other.ts export const three = 3\nappend src/slug.ts export const four = 4";
+    await tab.type("#request", request);
+    expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(request);
+    await tab.click("Start");
+    await tab.shows("Files (2)");
+    await tab.shows("+export const three = 3");
+    // The patch can arrive while check and reviewer rows above it are still
+    // disappearing. Wait for the host's final phase before measuring a click.
+    await tab.until("the two-file change is ready for review", `
+      document.querySelector("article .status")?.dataset.phase === "review" &&
+      document.querySelector("article .runs")?.hidden &&
+      document.querySelector(".next .primary")?.disabled === false
+    `);
+    const focus = () => tab.read<string>(`document.querySelector("article").dataset.focus ?? ""`);
+    await tab.click("Focus changes");
+    expect(await focus()).toBe("changes");
+    await tab.shows("Back to request");
+    await tab.click("src/slug.ts");
+    await tab.shows("+export const four = 4");
+    expect(await tab.text()).not.toContain("+export const three = 3");
+    expect(await tab.text()).not.toContain("diff --git a/src/slug.ts");
+    await tab.click("Exact patch");
+    await tab.shows("diff --git a/src/slug.ts b/src/slug.ts");
+    const selected = await tab.read<string>(`document.querySelector(".line.add").dataset.line`);
+    await tab.click("Exact patch");
+    expect(await tab.read<string>(`document.querySelector(".line.add").dataset.line`)).toBe(selected);
+    const gutter = `document.querySelector(".line.add .gutter")`;
+    await tab.read(`${gutter}.focus()`);
+    expect(await tab.read<boolean>(`document.activeElement === ${gutter}`)).toBe(true);
+    const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+    await tab.call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r" });
+    await tab.call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r", autoRepeat: true });
+    await tab.call("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+    expect(await tab.read<string>(`${gutter}.getAttribute("aria-pressed")`)).toBe("true");
+    await tab.click("Include line in request");
+    const correction = await tab.read<string>(`document.querySelector("#request").value`);
+    expect(correction).toContain(`Diff r1, line ${selected} (`);
+    expect(correction).toEndWith("+export const four = 4\n");
+    expect(await focus()).toBe("changes");
+    await tab.click("Back to request");
+    expect(await focus()).toBe("");
+    await tab.click("Focus evidence");
+    expect(await focus()).toBe("evidence");
+    await tab.shows("Definition and inputs");
+    for (const type of ["keyDown", "keyUp"]) {
+      await tab.call("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    }
+    expect(await focus()).toBe("");
+    await tab.shows("Focus changes");
+    expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(correction);
+    expect(await tab.read<boolean>(`document.querySelector(".next .primary").disabled`)).toBe(true);
+    await tab.click("New work");
+    await tab.click("append src/other.ts");
+    await tab.shows("+export const four = 4");
+    expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(correction);
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
+    await tab.until("mobile navigation", `document.querySelector(".rail").hidden`);
+    expect(await tab.read<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
+    expect(await tab.read<boolean>(`document.querySelector(".line.add .gutter").getBoundingClientRect().height >= 44`)).toBe(true);
+    expect(branches(place.project)).toEqual(["main"]);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);

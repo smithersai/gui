@@ -53,8 +53,8 @@ pub fn install_fonts(cx: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Center in the usable display area. Keep native dragging, tiling and traffic
-/// lights above the page so they never cover navigation or keyboard focus.
+/// Keep native traffic lights and tiling. The 44px Studio title row reserves
+/// the first 82px for AppKit. Its empty space owns dragging and double-clicks.
 #[cfg(not(target_family = "wasm"))]
 pub fn options(cx: &App) -> WindowOptions {
     use gpui::{TitlebarOptions, px, size};
@@ -67,8 +67,11 @@ pub fn options(cx: &App) -> WindowOptions {
         window_min_size: Some(minimum),
         titlebar: Some(TitlebarOptions {
             title: Some(TITLE.into()),
-            ..Default::default()
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos")
+                .then(|| gpui::point(px(14.), px(15.))),
         }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         ..Default::default()
     }
 }

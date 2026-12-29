@@ -61,8 +61,23 @@ impl Place {
         }
     }
 
-    /// The app starts this host itself. The entry only adds the repository and the scripted model.
+    /// A host whose model thinks for this many milliseconds.
     fn host(&self, delay: u32) -> Host {
+        self.scripted(&delay.to_string())
+    }
+
+    /// A host whose builder gives each answer only after a `release`, so a test decides what comes first.
+    fn held(&self) -> Host {
+        self.scripted("held")
+    }
+
+    /// Lets the builder that waited longest answer. Its prompt must be in the log already.
+    fn release(&self) {
+        assert!(self.signal("-USR2"), "no host took the release");
+    }
+
+    /// The app starts this host itself. The entry only adds the repository and the scripted model.
+    fn scripted(&self, delay: &str) -> Host {
         let studio = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
@@ -111,13 +126,15 @@ impl Place {
         Some(serde_json::from_str::<Value>(&session).ok()?["pid"].to_string())
     }
 
-    fn signal(&self, name: &str) {
-        if let Some(pid) = self.pid() {
-            let _ = Command::new("/bin/kill")
+    /// False when there was no host to take it.
+    fn signal(&self, name: &str) -> bool {
+        self.pid().is_some_and(|pid| {
+            Command::new("/bin/kill")
                 .args([name, &pid])
                 .stderr(Stdio::null())
-                .status();
-        }
+                .status()
+                .is_ok_and(|status| status.success())
+        })
     }
 }
 
@@ -202,6 +219,16 @@ impl App {
         self.choose("Work");
     }
 
+    /// The scope revision of every run that has not ended, and whether it was withdrawn.
+    fn runs(&self) -> Vec<(u64, bool)> {
+        let task = self.task().unwrap();
+        task.runs
+            .iter()
+            .map(|run| (run.revision, run.withdrawn))
+            .collect()
+    }
+
+    /// Waits for a phase of any revision. After a correction, wait for its revision first.
     fn arrive(&mut self, phase: Phase) -> Task {
         self.until(&format!("the task is {phase:?}"), |live| {
             live.model()
@@ -401,7 +428,7 @@ fn a_host_that_a_person_stops_stays_stopped_until_they_reconnect(cx: &mut TestAp
 #[gpui::test]
 fn quitting_keeps_the_draft_and_the_work(cx: &mut TestAppContext) {
     let place = Place::new("quit");
-    let mut app = App::open(place.host(1_500), cx);
+    let mut app = App::open(place.held(), cx);
     app.ready();
     app.start(REQUEST);
     app.until("the prompt is sent", |_| place.prompts() == 1);
@@ -409,6 +436,8 @@ fn quitting_keeps_the_draft_and_the_work(cx: &mut TestAppContext) {
     app.cx.simulate_input("the next idea");
     let host = place.pid();
     app.quit();
+    // The model answers only now, so the work cannot have ended before the person quit.
+    place.release();
 
     let mut app = App::open(place.host(0), cx);
     assert_eq!(app.text(), "the next idea");
@@ -420,7 +449,7 @@ fn quitting_keeps_the_draft_and_the_work(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppContext) {
     let place = Place::new("change");
-    let mut app = App::open(place.host(1_200), cx);
+    let mut app = App::open(place.held(), cx);
     app.ready();
     app.start(REQUEST);
     app.until("the prompt is sent", |_| place.prompts() == 1);
@@ -433,6 +462,27 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
     );
     app.rewrite(&long);
     app.choose("Update scope");
+    app.until("the host records the correction", |live| {
+        live.model().tasks()[0].revision == 2
+    });
+    assert_eq!(app.task().unwrap().text, long);
+    // The old prompt still has no answer, so the correction arrived while its work was running.
+    assert_eq!(app.runs(), [(1, true), (2, false)]);
+
+    // The old answer comes too late and before the new one. It ends its own run and changes nothing else.
+    // The new prompt is awaited after that, so a host that does one thing at a time also gets here.
+    place.release();
+    app.until("the old run ends", |live| {
+        let runs = &live.model().tasks()[0].runs;
+        runs.iter().all(|run| run.revision == 2)
+    });
+    assert_eq!(app.runs(), [(2, false)]);
+    let task = app.task().unwrap();
+    assert_eq!(task.phase, Phase::Starting);
+    assert!(task.candidate.is_none());
+
+    app.until("the new prompt is sent", |_| place.prompts() == 2);
+    place.release();
     let task = app.arrive(Phase::Review);
     assert_eq!((task.revision, task.text.as_str()), (2, long.as_str()));
     let diff = task.candidate.unwrap().diff;
@@ -574,4 +624,96 @@ esac
     assert_eq!(app.text(), REQUEST);
     let review = "Review the repository and choose its current base.";
     assert!(app.page().contains(review), "{}", app.page());
+}
+
+#[gpui::test]
+fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestAppContext) {
+    let place = Place::new("inspect");
+    fs::write(
+        place.project.join("src/alpha.ts"),
+        "export const alpha = 1\n",
+    )
+    .unwrap();
+    git(&place.project, &["add", "src/alpha.ts"]);
+    git(
+        &place.project,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Alpha",
+            "--only",
+            "--",
+            "src/alpha.ts",
+        ],
+    );
+    let before = place.untouched();
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    let request = format!("append src/alpha.ts export const first = 0\n{REQUEST}");
+    app.start(&request);
+    let task = app.arrive(Phase::Review);
+    let diff = task.candidate.unwrap().diff;
+
+    app.choose("Focus changes");
+    assert!(
+        app.page().contains("+export const first = 0"),
+        "{}",
+        app.page()
+    );
+    app.press("right");
+    let file = app.page();
+    assert!(
+        file.contains("+export const limit = 40") && !file.contains("+export const first = 0"),
+        "{file}"
+    );
+    assert!(!file.contains("Create branch"), "{file}");
+    app.choose("Exact patch");
+    assert!(
+        app.page()
+            .contains("diff --git a/src/slug.ts b/src/slug.ts")
+    );
+    app.choose("Source view");
+    app.press("end");
+    app.press("enter");
+    // Merely selecting a row never edits or submits the request.
+    assert_eq!(app.text(), request);
+    app.choose("Insert reference");
+    let draft = app.text();
+    // Each file contributes four headers, one hunk, one unchanged and one added line.
+    assert!(
+        draft.contains(&format!("[r1 · Diff line 14 · {diff}]")),
+        "{draft}"
+    );
+    app.press("escape");
+    assert!(app.page().contains("Focus changes"));
+
+    app.choose("Evidence");
+    app.choose("View log for merge-markers");
+    app.reach("Verified output lines");
+    let log = app.page();
+    for line in [
+        "requirement merge-markers",
+        "result passed",
+        "2 added lines read, 0 with a marker",
+    ] {
+        assert!(log.contains(line), "{log}");
+    }
+    app.press("escape");
+    app.choose("View log for model-review");
+    app.reach("Verified output lines");
+    assert!(
+        app.page()
+            .contains("I read the diff and found nothing that has to be fixed.")
+    );
+    app.press("escape");
+    app.press("escape");
+    app.choose("Activity");
+    assert!(app.page().contains("Current request · r1"));
+    app.press("escape");
+    assert_eq!(app.text(), draft);
+    assert_eq!(app.task().unwrap().revision, 1);
+    assert_eq!(place.prompts(), 2);
+    assert_eq!(place.branches(), "main");
+    assert_eq!(place.untouched(), before);
 }

@@ -5,96 +5,9 @@ use super::*;
 use crate::controls::*;
 use gpui::{
     ClickEvent, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, KeyboardButton,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, Role as Aria, ScrollStrategy,
-    Stateful, StyledText, div, px, rgb, uniform_list,
+    MouseButton, MouseDownEvent, Role as Aria, Stateful, StyledText, div, px, rgb,
 };
 use studio_model::{Flow, ProofKind, Repo, RunStatus, Verdict};
-
-pub(super) struct Diff {
-    pub digest: String,
-    text: String,
-    starts: Vec<u32>,
-    kinds: Vec<Kind>,
-    widest: usize,
-}
-
-/// What one line of a Git patch is. A removed SQL comment `-- x` reads `--- x`, exactly like a file
-/// header, so the place of a line decides and not its text.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    File,
-    Heading,
-    Hunk,
-    Added,
-    Removed,
-    Same,
-}
-
-impl Kind {
-    /// `before` is the line above. Inside a hunk no line can start with `diff` or `@@`.
-    fn read(line: &str, before: Self) -> Self {
-        if line.starts_with("diff --git ") {
-            Self::File
-        } else if line.starts_with("@@") {
-            Self::Hunk
-        } else if matches!(before, Self::File | Self::Heading) {
-            Self::Heading
-        } else {
-            match line.as_bytes().first() {
-                Some(b'+') => Self::Added,
-                Some(b'-') => Self::Removed,
-                _ => Self::Same,
-            }
-        }
-    }
-
-    fn color(self) -> u32 {
-        match self {
-            Self::Added => GREEN,
-            Self::Removed => RED,
-            Self::Heading | Self::Hunk => DIM,
-            Self::File | Self::Same => INK,
-        }
-    }
-}
-
-impl Diff {
-    pub fn new(digest: String, text: String) -> Self {
-        // The transport limits text to 16 MiB. Keep one offset per line,
-        // not one allocation per line or a new split on every frame.
-        let mut starts = Vec::new();
-        let mut kinds = Vec::new();
-        let mut kind = Kind::Same;
-        let (mut offset, mut width, mut widest) = (0, 0, 0);
-        for line in text.split_inclusive('\n') {
-            let chars = line.chars().count();
-            if chars > width {
-                widest = starts.len();
-                width = chars;
-            }
-            kind = Kind::read(line, kind);
-            kinds.push(kind);
-            starts.push(offset as u32);
-            offset += line.len();
-        }
-        Self {
-            digest,
-            text,
-            starts,
-            kinds,
-            widest,
-        }
-    }
-
-    fn line(&self, i: usize) -> Option<&str> {
-        let start = *self.starts.get(i)? as usize;
-        let end = self
-            .starts
-            .get(i + 1)
-            .map_or(self.text.len(), |o| *o as usize);
-        Some(self.text[start..end].trim_end_matches('\n'))
-    }
-}
 
 /// Every character of code stays apart: the ligatures of Geist Mono join `--` and move it. They are
 /// `liga`, so GPUI's own switch, `calt`, leaves them on.
@@ -127,7 +40,7 @@ fn bracket() -> Div {
         .border_color(rgb(INK))
 }
 
-fn summary(task: &Task) -> String {
+pub(super) fn summary(task: &Task) -> String {
     let e = task.evidence;
     let checks = if e.checks == 0 {
         "No required checks".into()
@@ -344,266 +257,43 @@ impl Confirmation {
 }
 
 /// How many lines of a folded request stay in view.
-const FOLDED_LINES: usize = 6;
+pub(super) const FOLDED_LINES: usize = 6;
 
 /// Whether a request is long, so its text is smaller, and whether it folds. `requestSize` in
 /// web/diff.mjs has the same limits.
-fn request_size(text: &str) -> (bool, bool) {
+pub(super) fn request_size(text: &str) -> (bool, bool) {
     let chars = text.chars().count();
     let lines = text.trim_end().split('\n').count();
     (chars > 240, chars > 600 || lines > FOLDED_LINES)
 }
 
 impl<P: Port> WorkingPage<P> {
-    pub(super) fn review(&self, task: &Task, model: &Model, margin: bool, cx: &Cx<P>) -> Div {
-        let stamp = mono(format!("r{}", task.revision)).text_color(rgb(DIM));
-        let (long, folds) = request_size(&task.text);
-        let (size, line) = if long { (16., 25.) } else { (20., 30.) };
-        let request = div()
-            .id("scope")
-            .debug_selector(|| "scope".into())
-            .role(Aria::Heading)
-            .aria_level(1)
-            .aria_label(task.text.clone())
-            .min_w_0()
-            .text_size(px(size))
-            .line_height(px(line))
-            // GPUI clamps wrapped lines only. The height also limits lines that the person broke.
-            .when(folds && !self.whole, |s| {
-                s.line_clamp(FOLDED_LINES)
-                    .max_h(px(line * FOLDED_LINES as f32))
+    pub(super) fn select_line(
+        &mut self,
+        digest: &str,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        let live = self.port.borrow();
+        if self.editor.marked(cx)
+            || self
+                .diff
+                .as_ref()
+                .is_none_or(|d| d.digest != digest || index >= d.len())
+            || self.current(live.model()).is_none_or(|t| {
+                !self.here.draft.bound_to(t)
+                    || t.candidate.as_ref().is_none_or(|c| c.diff != digest)
             })
-            .child(task.text.clone());
-        let mut scope = column()
-            .gap(px(20.))
-            .w_full()
-            .max_w(px(1024.))
-            .flex_none()
-            .child(
-                row()
-                    .items_start()
-                    .gap_0()
-                    .when(!margin, |s| s.flex_col().gap(px(4.)))
-                    .child(stamp.w(px(112.)).flex_none())
-                    .child(column().w_full().child(request).when(folds, |s| {
-                        s.child(
-                            row().child(
-                                button(
-                                    "whole",
-                                    if self.whole {
-                                        "Show less"
-                                    } else {
-                                        "Show the whole request"
-                                    },
-                                    true,
-                                    cx.listener(|p, _, _, cx| {
-                                        p.whole = !p.whole;
-                                        cx.notify();
-                                    }),
-                                )
-                                .aria_expanded(self.whole)
-                                .border_color(rgb(EDGE)),
-                            ),
-                        )
-                    })),
-            );
-        let mut work = column()
-            .gap(px(20.))
-            .when(margin, |s| s.pl(px(112.)))
-            .child(runs(task));
-        if let Some(candidate) = &task.candidate {
-            let digest = candidate.diff.clone();
-            work = work
-                .child(
-                    column()
-                        .gap(px(4.))
-                        .child(
-                            row()
-                                .justify_between()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(words("Exact change")),
-                                )
-                                .child(note(format!(
-                                    "{} → r{}",
-                                    &task.plan.base[..8],
-                                    task.revision
-                                ))),
-                        )
-                        .child(
-                            if let Some(diff) = self.diff.as_ref().filter(|d| d.digest == digest) {
-                                self.diff_view(diff, cx)
-                            } else if self.blob.is_some() {
-                                note("Loading change…")
-                            } else {
-                                row().child(button(
-                                    "fetch",
-                                    "Load change",
-                                    model.is_live(),
-                                    cx.listener(move |p, _, _, cx| {
-                                        p.load_diff(digest.clone());
-                                        cx.notify();
-                                    }),
-                                ))
-                            },
-                        ),
-                )
-                .child(evidence(task));
-        }
-        scope = scope.child(work);
-        let inset = px(if margin { 40. } else { 20. });
-        let surface = column()
-            .id("surface")
-            .role(Aria::Group)
-            .aria_label("Current work")
-            .track_scroll(&self.here.surface)
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .items_center()
-            .px(inset)
-            .py(px(32.))
-            .child(scope);
-        let open = !matches!(task.phase, Phase::Applying | Phase::Applied);
-        let page = column().flex_1().min_h_0().gap_0().child(surface);
-        // The next step stays in view however long the change is.
-        page.when(open && task.candidate.is_some(), |page| {
-            page.child(
-                column()
-                    .flex_none()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(rgb(RULE))
-                    .px(inset)
-                    .py(px(8.))
-                    .child(
-                        self.review_actions(task, model, cx)
-                            .w_full()
-                            .max_w(px(1024.))
-                            .when(margin, |s| s.pl(px(112.))),
-                    ),
-            )
-        })
-    }
-
-    fn diff_view(&self, diff: &Diff, cx: &Cx<P>) -> Div {
-        let count = diff.starts.len();
-        if count == 0 {
-            return note("No diff lines.");
-        }
-        let height = (count.min(13) as f32 * 25. + 2.).max(52.);
-        div().child(
-            column()
-                .id("change")
-                .track_focus(&self.diff_focus)
-                .h(px(height))
-                .flex_none()
-                .role(Aria::List)
-                .aria_label("Exact change. Use arrows to move, Return to refer to a line.")
-                .border_t_1()
-                .border_b_1()
-                .border_color(rgb(RULE))
-                .overflow_hidden()
-                .child(
-                    uniform_list(
-                        "diff",
-                        count,
-                        cx.processor(move |p, range: Range<usize>, w, cx| {
-                            let Some(diff) = &p.diff else {
-                                return Vec::new();
-                            };
-                            range
-                                .filter_map(|index| {
-                                    let line = diff.line(index)?;
-                                    let color = diff.kinds.get(index)?.color();
-                                    let selected = p.here.draft.line.as_ref().is_some_and(|r| {
-                                        r.digest == diff.digest && r.line == index + 1
-                                    });
-                                    let focused =
-                                        p.diff_focus.is_focused(w) && p.here.diff_cursor == index;
-                                    let digest = diff.digest.clone();
-                                    Some(
-                                        row()
-                                            .id(("diff-line", index))
-                                            .role(Aria::ListItem)
-                                            .aria_label(format!("Diff line {}. {line}", index + 1))
-                                            .aria_selected(selected)
-                                            .aria_position_in_set(index + 1)
-                                            .aria_size_of_set(count)
-                                            .h(px(25.))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .when(focused, |s| {
-                                                s.aria_active_descendant().bg(rgb(WASH))
-                                            })
-                                            .hover(|s| s.bg(rgb(WASH)))
-                                            .when(selected, |s| s.bg(rgb(WASH)))
-                                            .child(if selected {
-                                                bracket()
-                                            } else {
-                                                div().w(px(9.)).flex_none()
-                                            })
-                                            .child(
-                                                code()
-                                                    .text_color(rgb(DIM))
-                                                    .child(format!("{:>5}", index + 1)),
-                                            )
-                                            .child(
-                                                code()
-                                                    .text_color(rgb(color))
-                                                    .child(line.to_owned()),
-                                            )
-                                            .on_click(cx.listener(move |p, _, w, cx| {
-                                                p.select_line(&digest, index, w, cx);
-                                            })),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                    .with_width_from_item(Some(diff.widest))
-                    .track_scroll(&self.here.diff)
-                    .size_full(),
-                ),
-        )
-    }
-
-    pub(super) fn diff_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) -> bool {
-        let Some(diff) = &self.diff else { return false };
-        let last = diff.starts.len().saturating_sub(1);
-        let cursor = self.here.diff_cursor.min(last);
-        self.here.diff_cursor = match e.keystroke.key.as_str() {
-            "up" => cursor.saturating_sub(1),
-            "down" => (cursor + 1).min(last),
-            "pageup" => cursor.saturating_sub(10),
-            "pagedown" => (cursor + 10).min(last),
-            "home" => 0,
-            "end" => last,
-            "enter" | "space" if !e.is_held => {
-                self.select_line(&diff.digest.clone(), cursor, w, cx);
-                return true;
-            }
-            _ => return false,
-        };
-        self.here
-            .diff
-            .scroll_to_item(self.here.diff_cursor, ScrollStrategy::Nearest);
-        true
-    }
-
-    fn select_line(&mut self, digest: &str, index: usize, w: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) || self.diff.as_ref().is_none_or(|d| d.digest != digest) {
+        {
             return;
         }
+        drop(live);
         self.interrupt();
         self.here.diff_cursor = index;
         self.here.draft.line = Some(Reference {
             digest: digest.into(),
-            line: index + 1,
+            line: self.diff.as_ref().map_or(index, |d| d.logical(index).0) + 1,
         });
         self.save(&self.key.clone());
         self.editor.focus(w, cx);
@@ -620,21 +310,34 @@ impl<P: Port> WorkingPage<P> {
             .and_then(|d| d.line(r.line.saturating_sub(1)))
             .filter(|_| valid);
         let reference = format!("r{} · Diff line {} · {}", task.revision, r.line, r.digest);
+        let expected = task.binding();
+        let original = r.clone();
+        let preview = line
+            .map(crate::workspace::reader::visible)
+            .unwrap_or_else(|| "Earlier change".into());
         row()
             .flex_wrap()
             .child(bracket())
-            .child(
-                mono(format!("{}   {}", r.line, line.unwrap_or("Earlier change")))
-                    .flex_1()
-                    .truncate(),
-            )
+            .child(mono(format!("{}   {preview}", r.line)).flex_1().truncate())
             .child(button(
                 "cite",
                 "Insert reference",
                 line.is_some(),
                 cx.listener(move |p, _, w, cx| {
-                    if p.editor
-                        .insert(p.editor.token(cx), &format!(" [{reference}] "), w, cx)
+                    let valid = {
+                        let live = p.port.borrow();
+                        p.current(live.model()).is_some_and(|t| {
+                            t.binding() == expected
+                                && p.here.draft.bound_to(t)
+                                && t.candidate
+                                    .as_ref()
+                                    .is_some_and(|c| c.diff == original.digest)
+                        })
+                    };
+                    if valid
+                        && p.here.draft.line.as_ref() == Some(&original)
+                        && p.editor
+                            .insert(p.editor.token(cx), &format!(" [{reference}] "), w, cx)
                     {
                         p.here.draft.line = None;
                         p.editor.focus(w, cx);
@@ -677,17 +380,19 @@ impl<P: Port> WorkingPage<P> {
                 .is_some_and(|c| self.diff.as_ref().is_some_and(|d| d.digest == c.diff))
     }
 
-    fn review_actions(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
+    pub(super) fn review_actions(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
         let Some(candidate) = &task.candidate else {
             return div();
         };
         let expect = task.binding();
         let digest = candidate.digest.clone();
         let ready = self.ready_for_branch(task, model, cx);
-        let mut actions = row()
-            .flex_wrap()
-            .justify_between()
-            .child(mono(&task.branch));
+        let mut actions = row().flex_wrap().justify_between().child(
+            note(format!("Local branch only · r{}", task.revision))
+                .min_w_0()
+                .flex_1()
+                .truncate(),
+        );
         if task
             .proofs
             .iter()
@@ -977,6 +682,7 @@ impl<P: Port> WorkingPage<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch::Kind;
 
     #[test]
     fn the_place_of_a_diff_line_decides_what_it_is() {
@@ -988,7 +694,7 @@ mod tests {
         assert_eq!(
             diff.kinds,
             [
-                File, Heading, Heading, Heading, Hunk, Removed, Added, Same, Removed, Same, File,
+                File, Heading, Heading, Heading, Hunk, Removed, Added, Same, Removed, Marker, File,
                 Heading, Heading, Heading, Hunk, Added
             ]
         );
