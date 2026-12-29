@@ -575,6 +575,19 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     get displayedText() {
       return !disposed && details.open && loadState === "ready" ? content : null
     },
+    recap(expected) {
+      // Use only the completed index of this verified patch. Raw fallback
+      // pages and unknown headers are displayable but not countable.
+      if (!isDiff || disposed || loadState !== "ready" || digest !== expected || !files.length) return null
+      let added = 0
+      let removed = 0
+      for (const file of files) {
+        if (file.raw || !file.path) return null
+        added += file.added
+        removed += file.removed
+      }
+      return { files: files.length, added, removed }
+    },
     remember,
     enable(value) {
       allowQuote = value
@@ -1501,6 +1514,12 @@ export function createReview(article, port, actions) {
     handleKey,
     focusPanel,
     get focused() { return Boolean(focus) },
+    recap(current) {
+      if (!flags.online || flags.stale || flags.busy || !task?.candidate || !current?.candidate ||
+          current.id !== task.id || current.revision !== task.revision ||
+          current.candidate.digest !== task.candidate.digest) return null
+      return diff?.recap(current.candidate.diff) ?? null
+    },
     remember,
     dispose() {
       decision?.close()

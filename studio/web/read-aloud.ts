@@ -3,9 +3,11 @@
 type Status =
   | { kind: "unpaired" | "connecting" | "offline" | "missing" | "pending" }
   | { kind: "overview"; total: number; attention: number; running: number }
+  | { kind: "recap"; counts: { files: number; added: number; removed: number } | null }
   | { kind: "task"; phase: string; blocked: string | null };
 
 const UNAVAILABLE = "Current status is unavailable.";
+const NO_RECAP = "No change summary is ready.";
 
 export function spokenStatus(status: Status): string {
   switch (status.kind) {
@@ -14,6 +16,16 @@ export function spokenStatus(status: Status): string {
     case "offline": return "Offline. Current status is unavailable.";
     case "missing": return "This task is no longer listed.";
     case "pending": return "Waiting for the host to confirm.";
+    case "recap": {
+      if (!status.counts) return NO_RECAP;
+      const { files, added, removed } = status.counts;
+      // Bound the vocabulary to the diff index and the verified blob limit.
+      if (![files, added, removed].every(n => Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0)) ||
+          files < 1 || files > 8192 || added + removed > 8 * 1024 * 1024) return NO_RECAP;
+      return `${files} ${files === 1 ? "file" : "files"} changed. ` +
+        `${added} ${added === 1 ? "line" : "lines"} added. ` +
+        `${removed} ${removed === 1 ? "line" : "lines"} removed.`;
+    }
     case "overview": {
       const { total, attention, running } = status;
       if (![total, attention, running].every(n => Number.isSafeInteger(n) && n >= 0 && n <= total)) return UNAVAILABLE;

@@ -36,6 +36,12 @@
  * consent to send exactly its listed files to Cloudflare through a cfbox that is already installed.
  * There is no setting for a folder, a pattern, a variable, a credential or a cache.
  *
+ * A check may also name build files that are not source, each with the SHA-256 of its committed bytes:
+ *
+ *   "inputs": [{ "path": "tsconfig.json", "sha256": "<64 lowercase hex digits>" }]
+ *
+ * This permits only that upload. No model can read or change such a file because of it.
+ *
  * Every problem names the field and says what it must hold, so a person can fix the file without
  * reading this code. Unknown fields are refused, because a typo must not silently drop a limit.
  */
@@ -44,6 +50,7 @@ import { basename, isAbsolute, sep } from "node:path"
 import { PERMISSIONS, type Permission } from "./attachment.ts"
 import { isFolder, isSourcePath } from "./changes.ts"
 import type { CheckCommand } from "./checks.ts"
+import { type CheckInput, collide, INPUT_NAMES, isDigest, isDirect, isInputPath, MAX_INPUTS } from "./inputs.ts"
 import { CLAUDE_MAX_ROUTE, sharesBoundary, type WorkerRoute } from "./worker.ts"
 
 export const MAX_SETTINGS_BYTES = 256 * 1024
@@ -199,9 +206,33 @@ function runner(value: unknown, at: string): string {
   return program
 }
 
+/** Reads the optional build files of a check. An empty list means the same as none. */
+function inputsOf(value: unknown, at: string, files: readonly string[], run: readonly string[]): readonly CheckInput[] {
+  const inputs = list(value, `${at}.inputs`, MAX_INPUTS).map((entry, index): CheckInput => {
+    const place = `${at}.inputs[${index}]`
+    const { path: name, sha256 } = fields(entry, place, ["path", "sha256"])
+    if (typeof name !== "string" || !isInputPath(name)) {
+      refuse(`${place}.path`, `must be the exact relative path of a file named ${INPUT_NAMES.join(", ")}`)
+    }
+    if (!isDigest(sha256)) refuse(`${place}.sha256`, "must be the SHA-256 of the committed file in 64 lowercase hex digits")
+    return { path: name, sha256 }
+  })
+  if (inputs.length === 0) return inputs
+  if (files.length + inputs.length > CHECK_LIMITS.files) {
+    refuse(`${at}.inputs`, `must leave at most ${CHECK_LIMITS.files} files together with files`)
+  }
+  if (collide([...files, ...inputs.map((input) => input.path)])) {
+    refuse(`${at}.inputs`, "must not share a name with another listed file or folder")
+  }
+  if (!isDirect(run)) {
+    refuse(`${at}.run`, "must not install packages or start a package script when inputs are listed, as CHECKS.md explains")
+  }
+  return inputs
+}
+
 /** One entry is the whole consent for one command, so nothing in it is guessed except the usual time limit. */
 function check(value: unknown, at: string): RepositorySettings["checks"][number] {
-  const item = fields(value, at, ["id", "runner", "run", "files", "confirmed"], ["minutes"])
+  const item = fields(value, at, ["id", "runner", "run", "files", "confirmed"], ["inputs", "minutes"])
   const id = identifier(item.id, `${at}.id`)
   if (OWN_CHECKS.some((name) => name === id)) refuse(`${at}.id`, "is a name that Studio uses itself")
   const run = list(item.run, `${at}.run`, CHECK_LIMITS.words).map((entry, index) => {
@@ -222,12 +253,18 @@ function check(value: unknown, at: string): RepositorySettings["checks"][number]
   if (files.length === 0) refuse(`${at}.files`, "must list every file that the command needs")
   // Two spellings of one name would overwrite each other where the case of a letter does not count.
   unique(files, (entry) => entry.normalize("NFKC").toLowerCase(), `${at}.files`)
+  const inputs = item.inputs === undefined ? [] : inputsOf(item.inputs, at, files, run)
   const minutes = item.minutes === undefined ? CHECK_LIMITS.usualMinutes : item.minutes
   if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > CHECK_LIMITS.mostMinutes) {
     refuse(`${at}.minutes`, `must be a whole number from 1 to ${CHECK_LIMITS.mostMinutes}`)
   }
   const confirmed = choice(item.confirmed, `${at}.confirmed`, [CHECK_CONSENT] as const)
-  return { id, command: { runner: runner(item.runner, `${at}.runner`), run, files, minutes, confirmed } }
+  return {
+    id,
+    command: {
+      runner: runner(item.runner, `${at}.runner`), run, files, ...(inputs.length === 0 ? {} : { inputs }), minutes, confirmed
+    }
+  }
 }
 
 function repository(value: unknown, at: string): RepositorySettings {

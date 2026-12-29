@@ -74,7 +74,7 @@ pub(super) struct File {
     width: usize,
 }
 
-fn path(header: &str) -> String {
+fn path(header: &str) -> Option<&str> {
     // GitWorkspaces uses --no-renames and a/ b/ prefixes, even for mode-only changes.
     // A path can itself contain " b/". Check the two equal halves, including Git quotes.
     let both = header.strip_prefix("diff --git ").unwrap_or(header);
@@ -91,11 +91,37 @@ fn path(header: &str) -> String {
         if let Some(left) = trim(a).strip_prefix("a/")
             && trim(b).strip_prefix("b/") == Some(left)
         {
-            return left.to_owned();
+            return Some(left);
         }
     }
-    // An unfamiliar header stays legible as-is.
-    both.to_owned()
+    None
+}
+
+/// Only counts can cross from the verified reader into speech. Bound the same
+/// complete index as the web reader, never a partial file list or wrapped rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Totals {
+    pub files: usize,
+    pub added: u32,
+    pub removed: u32,
+}
+
+impl Totals {
+    fn of(files: &[File]) -> Option<Self> {
+        if files.len() > 8192 || files.first()?.first != 0 {
+            return None;
+        }
+        let (mut added, mut removed) = (0u32, 0u32);
+        for file in files {
+            added = added.checked_add(file.added)?;
+            removed = removed.checked_add(file.removed)?;
+        }
+        (added.checked_add(removed)? <= 8 * 1024 * 1024).then_some(Self {
+            files: files.len(),
+            added,
+            removed,
+        })
+    }
 }
 
 pub(super) struct Diff {
@@ -105,6 +131,7 @@ pub(super) struct Diff {
     pub kinds: Vec<Kind>,
     pub widest: usize,
     pub files: Vec<File>,
+    pub totals: Option<Totals>,
     pub hunks: Vec<u32>,
     // (visual row, physical line) only for long lines. Both coordinates are zero-based.
     wraps: Vec<(u32, u32)>,
@@ -136,6 +163,7 @@ impl Diff {
         let mut starts = Vec::new();
         let mut kinds = Vec::new();
         let mut files: Vec<File> = Vec::new();
+        let mut recognized = !plain;
         let mut hunks = Vec::new();
         let mut wraps = Vec::new();
         let mut anchors = Vec::new();
@@ -149,8 +177,14 @@ impl Diff {
                 kind = Kind::read(line, kind);
                 if kind == Kind::File {
                     numbers = Numbers::default();
+                    let header = &line[..line.floor_char_boundary(16384)];
+                    let name = path(header);
+                    recognized &= header.len() == line.len() && name.is_some_and(|s| !s.is_empty());
+                    // An unfamiliar header stays legible as-is, without claiming counts.
                     files.push(File {
-                        path: path(&line[..line.floor_char_boundary(16384)]),
+                        path: name
+                            .unwrap_or_else(|| header.strip_prefix("diff --git ").unwrap_or(header))
+                            .to_owned(),
                         first: at,
                         code: at,
                         added: 0,
@@ -220,6 +254,7 @@ impl Diff {
             starts,
             kinds,
             widest,
+            totals: if recognized { Totals::of(&files) } else { None },
             files,
             hunks,
             wraps,
@@ -292,6 +327,36 @@ fn line_at<'a>(text: &'a str, starts: &[u32], i: usize, end: usize) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn totals_exclude_raw_headers_continuations_and_partial_or_excessive_counts() {
+        let patch = |text: &str| Diff::new(String::new(), text.to_owned());
+        for raw in [
+            "",
+            "+not a patch",
+            "diff --git a/one b/two\n",
+            "preamble\ndiff --git a/x b/x\n",
+            "diff --git a/x b/x\ndiff --git unknown\n",
+        ] {
+            assert!(patch(raw).totals.is_none());
+        }
+        let mut d = patch(&format!(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+{}\n",
+            "🧭".repeat(2048)
+        ));
+        assert_eq!(
+            d.totals,
+            Some(Totals {
+                files: 1,
+                added: 1,
+                removed: 1
+            })
+        );
+        d.files[0].added = 8 * 1024 * 1024;
+        assert!(Totals::of(&d.files).is_none());
+        d.files[0].removed = u32::MAX;
+        assert!(Totals::of(&d.files).is_none());
+    }
 
     #[test]
     fn sources_keep_offsets_through_hunks_markers_and_header_like_sql() {

@@ -7,10 +7,20 @@ import { Peer } from "../../host/test/support/scripted.ts";
 // Record effect types only, never pairing data or the contents of a request.
 const speech = `
   window.effects = []
+  window.lookups = 0
   const send = WebSocket.prototype.send
   WebSocket.prototype.send = function(data) {
     const type = JSON.parse(data).t
     if (type === "submit" || type === "press") effects.push(type)
+    if (type === "blob" || type === "read") window.lookups++
+    if (type === "blob" && window.holdPatch) {
+      window.holdPatch = false
+      window.releasePatch = () => {
+        delete window.releasePatch
+        send.call(this, data)
+      }
+      return
+    }
     return send.call(this, data)
   }
   Object.defineProperty(navigator, "permissions", { value: {
@@ -240,6 +250,147 @@ test("attention identifies a pending decision without selecting it, and view com
     expect(peer.task(id).decision).toEqual(decision);
     expect(branches(place.project)).toEqual(["main"]);
     expect(place.prompts()).toEqual(prompts);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
+// Exercise patch shapes a regular host will not seal, and a change larger
+// than one displayed page. This isolated review has no commands or voice.
+async function checkRecapIndex(tab: Tab) {
+  await tab.read(`(async () => {
+    const { createReview } = await import("/review.mjs")
+    const reading = document.createElement("div")
+    const article = document.createElement("article")
+    reading.append(article)
+    const patches = [
+      "diff --git a/private b/private\\n--- a/private\\n+++ b/private\\n@@ -1 +1,170 @@\\n-old\\n" +
+        "+new\\n".repeat(170),
+      "",
+      "unrecognized preamble\\n+not a file",
+      "diff --git a/x b/x\\n".repeat(8193)
+    ]
+    let task
+    const review = createReview(article, { blob: async digest => patches[Number(digest[0])] }, { announce() {} })
+    window.probe = {
+      load(i) {
+        task = {
+          id: "task", revision: 1, phase: "review", text: "Private", branch: "branch",
+          plan: { repo: "project", route: { id: "route" }, requirements: [] },
+          runs: [], proofs: [], evidence: { checks: 0 }, blocked: null,
+          candidate: { digest: "a".repeat(64), diff: String(i).repeat(64), files: "b".repeat(64), tree: "c".repeat(40) }
+        }
+        review.update(task, { ready: true }, { online: true, memory: new Map() })
+      },
+      ready: () => article.querySelector(".next .primary").disabled === false,
+      read: (row = {}, patch = {}) => review.recap({ ...task, ...row, candidate: { ...task.candidate, ...patch } }),
+      dispose: review.dispose
+    }
+  })()`);
+  for (let i = 0; i < 4; i++) {
+    await tab.read(`probe.load(${i})`);
+    await tab.until("the isolated patch finished indexing", "probe.ready()");
+    if (i === 0) {
+      expect(await tab.read("probe.read()")).toEqual({ files: 1, added: 170, removed: 1 });
+      expect(await tab.read('probe.read({ id: "other" })')).toBeNull();
+      expect(await tab.read("probe.read({ revision: 2 })")).toBeNull();
+      expect(await tab.read('probe.read({}, { digest: "d".repeat(64) })')).toBeNull();
+      expect(await tab.read('probe.read({}, { diff: "e".repeat(64) })')).toBeNull();
+    } else expect(await tab.read("probe.read()")).toBeNull();
+  }
+  await tab.read("probe.dispose(); delete window.probe");
+}
+
+test("what changed uses the current verified index without reading, submitting or exposing source", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    await peer.until(() => peer.row("route", "builder")?.ready === true && peer.row("repo", "orchard")?.ready === true);
+    const request = [
+      "append src/other.ts export const privateFirst = true",
+      "append src/slug.ts export const privateSecond = true",
+      "append src/slug.ts export const privateLast = true",
+    ].join("\n");
+    const id = await peer.start(request, place.base);
+    await peer.until(() => peer.task(id).phase === "review" && peer.task(id).blocked === null);
+    const prompts = place.prompts();
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await pair(chrome, host.url, host.tokens.web);
+    const question = "Smithers, what changed?";
+    const unavailable = "No change summary is ready.";
+    const recap = "2 files changed. 3 lines added. 0 lines removed.";
+    await speak(tab, question);
+    await tab.shows(unavailable);
+    expect(await phrases(tab)).toEqual([unavailable]);
+    await tab.click("Dismiss");
+    expect(await tab.read("speechSynthesis.speaking")).toBe(false);
+
+    // Delay the existing patch lookup. Asking for a recap cannot start a
+    // second read or arrange for playback when the bytes eventually arrive.
+    await tab.read("window.holdPatch = true");
+    await tab.click("append src/other.ts");
+    await tab.until("the diff is pending", 'typeof window.releasePatch === "function"');
+    const lookups = await tab.read("window.lookups");
+    await tab.click("Focus changes");
+    await speak(tab, "Smithers, how much changed?");
+    await tab.shows(unavailable);
+    expect(await tab.read("window.lookups")).toBe(lookups);
+    await tab.read("window.releasePatch()");
+    await tab.until("both files are verified and indexed", `
+      document.querySelector(".next .primary")?.disabled === false &&
+      document.querySelector(".patch-bar")?.innerText.includes("Files (2)")
+    `);
+    expect(await phrases(tab)).toEqual([unavailable, unavailable]);
+    expect(await response(tab)).toContain(unavailable);
+    await tab.click("Dismiss");
+
+    // Keep a backward selection in an unsent correction. The readout spans
+    // both files, regardless of the single file in focus.
+    await tab.click("Edit request");
+    await tab.type("#request", "Keep my draft");
+    await tab.read('document.querySelector("#request").setSelectionRange(1, 5, "backward")');
+    const before = await draft(tab);
+    await speak(tab, question);
+    await tab.shows(recap);
+    expect(await phrases(tab)).toEqual([unavailable, unavailable, recap]);
+    expect(await response(tab)).not.toMatch(/private|slug|other|orchard|Keep my draft/);
+    expect(await tab.read('document.querySelector("article").dataset.focus')).toBe("changes");
+    expect(await draft(tab)).toEqual(before);
+    await tab.click("Insert as text");
+    expect(await tab.read("speechSynthesis.speaking")).toBe(false);
+    expect(await tab.read('document.querySelector("#request").value')).toBe("K" + question + "eep my draft");
+    const inserted = await draft(tab);
+    await speak(tab, "Smithers, summarize the changes.");
+    await tab.shows(recap);
+    expect(await tab.read("speechSynthesis.speaking")).toBe(true);
+    expect(await tab.read("window.lookups")).toBe(lookups);
+    expect(await tab.read("effects")).toEqual([]);
+    expect(place.prompts()).toEqual(prompts);
+
+    // A correction from a second client invalidates the answer and its
+    // playback immediately. The next revision can never answer by itself.
+    const revised = await peer.ask({
+      t: "submit", tag: "task.revise", expect: { task: id, revision: 1 },
+      payload: { text: "append src/slug.ts export const replacement = 4", route: "builder" },
+    });
+    expect(revised.t).toBe("accepted");
+    await tab.until("the old counts and speech retired on r2", `
+      document.querySelector("article .stamp")?.textContent === "r2" && !speechSynthesis.speaking &&
+      document.querySelector(".voice-answer")?.innerText.includes(${JSON.stringify(unavailable)})
+    `);
+    await tab.until("the replacement diff arrived", 'document.querySelector(".line.add")?.innerText.includes("replacement")');
+    expect(await response(tab)).not.toContain(recap);
+    expect(await phrases(tab)).toEqual([unavailable, unavailable, recap, recap]);
+    expect(await draft(tab)).toEqual(inserted);
+    expect(await tab.read("effects")).toEqual([]);
+    expect(branches(place.project)).toEqual(["main"]);
+    await checkRecapIndex(tab);
     expect(tab.problems).toEqual([]);
   } finally {
     for (const action of cleanup.reverse()) await action();

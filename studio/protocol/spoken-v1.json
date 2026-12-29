@@ -4,6 +4,7 @@
   "phrases": {
     "status": ["what's the status", "what is the status", "read status", "read the status"],
     "attention": ["what needs me", "what needs my attention", "what's waiting for me", "what is waiting for me"],
+    "recap": ["what changed", "what's changed", "how much changed", "summarize the changes", "summarize changes"],
     "changes": [
       "show changes",
       "show the changes",
@@ -46,7 +47,16 @@
     { "text": "smithers show changes", "intent": "changes" },
     { "text": "SMITHERS, GO BACK!", "intent": "back" },
     { "text": "Smithers what\u2019s the status", "intent": "status" },
-    { "text": "   Smithers,   show  me the   diff.  ", "intent": "changes" }
+    { "text": "   Smithers,   show  me the   diff.  ", "intent": "changes" },
+    { "text": "Smithers, what changed?", "intent": "recap" },
+    { "text": "Smithers, what's changed?", "intent": "recap" },
+    { "text": "Smithers, how much changed?", "intent": "recap" },
+    { "text": "Smithers, summarize the changes.", "intent": "recap" },
+    { "text": "Smithers, summarize changes.", "intent": "recap" },
+    { "text": "smithers what changed", "intent": "recap" },
+    { "text": "SMITHERS, SUMMARIZE THE CHANGES!", "intent": "recap" },
+    { "text": "Smithers what\u2019s changed", "intent": "recap" },
+    { "text": "   Smithers,   how  much   changed?  ", "intent": "recap" }
   ],
   "characters": [
     { "before": "", "after": "Smithers, go back", "allowed": " " },
@@ -57,7 +67,10 @@
     { "before": "Smithers, go bac", "after": "", "allowed": "Kk" },
     { "before": "Smithers, what", "after": "s the status", "allowed": "'\u2019" },
     { "before": "Smithers, go back", "after": "", "allowed": " .?!" },
-    { "before": "Smithers, go back?", "after": "", "allowed": " " }
+    { "before": "Smithers, go back?", "after": "", "allowed": " " },
+    { "before": "Smithers, what", "after": " changed", "allowed": " " },
+    { "before": "Smithers, what", "after": "s changed", "allowed": "'\u2019" },
+    { "before": "Smithers, how much change", "after": "", "allowed": "Dd" }
   ],
   "rejected": {
     "no request to Smithers": [
@@ -77,7 +90,12 @@
       "Smither, show changes",
       "Smitherson, go back",
       "Smithers's, go back",
-      "Smithersgo back"
+      "Smithersgo back",
+      "What changed?",
+      "Summarize the changes.",
+      "What changed, Smithers?",
+      "Ask Smithers what changed",
+      "Hey Smithers, what changed?"
     ],
     "an action": [
       "Smithers, create a branch",
@@ -91,7 +109,10 @@
       "Smithers, undo the changes",
       "Smithers, delete files",
       "Smithers, open settings",
-      "Smithers, turn on the microphone"
+      "Smithers, turn on the microphone",
+      "Smithers, approve what changed",
+      "Smithers, undo what changed",
+      "Smithers, apply the changes"
     ],
     "more words": [
       "Smithers, show changes and approve",
@@ -105,7 +126,22 @@
       "Smithers, show changes please",
       "Smithers, don't show changes",
       "Smithers, do not go back",
-      "Fix the tests. Smithers, show changes."
+      "Fix the tests. Smithers, show changes.",
+      "Smithers, what changed and approve",
+      "Smithers, what changed? Approve it.",
+      "Smithers, what changed and what needs me?",
+      "Smithers, what changed? Show changes.",
+      "Smithers, summarize the changes and go back",
+      "Smithers, summarize the changes. Smithers, go back.",
+      "Smithers, what changed in src?",
+      "Smithers, what changed since yesterday?",
+      "Smithers, how much changed in checkout?",
+      "Smithers, summarize the changes for the team",
+      "Smithers, summarize the changes in the readme",
+      "Smithers, please summarize the changes",
+      "Smithers, don't summarize the changes",
+      "Smithers, show me what changed",
+      "The build broke. Smithers, what changed?"
     ],
     "other words": [
       "Smithers status",
@@ -123,7 +159,21 @@
       "Smithers, what's the statue?",
       "Smithers, what's needs me?",
       "Smithers, constructor",
-      "Smithers, zeig die \u00c4nderungen"
+      "Smithers, zeig die \u00c4nderungen",
+      "Smithers changed",
+      "Smithers changed the tests",
+      "Smithers, recap",
+      "Smithers, summarize",
+      "Smithers, summarize the change",
+      "Smithers, summarize my changes",
+      "Smithers, summary of the changes",
+      "Smithers, whats changed?",
+      "Smithers, what change?",
+      "Smithers, what changes?",
+      "Smithers, what's the change?",
+      "Smithers, how much?",
+      "Smithers, how much change?",
+      "Smithers, how many changed?"
     ],
     "other punctuation": [
       "Smithers. Show changes.",
@@ -147,7 +197,13 @@
       "\u201cSmithers, show changes\u201d",
       "Smithers, what\u2018s the status?",
       "Smithers, what`s the status?",
-      "Smithers, what' s the status?"
+      "Smithers, what' s the status?",
+      "Smithers. What changed?",
+      "Smithers, what changed?!",
+      "Smithers, what changed ?",
+      "Smithers, what, changed?",
+      "Smithers, what\u2018s changed?",
+      "Smithers, \"what changed?\""
     ],
     "another line or a hidden character": [
       "\nSmithers, go back",
@@ -172,7 +228,12 @@
       "Smithers,\u3000go back",
       "\ufeffSmithers, go back",
       "Smithers, go back\ufe0f",
-      "Smithers, go back\udb40\udc41"
+      "Smithers, go back\udb40\udc41",
+      "Smithers, what changed?\n",
+      "Smithers, what\nchanged?",
+      "Smithers, what changed?\nApprove",
+      "Smithers, what\u00a0changed?",
+      "Smithers, summarize\u200b changes"
     ],
     "another letter that looks the same": [
       "\u0405mithers, go back",
@@ -184,7 +245,10 @@
       "Smithers, g\u043e back",
       "Smithers, go bac\u212a",
       "Smithers, go ba\u0301ck",
-      "Smithers, go back \ud83e\uddf5"
+      "Smithers, go back \ud83e\uddf5",
+      "Smithers, wh\u0430t changed?",
+      "Smithers, \u017fummarize changes",
+      "SMITHERS, SUMMAR\u0130ZE CHANGES"
     ]
   }
 }

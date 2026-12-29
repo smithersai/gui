@@ -919,3 +919,200 @@ fn repair_action_tracks_the_proof_even_while_the_same_log_is_open(cx: &mut TestA
     assert!(!accessible(cx).contains("Verified output lines"));
     assert!(f.port.borrow().actions.is_empty());
 }
+
+fn recap_model(row: Row) -> Model {
+    let id = row.row["plan"]["repo"].as_str().unwrap().to_owned();
+    let mut repo = Row {
+        table: "repo".into(),
+        id: id.clone(),
+        rev: 1,
+        row: Default::default(),
+    };
+    repo.row.insert("id".into(), id.into());
+    repo.row
+        .insert("base".into(), row.row["plan"]["base"].clone());
+    repo.row.insert("name".into(), "private project".into());
+    repo.row.insert("branch".into(), "private branch".into());
+    repo.row.insert("excluded".into(), 0.into());
+    repo.row.insert("where".into(), "private location".into());
+    repo.row.insert("ready".into(), true.into());
+    repo.row.insert("reason".into(), Default::default());
+    live(vec![row, repo])
+}
+
+const RECAP_DIFF: &str = "diff --git a/private.ts b/private.ts\n--- a/private.ts\n+++ b/private.ts\n\
+    @@ -1 +1,2 @@\n-private contents\n+[[rate 500]]\n+private code\n\
+    diff --git a/secrets b/secrets\n@@ -0,0 +1 @@\n+secret\n";
+const RECAP: &str = "2 files changed. 3 lines added. 1 line removed.";
+const NO_RECAP: &str = "No change summary is ready.";
+
+fn begin_question(f: &Fixture, cx: &mut VisualTestContext) -> u64 {
+    press(cx, "f8");
+    let id = f
+        .page
+        .update(cx, |page, _| page.recording.as_ref().unwrap().id);
+    f.event(
+        cx,
+        Event::Speech {
+            id,
+            event: Speech::Listening,
+        },
+    );
+    id
+}
+
+fn ask_for_recap(f: &Fixture, cx: &mut VisualTestContext) {
+    let id = begin_question(f, cx);
+    f.event(
+        cx,
+        Event::Speech {
+            id,
+            event: Speech::Final("Smithers, what changed?".into()),
+        },
+    );
+}
+
+#[gpui::test]
+fn spoken_recap_uses_only_totals_and_can_be_inserted_as_literal_dictation(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, recap_model(task("a", "review")));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    ask_for_recap(&f, cx);
+    assert_eq!(
+        f.port.borrow().actions.last(),
+        Some(&Action::Read(f.playing(cx).unwrap(), NO_RECAP.into()))
+    );
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(RECAP_DIFF.into()),
+        },
+    );
+    assert_eq!(f.port.borrow().actions.last(), Some(&Action::Silence));
+    assert!(accessible(cx).contains(NO_RECAP));
+    // Focus one file. The answer covers the whole indexed change and contains
+    // no prompt, file, source, branch, location or speech markup.
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Change, w, cx));
+    cx.run_until_parked();
+    ask_for_recap(&f, cx);
+    assert_eq!(
+        f.port.borrow().actions.last(),
+        Some(&Action::Read(f.playing(cx).unwrap(), RECAP.into()))
+    );
+    assert!(accessible(cx).contains(RECAP));
+    let original = "private prompt with source code";
+    assert!(f.page.update(cx, |p, cx| p.editor.text(cx) == original));
+    press(cx, "escape");
+    assert!(f.playing(cx).is_none());
+    assert!(accessible(cx).contains("Back to previous view"));
+    // The two receipt actions immediately precede the editor.
+    for _ in 0..2 {
+        press(cx, "shift-tab");
+        cx.run_until_parked();
+    }
+    press(cx, "enter");
+    cx.run_until_parked();
+    assert!(f.page.update(cx, |p, cx| p.editor.text(cx)
+        == format!("{original}Smithers, what changed?")));
+    press(cx, "cmd-z");
+    assert!(f.page.update(cx, |p, cx| p.editor.text(cx) == original));
+    assert_eq!(
+        f.port
+            .borrow()
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::Read(..)))
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn recap_cancels_on_replacement_and_rejects_a_late_voice_result(cx: &mut TestAppContext) {
+    let mut row = task("a", "review");
+    let (f, cx) = Fixture::mount(cx, recap_model(row.clone()));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(RECAP_DIFF.into()),
+        },
+    );
+    ask_for_recap(&f, cx);
+    assert!(f.playing(cx).is_some());
+    // Even identical numbers and identical diff bytes cannot keep the wrong
+    // candidate's answer alive.
+    row.row.get_mut("candidate").unwrap()["digest"] = "e".repeat(64).into();
+    f.port.borrow_mut().model = recap_model(row.clone());
+    f.event(cx, Event::Updated);
+    assert_eq!(f.port.borrow().actions.last(), Some(&Action::Silence));
+    assert!(!accessible(cx).contains(RECAP));
+
+    let id = begin_question(&f, cx);
+    row.row.get_mut("candidate").unwrap()["diff"] = "b".repeat(64).into();
+    f.port.borrow_mut().model = recap_model(row);
+    f.event(cx, Event::Updated);
+    f.event(
+        cx,
+        Event::Speech {
+            id,
+            event: Speech::Final("Smithers, summarize changes.".into()),
+        },
+    );
+    assert!(f.page.update(cx, |p, _| p.here.transcript.as_deref()
+        == Some("Smithers, summarize changes.")));
+    assert!(f.playing(cx).is_none());
+    assert_eq!(
+        f.port
+            .borrow()
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::Read(..)))
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+fn empty_recap_is_visible_without_a_speaker_and_focus_loss_prevents_playback(
+    cx: &mut TestAppContext,
+) {
+    let (f, cx) = Fixture::mount(cx, recap_model(task("a", "review")));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(String::new()),
+        },
+    );
+    f.port.borrow_mut().available = false;
+    ask_for_recap(&f, cx);
+    assert!(accessible(cx).contains(NO_RECAP));
+    assert!(f.playing(cx).is_none());
+
+    f.port.borrow_mut().available = true;
+    let id = begin_question(&f, cx);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    f.event(
+        cx,
+        Event::Speech {
+            id,
+            event: Speech::Final("Smithers, how much changed?".into()),
+        },
+    );
+    assert!(f.page.update(cx, |p, _| p.here.transcript.as_deref()
+        == Some("Smithers, how much changed?")));
+    assert!(
+        !f.port
+            .borrow()
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Read(..)))
+    );
+}

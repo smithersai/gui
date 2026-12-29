@@ -22,6 +22,18 @@
  *
  * One run asks for one answer and starts one job. It never tries again, and a used folder is refused.
  * Failures print fixed words, codes and digests, and never a prompt, an answer, a log or a token.
+ *
+ * With a person at both surfaces
+ *   cargo build --locked -p studio-app --example page    # in studio/, and the test takes the absolute path of the result
+ *   STUDIO_ACCEPTANCE_GPUI=/absolute/path/to/target/debug/examples/page, beside the three variables above
+ * The real native page then writes the request and presses Start, and a real Chrome pairs and creates the
+ * branch. The protocol clients only watch, and everything above stays as it is. It also needs `site/paper` beside
+ * `studio/`, and Google Chrome or its path in STUDIO_CHROME. The folder then also holds four pictures of
+ * 2560x1620 pixels, none of which shows a pairing code:
+ *   gpui-1-started.png     the native page right after Start
+ *   gpui-2-review.png      the native page, opened again, with the change that waits for review
+ *   chrome-1-review.png    the same change in Chrome after a restart of the host
+ *   chrome-2-branch.png    the branch that a click in Chrome created
  */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
@@ -31,20 +43,28 @@ import {
 } from "node:fs"
 import { dirname, isAbsolute, join } from "node:path"
 import { openStudio, type Studio } from "../src/app.ts"
+import { loadBrowser } from "../src/assets.ts"
 import type { TaskRow } from "../src/domain.ts"
 import type { Settings } from "../src/settings.ts"
 import { type ServiceAnswer, type TextWorker, WORKER_LIMITS, WorkerError, type WorkerRoute } from "../src/worker.ts"
+import { Chrome, type Tab } from "./support/chrome.ts"
 import { branches } from "./support/hosts.ts"
+import { checkNativePage, type NativePage, openNativePage, pictureSize } from "./support/native-page.ts"
 import { fingerprint, git, makeProject, makeSettings, Peer, PRIVATE } from "./support/scripted.ts"
 
-const TEST_MS = 300_000
+const {
+  STUDIO_ACCEPTANCE_DIR = "", STUDIO_ACCEPTANCE_GPUI = "", STUDIO_ACCEPTANCE_MODEL = "", STUDIO_TEST_CFBOX = ""
+} = process.env
+const ENABLED = STUDIO_ACCEPTANCE_DIR !== "" && STUDIO_TEST_CFBOX !== ""
+/** Whether a person at the real native page and in a real Chrome takes the steps. */
+const PERSON = STUDIO_ACCEPTANCE_GPUI !== ""
+
+/** Two windows and a browser take their time beside the same work. */
+const TEST_MS = PERSON ? 480_000 : 300_000
 const ANSWER_MS = 180_000
 /** Leaves time to close the host, which also asks cfbox to stop a job that still runs. */
 const WORK_MS = 270_000
 setDefaultTimeout(TEST_MS)
-
-const { STUDIO_ACCEPTANCE_DIR = "", STUDIO_ACCEPTANCE_MODEL = "", STUDIO_TEST_CFBOX = "" } = process.env
-const ENABLED = STUDIO_ACCEPTANCE_DIR !== "" && STUDIO_TEST_CFBOX !== ""
 const EFFORT = "xhigh"
 
 const cleanups: Array<() => unknown> = []
@@ -161,7 +181,10 @@ async function desk() {
     throw new Error("STUDIO_TEST_CFBOX must be the absolute path of the installed cfbox")
   }
   if (STUDIO_ACCEPTANCE_MODEL === "") throw new Error("STUDIO_ACCEPTANCE_MODEL must name the model that is asked")
+  if (PERSON) checkNativePage(STUDIO_ACCEPTANCE_GPUI)
   const folder = acceptanceFolder(STUDIO_ACCEPTANCE_DIR)
+  // The files that support/host-process.ts serves. The protocol clients need no page.
+  const assets = PERSON ? await loadBrowser(join(import.meta.dir, "../..")) : PAGE
   const bridge = openBridge(folder)
 
   const { project, root } = makeProject()
@@ -194,7 +217,7 @@ async function desk() {
 
   const home = join(folder, HOME)
   const open = async (): Promise<Studio> => {
-    const studio = await openStudio({ home, settings, assets: PAGE, connect: ({ route }) => bridge.worker(route) })
+    const studio = await openStudio({ home, settings, assets, connect: ({ route }) => bridge.worker(route) })
     cleanups.push(() => studio.close())
     await studio.idle()
     return studio
@@ -209,7 +232,7 @@ async function desk() {
   /** Everything that costs money or changes something, counted by both sides. */
   const effects = () => ({ answers: bridge.asked(), jobs: jobs().length, launches: events("launch.started").map(({ flow }) => flow) })
   return {
-    base, project, root, open, jobs, events, effects, sent: join(tools, "sent"),
+    base, folder, home, project, root, open, jobs, events, effects, sent: join(tools, "sent"),
     prompt: (): string => readFileSync(join(folder, PROMPT), "utf8")
   }
 }
@@ -234,6 +257,129 @@ async function checkLog(peer: Peer, id: string): Promise<string> {
   return digest === null ? "" : peer.blob(digest)
 }
 
+// A person at the real surfaces
+
+/** Both windows have 1280x810 points and two pixels for each. */
+const PIXELS = "2560x1620"
+/** The browser lists a task under the first hundred characters of its request, so this names it there. */
+const LISTED_AS = "Make slug in src/slug.ts"
+
+/** The shared browser errors print the page, and a model wrote part of it. Only the name of the step gets out. */
+async function step<T>(what: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch {
+    throw new Error(`Chrome could not ${what}`)
+  }
+}
+
+async function openPerson({ base, events, folder, home, project, root }: Awaited<ReturnType<typeof desk>>) {
+  // Chrome opens before anything costs money, so a computer without it fails for free.
+  const chrome = await Chrome.open()
+  cleanups.push(chrome.close)
+  let tab: Tab | undefined
+
+  /** Draws one new picture of a page whose text holds no pairing code. */
+  const picture = async (name: string, { tokens }: Studio, text: string, draw: (path: string) => Promise<void>): Promise<void> => {
+    expect([tokens.web, tokens.native].some((token) => text.includes(token))).toBe(false)
+    const path = join(folder, name)
+    await draw(path)
+    expect(pictureSize(path)).toBe(PIXELS)
+  }
+  /** One visit to the native app, from its start to its end. The host stays. */
+  const visit = async (name: string, studio: Studio, use: (page: NativePage) => Promise<void>): Promise<void> => {
+    const page = openNativePage(STUDIO_ACCEPTANCE_GPUI, home, root)
+    cleanups.push(page.close)
+    await use(page)
+    await picture(name, studio, await page.page(), page.picture)
+    await page.close()
+  }
+  const browse = async (name: string, studio: Studio, shown: Tab): Promise<void> => {
+    // The code belongs to this tab alone, and not to anything that outlives it.
+    const text = await step("read the page", async () => {
+      await shown.until("no sheet is open", `document.querySelector("dialog[open]") === null`)
+      return shown.read<string>("document.body.innerText + location.href + JSON.stringify(localStorage) + document.cookie")
+    })
+    await picture(name, studio, text, (path) => step("draw the page", () => shown.picture(path)))
+  }
+
+  return {
+    /** Writes the request and presses Start in the native page. The peer only watches, and sees one task. */
+    start: async (studio: Studio, witness: Peer): Promise<string> => {
+      await visit("gpui-1-started.png", studio, async (page) => {
+        await page.wait("Orchard / main")
+        await page.type(REQUEST)
+        await page.choose("Start")
+        await page.wait(`${REQUEST}, Orchard · `)
+      })
+      await witness.until(() => witness.tasks().length > 0)
+      const [task, ...others] = witness.tasks()
+      expect({ others: others.length, revision: task?.revision, text: task?.text, base: task?.plan.base, route: task?.plan.route.id })
+        .toEqual({ others: 0, revision: 1, text: REQUEST, base, route: "builder" })
+      return task?.id ?? ""
+    },
+
+    /** Opens the native app again and reads the change that waits. The branch button works only after its diff arrived. */
+    review: async (studio: Studio): Promise<void> => {
+      expect(events("command.task.start").map(({ ok }) => ok)).toEqual([true])
+      await visit("gpui-2-review.png", studio, async (page) => {
+        await page.choose("Work")
+        await page.wait(`${REQUEST}, Orchard · Ready for review`)
+        await page.wait(`Button "Create branch…" ""`)
+      })
+    },
+
+    /** Pairs Chrome with the restarted host and creates the branch there, with the clicks of browser.test.ts. */
+    approve: async (studio: Studio, witness: Peer, id: string): Promise<void> => {
+      const shown = await step("open the page", () => chrome.visit(studio.url))
+      tab = shown
+      await step("pair with the host", async () => {
+        await shown.click("Connect host")
+        await shown.type("dialog[open] input", studio.tokens.web)
+        await shown.click("Connect")
+        await shown.until("the page is online", `[...document.querySelectorAll(".online")].some((item) => item.checkVisibility())`)
+      })
+      await step("open the task", () => shown.click(LISTED_AS))
+      // This button too works only once the diff is on the page.
+      await step("show the change", () => shown.until("a branch can be created",
+        `[...document.querySelectorAll("button")].some((item) => item.innerText.trim() === "Create branch…" && item.checkVisibility() && !item.disabled)`))
+      await browse("chrome-1-review.png", studio, shown)
+
+      await step("ask for the decision", () => shown.click("Create branch…"))
+      await witness.until(() => witness.task(id).decision !== null)
+      expect(branches(project)).toEqual(["main"])
+      for (let tries = 1; ; tries += 1) {
+        await step("press the decision", async () => {
+          await shown.click("Review decision…")
+          await shown.shows("Nothing is pushed.")
+          // Time to read. The page and the host each measure it with a clock of their own.
+          await Bun.sleep(1_000)
+          await shown.click("Create local branch")
+        })
+        // A busy host may still call the press too soon. A person who is told so presses again, and the host
+        // takes one decision only once.
+        const taken = await witness.until(() => witness.task(id).phase !== "deciding", 5_000).then(() => true, () => false)
+        if (taken || tries === 3) return
+      }
+    },
+
+    showBranch: async (studio: Studio, branch: string): Promise<void> => {
+      const shown = tab
+      if (shown === undefined) throw new Error("No page is open in Chrome")
+      // The list of work says the same words, so this looks at the result itself.
+      const result = `[...document.querySelectorAll("h2")].find((item) => item.innerText.trim() === "Local branch created")?.closest("section")`
+      await step("show the branch", async () => {
+        await shown.until("the result names the branch", `${result}?.innerText.includes(${JSON.stringify(branch)})`)
+        await shown.read(`${result}.scrollIntoView({ block: "center" })`)
+      })
+      await browse("chrome-2-branch.png", studio, shown)
+      // The number is enough here, because a problem could repeat what the page shows.
+      expect(shown.problems.length).toBe(0)
+      await chrome.close()
+    }
+  }
+}
+
 /** Runs the committed test on the committed source. Both are made up here, and no model has touched them. */
 function runBefore(project: string, root: string): void {
   const clone = join(root, "before")
@@ -250,12 +396,13 @@ test.skipIf(!ENABLED)("a real answer fixes a failing test, Cloudflare proves it 
   const f = await desk()
   runBefore(f.project, f.root)
   const before = fingerprint(f.project)
+  const person = PERSON ? await openPerson(f) : null
 
   // The native app starts the work and goes away. The browser sees how it ends.
   const first = await f.open()
   const starter = await app(first)
   expect(starter.row("route", "builder")).toMatchObject({ ready: true, model: STUDIO_ACCEPTANCE_MODEL, effort: EFFORT })
-  const id = await starter.start(REQUEST, f.base)
+  const id = person === null ? await starter.start(REQUEST, f.base) : await person.start(first, starter)
   starter.close()
   const page = await browser(first)
   await page.until(() => !["starting", "working", "checking"].includes(page.task(id).phase), WORK_MS)
@@ -292,8 +439,11 @@ test.skipIf(!ENABLED)("a real answer fixes a failing test, Cloudflare proves it 
   const sent = readdirSync(f.sent, { recursive: true, encoding: "utf8" }).filter((path) => statSync(join(f.sent, path)).isFile())
   expect(sent.sort()).toEqual(LISTED)
 
-  // A restart keeps the evidence in both apps. It asks nobody again, and there is no branch before the press.
+  // The person opens the native app again. Looking at the change does not alter it.
   const kept = factsOf(page.task(id))
+  await person?.review(first)
+
+  // A restart keeps the evidence in both apps. It asks nobody again, and there is no branch before the press.
   page.close()
   expect(await first.close()).toBe(true)
   const second = await f.open()
@@ -309,7 +459,8 @@ test.skipIf(!ENABLED)("a real answer fixes a failing test, Cloudflare proves it 
   expect(branches(f.project)).toEqual(["main"])
 
   // The person approves in the browser. Git alone then says what the branch holds.
-  expect((await back.approve(id)).t).toBe("accepted")
+  if (person === null) expect((await back.approve(id)).t).toBe("accepted")
+  else await person.approve(second, back, id)
   await back.until(() => back.task(id).applied !== null || back.task(id).problem !== null)
   await second.idle()
   const { applied, branch, phase: ended, problem: trouble } = back.task(id)
@@ -324,5 +475,6 @@ test.skipIf(!ENABLED)("a real answer fixes a failing test, Cloudflare proves it 
   }
   expect(fingerprint(f.project)).toEqual(before)
   expect(f.effects()).toEqual({ answers: 1, jobs: 1, launches: ["attempt", "check", "check", "apply"] })
+  await person?.showBranch(second, branch)
   expect(await second.close()).toBe(true)
 }, TEST_MS)

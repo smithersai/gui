@@ -29,6 +29,13 @@ const COMMAND = /^(?:command .|\[line withheld\]$)/s;
 const FILES = /^(?:sent .|\[line withheld\]$)/s;
 /** The host judges 0 as passed. It gives no verdict for 125 and 255, which belong to cfbox. */
 const EXIT = /^exit code (?!125$)(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-4])$/;
+const WITHHELD = "[line withheld]";
+const MAX_INPUTS = 32;
+/** Between the path and the digest of a build input in the list of sent files. */
+const APPROVED = " with the approved sha256 ";
+const INPUT = /^(.+) with the approved sha256 ([0-9a-f]{64})$/s;
+/** What the host replaces in every line, inside a relative path too. */
+const REPLACED = /(?:\/private)?\/(?:Users|Volumes|var\/folders)\/[^\s'"<>()|,;]*/g;
 
 /** Characters besides controls that show nothing or reorder the text around them, as in protocol/CHECKLIST.md. */
 const HIDDEN =
@@ -92,21 +99,43 @@ function markers([count = "", ...found]: readonly string[]): Body | null {
 
 /**
  * Reads how a command ended. The first empty line ends the list of files, and everything up to the output
- * has a fixed place, so no output can pass for a fact.
+ * has a fixed place, so no output can pass for a fact. The list also fixes how many build inputs come before
+ * the end. They are compared and never shown.
  */
 function command(lines: readonly string[]): Body | null {
   const gap = lines.indexOf("");
   if (gap < 0) return null;
-  const [client = "", job = "", run = "", files = "", end = "", empty, ...output] = lines.slice(gap + 1);
+  const [client = "", job = "", run = "", files = "", ...rest] = lines.slice(gap + 1);
   const limit = CLIENT.exec(client)?.[1];
   if (limit === undefined) return null;
   const sent = lines.indexOf(
     `Sent to Cloudflare for at most ${Number.parseInt(limit, 10)} minutes, and nothing else from the repository:`,
   );
-  const isWhole = sent >= 0 && sent + 1 < gap && JOB.test(job) && COMMAND.test(run) && FILES.test(files) &&
+  const inputs = sent < 0 ? null : inputRows(lines.slice(sent + 1, gap));
+  if (inputs === null) return null;
+  const [end = "", empty, ...output] = rest.slice(inputs.length);
+  const isWhole = JOB.test(job) && COMMAND.test(run) && FILES.test(files) &&
+    inputs.every((row, at) => rest[at] === row || rest[at] === WITHHELD) &&
     (EXIT.test(end) || end === `not finished after ${limit}, and cfbox reported that it stopped the job`) &&
     empty === "" && output.length > 0;
   return isWhole ? { facts: [run, end], output } : null;
+}
+
+/**
+ * The line that the host writes under the job for each approved build input. Build inputs end the list of
+ * sent files, after at least one source file.
+ */
+function inputRows(list: readonly string[]): readonly string[] | null {
+  const first = list.findIndex((line) => line.includes(APPROVED));
+  const inputs = first < 0 ? [] : list.slice(first);
+  if (inputs.length === list.length || inputs.length > MAX_INPUTS) return null;
+  const rows: string[] = [];
+  for (const line of inputs) {
+    const [, path, digest] = INPUT.exec(line) ?? [];
+    if (path === undefined || digest === undefined) return null;
+    rows.push(`build input ${path} with sha256 ${digest}`.replace(REPLACED, "[local path]"));
+  }
+  return rows;
 }
 
 /** One line of the log as data, with the line break before it. A line that shows nothing is empty. */

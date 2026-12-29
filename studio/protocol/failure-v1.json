@@ -164,6 +164,161 @@
       "to": "src/[Source a/slug.ts line 3 starts with <<<<<<<",
       "shown": ["src/slug.ts line 3 starts with <<<<<<<", "[line left out]"]
     },
+    {
+      "name": "two build inputs",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ntsconfig.json with the approved sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 4 files with 640 bytes: src/slug.ts, tests/slug.test.ts, package.json, tsconfig.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input tsconfig.json with sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\nexit code 1",
+      "shown": ["", ""]
+    },
+    {
+      "name": "a build input in a folder with a space, and no time left",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\nmy app/package.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, my app/package.json\nbuild input my app/package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nnot finished after 5 minutes, and cfbox reported that it stopped the job",
+      "shown": ["exit code 1", "not finished after 5 minutes, and cfbox reported that it stopped the job"]
+    },
+    {
+      "name": "build inputs in folders that the host replaces",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\nservices/Users/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\na/private/var/folders/b c/Volumes/d/go.mod with the approved sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 4 files with 640 bytes: src/slug.ts, tests/slug.test.ts, services[local path], a[local path] c[local path]\nbuild input services[local path] with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input a[local path] c[local path] with sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\nexit code 1",
+      "shown": ["", ""]
+    },
+    {
+      "name": "a withheld build input",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\napp@2.web/package.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\n[line withheld]\n[line withheld]\nexit code 1",
+      "shown": ["", ""]
+    },
+    {
+      "name": "the most build inputs",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\np1/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np2/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np3/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np4/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np5/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np6/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np7/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np8/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np9/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np10/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np11/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np12/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np13/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np14/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np15/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np16/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np17/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np18/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np19/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np20/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np21/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np22/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np23/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np24/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np25/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np26/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np27/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np28/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np29/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np30/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np31/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np32/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 34 files with 4096 bytes: src/slug.ts, tests/slug.test.ts, p1/go.mod, p2/go.mod…\nbuild input p1/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p2/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p3/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p4/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p5/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p6/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p7/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p8/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p9/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p10/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p11/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p12/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p13/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p14/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p15/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p16/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p17/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p18/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p19/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p20/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p21/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p22/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p23/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p24/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p25/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p26/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p27/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p28/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p29/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p30/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p31/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p32/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": ["", ""]
+    },
+    {
+      "name": "output that repeats a build input",
+      "proof": "command",
+      "from": " 0 pass",
+      "to": "build input package.json with sha256 0123",
+      "shown": [" 0 pass", "build input package.json with sha256 0123"]
+    },
+    {
+      "name": "one build input too many",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\np1/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np2/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np3/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np4/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np5/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np6/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np7/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np8/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np9/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np10/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np11/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np12/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np13/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np14/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np15/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np16/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np17/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np18/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np19/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np20/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np21/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np22/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np23/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np24/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np25/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np26/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np27/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np28/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np29/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np30/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np31/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np32/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\np33/go.mod with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 35 files with 4096 bytes: src/slug.ts, tests/slug.test.ts, p1/go.mod, p2/go.mod…\nbuild input p1/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p2/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p3/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p4/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p5/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p6/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p7/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p8/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p9/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p10/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p11/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p12/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p13/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p14/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p15/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p16/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p17/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p18/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p19/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p20/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p21/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p22/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p23/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p24/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p25/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p26/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p27/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p28/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p29/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p30/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p31/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p32/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input p33/go.mod with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "an approved build input that the job does not name",
+      "proof": "command",
+      "from": "tests/slug.test.ts\n\n",
+      "to": "tests/slug.test.ts\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\n",
+      "shown": null
+    },
+    {
+      "name": "a build input that nobody approved",
+      "proof": "command",
+      "from": "exit code 1",
+      "to": "build input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    { "name": "a withheld line that belongs to no build input", "proof": "command", "from": "exit code 1", "to": "[line withheld]\nexit code 1", "shown": null },
+    {
+      "name": "a build input with another digest",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input with another path",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input web/package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input that the job names twice",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "build inputs in another order",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ntsconfig.json with the approved sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 4 files with 640 bytes: src/slug.ts, tests/slug.test.ts, package.json, tsconfig.json\nbuild input tsconfig.json with sha256 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input after the exit code",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nexit code 1\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "shown": null
+    },
+    {
+      "name": "a build input and exit code 0",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 0",
+      "shown": null
+    },
+    {
+      "name": "a build input with a space after its digest",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input with a short digest",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a short digest that only the approved list names",
+      "proof": "command",
+      "from": "tests/slug.test.ts\n\n",
+      "to": "tests/slug.test.ts\npackage.json with the approved sha256 0123456789abcdef\n\n",
+      "shown": null
+    },
+    {
+      "name": "a build input with an uppercase digest",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input package.json with sha256 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input without a path",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\n with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 3 files with 576 bytes: src/slug.ts, tests/slug.test.ts, package.json\nbuild input  with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a source file after a build input",
+      "proof": "command",
+      "from": "\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "\npackage.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nsrc/other.ts\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 4 files with 576 bytes: src/slug.ts, tests/slug.test.ts, src/other.ts, package.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
+    {
+      "name": "a build input without a source file",
+      "proof": "command",
+      "from": "src/slug.ts\ntests/slug.test.ts\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 2 files with 512 bytes: src/slug.ts, tests/slug.test.ts\nexit code 1",
+      "to": "package.json with the approved sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\ncfbox with image node, 1 CPU and a limit of 5 minutes\njob 0123456789abcdef01234567\ncommand bun --no-install test\nsent 1 file with 64 bytes: package.json\nbuild input package.json with sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nexit code 1",
+      "shown": null
+    },
     { "name": "a passed check", "proof": "command", "from": "result failed", "to": "result passed", "shown": null },
     { "name": "a weaker pass", "proof": "command", "from": "result failed", "to": "result consistent", "shown": null },
     { "name": "a longer result", "proof": "command", "from": "result failed", "to": "result failed ", "shown": null },

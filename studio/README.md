@@ -26,7 +26,7 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 The first window opens straight into a local draft, before you choose a project or sign in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
-While dictating, try “Smithers, what needs me?” or “Smithers, show me the changes.” Studio recognizes [six local requests](protocol/SPOKEN.md) for status and navigation. **Insert as text** puts a recognized request back into your draft. Everything else stays editable, including instructions to start work or create a branch.
+While dictating, try “Smithers, what needs me?” or “Smithers, show me the changes.” Ask “Smithers, what changed?” to hear how many files changed and how many lines were added or removed. Studio counts the verified diff on screen and leaves out file names and code. It recognizes [seven local requests](protocol/SPOKEN.md) for status and navigation. **Insert as text** puts a recognized request back into your draft. Everything else stays editable, including instructions to start work or create a branch.
 
 Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** stops playback and leaves running tasks alone. Studio speaks a short status and counts using the Mac’s speech service. The browser needs an English voice it identifies as local. Requests, file names, source text and model replies stay out of the spoken summary.
 
@@ -41,6 +41,8 @@ When a check fails, open its log in **Evidence** and choose **Add failure to req
 ## Run a project check
 
 Studio checks for merge markers by default. To run a project test, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.
+
+If tests need a build file such as `tsconfig.json`, review its committed contents and [list its path and SHA-256](host/CHECKS.md#send-a-build-file) in the check. This grants the check access to that exact version. It gives the model no additional access. A changed or missing file prevents the upload.
 
 Open **Evidence** to see the candidates, inputs, logs and verdicts. A passing check gives limited coverage if the change also edits the test or touches files the check didn’t receive. If the host loses contact and can’t confirm the remote job ended, check the job in Cloudflare before starting new work.
 
@@ -232,6 +234,6 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
-- Project tests require an explicit file list and a Cloudflare sandbox. The list accepts source files only, so builds that need package manifests or lockfiles may need a separate CI run.
+- Project tests require an explicit file list and a Cloudflare sandbox. You can include [specific build files](host/CHECKS.md#send-a-build-file) by digest. Projects that need installed dependencies or a full checkout may still need a separate CI run.
 - The `wasm32` check compiles code without running it.
 - The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.

@@ -15,25 +15,30 @@
  * - Settle "check_unknown" as unknown. The job may still run and cost money. `error.job` names it.
  * - Never run a check again by itself. Each run is a new upload and a new job.
  * - `project` is the only repository known here. Refuse a runner inside any other one in the settings.
+ * - `inputs` may add build files such as tsconfig.json, each with the digest of its approved bytes. Show them
+ *   wherever the listed files are shown. See inputs.ts.
  *
  * CHECKS.md tells a person what is sent, what it can cost and what a pass does not prove.
  */
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import type { Readable } from "node:stream"
 import { isSourcePath } from "./changes.ts"
 import type { GitWorkspaces } from "./git.ts"
+import { areInputs, type CheckInput, digestOf, isApproved } from "./inputs.ts"
 
 export interface CheckCommand {
   /** Absolute path of the installed cfbox. It is the only program that starts on this machine. */
   readonly runner: string
   /** Program and arguments for the remote box. */
   readonly run: readonly string[]
-  /** Every file that is sent, by its exact path. */
+  /** Every source file that is sent, by its exact path. */
   readonly files: readonly string[]
+  /** Build files that are sent too, each only as the exact bytes that the person approved. */
+  readonly inputs?: readonly CheckInput[]
   /** Limit for the whole check, including the upload and the wait for a box. */
   readonly minutes: number
   readonly confirmed: "send-listed-files-to-cloudflare"
@@ -42,7 +47,7 @@ export interface CheckCommand {
 export type CheckErrorCode =
   /** The check did not start, or cfbox could not set it up. */
   | "check_unavailable"
-  /** A listed file is not in the change, or it cannot be sent safely. */
+  /** A listed file is not in the change, differs from its approved digest, or cannot be sent safely. */
   | "check_input_missing"
   /** Nobody saw the end of the job, so it may still run. */
   | "check_unknown"
@@ -95,8 +100,12 @@ const GRACE_MS = 2_000
 const PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 /** Names every setting and these rules. Any difference is another permission. */
-export function commandSpec({ confirmed, files, minutes, run, runner }: CheckCommand): string {
-  const facts = ["studio-cfbox-check", RULES_VERSION, IMAGE, CPUS, runner, run, files, minutes, confirmed]
+export function commandSpec({ confirmed, files, inputs = [], minutes, run, runner }: CheckCommand): string {
+  const facts = [
+    "studio-cfbox-check", RULES_VERSION, IMAGE, CPUS, runner, run, files, minutes, confirmed,
+    // Without inputs this is the older form, so a check that was approved before keeps its permission.
+    ...(inputs.length === 0 ? [] : [inputs.map(({ path, sha256 }) => [path, sha256])])
+  ]
   return createHash("sha256").update(JSON.stringify(facts)).digest("hex")
 }
 
@@ -133,7 +142,8 @@ export async function runCheck(
     const at = (name: string): string => join(folder, name)
     for (const name of ["tree", "upload", "cwd", "tmp"]) await guard("check_unavailable", mkdir(at(name), { mode: 0o700 }))
     await git.export(project, tree, at("tree"))
-    const bytes = await guard("check_input_missing", collect(at("tree"), at("upload"), command.files))
+    const { bytes, digests } = await guard("check_input_missing", collect(at("tree"), at("upload"), command))
+    await guard("check_unavailable", requireCopy(at("upload"), digests))
     requireActive(signal)
 
     // This is the whole environment. cfbox finds its own sign-in through HOME, and Studio never reads it.
@@ -149,7 +159,7 @@ export async function runCheck(
 
 async function judge(
   client: Client,
-  { files, minutes, run }: CheckCommand,
+  { files, inputs = [], minutes, run }: CheckCommand,
   upload: string,
   bytes: number,
   hide: RegExp,
@@ -179,13 +189,16 @@ async function judge(
   }
 
   const output = ended.streams.flatMap((lines) => (lines.length === 0 ? [] : ["", ...lines]))
+  const sent = [...files, ...inputs.map(({ path }) => path)]
   return {
     verdict: passed ? "passed" : "failed",
     lines: [
       `cfbox with image ${IMAGE}, ${CPUS} CPU and a limit of ${limit}`,
       `job ${job}`,
       `command ${run.join(" ")}`,
-      `sent ${files.length} ${files.length === 1 ? "file" : "files"} with ${bytes} bytes: ${files.join(", ")}`,
+      `sent ${sent.length} ${sent.length === 1 ? "file" : "files"} with ${bytes} bytes: ${sent.join(", ")}`,
+      // Each has its own line, because a long list above is cut.
+      ...inputs.map(({ path, sha256 }) => `build input ${path} with sha256 ${sha256}`),
       end,
       ...(output.length === 0 ? ["", "no output"] : output)
     ].map((line) => readable(line, hide))
@@ -193,13 +206,13 @@ async function judge(
 }
 
 /** Settings are checked elsewhere too. This check stands alone, because a mistake here would send files. */
-function isCommand({ confirmed, files, minutes, run, runner }: CheckCommand): boolean {
+function isCommand({ confirmed, files, inputs, minutes, run, runner }: CheckCommand): boolean {
   return confirmed === CONFIRMED &&
     isAbsolute(runner) && resolve(runner) === runner && basename(runner) === "cfbox" &&
     run.length >= 1 && run.length <= MAX_WORDS && run.every((word) => WORD.test(word)) &&
-    files.length >= 1 && files.length <= MAX_FILES && new Set(files).size === files.length &&
+    files.length >= 1 && files.length + (inputs?.length ?? 0) <= MAX_FILES && new Set(files).size === files.length &&
     // Brackets stay legal, because names such as [slug].tsx are real files. No name is ever expanded.
-    files.every((path) => isSourcePath(path) && !/[*?]/.test(path)) &&
+    files.every((path) => isSourcePath(path) && !/[*?]/.test(path)) && areInputs(inputs, files, run) &&
     Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_MINUTES
 }
 
@@ -214,25 +227,57 @@ async function trustedRunner(runner: string, closed: readonly string[]): Promise
   return program
 }
 
-/** Copies exactly the listed files and returns their size. The bytes that were checked are the bytes sent. */
-async function collect(tree: string, upload: string, files: readonly string[]): Promise<number> {
-  let total = 0
-  for (const path of files) {
+interface Collected {
+  /** Size of all files together. */
+  readonly bytes: number
+  /** SHA-256 of what was read, by path. */
+  readonly digests: ReadonlyMap<string, string>
+}
+
+/** Copies exactly the listed files and build inputs. The bytes that were checked are the bytes written. */
+async function collect(tree: string, upload: string, { files, inputs = [] }: CheckCommand): Promise<Collected> {
+  const approved = new Map(inputs.map(({ path, sha256 }) => [path, sha256] as const))
+  const digests = new Map<string, string>()
+  let bytes = 0
+  for (const path of [...files, ...approved.keys()]) {
     const from = join(tree, path)
     const info = await lstat(from)
     // A link in any part of the path resolves elsewhere. macOS may report the name in another normal form.
     const plain = info.isFile() && info.nlink === 1 && (await realpath(from)).normalize("NFC") === from.normalize("NFC")
-    total += info.size
-    if (!plain || total > UPLOAD_BYTES) throw new CheckError("check_input_missing")
+    bytes += info.size
+    if (!plain || bytes > UPLOAD_BYTES) throw new CheckError("check_input_missing")
     const content = await readFile(from)
-    if (content.length !== info.size || PRIVATE_KEY.test(content.toString("latin1"))) {
+    const approval = approved.get(path)
+    if (
+      content.length !== info.size || PRIVATE_KEY.test(content.toString("latin1")) ||
+      (approval !== undefined && !isApproved(content, approval))
+    ) {
       throw new CheckError("check_input_missing")
     }
     const to = join(upload, path)
+    // An approval covers bytes and not a mode, so a build input never arrives as a program.
+    const mode = approval === undefined ? info.mode & 0o755 : 0o644
     await guard("check_unavailable", mkdir(dirname(to), { recursive: true, mode: 0o700 }))
-    await guard("check_unavailable", writeFile(to, content, { flag: "wx", mode: info.mode & 0o755 }))
+    await guard("check_unavailable", writeFile(to, content, { flag: "wx", mode }))
+    digests.set(path, digestOf(content))
   }
-  return total
+  return { bytes, digests }
+}
+
+/** Reads the copy back just before it is handed over. It must hold the collected bytes and no other file. */
+async function requireCopy(upload: string, digests: ReadonlyMap<string, string>): Promise<void> {
+  let found = 0
+  for (const path of await readdir(upload, { recursive: true })) {
+    const from = join(upload, path)
+    const info = await lstat(from)
+    if (info.isDirectory()) continue
+    const digest = digests.get(path.normalize("NFC"))
+    if (!info.isFile() || digest === undefined || digestOf(await readFile(from)) !== digest) {
+      throw new CheckError("check_unavailable")
+    }
+    found += 1
+  }
+  if (found !== digests.size) throw new CheckError("check_unavailable")
 }
 
 interface Client {

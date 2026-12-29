@@ -26,6 +26,11 @@ const MARKERS: [&str; 3] = ["<<<<<<<", "|||||||", ">>>>>>>"];
 const CLIENT: &str = "cfbox with image node, 1 CPU and a limit of ";
 const MAX_MINUTES: usize = 30;
 const WITHHELD: &str = "[line withheld]";
+/// Between the path and the digest of a build input in the list of sent files.
+const APPROVED: &str = " with the approved sha256 ";
+const MAX_INPUTS: usize = 32;
+/// Folders that the host replaces wherever they are in a line, with any `/private` before them.
+const REPLACED: [&str; 3] = ["/Users/", "/Volumes/", "/var/folders/"];
 
 /// Where private folders of a Mac start. The host already replaces them in the output of a command.
 const LOCAL: [&str; 4] = ["/Users/", "/Volumes/", "/private/", "/var/folders/"];
@@ -130,11 +135,12 @@ fn markers<'a>(lines: &'a [&'a str]) -> Option<Body<'a>> {
 }
 
 /// Reads how a command ended. The first empty line ends the list of files, and everything up to the
-/// output has a fixed place, so no output can pass for a fact.
+/// output has a fixed place, so no output can pass for a fact. The list also fixes how many build
+/// inputs come before the end. They are compared and never shown.
 fn command<'a>(lines: &'a [&'a str]) -> Option<Body<'a>> {
     let gap = lines.iter().position(|line| line.is_empty())?;
     let (sent, job) = lines.split_at(gap);
-    let ["", client, name, command, files, end, "", output @ ..] = job else {
+    let ["", client, name, command, files, rest @ ..] = job else {
         return None;
     };
     let limit = client.strip_prefix(CLIENT)?;
@@ -145,25 +151,65 @@ fn command<'a>(lines: &'a [&'a str]) -> Option<Body<'a>> {
     let notice = format!(
         "Sent to Cloudflare for at most {minutes} minutes, and nothing else from the repository:"
     );
-    let is_listed = sent.iter().position(|line| *line == notice)? + 1 < gap;
+    let list = sent.iter().position(|line| *line == notice)? + 1;
+    let inputs = input_rows(&sent[list..])?;
+    let (rows, rest) = rest.split_at_checked(inputs.len())?;
+    let [end, "", output @ ..] = rest else {
+        return None;
+    };
 
     // The host judges 0 as passed. It gives no verdict for 125 and 255, which belong to cfbox.
     let code = end.strip_prefix("exit code ").and_then(number);
     let late = format!("not finished after {limit}, and cfbox reported that it stopped the job");
     let is_end = code.is_some_and(|code| matches!(code, 1..=124 | 126..=254)) || *end == late;
 
-    let is_whole = is_listed
+    let is_whole = is_told(command, "command ")
+        && is_told(files, "sent ")
         && name
             .strip_prefix("job ")
             .is_some_and(|name| is_hex(name, 24))
-        && is_told(command, "command ")
-        && is_told(files, "sent ")
+        && rows
+            .iter()
+            .zip(&inputs)
+            .all(|(line, row)| line == row || *line == WITHHELD)
         && is_end
         && !output.is_empty();
     is_whole.then(|| Body {
         facts: vec![*command, *end],
         output,
     })
+}
+
+/// The line that the host writes under the job for each approved build input. Build inputs end the
+/// list of sent files, after at least one source file.
+fn input_rows(list: &[&str]) -> Option<Vec<String>> {
+    let is_approved = |line: &&str| line.contains(APPROVED);
+    let first = list.iter().position(is_approved).unwrap_or(list.len());
+    let (files, inputs) = list.split_at(first);
+    if files.is_empty() || inputs.len() > MAX_INPUTS {
+        return None;
+    }
+    let row = |line: &&str| {
+        let (path, digest) = line.rsplit_once(APPROVED)?;
+        let row = format!("build input {path} with sha256 {digest}");
+        (!path.is_empty() && is_hex(digest, 64)).then(|| without_local_paths(&row))
+    };
+    inputs.iter().map(row).collect()
+}
+
+/// The line as the host writes it. It replaces a private folder and what follows, up to a space or
+/// a quote, and it does so inside a relative path too.
+fn without_local_paths(line: &str) -> String {
+    let mut text = String::new();
+    let mut rest = line;
+    while let Some(at) = REPLACED.iter().filter_map(|name| rest.find(name)).min() {
+        let (start, tail) = rest.split_at(at);
+        text.push_str(start.strip_suffix("/private").unwrap_or(start));
+        text.push_str("[local path]");
+        let is_after = |c: char| c.is_whitespace() || "'\"<>()|,;".contains(c);
+        rest = tail.find(is_after).map_or("", |end| &tail[end..]);
+    }
+    text + rest
 }
 
 /// Whether the line says what belongs in its place. The host withholds one that could hold a secret.
@@ -467,6 +513,54 @@ mod tests {
         for (marked, shown) in [(200, 199), (201, 201), (901, 200)] {
             assert_eq!(read(log(marked, shown)), None, "{marked} and {shown}");
         }
+    }
+
+    #[test]
+    fn build_inputs_count_only_when_both_lists_agree() {
+        let v = vectors();
+        let (log, digest) = (&v.command.log, &v.command.candidate);
+        let gap = log.iter().position(String::is_empty).unwrap();
+        let end = log.iter().position(|line| line == "exit code 1").unwrap();
+        let read = |approved: &[String], rows: &[String]| {
+            let parts = [&log[..gap], approved, &log[gap..end], rows, &log[end..]];
+            v.command.read(&parts.concat().join("\n"))
+        };
+        let excerpt = Some(v.command.excerpt.join("\n"));
+        let approved: Vec<String> = (0..=MAX_INPUTS)
+            .map(|at| format!("p{at}/go.mod with the approved sha256 {digest}"))
+            .collect();
+        let rows: Vec<String> = (0..=MAX_INPUTS)
+            .map(|at| format!("build input p{at}/go.mod with sha256 {digest}"))
+            .collect();
+        for count in 0..=MAX_INPUTS + 1 {
+            for other in 0..=MAX_INPUTS + 1 {
+                let is_read = count == other && count <= MAX_INPUTS;
+                let expected = excerpt.as_ref().filter(|_| is_read);
+                let text = read(&approved[..count], &rows[..other]);
+                assert_eq!(text.as_ref(), expected, "{count} and {other}");
+            }
+        }
+
+        // Every list with one character changed, which also joins two lines.
+        let damaged = |lines: &[String]| -> Vec<Vec<String>> {
+            let text = lines.join("\n");
+            let change = |at: usize| -> Vec<String> {
+                let mut text = text.clone();
+                text.replace_range(at..=at, "~");
+                text.split('\n').map(str::to_owned).collect()
+            };
+            (0..text.len()).map(change).collect()
+        };
+        let (approved, mut rows) = (&approved[..3], rows[..3].to_vec());
+        for lines in damaged(&rows) {
+            assert_eq!(read(approved, &lines), None, "{lines:?}");
+        }
+        for lines in damaged(approved) {
+            assert_eq!(read(&lines, &rows), None, "{lines:?}");
+        }
+        rows.swap(0, 1);
+        assert_eq!(read(approved, &rows), None);
+        assert_eq!(read(approved, &[WITHHELD; 3].map(str::to_owned)), excerpt);
     }
 
     #[test]

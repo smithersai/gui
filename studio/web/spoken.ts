@@ -4,7 +4,8 @@
 // `parse` reads one complete final utterance. Nothing here listens, speaks, sends or changes
 // anything. Null means that the text is ordinary dictation.
 
-export type Intent = "status" | "attention" | "changes" | "evidence" | "files" | "back";
+/** "recap" asks how much changed. The answer is counts only, never a path, source or a worker's words. */
+export type Intent = "status" | "attention" | "recap" | "changes" | "evidence" | "files" | "back";
 
 const MAX_CHARS = 64;
 /** Every character of a request. Line breaks, hidden characters and lookalike letters are not here. */
@@ -13,6 +14,7 @@ const ALLOWED = /^[A-Za-z ,.?!'\u2019]*$/;
 const REQUESTS: readonly (readonly [Intent, RegExp])[] = [
   ["status", /^(?:what's the|what is the|read|read the) status$/],
   ["attention", /^(?:what needs me|what needs my attention|what's waiting for me|what is waiting for me)$/],
+  ["recap", /^(?:what changed|what's changed|how much changed|summarize the changes|summarize changes)$/],
   ["changes", /^(?:show|show me|open) (?:the )?(?:changes|diff)$/],
   ["evidence", /^(?:show|show me|open) (?:the )?evidence$/],
   ["files", /^(?:show|show me|open) (?:the )?files$/],

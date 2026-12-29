@@ -40,8 +40,18 @@ The log must have the exact form that [`enact.ts`](../host/src/enact.ts) and [`c
 | 4 | `candidate <candidate>` |
 | 5 | `result failed` |
 
-- **A command** continues with the sent files, an empty line and five lines about the job. Both limits in minutes must agree. The end is an exit code from 1 to 254 except 125, or a time limit after which `cfbox` reported the stop. Then come an empty line and at least one line of output.
+- **A command** continues with the sent files, an empty line, four lines about the job, one line for each build input and the end. Both limits in minutes must agree. The end is an exit code from 1 to 254 except 125, or a time limit after which `cfbox` reported the stop. Then come an empty line and at least one line of output.
 - **The built-in check** continues with its counts and one line for each finding, up to 200.
+
+A command can have up to 32 [build inputs](../host/CHECKS.md#send-a-build-file). The log names each one twice, in the same order.
+
+| Place | Text |
+|---|---|
+| Last in the list of sent files, after at least one source file | `<path> with the approved sha256 <64 lowercase hexadecimal digits>` |
+| Between the line that starts with `sent` and the end | `build input <path> with sha256 <the same digits>` |
+
+- Both places must name the same paths and digests. A missing, extra, moved or different line refuses the log.
+- The host cleans only the second place. `[line withheld]` can stand there for one whole line. In a path such as `services/Users/go.mod`, the part from `/Users/` to the next space or quote becomes `[local path]`. The same goes for `/Volumes/` and `/var/folders/`. Clients expect exactly that text.
 
 Anything else gives no text. That covers a passed or weaker result, a model review, another candidate and any control character except the line break. Clients never offer a part of such a log.
 
@@ -51,6 +61,8 @@ Anything else gives no text. That covers a passed or weaker result, a model revi
 2. A sentence that marks the rest as data.
 3. The command and how it ended, or the counts of the built-in check.
 4. The last lines of output that fit. `> [earlier output left out]` stands for any that do not.
+
+The lists of sent files and build inputs are only compared. They never become part of the text.
 
 Every line from the log starts with `> `. No output can start a line of its own, because it is read only after the fixed lines.
 

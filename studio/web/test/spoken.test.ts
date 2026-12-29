@@ -37,7 +37,9 @@ function random(): (limit: number) => number {
 
 test("shared cases have the listed meaning", () => {
   expect(vectors.version).toBe(1);
-  expect(listed.map(([intent]) => intent)).toEqual(["status", "attention", "changes", "evidence", "files", "back"]);
+  expect(listed.map(([intent]) => intent)).toEqual([
+    "status", "attention", "recap", "changes", "evidence", "files", "back",
+  ]);
   expect(phrases.size).toBe(listed.flatMap(([, said]) => said).length); // No phrase is listed twice.
   for (const { text, intent } of vectors.accepted) check(text, intent as Intent);
   for (const [reason, lines] of Object.entries(vectors.rejected)) {
@@ -79,6 +81,16 @@ test("a phrase with one word added, removed or replaced is another phrase or dic
       const lines = [said.toSpliced(at, 1)];
       for (const word of [...words, ...others]) lines.push(said.toSpliced(at, 0, word), said.toSpliced(at, 1, word));
       for (const line of lines) check(`Smithers, ${line.join(" ")}`, meaning(line.join(" ")));
+    }
+  }
+});
+
+test("two requests in one line are dictation", () => {
+  for (const first of phrases.keys()) {
+    for (const second of phrases.keys()) {
+      for (const join of [" ", " and ", ", ", ". ", "? ", "? Smithers, "]) {
+        check(`Smithers, ${first}${join}${second}`, null);
+      }
     }
   }
 });

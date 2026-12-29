@@ -13,6 +13,8 @@ pub enum Intent {
     Status,
     /// Show what waits for the person.
     Attention,
+    /// Say how much changed. The answer is counts only, never a path, source or a worker's words.
+    Recap,
     Changes,
     Evidence,
     Files,
@@ -27,6 +29,7 @@ pub enum Intent {
 /// use studio_model::spoken::{Intent, parse};
 ///
 /// assert_eq!(parse("Smithers, what needs me?"), Some(Intent::Attention));
+/// assert_eq!(parse("Smithers, what changed?"), Some(Intent::Recap));
 /// assert_eq!(parse("Smithers, create a branch"), None);
 /// assert_eq!(parse("Smithers, show changes and approve"), None);
 /// ```
@@ -47,6 +50,8 @@ pub fn parse(text: &str) -> Option<Intent> {
         "read status" | "read the status" => Some(Intent::Status),
         "what needs me" | "what needs my attention" => Some(Intent::Attention),
         "what's waiting for me" | "what is waiting for me" => Some(Intent::Attention),
+        "what changed" | "what's changed" | "how much changed" => Some(Intent::Recap),
+        "summarize the changes" | "summarize changes" => Some(Intent::Recap),
         "go back" => Some(Intent::Back),
         other => view(other),
     }
@@ -119,6 +124,7 @@ mod tests {
         match intent {
             "status" => Intent::Status,
             "attention" => Intent::Attention,
+            "recap" => Intent::Recap,
             "changes" => Intent::Changes,
             "evidence" => Intent::Evidence,
             "files" => Intent::Files,
@@ -194,7 +200,7 @@ mod tests {
         let v = vectors();
         assert_eq!(v.version, 1);
         assert_eq!(v.limit, MAX_CHARS);
-        assert_eq!(v.phrases.len(), 6);
+        assert_eq!(v.phrases.len(), 7);
         for case in &v.accepted {
             check(&case.text, Some(named(&case.intent)));
         }
@@ -268,6 +274,19 @@ mod tests {
                 for line in lines {
                     let meaning = phrases.get(line.as_str()).copied();
                     check(&format!("Smithers, {line}"), meaning);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_requests_in_one_line_are_dictation() {
+        let v = vectors();
+        let phrases = listed(&v);
+        for first in phrases.keys() {
+            for second in phrases.keys() {
+                for join in [" ", " and ", ", ", ". ", "? ", "? Smithers, "] {
+                    check(&format!("Smithers, {first}{join}{second}"), None);
                 }
             }
         }

@@ -17,7 +17,7 @@
   "candidate_missing": { "what": "The sealed change could not be found.", "next": "Send the request again to make a new change." },
   "candidate_moving": { "what": "Files changed while Studio was sealing the change.", "next": "Send the request again." },
   "catalog_unverified": { "what": "The model list of this account could not be confirmed.", "next": "Check the model's sign-in, then send the request again." },
-  "check_input_missing": { "what": "A listed file of a check is missing or is not a regular file.", "next": "Correct files in settings.json and restart Studio, or send a request that adds the file." },
+  "check_input_missing": { "what": "A listed file is missing, cannot be sent or no longer matches its approved digest.", "next": "Review the file before you update its entry in settings.json, then restart Studio." },
   "check_unavailable": { "what": "A check could not run on Cloudflare.", "next": "Check that cfbox is installed and signed in, then recheck." },
   "check_unknown": { "what": "Studio cannot confirm that a check on Cloudflare has ended.", "next": "Look for the job in cfbox. Start new work if you need a result now." },
   "client_failed": { "what": "The model program stopped with an error.", "next": "Send the request again, or choose another model." },

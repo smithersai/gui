@@ -7,7 +7,7 @@ use gpui::{Div, Role as Aria, px, rgb};
 use studio_model::{Status, spoken::Intent as Voice};
 
 pub(super) const HELP: &str =
-    "Try “Smithers, what needs me?”, “Smithers, show changes” or “Smithers, go back”.";
+    "Try “Smithers, what changed?”, “Smithers, show changes” or “Smithers, go back”.";
 
 /// In addition to the draft token and task binding, pin the host and repository
 /// visible at capture. A return to the same host after connection loss is stale.
@@ -39,6 +39,7 @@ pub(super) struct Heard {
     words: String,
     intent: Voice,
     message: &'static str,
+    recap: Option<Rc<spoken::Recap>>,
 }
 
 impl<P: Port> WorkingPage<P> {
@@ -63,7 +64,12 @@ impl<P: Port> WorkingPage<P> {
                 ready,
             )
         };
+        let mut recap = None;
         let message = match intent {
+            Voice::Recap => {
+                recap = Some(self.read_recap(w, cx));
+                ""
+            }
             Voice::Status => {
                 self.toggle_status(w, cx);
                 ""
@@ -103,6 +109,7 @@ impl<P: Port> WorkingPage<P> {
             words,
             intent,
             message,
+            recap,
         });
         cx.notify();
     }
@@ -114,6 +121,7 @@ impl<P: Port> WorkingPage<P> {
         }
         let mut text = format!("“{}”", heard.words);
         let answer = match heard.intent {
+            Voice::Recap => self.recap_words(model, heard.recap.as_deref()?),
             Voice::Status => self.status_words(model),
             Voice::Attention if model.is_live() && heard.message.is_empty() => attention(model),
             Voice::Attention if !model.is_live() => "Connect to see current work.".into(),

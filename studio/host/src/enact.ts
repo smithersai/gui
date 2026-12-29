@@ -29,8 +29,9 @@
  * - A request with source references narrows its attempt to exactly those approved files, and nothing
  *   can be created. A reference that does not hold ends the attempt before any model. See context.ts.
  * - The merge marker check reads the sealed diff inside this process. A check that a person listed sends
- *   only its listed files, as they are in the sealed tree, to Cloudflare and runs its command there. No
- *   command of a project ever runs on this computer. See checks.ts.
+ *   only its listed files, as they are in the sealed tree, to Cloudflare and runs its command there. It adds
+ *   build files such as tsconfig.json only when the person listed each one with its digest. No command of a
+ *   project ever runs on this computer. See checks.ts and inputs.ts.
  * - A passing command counts as "consistent" and not as "passed" when the change edits how the check
  *   works, or edits a file that the check did not get. Its log names the reason.
  * - A review sends the request and the sealed diff to one approved reviewer. Only an exact final
@@ -111,7 +112,10 @@ export interface RouteGrant {
 export type RequirementGrant =
   | { readonly kind: "check"; readonly id: string; readonly spec: string }
   | { readonly kind: "review"; readonly id: string; readonly spec: string; readonly route: string }
-  /** The digest covers the runner, the words, every file, the limit and the confirmation. It runs only for its repository. */
+  /**
+   * The digest covers the runner, the words, every file, each build input with its SHA-256, the limit and the
+   * confirmation. It runs only for its repository.
+   */
   | { readonly kind: "command"; readonly id: string; readonly spec: string; readonly repo: string; readonly command: CheckCommand }
 
 /** Everything the operator approved, as plain data. */
@@ -517,8 +521,10 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     if (command !== null) {
       const { project } = repo
       const { lines, verdict } = await send({ command, git, project, tree: launch.tree, stateDir, signal })
+      const { files, inputs = [] } = command
       const redefined = redefines(found.files, command.run)
-      const unsent = found.files.map(({ path }) => path).filter((path) => !command.files.includes(path))
+      const sent = new Set([...files, ...inputs.map(({ path }) => path)])
+      const unsent = found.files.map(({ path }) => path).filter((path) => !sent.has(path))
       // A full pass needs a check that the change left alone and that got every changed file.
       const weaker = verdict === "passed" && (redefined || unsent.length > 0)
       return proved(launch, weaker ? "consistent" : verdict, `Command of ${launch.requirement}`, [
@@ -526,7 +532,8 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
         ...(unsent.length === 0 ? [] : ["The check did not get these changed files, so a pass proves less."]),
         ...unsent,
         `Sent to Cloudflare for at most ${command.minutes} minutes, and nothing else from the repository:`,
-        ...command.files,
+        ...files,
+        ...inputs.map(({ path, sha256 }) => `${path} with the approved sha256 ${sha256}`),
         "",
         ...lines
       ])

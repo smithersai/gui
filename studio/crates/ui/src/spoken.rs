@@ -7,7 +7,40 @@ use studio_model::{ProofKind, Status, Verdict};
 
 pub(super) struct Playback {
     id: u64,
-    summary: Summary,
+    answer: Answer,
+}
+
+enum Answer {
+    Status(Summary),
+    Recap(Rc<Recap>),
+}
+
+// Keep the identity separate from the formatter. Two different revisions or
+// even unrelated changes can have identical totals.
+#[derive(PartialEq, Eq)]
+pub(super) struct Recap {
+    scope: Option<voice::Scope>,
+    subject: Option<Subject>,
+    candidate: Option<(String, String)>,
+    totals: Option<patch::Totals>,
+}
+
+fn change_words(totals: Option<patch::Totals>) -> String {
+    let Some(patch::Totals {
+        files,
+        added,
+        removed,
+    }) = totals
+    else {
+        return "No change summary is ready.".into();
+    };
+    let file = if files == 1 { "file" } else { "files" };
+    let line = |n| if n == 1 { "line" } else { "lines" };
+    format!(
+        "{files} {file} changed. {added} {} added. {removed} {} removed.",
+        line(added),
+        line(removed)
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,8 +259,53 @@ impl<P: Port> WorkingPage<P> {
         self.spoken_summary(model).words()
     }
 
-    /// Called only by a speaker activation, keyboard shortcut or explicit voice request.
+    fn recap(&self, model: &Model) -> Recap {
+        let scope = voice::Scope::current(model, &self.here.draft);
+        let task = self.current(model);
+        let candidate = task.and_then(|t| t.candidate.as_ref());
+        let totals = candidate.and_then(|c| {
+            let diff = self.diff.as_ref()?;
+            if !model.is_live()
+                || model.door() != Some(Door::Person)
+                || scope.is_none()
+                || self.local_draft.is_some()
+                || !self.here.draft.bound_to(task?)
+                || diff.digest != c.diff
+                || self.blob.is_some()
+            {
+                return None;
+            }
+            diff.totals
+        });
+        Recap {
+            scope,
+            subject: task.map(Task::binding),
+            candidate: candidate.map(|c| (c.digest.clone(), c.diff.clone())),
+            totals,
+        }
+    }
+
+    pub(super) fn recap_words(&self, model: &Model, heard: &Recap) -> String {
+        // A later load must not quietly replace the answer to a past question.
+        if self.recap(model) == *heard {
+            change_words(heard.totals)
+        } else {
+            change_words(None)
+        }
+    }
+
+    pub(super) fn read_recap(&mut self, w: &mut Window, cx: &mut Cx<P>) -> Rc<Recap> {
+        let answer = Rc::new(self.recap(self.port.borrow().model()));
+        self.read_aloud(Some(answer.clone()), w, cx);
+        answer
+    }
+
     pub(super) fn toggle_status(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.read_aloud(None, w, cx);
+    }
+
+    /// Called only by a speaker activation, keyboard shortcut or explicit voice request.
+    fn read_aloud(&mut self, recap: Option<Rc<Recap>>, w: &mut Window, cx: &mut Cx<P>) {
         if self.reading.is_some() {
             self.silence();
             cx.notify();
@@ -243,18 +321,25 @@ impl<P: Port> WorkingPage<P> {
         {
             return;
         }
-        let summary = {
+        let answer = {
             let live = self.port.borrow();
             if !live.can_speak() {
                 return;
             }
-            self.spoken_summary(live.model())
+            match recap {
+                Some(snapshot) => Answer::Recap(snapshot),
+                None => Answer::Status(self.spoken_summary(live.model())),
+            }
+        };
+        let words = match &answer {
+            Answer::Status(summary) => summary.words(),
+            Answer::Recap(snapshot) => change_words(snapshot.totals),
         };
         self.sequence += 1;
         let id = self.sequence;
-        let result = self.port.borrow_mut().speak(id, &summary.words());
+        let result = self.port.borrow_mut().speak(id, &words);
         if result.is_ok() {
-            self.reading = Some(Playback { id, summary });
+            self.reading = Some(Playback { id, answer });
         } else {
             self.speech_problem();
         }
@@ -284,7 +369,11 @@ impl<P: Port> WorkingPage<P> {
         let Some(active) = &self.reading else { return };
         let obsolete = {
             let live = self.port.borrow();
-            !live.can_speak() || active.summary != self.spoken_summary(live.model())
+            !live.can_speak()
+                || match &active.answer {
+                    Answer::Status(summary) => *summary != self.spoken_summary(live.model()),
+                    Answer::Recap(snapshot) => **snapshot != self.recap(live.model()),
+                }
         };
         if obsolete {
             self.silence();

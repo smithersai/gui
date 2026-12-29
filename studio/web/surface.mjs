@@ -1491,8 +1491,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return needsAttention(task) || state?.editing || state?.suggestions.length
   }
 
-  function spokenSummary() {
+  function spokenSummary(recap = false) {
     if (view.status !== "online") return { kind: view.status }
+    if (recap) return { kind: "recap", counts: pending(current) ? null : review.recap(tasks.get(current.id)) }
     if (pending(current)) return { kind: "pending" }
     if (current.id != null) {
       const task = tasks.get(current.id)
@@ -1538,7 +1539,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return JSON.stringify([
       state.key, state.draft.revision, state.repo, state.route,
       choiceOf(repos.get(state.repo)), choiceOf(routes.get(state.route)),
-      task?.revision, task?.branch, task?.plan.base, task?.candidate?.digest,
+      task?.revision, task?.branch, task?.plan.base, task?.candidate?.digest, task?.candidate?.diff,
       task?.decision?.id, state.quote
     ])
   }
@@ -1546,7 +1547,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function explainVoice(body) {
     if (!spoken) return
     body.append(node("p", "meta",
-      "Try “Smithers, what needs me?” or “Smithers, show changes.” Ask “Smithers, what’s the status?” to hear an update when a local voice is available. Other words go into your draft for review."))
+      "Try “Smithers, what needs me?” or “Smithers, show changes.” Ask “Smithers, what changed?” for file and line counts or “Smithers, what’s the status?” for an update. A local voice reads these answers when available. Other words go into your draft for review."))
   }
 
   function showMicPermission() {
@@ -1634,7 +1635,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   // unresolved transcripts. It never contributes to Needs you or blocks review.
   function clearReply() {
     if (!reply) return
-    if (reply.intent === "status") speaker?.stop()
+    if (reply.intent === "status" || reply.intent === "recap") speaker?.stop()
     reply = null
     response.hidden = true
     put(heard, "")
@@ -1691,13 +1692,13 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function localAnswer(intent) {
-    if (intent !== "status" && view.status !== "online") return [spoken.spokenStatus({ kind: view.status })]
+    if (intent === "status" || intent === "recap") {
+      const summary = spokenSummary(intent === "recap")
+      if (speaker?.available && !micBusy() && !document.hidden && document.hasFocus()) speaker.start(summary)
+      return [spoken.spokenStatus(summary)]
+    }
+    if (view.status !== "online") return [spoken.spokenStatus({ kind: view.status })]
     switch (intent) {
-      case "status": {
-        const summary = spokenSummary()
-        if (speaker?.available && !micBusy() && !document.hidden && document.hasFocus()) speaker.start(summary)
-        return [spoken.spokenStatus(summary)]
-      }
       case "attention": return attentionAnswer()
       case "changes":
       case "evidence": {
@@ -2003,6 +2004,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
     if (reply && (previous?.status !== view.status || previous?.tasks !== view.tasks)) {
       if (reply.intent === "status") put(answer, spoken.spokenStatus(spokenSummary()))
+      // Retire a stale answer, never replace it with counts from a new patch.
+      if (reply.intent === "recap" && (previous?.status !== view.status || voiceSubject(reply.state) !== reply.subject)) {
+        speaker?.stop()
+        put(answer, spoken.spokenStatus(view.status === "online" ? { kind: "recap", counts: null } : { kind: view.status }))
+      }
       if (reply.intent === "attention") {
         const [title, detail] = attentionAnswer()
         put(answer, title)

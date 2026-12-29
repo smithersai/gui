@@ -48,6 +48,29 @@ test("only fixed phrases and counts reach speech, including stale or unavailable
   expect(spokenStatus(task)).toBe("This task is in progress.");
 });
 
+test("recaps speak only bounded counts and use the existing interruptible local reader", () => {
+  const { engine, reader } = setup();
+  const counts = { files: 2, added: 3, removed: 1, path: "private.ts", text: "private source" };
+  engine.change([voice("en", true)]);
+  reader.start({ kind: "recap", counts });
+  expect(engine.spoken.map(item => item.text)).toEqual(["2 files changed. 3 lines added. 1 line removed."]);
+  reader.stop();
+  expect(engine.cancelled).toBe(1);
+  expect(spokenStatus({ kind: "recap", counts: { files: 1, added: 1, removed: 0 } }))
+    .toBe("1 file changed. 1 line added. 0 lines removed.");
+  expect(spokenStatus({ kind: "recap", counts: { files: 1, added: 0, removed: 0 } }))
+    .toBe("1 file changed. 0 lines added. 0 lines removed.");
+  const unavailable = "No change summary is ready.";
+  expect(spokenStatus({ kind: "recap", counts: null })).toBe(unavailable);
+  for (const invalid of [
+    { files: 0 }, { files: 8193 }, { removed: -1 }, { added: -0 }, { added: NaN },
+    { added: 1.5 }, { removed: Infinity }, { added: 8 * 1024 * 1024 },
+    { files: "private content" as unknown as number },
+  ]) {
+    expect(spokenStatus({ kind: "recap", counts: { ...counts, ...invalid } })).toBe(unavailable);
+  }
+});
+
 test("voice discovery never speaks, never uses a remote default, and rechecks on each press", () => {
   const { engine, reader } = setup();
   expect(reader.available).toBe(false);

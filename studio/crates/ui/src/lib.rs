@@ -299,7 +299,7 @@ struct Recording {
     key: Key,
     revision: Option<u64>,
     decision: Option<String>,
-    candidate: Option<String>,
+    candidate: Option<(String, String)>,
     target: Option<(String, String)>,
     line: Option<Reference>,
     token: editor::Token,
@@ -322,8 +322,8 @@ impl Recording {
             && question(task) == self.decision.as_deref()
             && task
                 .and_then(|t| t.candidate.as_ref())
-                .map(|c| c.digest.as_str())
-                == self.candidate.as_deref()
+                .map(|c| (&c.digest, &c.diff))
+                == self.candidate.as_ref().map(|(id, diff)| (id, diff))
     }
 }
 
@@ -1070,7 +1070,7 @@ impl<P: Port> WorkingPage<P> {
             voice_scope: voice::Scope::current(live.model(), &self.here.draft),
             candidate: task
                 .and_then(|t| t.candidate.as_ref())
-                .map(|c| c.digest.clone()),
+                .map(|c| (c.digest.clone(), c.diff.clone())),
             target: self.here.draft.target.clone(),
             line: self.here.draft.line.clone(),
             held,
@@ -1136,6 +1136,8 @@ impl<P: Port> WorkingPage<P> {
                         && port.microphone() == Microphone::Ready
                         && error.is_none()
                         && r.token == self.editor.token(cx)
+                        && (intent != Some(studio_model::spoken::Intent::Recap)
+                            || self.editor.focused(window, cx))
                         && !self.editor.marked(cx)
                         && !self.files_marked(cx)
                         && self.sheet.is_none()

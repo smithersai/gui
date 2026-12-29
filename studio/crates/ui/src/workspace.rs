@@ -278,6 +278,7 @@ impl<P: Port> WorkingPage<P> {
             .is_some()
         {
             self.diff = Some(data);
+            self.check_playback();
         } else if let Some(out) = &mut self.workspace.output
             && out.ticket == Some(ticket)
             && out.digest == data.digest
