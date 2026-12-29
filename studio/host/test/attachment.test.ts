@@ -5,14 +5,17 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { openStudio } from "../src/app.ts";
 import {
   type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, scopedTasks,
 } from "../src/attachment.ts";
 import { AUTO_BRANCH, type SubmitFrame } from "../src/catalog.ts";
-import type { Candidate, TaskRow } from "../src/domain.ts";
+import { type Candidate, type Phase, type Plan, type Proof, type Task, type TaskRow, taskRow } from "../src/domain.ts";
+import { MERGE_MARKERS } from "../src/enact.ts";
 import { StateStore } from "../src/store.ts";
 import type { JsonObject, Row, Subject } from "../src/wire.ts";
 import { openWorkspace, type WorkspaceEnact } from "../src/workspace.ts";
+import { build, makeProject, makeSettings, scripted } from "./support/scripted.ts";
 
 setDefaultTimeout(60_000);
 
@@ -26,6 +29,12 @@ const COMMIT = "89abcdef0123456789abcdef0123456789abcdef";
 const NOW = 1_767_000_000_000;
 const hex = (digit: string): string => digit.repeat(64);
 const CANDIDATE: Candidate = { digest: hex("b"), tree: COMMIT, diff: hex("c"), files: hex("d") };
+type Requirement = Plan["requirements"][number];
+const check = (id: string, spec = hex("a")): Requirement => ({ kind: "check", id, spec });
+/** The built-in check, exactly as the default settings grant it. */
+const SCAN = check("merge-markers", MERGE_MARKERS.spec);
+const SCAN_ONLY = "The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
+  "the result.";
 /** Every permission from before follow-ups existed. It stays this way, because old grants must gain nothing. */
 const GRANT: Grant = {
   id: "grant-1", caller: "harness-1", repo: "orchard", base: BASE, route: "opus",
@@ -94,7 +103,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const open = async (enact: WorkspaceEnact = work(), checks: readonly string[] = ["unit"]) => {
+const open = async (enact: WorkspaceEnact = work(), requirements: Requirement[] = [check("unit")]) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-attachment-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "state");
@@ -106,10 +115,7 @@ const open = async (enact: WorkspaceEnact = work(), checks: readonly string[] = 
     directory,
     credentials: Principal.make({ verify: Principal.sessions(sessions, { [PLUGIN]: [] }) }),
     person: PERSON,
-    resolve: ({ base, repo, route: id }) => ({
-      repo, base, route: { id, provider: "anthropic" },
-      requirements: checks.map((check) => ({ kind: "check", id: check, spec: hex("a") })),
-    }),
+    resolve: ({ base, repo, route: id }) => ({ repo, base, route: { id, provider: "anthropic" }, requirements }),
     rows: ROWS,
     readBlob: () => null,
     enact: (launch, ...rest) => {
@@ -148,7 +154,9 @@ const toolCall = (id: number, name: string, args: unknown) =>
 const line = (message: object): string => `${JSON.stringify(message)}\n`;
 
 /** One connection that has not said anything yet. */
-const connect = (app: App, changes: Partial<Grant> = {}, options: Partial<AttachmentOptions> = {}) => {
+const connect = (
+  app: Pick<App, "frame" | "service">, changes: Partial<Grant> = {}, options: Partial<AttachmentOptions> = {},
+) => {
   const grant: Grant = { ...GRANT, ...changes };
   const revocation = new AbortController();
   const clock = { now: NOW };
@@ -583,7 +591,7 @@ test("a change that edits its own checks sends the person to Studio before any a
   const app = await open(async (launch, ...rest) => {
     if (launch.flow !== "apply") return usual(launch, ...rest);
     return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "branch_exists" };
-  }, ["unit", "types"]);
+  }, [check("unit"), check("types")]);
   app.start();
   const voice = await attach(app, { may: ["start", "followup", "stop"] });
   const harness = await attach(app);
@@ -636,6 +644,156 @@ test("a change that edits its own checks sends the person to Studio before any a
   });
 });
 
+test("the default check of a real host is reported as a scan and not as a test run", async () => {
+  const { base, project, root } = makeProject();
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const studio = await openStudio({
+    home: join(root, "home"), settings: makeSettings(project, { reviewer: null }),
+    assets: new Map([["/index.html", "<!doctype html><title>Studio</title>"]]),
+    connect: ({ route }) => scripted(route, build),
+  });
+  cleanups.push(() => studio.close());
+  await studio.idle();
+  const link = await attach(studio.workspace, { base, route: "builder" });
+  const finish = async (req: string, text: string): Promise<any[]> => {
+    const payload = { text, repo: "orchard", base, route: "builder", branch: AUTO_BRANCH };
+    expect(await studio.workspace.service.submit({ via: "web", client: "window", req, tag: "task.start", payload }))
+      .toMatchObject({ ok: true });
+    await studio.idle();
+    return (await link.call("task__status")).tasks;
+  };
+
+  // The change adds a test that nothing here runs, so its one passed check must not sound like a test run.
+  const [passed, ...others] = await finish("start-1", "append src/slug.test.ts export const tested = true");
+  expect(others).toEqual([]);
+  expect(passed).toMatchObject({
+    phase: "review", blocked: null, checks: { required: 1, passed: 1, definitionsChanged: 0 },
+    reviews: { passed: 0, independent: 0 },
+    nextStep: `The change is ready and nothing is running. ${SCAN_ONLY} To ask the person for its branch, call task__propose with this candidate.`,
+  });
+  expect((await link.call("task__wait", { task: passed.task })).tasks).toEqual([passed]);
+
+  const tasks = await finish("start-2", `append src/slug.ts ${"<".repeat(7)} ours`);
+  expect(tasks).toHaveLength(2);
+  expect(tasks.find(({ task }) => task !== passed.task)).toMatchObject({
+    phase: "review", blocked: "proof_failed", checks: { required: 1, passed: 0 },
+    nextStep: "A required check failed or has no result, so no branch is possible yet. Call task__revise to try again.",
+  });
+});
+
+test("a scan stays a scan while the person decides, after a failed branch and once the branch exists", async () => {
+  let isTaken = true;
+  const usual = work();
+  const app = await open(async (launch, ...rest) => {
+    if (launch.flow !== "apply" || !isTaken) return usual(launch, ...rest);
+    return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "branch_exists" };
+  }, [SCAN]);
+  app.start();
+  const link = await attach(app, { may: ["start", "propose"] });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Add regression tests" });
+  const candidate = CANDIDATE.digest;
+  const read = async () => {
+    await app.idle();
+    return (await link.call("task__status", { task })).tasks[0];
+  };
+  const approve = async (name: string): Promise<void> => {
+    expect(await link.call("task__propose", { key: `propose-${name}`, task, candidate })).toEqual({ outcome: "accepted", task });
+    expect(await read()).toMatchObject({
+      phase: "deciding",
+      nextStep: `The person decides about the branch in Studio. You cannot. ${SCAN_ONLY} Call task__wait only if you need the decision.`,
+    });
+    const decision = app.tasks()[0]?.decision;
+    if (!decision) throw new Error("expected a decision");
+    const { id, subject } = decision;
+    expect(await app.service.press({ via: "web", client: "window", req: `press-${name}`, decision: id, subject }))
+      .toMatchObject({ ok: true });
+  };
+
+  // Only the sentence is new. Every field and count stays as it was.
+  expect(await read()).toEqual({
+    task, phase: "review", blocked: null, problem: null, candidate,
+    nextStep: `The change is ready and nothing is running. ${SCAN_ONLY} To ask the person for its branch, call task__propose with this candidate.`,
+    checks: { required: 1, passed: 1, definitionsChanged: 0 }, reviews: { passed: 0, independent: 0 },
+    failures: 0, created: null,
+  });
+  await approve("first");
+  expect(await read()).toMatchObject({
+    phase: "review", problem: "branch_exists", created: null,
+    nextStep: `The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio. ${SCAN_ONLY}`,
+  });
+  isTaken = false;
+  await approve("second");
+  expect(await read()).toMatchObject({
+    phase: "applied", created: { commit: COMMIT }, checks: { required: 1, passed: 1 },
+    nextStep: `The branch exists. Nothing is left to do. ${SCAN_ONLY}`,
+  });
+});
+
+test("only a passed built-in scan without any other check is called one", async () => {
+  const app = await open();
+  app.start();
+  const link = await attach(app);
+  await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await app.idle();
+  const [task] = app.tasks();
+  if (task === undefined) throw new Error("expected a task");
+
+  type Judged = readonly [requirement: Requirement, verdict: Proof["verdict"]];
+  /** Reads one task with this plan and evidence. An impossible task is dropped before it is read and fails the test. */
+  const read = async (judged: readonly Judged[], changes: Partial<Task> = {}) => {
+    const row = taskRow({
+      ...task,
+      plan: { ...task.plan, requirements: judged.map(([requirement]) => requirement) },
+      proofs: judged.map(([{ id, kind }, verdict]): Proof => ({
+        id, kind, independent: false, verdict, log: verdict === null ? null : hex("e"), failures: verdict === "failed" ? 1 : 0,
+      })),
+      ...changes,
+    });
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row }] }), GRANT);
+    return (await (await attach(app, {}, { tasks })).call("task__status", { task: `${task.id}@1` })).tasks[0];
+  };
+  const running = (flow: "apply" | "review", ref: string, status: "requested" | "unknown"): Partial<Task> => ({
+    runs: [{ id: "run-1", flow, revision: 1, candidate: CANDIDATE.digest, ref, status, withdrawn: false, at: NOW }],
+  });
+  const review: Requirement = {
+    kind: "review", id: "model-review", spec: hex("f"), route: { id: "other", provider: "anthropic" },
+  };
+  const ready = `The change is ready and nothing is running. ${SCAN_ONLY} To ask the person for its branch, call task__propose with this candidate.`;
+
+  // The digest names the rule that ran, so another id changes nothing and is not repeated.
+  expect((await read([[check("renamed", MERGE_MARKERS.spec), "passed"]])).nextStep).toBe(ready);
+  // A review is no check. It keeps its own count and does not turn the scan into a test run.
+  expect(await read([[SCAN, "passed"], [review, "passed"]])).toMatchObject({
+    nextStep: ready, checks: { required: 1, passed: 1 }, reviews: { passed: 1, independent: 0 },
+  });
+
+  const others: ReadonlyArray<readonly [phase: Phase, judged: readonly Judged[], changes?: Partial<Task>]> = [
+    // No check at all, and requirements that only look like the scan
+    ["review", []],
+    ["review", [[review, "passed"]]],
+    ["review", [[check("unit"), "passed"]]],
+    ["review", [[check("merge-markers"), "passed"]]],
+    ["review", [[{ ...review, id: "merge-markers", spec: MERGE_MARKERS.spec }, "passed"]]],
+    // The scan next to another check
+    ["review", [[SCAN, "passed"], [check("unit"), "passed"]]],
+    ["review", [[check("unit"), "consistent"], [SCAN, "passed"]]],
+    // A failed or missing result
+    ["review", [[SCAN, "failed"]]],
+    ["review", [[SCAN, null]]],
+    ["review", [[SCAN, "passed"], [review, "failed"]]],
+    ["review", [[SCAN, "passed"], [review, null]]],
+    // Work that has not ended well
+    ["checking", [[SCAN, "passed"], [review, null]], running("review", "model-review", "requested")],
+    ["stopped", [[SCAN, "passed"]], { stopRequested: true }],
+    ["unknown", [[SCAN, "passed"]], running("apply", "decision-1", "unknown")],
+  ];
+  for (const [phase, judged, changes] of others) {
+    const found = await read(judged, changes);
+    expect(found.phase).toBe(phase);
+    expect(found.nextStep).not.toMatch(/merge marker|project tests/i);
+  }
+});
+
 test("nothing runs before the handshake, from a notification or from malformed input", async () => {
   const app = await open();
   const link = connect(app);
@@ -683,10 +841,15 @@ test("only the approved tools exist", async () => {
     (await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
 
   const reader = await attach(app, { may: [] });
-  expect(await listed(reader)).toMatchObject([
+  const reading = await listed(reader);
+  expect(reading).toMatchObject([
     { name: "task__status", annotations: { readOnlyHint: true } },
     { name: "task__wait", annotations: { readOnlyHint: true }, inputSchema: { required: ["task"] } },
   ]);
+  // Both return counts, and a count does not say what a check did.
+  for (const { description } of reading) {
+    expect(description).toContain("The numbers in checks do not by themselves prove that project tests ran.");
+  }
   for (const name of [
     "task__text", "task__start", "task__revise", "task__followup", "task__stop", "task__recheck", "task__propose",
   ]) {

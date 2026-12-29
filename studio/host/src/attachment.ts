@@ -47,6 +47,7 @@ import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
+import { MERGE_MARKERS } from "./enact.ts";
 import { StoreError } from "./store.ts";
 import type { JsonObject, Subject } from "./wire.ts";
 
@@ -144,6 +145,8 @@ const INSTRUCTIONS = [
   "Outcome unknown means that the request may have been recorded. Send the same tool, arguments and key again. " +
   "A recorded request never runs twice.",
 ].join("\n");
+/** A count looks the same for every kind of check, so each tool that returns counts says what they leave open. */
+const COUNTS = "The numbers in checks do not by themselves prove that project tests ran.";
 
 const TOOLS: readonly Tool[] = [
   {
@@ -152,7 +155,7 @@ const TOOLS: readonly Tool[] = [
     description: "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of " +
       "next as after to read the next page. A task whose branch exists is only shown when you name it. " +
       "definitionsChanged counts checks that passed but prove less, because the change edits their definition or they " +
-      "did not get every changed file. passed does not include them.",
+      `did not get every changed file. passed does not include them. ${COUNTS}`,
     required: [],
     optional: ["task", "after"],
   },
@@ -160,7 +163,7 @@ const TOOLS: readonly Tool[] = [
     name: "wait",
     title: "Wait for a task",
     description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
-      "returns its status. Call it again while nextStep says so. Use it and never poll task__status.",
+      `returns its status. Call it again while nextStep says so. Use it and never poll task__status. ${COUNTS}`,
     required: ["task"],
   },
   {
@@ -306,9 +309,24 @@ const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "
 const INSPECT = " At least one required check passed but proves less, because the change edits its definition or it did " +
   "not get every changed file. Tell the person to inspect every changed test or check definition and the check log in " +
   "Studio before they approve a branch.";
+const SCAN_ONLY = " The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
+  "the result.";
+
+/**
+ * Holds when the built-in scan is the only check of this candidate and it passed. The approved digest decides,
+ * because it names the rule that ran and an id is only a label. Reviews are not checks and have their own count.
+ */
+function isScanOnly({ plan, proofs }: TaskRow): boolean {
+  const [check, ...others] = plan.requirements.filter(({ kind }) => kind === "check");
+  return check !== undefined && others.length === 0 && check.spec === MERGE_MARKERS.spec &&
+    proofs.some(({ id, verdict }) => id === check.id && verdict === "passed");
+}
 
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
-function nextStep({ applied, blocked, evidence, phase, problem }: TaskRow, may: readonly Permission[]): string {
+function nextStep(row: TaskRow, may: readonly Permission[]): string {
+  const { applied, blocked, evidence, phase, problem } = row;
+  // Used only where everything required has passed, so it never softens a failed or missing result.
+  const scan = isScanOnly(row) ? SCAN_ONLY : "";
   const revise = may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.";
   // Named only where the host accepts one, so never after a stop, an open decision or an approval.
   const canFollowUp = may.includes("followup") && applied === null;
@@ -326,19 +344,19 @@ function nextStep({ applied, blocked, evidence, phase, problem }: TaskRow, may: 
       return "The work is stopping. Call task__wait.";
     case "review": {
       if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
-      const inspect = evidence.consistent > 0 ? INSPECT : "";
+      const caution = evidence.consistent > 0 ? INSPECT : scan;
       if (problem !== null) {
-        return `The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.${inspect}`;
+        return `The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.${caution}`;
       }
       const branch = may.includes("propose")
         ? "To ask the person for its branch, call task__propose with this candidate."
         : "The person can create its branch in Studio.";
-      return `The change is ready and nothing is running.${inspect} ${branch}${add}`;
+      return `The change is ready and nothing is running.${caution} ${branch}${add}`;
     }
     case "deciding":
-      return "The person decides about the branch in Studio. You cannot. Call task__wait only if you need the decision.";
+      return `The person decides about the branch in Studio. You cannot.${scan} Call task__wait only if you need the decision.`;
     case "applied":
-      return "The branch exists. Nothing is left to do.";
+      return `The branch exists. Nothing is left to do.${scan}`;
     case "stopped":
       return `The task was stopped. ${revise}`;
     case "failed":
