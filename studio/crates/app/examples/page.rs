@@ -50,10 +50,11 @@
 //! | `measure` | What happens |
 //! |---|---|
 //! | `open`, `first_input` | A new window opens and starts to connect, then takes its first letter. At most 50 rounds. |
-//! | `switch_frame`, `switch_change` | Back or Forward shows the other task, then its change arrives from the host. |
+//! | `switch_frame`, `switch_change` | Back or Forward shows the other request and a blank follow-up, then its change arrives from the host. |
 //! | `scroll_change` | Page Down or Page Up scrolls a change of over 400 lines in the full view. A press that only moves the cursor, as after a turn at either end, is not a sample. |
 //! | `page_frame`, `capture` | The whole page of a task is drawn again without an input, then turned into pixels. |
-//! | `type_long`, `delete_long` | One letter at the end of an instruction of about 8 KB. |
+//! | `type_followup`, `delete_followup` | One letter in a follow-up on the current review, starting empty. |
+//! | `type_long`, `delete_long` | One letter at the end of an instruction of about 8 KB, after choosing Edit request. |
 //! | `type_short`, `delete_short` | One letter at the end of a new request, which grows to one letter for each round. |
 //!
 //! `cargo test --locked -p studio-app --example page` tests the options, the gate, the arithmetic and the
@@ -650,6 +651,14 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             println!("{line}");
         }
 
+        /// A review keeps the submitted request in the heading while its draft changes.
+        #[derive(Clone, Copy)]
+        enum Editor<'a> {
+            New,
+            FollowUp(&'a str),
+            Full(&'a str),
+        }
+
         /// What a screen reader gets from the last drawn frame.
         struct Tree(Value);
 
@@ -663,11 +672,27 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 self.controls().filter_map(|aria| aria["label"].as_str())
             }
 
-            /// The text in the editor.
-            fn editor(&self) -> &str {
+            fn shows(&self, editor: Editor<'_>, text: &str) -> bool {
+                let (label, request) = match editor {
+                    Editor::New => ("Work request", None),
+                    Editor::FollowUp(request) => ("Follow-up message", Some(request)),
+                    Editor::Full(request) => ("Correction to running work", Some(request)),
+                };
                 let is_editor = |aria: &&Value| aria["role"] == "MultilineTextInput";
-                let editor = self.controls().find(is_editor).expect("an editor");
-                editor["value"].as_str().unwrap_or_default()
+                let field = self.controls().find(is_editor).expect("an editor");
+                field["label"] == label
+                    && field["value"].as_str().unwrap_or_default() == text
+                    && request.is_none_or(|request| {
+                        self.controls()
+                            .any(|aria| aria["role"] == "Heading" && aria["label"] == request)
+                    })
+            }
+
+            fn expect_editor(&self, editor: Editor<'_>, text: &str) {
+                assert!(
+                    self.shows(editor, text),
+                    "the last frame has the wrong request, composer or draft"
+                );
             }
 
             /// Whether the change is shown that adds this table.
@@ -680,6 +705,16 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             /// Whether a full view covers the conversation.
             fn has_full_view(&self) -> bool {
                 self.labels().any(|label| label == "Back to previous view")
+            }
+
+            fn expect_reader(&self, request: &str) {
+                assert!(self.has_full_view(), "the full view is not open");
+                // The reader repeats the first line. Both switched requests fit on one line.
+                assert!(
+                    self.controls()
+                        .any(|aria| aria["role"] == "Label" && aria["value"] == request),
+                    "the full view has another task"
+                );
             }
 
             /// The row that the keyboard is on. Only a list that has the focus has one.
@@ -712,11 +747,6 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 let tree = cx.update(|window, _| window.debug_a11y_tree_json());
                 let tree = tree.expect("an accessibility tree");
                 Tree(serde_json::from_str(&tree).expect("a readable tree"))
-            }
-
-            fn expect_text(&mut self, text: &str) {
-                let same = self.tree().editor() == text;
-                assert!(same, "the last frame does not show the expected text");
             }
 
             /// Lets saved drafts and other late answers arrive between two samples.
@@ -759,11 +789,11 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
 
             /// Types the first letter into a new window and takes it back.
             fn first_input(&mut self) -> Duration {
-                self.expect_text("");
+                self.tree().expect_editor(Editor::New, "");
                 let time = self.letter('x');
-                self.expect_text("x");
+                self.tree().expect_editor(Editor::New, "x");
                 self.key("backspace");
-                self.expect_text("");
+                self.tree().expect_editor(Editor::New, "");
                 time
             }
 
@@ -812,8 +842,8 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 let row = tree.row().expect("a row of the list of work");
                 assert!(row.starts_with(&title), "the keyboard is on {row:?}");
                 self.key("enter");
-                self.expect_text(text);
-                self.change(name, Instant::now(), Duration::ZERO);
+                self.tree().expect_editor(Editor::FollowUp(text), "");
+                self.change(name, text, Instant::now(), Duration::ZERO);
             }
 
             /// Waits until a frame shows the change that adds this table. The page was without it at
@@ -822,13 +852,16 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             fn change(
                 &mut self,
                 name: &str,
+                request: &str,
                 began: Instant,
                 mut before: Duration,
             ) -> (Duration, Duration) {
                 loop {
                     self.app.cx.run_until_parked();
                     let now = began.elapsed();
-                    if self.tree().adds(name) {
+                    let tree = self.tree();
+                    if tree.adds(name) {
+                        tree.expect_editor(Editor::FollowUp(request), "");
                         return (now, now - before);
                     }
                     assert!(now < PATIENCE, "the change of {name} did not arrive");
@@ -838,23 +871,25 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             }
 
             /// Goes back to the first task and forward to the second.
-            fn switch(&mut self, rounds: usize, requests: &[String]) {
+            fn switch<'a>(&mut self, rounds: usize, requests: &'a [String]) -> &'a str {
                 let (mut frames, mut changes, mut gaps) = (Vec::new(), Vec::new(), Vec::new());
+                let tasks = [
+                    ("cmd-[", "alpha", requests[0].as_str()),
+                    ("cmd-]", "beta", requests[1].as_str()),
+                ];
+                let mut current = 1;
                 for round in 0..WARMUP + rounds {
-                    let (key, name, text) = if round % 2 == 0 {
-                        ("cmd-[", "alpha", &requests[0])
-                    } else {
-                        ("cmd-]", "beta", &requests[1])
-                    };
+                    current = 1 - current;
+                    let (key, name, request) = tasks[current];
                     let began = Instant::now();
                     let frame = self.key(key);
                     let tree = self.tree();
-                    assert!(tree.editor() == text, "the last frame has another task");
+                    tree.expect_editor(Editor::FollowUp(request), "");
                     assert!(
                         !tree.adds(name),
                         "the page kept the change of {name}, so its time is not the host's"
                     );
-                    let (change, gap) = self.change(name, began, frame);
+                    let (change, gap) = self.change(name, request, began, frame);
                     if round >= WARMUP {
                         frames.push(frame);
                         changes.push(change);
@@ -865,12 +900,13 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 report("switch_frame", "cpu", frames);
                 report("switch_change", "cpu+host", changes);
                 report("switch_change_gap", "harness", gaps);
+                tasks[current].2
             }
 
             /// Opens the change of this task in the full view, reads it page by page and goes back.
-            fn scroll(&mut self, rounds: usize) {
+            fn scroll(&mut self, rounds: usize, request: &str) {
                 self.key("cmd-shift-d");
-                assert!(self.tree().has_full_view(), "the full view did not open");
+                self.tree().expect_reader(request);
                 self.key("home");
                 let lines = self.tree().lines();
                 let (mut top, first) = lines.expect("the keyboard is in the change");
@@ -880,7 +916,9 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 for round in 0..WARMUP + rounds {
                     (line, down) = turn(line, down);
                     let time = self.key(if down { "pagedown" } else { "pageup" });
-                    let lines = self.tree().lines();
+                    let tree = self.tree();
+                    tree.expect_reader(request);
+                    let lines = tree.lines();
                     let (now, cursor) = lines.expect("the keyboard is in the change");
                     assert_eq!(cursor, first + line, "the keyboard is on another line");
                     let scrolled = now != top;
@@ -901,20 +939,24 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                     self.rest();
                 }
                 self.key("escape");
-                assert!(!self.tree().has_full_view(), "the full view did not close");
+                let tree = self.tree();
+                assert!(!tree.has_full_view(), "the full view did not close");
+                tree.expect_editor(Editor::FollowUp(request), "");
                 report("scroll_change", "cpu", times);
             }
 
             /// Draws the whole page again and turns the same frame into pixels.
-            fn render(&mut self, rounds: usize) {
+            fn render(&mut self, rounds: usize, request: &str) {
                 let (mut frames, mut captures) = (Vec::new(), Vec::new());
                 for round in 0..WARMUP + rounds {
                     let before = self.tree().frame();
                     let began = Instant::now();
                     self.app.cx.update(|window, _| window.refresh());
                     let frame = began.elapsed();
-                    let drawn = self.tree().frame() - before;
+                    let tree = self.tree();
+                    let drawn = tree.frame() - before;
                     assert_eq!(drawn, 1, "the time is not that of one frame");
+                    tree.expect_editor(Editor::FollowUp(request), "");
 
                     let window = self.app.cx.window_handle();
                     let began = Instant::now();
@@ -935,21 +977,26 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             }
 
             /// Types at the end of the text in the editor and deletes the same letters again.
-            fn edit(&mut self, rounds: usize, name: &str) {
-                let given = self.tree().editor().to_owned();
-                let mut text = given.clone();
+            fn edit(&mut self, rounds: usize, editor: Editor<'_>) {
+                let (name, given) = match editor {
+                    Editor::New => ("short", ""),
+                    Editor::FollowUp(_) => ("followup", ""),
+                    Editor::Full(request) => ("long", request),
+                };
+                self.tree().expect_editor(editor, given);
+                let mut text = given.to_owned();
                 let (mut typed, mut deleted) = (Vec::new(), Vec::new());
                 let letters = "the quick brown fox ".chars().cycle();
                 for letter in letters.take(WARMUP + rounds) {
                     typed.push(self.letter(letter));
                     text.push(letter);
-                    self.expect_text(&text);
+                    self.tree().expect_editor(editor, &text);
                     self.rest();
                 }
                 while text != given {
                     deleted.push(self.key("backspace"));
                     text.pop();
-                    self.expect_text(&text);
+                    self.tree().expect_editor(editor, &text);
                     self.rest();
                 }
                 report(&format!("type_{name}"), "cpu", typed.split_off(WARMUP));
@@ -1003,14 +1050,15 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
 
             stage.visit(&requests[0], "alpha");
             stage.visit(&requests[1], "beta");
-            stage.switch(rounds, &requests);
-            stage.scroll(rounds);
-            stage.render(rounds);
+            let request = stage.switch(rounds, &requests);
+            stage.scroll(rounds, request);
+            stage.render(rounds, request);
+            stage.edit(rounds, Editor::FollowUp(request));
             stage.visit(&requests[2], "gamma");
-            stage.edit(rounds, "long");
+            stage.app.choose("Edit request");
+            stage.edit(rounds, Editor::Full(&requests[2]));
             stage.app.choose("+   New work");
-            stage.expect_text("");
-            stage.edit(rounds, "short");
+            stage.edit(rounds, Editor::New);
             stage.app.quit();
         }
 
@@ -1056,6 +1104,31 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
                 assert!(requests.iter().all(|text| text.len() <= most));
                 assert!(requests[2].len() > 8 * 1024);
                 assert!(requests[..2].iter().all(|text| text.lines().count() == 1));
+            }
+
+            #[test]
+            fn a_blank_follow_up_identifies_its_task_by_the_heading() {
+                let mut frame = json!({
+                    "nodes": {
+                        "scope": { "aria": { "role": "Heading", "label": "alpha" } },
+                        "other": { "aria": { "role": "ListItem", "label": "beta" } },
+                        "draft": { "aria": {
+                            "role": "MultilineTextInput", "label": "Follow-up message", "value": ""
+                        } }
+                    }
+                });
+                let shown = Tree(frame.clone());
+                assert!(shown.shows(Editor::FollowUp("alpha"), ""));
+                assert!(!shown.shows(Editor::FollowUp("beta"), ""));
+                assert!(!shown.shows(Editor::New, ""));
+                assert!(!shown.shows(Editor::FollowUp("alpha"), "a"));
+
+                let draft = &mut frame["nodes"]["draft"]["aria"];
+                draft["label"] = json!("Correction to running work");
+                draft["value"] = json!("alpha!");
+                let shown = Tree(frame);
+                assert!(shown.shows(Editor::Full("alpha"), "alpha!"));
+                assert!(!shown.shows(Editor::FollowUp("alpha"), "alpha!"));
             }
 
             #[test]
