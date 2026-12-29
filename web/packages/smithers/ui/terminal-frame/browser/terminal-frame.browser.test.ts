@@ -256,6 +256,29 @@ describe("terminal-frame browser probes", () => {
       await page.close();
     }, 60_000);
 
+    test("Escape dismisses a pending destination after the strip loses focus, then reaches the shell", async () => {
+      const { frame, page } = await open({ readOnly: false });
+      const box = (await frame.locator(".xterm-rows > div", { hasText: "https://github.com/login/device" }).boundingBox())!;
+      await page.mouse.move(box.x + 30, box.y + box.height / 2);
+      await until(() => frame.evaluate(() => document.querySelector(".xterm-screen.xterm-cursor-pointer") !== null));
+      await page.mouse.down();
+      await page.mouse.up();
+      const strip = frame.locator("[data-smithers-terminal-link]");
+      await until(() => strip.evaluate((node) => node === document.activeElement));
+      await strip.blur();
+      expect(await strip.isVisible()).toBe(true);
+      await page.keyboard.press("Escape");
+      expect(await strip.isVisible()).toBe(false);
+      expect(await frame.evaluate(() => document.activeElement?.matches(".xterm textarea"))).toBe(true);
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Enter");
+      await logged(page, "window.log.inputs.join('').endsWith('\\r')");
+      const { inputs, links } = await log(page);
+      expect(inputs.join("")).toBe("\x1b\r");
+      expect(links).toEqual([]);
+      await page.close();
+    }, 60_000);
+
     test("a misleading OSC 8 URL shows its target and needs a second click there", async () => {
       const { frame, page, leaks, violations } = await open({ readOnly: true });
       const box = (await frame.locator(".xterm-rows > div", { hasText: "https://github.com/login/device" }).boundingBox())!;

@@ -14,8 +14,9 @@
  * 4. posts `terminal/resize` with the first size and after each fit that
  *    changes it;
  * 5. sends ⌘K and Ctrl+K back as `terminal/key` instead of to the shell; Esc
- *    stays in the shell; read-only Tab moves focus, and Ctrl+Shift+M toggles
- *    Tab focus navigation while writable;
+ *    dismisses a pending link confirmation and otherwise reaches the shell.
+ *    Read-only Tab moves focus, and Ctrl+Shift+M toggles Tab focus navigation
+ *    while writable;
  * 6. posts `terminal/link` for a web link a person clicked, an OSC 8 link or
  *    a URL in the text, and never follows a link itself. The destination is
  *    shown on hover; a URL label naming another host needs confirmation there.
@@ -84,12 +85,19 @@ export const startTerminalFrame = (frame: FrameWindow, modules: TerminalFrameMod
       dismiss();
       term.focus();
     });
-    destination.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
+    // Consume Escape before xterm sees it, whichever element has focus.
+    document.addEventListener("keydown", (event) => {
+      if (pendingLink === undefined || event.key !== "Escape") return;
       event.preventDefault();
+      event.stopPropagation();
       dismiss();
       term.focus();
-    });
+    }, true);
+    screen.addEventListener("mousedown", () => {
+      if (pendingLink === undefined) return;
+      dismiss();
+      term.focus();
+    }, true);
     screen.addEventListener("focusin", () => {
       if (pendingLink !== undefined) dismiss();
     });

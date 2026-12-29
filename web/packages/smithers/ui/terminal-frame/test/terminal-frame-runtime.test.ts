@@ -523,7 +523,7 @@ describe("terminal access and link destinations", () => {
     expect(of(received, "terminal/link")).toEqual([]);
   });
 
-  test.each(["Escape", "terminal focus"])("%s declines a pending destination and returns to the terminal", async (way) => {
+  test.each(["Escape", "Escape from the textarea", "terminal focus", "click back"])("%s declines a pending destination and returns to the terminal", async (way) => {
     const opened = frame();
     const { term, received } = await connect(opened);
     const visible = "https://example.test/document";
@@ -536,7 +536,13 @@ describe("terminal access and link destinations", () => {
     pressStrip("a");
     expect(strip.hidden).toBe(false);
     if (way === "Escape") pressStrip("Escape");
-    else opened.document.querySelector("textarea")!.focus();
+    else if (way === "Escape from the textarea") {
+      expect(press(opened, { key: "Escape", keyCode: 27 }).defaultPrevented).toBe(true);
+    } else if (way === "click back") {
+      opened.document.querySelector("[data-smithers-terminal]")!.dispatchEvent(
+        new opened.window.MouseEvent("mousedown", { bubbles: true }),
+      );
+    } else opened.document.querySelector("textarea")!.focus();
     expect(strip.hidden).toBe(true);
     expect(opened.document.activeElement?.localName).toBe("textarea");
     term.resize(90, 25);

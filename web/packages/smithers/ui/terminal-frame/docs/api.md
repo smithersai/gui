@@ -75,7 +75,8 @@ move focus into and out of a read-only terminal. In a writable terminal,
 `Ctrl+Shift+M` toggles “Tab moves focus”; while enabled, `Tab` and
 `Shift+Tab` move focus instead of reaching the shell. Toggle it again to
 restore shell tab completion. ⌘K and Ctrl+K reach `onKey` and never the
-shell; `Esc` stays in the shell. Set `screenReaderMode` to `true` to expose
+shell. `Esc` dismisses a pending link confirmation and otherwise reaches
+the shell. Set `screenReaderMode` to `true` to expose
 xterm's accessible output rows and live region; it defaults to `false` and
 can change while connected.
 
