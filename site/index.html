@@ -58,13 +58,14 @@
           </ul>
         </div>
         <div>
-          <p>Studio opens to an editable local draft. Turn on the microphone and hold <strong>F8</strong> to dictate, or type right away. Dictation never submits your request.</p>
-          <p>Choose <strong>Set up</strong> when you’re ready. Pick a Git repository and review the folders your agent can read. Connect Claude Code on Max, an isolated Codex profile signed in with ChatGPT, or both.</p>
-          <p>Press <strong>Start</strong> to send your request and approved code to the model. Review the diff or edit the same request to make a correction.</p>
-          <p>Say “Smithers, show evidence” or open <strong>Evidence</strong> to see what ran and read the logs. By default, Studio only checks for merge markers.</p>
+          <p>Studio opens to an editable local draft. Type, or turn on the microphone and hold <strong>F8</strong> to dictate. Dictation never submits your request.</p>
+          <p>Choose <strong>Set up</strong> to pick a Git repository and review folder access. Connect Claude Code on Max, an isolated Codex profile signed in with ChatGPT, or both.</p>
+          <p>Press <strong>Start</strong> to send your request and approved code to the model. Review the diff or ask “Smithers, what changed?” to hear how many files changed and how many lines were added or removed.</p>
+          <p>Say “Smithers, show evidence” or open <strong>Evidence</strong> for check logs. Studio only checks for merge markers by default.</p>
+          <p>In a failed check’s log, <strong>Add failure to request</strong> copies an excerpt into your draft. Remove private details before sending.</p>
           <details id="checks">
             <summary>How do I run project tests?</summary>
-            <p>Opt in by listing a command and exact source files in Studio’s settings for the repository. Each run uses your signed-in <code>cfbox</code> to send the command and those files to Cloudflare. Charges may apply. Changes outside the file list go untested.</p>
+            <p>Opt in by listing a command and exact source files in Studio’s settings for the repository. To include a supported build file, approve its path and the SHA-256 of its committed contents. Each run uses your signed-in <code>cfbox</code> to send the command and listed files to Cloudflare. Charges may apply. Unlisted changes go untested.</p>
             <a href="https://github.com/smithersai/gui/tree/main/studio#run-a-project-check">Project check guide <span aria-hidden="true">↗</span></a>
           </details>
           <p>Confirm <strong>Create branch</strong> to keep the change locally. Your working files stay untouched.</p>
@@ -75,7 +76,7 @@
         <div>
           <h2 id="mac-title">Build for Mac</h2>
           <p>Build from source on Apple silicon with Xcode command line tools, Git 2.32+, Bun 1.4.1 and Rust 1.100.0.</p>
-          <p>These commands use the system SQLite on <strong>macOS 27</strong>. For <strong>macOS 26</strong>, follow the guide to bundle SQLite 3.51.3 or newer.</p>
+          <p>These commands bundle the host, browser client and dictation helper for <strong>macOS 27</strong>. For <strong>macOS 26</strong>, follow the guide to bundle SQLite 3.51.3 or newer.</p>
           <a href="https://github.com/smithersai/gui/tree/main/studio#build-the-app-bundle">Build guide <span aria-hidden="true">↗</span></a>
         </div>
         <div class="terminal">
@@ -120,7 +121,7 @@ open ~/Applications/"Smithers Studio.app"</code></pre>
 
       <aside class="limits" aria-labelledby="limits">
         <h2 id="limits">In development</h2>
-        <p>The app includes its host, browser client and dictation helper. The local build uses an ad hoc signature and isn’t notarized. Dictation requires microphone and speech recognition access. We haven’t verified it with a live microphone.</p>
+        <p>Real Opus runs used a temporary test bridge. We haven’t tested <strong>Set up</strong> end to end with a real account. Dictation requires microphone and speech recognition access and remains untested with a live microphone. The local build uses an ad hoc signature and isn’t notarized.</p>
       </aside>
     </main>
 

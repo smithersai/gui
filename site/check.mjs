@@ -73,7 +73,9 @@ test("drafting precedes setup and project tests are opt-in even without scripts"
   const request = page.getByRole("region", { name: "Your first request" })
   const flow = await request.innerText()
   assert.match(flow, /editable local draft.*F8.*never submits.*Set up.*Git repository.*Start.*model/s)
+  assert.match(flow, /Smithers, what changed\?.*files changed.*lines were added or removed/s)
   assert.match(flow, /Smithers, show evidence.*logs.*only checks for merge markers/s)
+  assert.match(flow, /failed check’s log.*Add failure to request.*draft.*Remove private details before sending/s)
   const keys = request.getByRole("list", { name: "Mac shortcuts" })
   assert.deepEqual(await keys.locator("kbd").evaluateAll(caps =>
     caps.map(cap => (cap.querySelector(".sr") ?? cap).textContent)
@@ -84,7 +86,9 @@ test("drafting precedes setup and project tests are opt-in even without scripts"
   assert.ok(await description.isHidden())
   await checks.locator("summary").press("Enter")
   assert.ok(await description.isVisible())
-  assert.match(await description.innerText(), /Opt in.*command.*source files.*cfbox.*Cloudflare.*Charges may apply/s)
+  const guidance = await description.innerText()
+  assert.match(guidance, /Opt in.*command.*source files.*cfbox.*Cloudflare.*Charges may apply/s)
+  assert.match(guidance, /build file.*approve its path.*SHA-256.*committed contents/s)
   assert.ok(await page.locator("picture img").isHidden())
   await page.keyboard.press("Tab")
   const guide = checks.getByRole("link", { name: "Project check guide" })
@@ -141,7 +145,6 @@ test("each button copies just its own commands, even when they wrap", async t =>
   const mac = page.locator("#mac")
   assert.match(await mac.locator(".bar").innerText(), /macOS 27/)
   assert.match(await mac.innerText(), /macOS 26.*guide.*SQLite 3\.51\.3 or newer/s)
-  assert.match(await page.locator(".limits").innerText(), /ad hoc signature.*isn’t notarized/s)
   const build = await copy("#mac")
   assert.deepEqual(build, [
     "git clone https://github.com/smithersai/gui",
@@ -177,6 +180,10 @@ test("without JavaScript the commands, links and limits are readable", async t =
   for (const selector of ["#commands", "#pair", "nav a", "figure img", ".keys", ".limits", "footer a"]) {
     assert.ok(await page.locator(selector).first().isVisible())
   }
+  const limits = await page.locator(".limits").innerText()
+  assert.match(limits, /Opus runs used a temporary test bridge.*haven’t tested Set up end to end with a real account/s)
+  assert.match(limits, /microphone and speech recognition access.*untested with a live microphone/s)
+  assert.match(limits, /ad hoc signature.*isn’t notarized/s)
   await page.locator("#browser summary").press("Enter")
   assert.ok(await page.locator("picture img").isVisible())
   assert.equal(await page.getByRole("button").count(), 0)

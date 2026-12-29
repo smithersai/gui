@@ -1,6 +1,8 @@
 # Studio
 
-Studio is a voice-first coding workspace in development beside the existing Smithers GUI. The host, the browser surface and the native app run from this checkout or from an app bundle that you build. There is no signed download yet.
+Speak or type a coding request, inspect the proposed change, and create a local branch when you’re ready. The Mac app uses Zed’s GPUI on Metal. A paired browser sees the same tasks and checks.
+
+**Developer preview.** We tested a real Opus response through a test bridge, including a Cloudflare check and browser approval after a restart. We haven’t verified connecting a personal account through Set up end to end or dictating with a live microphone. Start with a small repository you can share with your selected provider.
 
 | Path | Contents |
 |---|---|
@@ -19,6 +21,8 @@ Studio is a voice-first coding workspace in development beside the existing Smit
 4. For voice, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
 5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A correction replaces the full instruction.
 6. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. Quit and reopen Studio to find the task and the branch again.
+
+The default check looks for new merge markers. To run your own tests, [configure a project check](#run-a-project-check).
 
 Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
 
@@ -108,7 +112,7 @@ To keep work moving when a model is unavailable, give it an ordered list of othe
 
 - One host runs per folder. `--home PATH` selects another folder.
 - The host only listens on its own computer. To use the browser from another one, run `ssh -L PORT:127.0.0.1:PORT HOST` with the port that `pair` prints. Both numbers must be that port.
-- On Linux, all host and browser tests pass. No real model has worked there yet, and there is no native app.
+- Linux supports the host and browser. We’ve tested both with scripted workers. We haven’t verified live inference there.
 - If the host dies, the next start compares your branches with its journal. It never repeats a prompt or an approval by itself.
 - `logs/host.jsonl` holds identifiers, codes and durations. Requests, source, names and paths never enter it.
 - Every model that `settings.json` allows can read the folders you list there. Models propose text edits and run no commands.
@@ -147,7 +151,7 @@ mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.
 
 Run `open ~/Applications/"Smithers Studio.app"` and follow [First task](#first-task).
 
-- `Smithers Studio.app` carries its own Bun, host, browser client and dictation helper. It needs neither this checkout nor a developer tool to run.
+- `Smithers Studio.app` carries its own Bun, host, browser client and dictation helper. You can close this checkout. Studio needs Git 2.32 or later at `/usr/bin/git` to work with repositories. On a new Mac, install the Xcode command line tools if `/usr/bin/git --version` prompts you.
 - The default ad hoc signature is for local builds. Gatekeeper may refuse a downloaded copy. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything.
 - The first dictation asks for the microphone and for speech recognition. A rebuilt app with an ad hoc signature is new to macOS, so it asks again.
 - The setup screen writes settings. For command-line setup, use the copy of Bun inside the app.
@@ -156,6 +160,17 @@ Run `open ~/Applications/"Smithers Studio.app"` and follow [First task](#first-t
 app=~/Applications/"Smithers Studio.app"/Contents
 "$app/Helpers/bun" "$app/Resources/studio/host/src/main.js" init --repo /path/to/repository
 ```
+
+### Pair a browser with the Mac app
+
+Once you have set up a workspace and its host is running, use Terminal to get the local address and pairing code.
+
+```sh
+(cd ~/Applications/"Smithers Studio.app"/Contents &&
+  Helpers/bun --no-install Resources/studio/host/src/main.js pair)
+```
+
+Open that address, choose **Connect host**, and enter the code. Keep the code private. Anyone with it can approve a branch as you. If Studio can’t find the host, open the Mac app and check the connection. To inspect the latest host events without printing a pairing code, use the same command with `status` in place of `pair`.
 
 ## Tasks
 
@@ -228,7 +243,7 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ## Limitations
 
-- The app bundle is not notarized and nobody has tested dictation in it with a real voice yet. The browser surface needs a running host.
+- The app bundle is not notarized. The browser needs a running host and uses its own HTML interface. It does not run the native GPUI renderer.
 - Setup connects one repository. To add others, edit the host settings and restart the host.
 - A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
