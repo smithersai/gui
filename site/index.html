@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <title>Smithers Studio · Your agents write. You decide.</title>
-    <meta name="description" content="Smithers Studio gives a request to a coding model, shows you the exact change and creates a local branch when you approve it. Native on the Mac and in a browser.">
+    <title>Smithers Studio · A native coding workspace for Mac</title>
+    <meta name="description" content="Give a coding agent a task by voice or keyboard. Review the diff and create a local Git branch in Smithers Studio for Mac or a paired browser.">
     <link rel="icon" href="paper/mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="paper/paper.css">
     <link rel="stylesheet" href="site.css">
@@ -23,45 +23,89 @@
       </nav>
     </header>
 
-    <main id="main">
-      <h1>Your agents write. <em>You decide.</em></h1>
-      <p class="lead">Studio gives your request to a coding model, shows you the exact change, and creates a local branch when you approve it.</p>
-
-      <div class="start">
-        <pre id="commands" tabindex="0" aria-label="Commands to run Studio from source"><code>git clone https://github.com/smithersai/gui
-cd gui/studio/host
-bun install --frozen-lockfile --ignore-scripts
-bun src/main.ts init --repo /path/to/repository</code></pre>
-        <button class="copy" type="button" hidden>Copy</button>
-        <p>
-          In development. Needs macOS 27, Bun 1.4.1, Git and Claude Code.
-          <a href="https://github.com/smithersai/gui/tree/main/studio#run-the-host">Finish setup <span aria-hidden="true">↗</span></a>
-        </p>
+    <main id="main" tabindex="-1">
+      <div class="intro">
+        <h1>Smithers <em>Studio</em></h1>
+        <p class="lead">A native Mac app for coding with agents. Dictate a task or type it. Review the diff before creating a local Git branch.</p>
+        <div class="actions">
+          <a class="sui-button sui-button-lg build" href="#mac">Build for Mac
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>
+          </a>
+          <a class="sui-button sui-button-lg sui-button-ghost" href="#browser">Pair a browser</a>
+        </div>
       </div>
 
       <figure>
-        <picture>
-          <source srcset="review-dark.webp" media="(prefers-color-scheme: dark)">
-          <img src="review-light.webp" width="1280" height="1040" alt="Studio in a browser. The request asks for different slugs of at most 40 characters. Below it are the summary of the model, the exact diff and the button Create branch.">
-        </picture>
-        <figcaption>A real task in the browser, written by Claude Opus 5.6. The Mac app shows the same work.</figcaption>
+        <a class="preview" href="studio-mac.webp" aria-label="Open the full-size Mac screenshot">
+          <img src="studio-mac.webp" width="1120" height="720" fetchpriority="high" alt="Studio for Mac showing the request, proposed code changes and Create branch action together, with the work list on the left.">
+        </a>
+        <figcaption>Studio for Mac uses GPUI, Zed’s UI framework. This review uses a test repository and a scripted agent.</figcaption>
       </figure>
 
-      <ul class="facts">
-        <li><h2>Your files stay as they are</h2><p>Each attempt works in a copy of its own. Studio never writes to your files, index or current branch.</p></li>
-        <li><h2>Change your mind</h2><p>Correct a request while a model works on it. The earlier attempt can no longer finish the task.</p></li>
-        <li><h2>Close the window</h2><p>The host keeps working. Open the task again in the app or in a browser.</p></li>
-        <li><h2>Only you approve</h2><p>Agents can start work through MCP and ask for a branch. No tool can approve one.</p></li>
+      <ul class="keys" aria-label="Mac shortcuts">
+        <li><kbd>F8</kbd> Hold to dictate</li>
+        <li><kbd aria-label="Command Return">⌘ ↵</kbd> Start work</li>
+        <li><kbd aria-label="Command P">⌘ P</kbd> Open files</li>
+        <li><kbd aria-label="Command K">⌘ K</kbd> Search</li>
       </ul>
 
-      <section class="limits" aria-labelledby="limits">
-        <h2 id="limits">What it doesn't do yet</h2>
-        <ul>
-          <li>There is no download. You build the Mac app yourself.</li>
-          <li>Studio doesn't run your tests. Run them on the new branch.</li>
-          <li>Dictation is built in, but nobody has tested it with a real voice.</li>
-        </ul>
+      <section id="mac" aria-labelledby="mac-title" tabindex="-1">
+        <div>
+          <h2 id="mac-title">Build for Mac</h2>
+          <p>Build from source on Apple silicon with macOS 27, Xcode command line tools, Git 2.32+, Bun 1.4.1 and Rust 1.100.0.</p>
+          <p>On first launch, choose a Git repository and review which folders your agent can read. Use Claude Code with a Max plan or an isolated Codex profile signed in with ChatGPT.</p>
+          <a href="https://github.com/smithersai/gui/tree/main/studio#build-the-app-bundle">Build guide <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="terminal">
+          <div class="bar">
+            <span>Terminal</span>
+            <button class="copy" type="button" aria-controls="commands" aria-describedby="mac-title" aria-live="polite" hidden>Copy</button>
+          </div>
+          <pre id="commands" tabindex="0" aria-label="Build and open Studio for Mac"><code>git clone https://github.com/smithersai/gui &amp;&amp;
+cd gui/studio/host &amp;&amp;
+bun install --frozen-lockfile --ignore-scripts &amp;&amp;
+cd .. &amp;&amp;
+mac/bundle.sh ~/Applications &amp;&amp;
+open ~/Applications/"Smithers Studio.app"</code></pre>
+        </div>
       </section>
+
+      <section id="browser" aria-labelledby="browser-title" tabindex="-1">
+        <div>
+          <h2 id="browser-title">Pair a browser</h2>
+          <p>With Studio running, use this command on your Mac. Open the address it prints and enter the pairing code to pick up the same work.</p>
+          <p>Keep the code private. Anyone with it can approve a branch as you.</p>
+          <a href="https://github.com/smithersai/gui/tree/main/studio#run-the-host">Run the host without the app <span aria-hidden="true">↗</span></a>
+        </div>
+        <div>
+          <div class="terminal">
+            <div class="bar">
+              <span>Terminal</span>
+              <button class="copy" type="button" aria-controls="pair" aria-describedby="browser-title" aria-live="polite" hidden>Copy</button>
+            </div>
+            <pre id="pair" tabindex="0" aria-label="Get the local browser address and pairing code"><code>(cd ~/Applications/"Smithers Studio.app"/Contents &amp;&amp;
+  Helpers/bun --no-install Resources/studio/host/src/main.js pair)</code></pre>
+          </div>
+          <details>
+            <summary>See a browser review</summary>
+            <picture>
+              <source srcset="review-dark.webp" media="(prefers-color-scheme: dark)">
+              <img src="review-light.webp" width="1280" height="1040" loading="lazy" alt="The paired browser shows the change for review and the action to create a branch.">
+            </picture>
+          </details>
+        </div>
+      </section>
+
+      <aside class="limits" aria-labelledby="limits">
+        <h2 id="limits">In development</h2>
+        <p>Studio is available as source only. Dictation needs microphone and speech recognition access. We haven’t verified it with a live microphone. Run your project’s tests on the new branch before merging.</p>
+      </aside>
     </main>
+
+    <footer>
+      <span>Smithers Studio</span>
+      <a href="paper/LICENSE">Paper license</a>
+      <a href="paper/OFL.txt">Font license</a>
+    </footer>
   </body>
 </html>

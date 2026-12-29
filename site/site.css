@@ -18,7 +18,7 @@ body { width: min(1120px, 100% - clamp(32px, 8vw, 96px)); margin: 0 auto }
 a { text-decoration: none; color: inherit; text-underline-offset: 4px }
 a:hover { text-decoration: underline }
 button { cursor: pointer }
-.skip, .sr-only {
+.skip {
   position: absolute;
   inline-size: 1px;
   block-size: 1px;
@@ -42,97 +42,152 @@ header a { min-height: var(--sm-target); min-width: var(--sm-target); justify-co
 .wordmark:hover { text-decoration: none }
 nav { margin-left: auto; gap: 24px }
 
-main { text-align: center; padding: clamp(44px, 7.5vh, 104px) 0 40px }
+.intro { padding-top: clamp(40px, 7.5vh, 88px); text-align: center }
 h1 {
-  font-size: clamp(2.2rem, 7.2vw, 4.6rem);
+  font-size: clamp(2.5rem, 11.8vw, 6.4rem);
   font-weight: 680;
-  line-height: 1.2;
-  letter-spacing: -.043em;
+  line-height: 1.14;
+  letter-spacing: -.055em;
+  margin: 0;
   text-wrap: balance;
-  word-spacing: .025em;
-  margin: -.1em 0;
 }
 em {
   display: inline-block;
-  padding-right: .065em;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 14' preserveAspectRatio='none'%3E%3Cpath d='M2 9Q72 0 198 4Q92 5 24 13Q12 14 2 9Z' fill='%23ffc821'/%3E%3C/svg%3E") 0 calc(100% - .1em) / 100% .17em no-repeat;
+  padding: 0 .08em .04em 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 14' preserveAspectRatio='none'%3E%3Cpath d='M2 9Q72 0 198 4Q92 5 24 13Q12 14 2 9Z' fill='%23ffc821'/%3E%3C/svg%3E") 0 100% / 100% .17em no-repeat;
 }
+p { margin: 12px 0 0; font-size: 16px; line-height: 1.55; color: var(--sm-muted); text-wrap: pretty }
 .lead {
-  font-size: clamp(1.14rem, 1.75vw, 1.36rem);
-  letter-spacing: -.012em;
-  line-height: 1.5;
-  color: var(--sm-muted);
-  max-width: 28em;
-  margin: 20px auto 0;
+  font-size: clamp(1.25rem, 1.75vw, 1.5rem);
+  letter-spacing: -.02em;
+  max-width: 29em;
+  margin: 18px auto 0;
   text-wrap: balance;
 }
-
-.start { position: relative; max-width: 640px; margin: clamp(24px, 4vh, 40px) auto 0; text-align: left }
+.actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 24px }
+.actions .sui-button { font-size: 16px; font-weight: 600; letter-spacing: -.018em }
+.actions .build { color: var(--sm-onSignal); background: var(--sm-signal); border-color: #dda721 }
+.actions .sui-button-ghost { border-color: var(--sm-line) }
+figure { margin: clamp(32px, 5.5vh, 60px) 0 0 }
+.preview {
+  display: block;
+  cursor: zoom-in;
+  border-radius: var(--sm-card);
+  box-shadow: 0 2px 6px #16123c0a, 0 12px 36px -12px #16123c24;
+}
+main img { display: block; width: 100%; height: auto; border: 1px solid var(--sm-line); border-radius: var(--sm-card) }
+figcaption { margin-top: 16px; text-align: center; color: var(--sm-muted); text-wrap: balance }
+.keys {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  list-style: none;
+  padding: 0;
+  gap: 16px clamp(24px, 4vw, 52px);
+  margin: clamp(24px, 4vw, 40px) auto clamp(36px, 5vw, 60px);
+}
+.keys li { display: flex; gap: 10px; align-items: center; font-weight: 520 }
+kbd {
+  border: 1px solid var(--sm-line);
+  border-bottom-width: 2px;
+  border-radius: var(--sm-control);
+  background: var(--sm-wash);
+  font-size: 13px;
+  min-width: 44px;
+  padding: 3px 6px;
+  text-align: center;
+}
+section, .limits, footer { border-top: 1px solid var(--sm-line) }
+section, .limits {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  align-items: start;
+  column-gap: clamp(32px, 6vw, 80px);
+  padding: clamp(32px, 5vw, 56px) 0;
+  scroll-margin-top: 12px;
+}
+section > div { min-width: 0 }
+h2 { margin: 0; font-size: 30px; font-weight: 650; line-height: 1.2; letter-spacing: -.04em }
+section a, summary, footer a { min-height: var(--sm-target); font-weight: 550 }
+section a { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; color: var(--sm-brand) }
+.terminal { background: var(--sm-wash); border: 1px solid var(--sm-line); border-radius: var(--sm-card) }
+.bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 0 6px 0 18px;
+  border-bottom: 1px solid var(--sm-line);
+  font-weight: 540;
+  color: var(--sm-muted);
+}
+.copy {
+  min-height: var(--sm-target);
+  min-width: var(--sm-target);
+  padding: 0 12px;
+  font: inherit;
+  color: var(--sm-brand);
+  background: transparent;
+  border: 0;
+  border-radius: var(--sm-control);
+}
+.copy:hover, summary:hover { text-decoration: underline; text-underline-offset: 4px }
 pre {
   margin: 0;
-  padding: 16px 92px 16px 20px;
-  overflow-x: auto;
-  background: var(--sm-wash);
-  border: 1px solid var(--sm-line);
-  border-radius: var(--sm-card);
+  padding: 16px 18px;
+  white-space: pre-wrap;
   font-size: 14px;
-  line-height: 1.75;
+  line-height: 1.8;
   /* Geist Mono draws two dashes as one. Commands must show both. */
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0;
 }
-.copy {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  min-width: 76px;
-  min-height: var(--sm-target);
-  padding: 0 12px;
-  font: 560 14px var(--sm-sans);
-  color: var(--sm-onSignal);
-  background: var(--sm-signal);
-  border: 1px solid #dda721;
-  border-radius: var(--sm-control);
+details { margin-top: 8px }
+summary { cursor: pointer; padding-block: 12px; color: var(--sm-brand) }
+.limits h2 { font-size: 20px; letter-spacing: -.02em }
+.limits p { margin-top: 0 }
+footer, footer a { display: flex; align-items: center }
+footer { gap: 0 20px; flex-wrap: wrap; padding: 16px 0 24px; color: var(--sm-muted) }
+footer span { margin-right: auto }
+@media (max-width: 900px) {
+  section, .limits { grid-template-columns: minmax(0, 1fr); row-gap: 16px }
+  section, .limits, footer { max-width: 660px; margin: 0 auto }
+  .keys { gap: 16px 24px }
 }
-.start p { margin: 8px 0 0; font-size: 14px; color: var(--sm-muted); text-align: center }
-.start a { display: inline-flex; align-items: center; gap: 3px; min-height: var(--sm-target); color: var(--sm-brand); font-weight: 560 }
-
-figure { margin: clamp(24px, 5vh, 56px) 0 0 }
-figure img {
-  display: block;
-  width: 100%;
-  height: auto;
-  border: 1px solid var(--sm-line);
-  border-radius: var(--sm-card);
-}
-figcaption { margin-top: 12px; font-size: 14px; color: var(--sm-muted) }
-
-.facts, .limits ul { margin: 0; padding: 0; list-style: none }
-.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px clamp(32px, 6vw, 80px); max-width: 880px; margin: clamp(48px, 9vh, 96px) auto 0; text-align: left }
-h2 { margin: 0; font-size: 18px; line-height: 1.35; font-weight: 620; letter-spacing: -.02em }
-.facts p { margin: 6px 0 0; font-size: 16px; line-height: 1.55; color: var(--sm-muted) }
-.limits { max-width: 880px; margin: 56px auto 0; padding-top: 32px; border-top: 1px solid var(--sm-line); text-align: left }
-.limits li { margin-top: 10px; font-size: 16px; color: var(--sm-muted) }
-
 @media (max-width: 790px) {
   header { padding-top: 16px; gap: 10px }
   nav { gap: 16px }
-  main { padding-top: 32px }
-  .facts { grid-template-columns: minmax(0, 1fr); gap: 28px }
+  .intro { padding-top: 32px }
+}
+@media (max-width: 670px) {
+  .keys { display: grid; grid-template-columns: auto auto; gap: 12px clamp(16px, 5vw, 32px) }
+  .keys li { gap: 8px }
+  .actions { gap: 8px }
+  .actions .sui-button { font-size: 15px; padding-inline: 14px }
 }
 @media (max-width: 480px) {
   .wordmark { font-size: 20px; gap: 6px }
   .wordmark img { width: 30px; height: 30px }
   nav { gap: 12px }
   nav a { font-size: 14px }
-  pre { padding: 56px 16px 16px; font-size: 13px }
+  .lead { margin-top: 14px }
+  h2 { font-size: 26px }
+  pre { padding: 12px; font-size: 13px }
+  .bar { padding: 0 2px 0 12px }
+  footer span { width: 100% }
 }
 @media (max-width: 370px) {
   body { width: calc(100% - 24px) }
   .wordmark { font-size: 18px; gap: 4px }
   .wordmark img { width: 26px; height: 26px }
+  .actions .sui-button { padding-inline: 10px; font-size: 14px }
+  .keys { gap: 10px; font-size: 13px }
+  .keys li { gap: 6px }
+  kbd { min-width: 38px; font-size: 12px; padding-inline: 4px }
 }
 @media (max-width: 310px) {
   header, nav { gap: 4px }
   nav span { display: none }
+  .actions .sui-button { width: 100% }
 }

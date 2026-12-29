@@ -30,30 +30,50 @@ async function open(t, options) {
   return page
 }
 
-test("the page fits both themes from phone to desktop and shows the picture of its theme", async t => {
+test("the native review leads in both themes and the paired browser matches the theme", async t => {
   const page = await open(t, { hasTouch: true })
+  const preview = page.locator("figure img")
+  assert.ok(await preview.isVisible())
+  assert.equal(await preview.getAttribute("src"), "studio-mac.webp")
+  assert.equal(await page.locator(".preview").getAttribute("href"), "studio-mac.webp")
+  assert.deepEqual(await preview.evaluate(img => [img.naturalWidth, img.naturalHeight]), [2240, 1440])
+  assert.ok(await page.locator("picture img").isHidden())
+  await page.locator("summary").press("Enter")
+  await page.locator("picture img").scrollIntoViewIfNeeded()
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme })
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), colorScheme)
     await page.waitForFunction(name => {
-      const image = document.querySelector("figure img")
+      const image = document.querySelector("picture img")
       return image.currentSrc.endsWith(name) && image.complete && image.naturalWidth === 2560 && image.naturalHeight === 2080
     }, `review-${colorScheme}.webp`)
-    for (const width of [280, 320, 390, 768, 791, 900, 1280, 1920]) {
+    for (const width of [280, 310, 311, 320, 390, 480, 481, 670, 671, 768, 791, 900, 901, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 })
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
       assert.equal(await page.locator(".wordmark").evaluate(el => el.offsetHeight), 44)
       assert.ok(await page.evaluate(() =>
-        [...document.querySelectorAll("header a, main a, button")].every(el =>
+        [...document.querySelectorAll("header a, main a, button, summary, footer a")].every(el =>
           el.offsetWidth >= 44 && el.offsetHeight >= 44)), `Targets at ${width}px`)
-      assert.ok(await page.evaluate(() => {
-        const button = document.querySelector(".copy").getBoundingClientRect()
-        const text = document.createRange()
-        text.selectNodeContents(document.querySelector("#commands code"))
-        return [...text.getClientRects()].every(line => line.top >= button.bottom || line.bottom <= button.top ||
-          line.left + 160 <= button.left)
-      }), `The button covers the start of a command at ${width}px`)
+      assert.ok(await page.locator(".terminal").evaluateAll(panels => panels.every(panel => {
+        const button = panel.querySelector(".copy").getBoundingClientRect()
+        const commands = panel.querySelector("pre")
+        return commands.scrollWidth <= commands.clientWidth && commands.getBoundingClientRect().top >= button.bottom
+      })), `Commands clipped or covered at ${width}px`)
     }
+  }
+})
+
+test("the keyboard reaches both setup sections without motion", async t => {
+  const page = await open(t, { reducedMotion: "reduce", viewport: { width: 390, height: 700 } })
+  await page.keyboard.press("Tab")
+  await page.keyboard.press("Enter")
+  assert.ok(await page.locator("main").evaluate(el => el.matches(":focus")))
+  await page.keyboard.press("Tab")
+  assert.ok(await page.locator('a[href="#mac"]').evaluate(el => el.matches(":focus-visible")))
+  for (const id of ["mac", "browser"]) {
+    await page.locator(`a[href="#${id}"]`).press("Enter")
+    assert.ok(await page.locator(`#${id}`).evaluate(el => el.matches(":focus-visible")))
+    assert.equal(await page.evaluate(() => document.getAnimations().length), 0)
   }
 })
 
@@ -75,23 +95,54 @@ test("keyboard navigation opens the product menu and returns focus", async t => 
   assert.equal(await links.count(), 0)
 })
 
-test("the button copies exactly the commands of the Studio readme", async t => {
-  const page = await open(t)
+test("each button copies just its own commands, even when they wrap", async t => {
+  const page = await open(t, { viewport: { width: 320, height: 640 } })
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
-  await page.getByRole("button", { name: "Copy" }).press("Enter")
-  await page.getByRole("button", { name: "Copied" }).waitFor()
-  const lines = (await page.evaluate(() => navigator.clipboard.readText())).trim().split("\n")
-  assert.deepEqual(lines.slice(0, 2), ["git clone https://github.com/smithersai/gui", "cd gui/studio/host"])
+  async function copy(id) {
+    const section = page.locator(id)
+    await section.getByRole("button", { name: "Copy" }).press("Enter")
+    await section.getByRole("button", { name: "Copied" }).waitFor()
+    const commands = await page.evaluate(() => navigator.clipboard.readText())
+    assert.equal(commands, await section.locator("code").textContent())
+    return commands.split(" &&\n")
+  }
+  const build = await copy("#mac")
+  assert.deepEqual(build, [
+    "git clone https://github.com/smithersai/gui",
+    "cd gui/studio/host",
+    "bun install --frozen-lockfile --ignore-scripts",
+    "cd ..",
+    "mac/bundle.sh ~/Applications",
+    'open ~/Applications/"Smithers Studio.app"',
+  ])
   const readme = await readFile(new URL("../studio/README.md", import.meta.url), "utf8")
-  assert.equal(lines.length, 4)
-  for (const line of lines.slice(2)) assert.ok(readme.split("\n").includes(line), line)
+  for (const line of [build[2], build[4]]) assert.ok(readme.split("\n").includes(line), line)
+  assert.deepEqual(await copy("#browser"), [
+    '(cd ~/Applications/"Smithers Studio.app"/Contents',
+    "  Helpers/bun --no-install Resources/studio/host/src/main.js pair)",
+  ])
+})
+
+test("if the clipboard refuses, only the requested commands are selected", async t => {
+  const page = await open(t)
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new DOMException("Denied", "NotAllowedError") }
+  })
+  for (const id of ["mac", "browser"]) {
+    const section = page.locator(`#${id}`)
+    await section.getByRole("button", { name: "Copy" }).press("Enter")
+    await section.getByRole("button", { name: "Press ⌘C" }).waitFor()
+    assert.equal(await page.evaluate(() => getSelection().toString()), await section.locator("code").textContent())
+  }
 })
 
 test("without JavaScript the commands, links and limits are readable", async t => {
   const page = await open(t, { javaScriptEnabled: false, viewport: { width: 320, height: 640 } })
-  for (const selector of ["#commands", "nav a", "figure img", ".facts", ".limits"]) {
+  for (const selector of ["#commands", "#pair", "nav a", "figure img", ".keys", ".limits", "footer a"]) {
     assert.ok(await page.locator(selector).first().isVisible())
   }
+  await page.locator("summary").press("Enter")
+  assert.ok(await page.locator("picture img").isVisible())
   assert.equal(await page.getByRole("button").count(), 0)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
 })

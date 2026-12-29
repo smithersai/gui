@@ -6,13 +6,17 @@ Every statement on the page describes [Studio](../studio/README.md) as it is on 
 
 ## Pictures
 
-`review-light.webp` and `review-dark.webp` show the browser surface with one real task on 28 December 2026. Claude Opus 5.6 wrote the change in a disposable repository. The page was 1280 by 1040 CSS pixels at two device pixels each, and nothing was drawn or edited afterwards. Replace both pictures together, from the same task.
+`studio-mac.webp` is the native GPUI review at 1120 by 720 points, captured at double resolution. Use the app’s own appearance in both site themes. The example pairs a running host with a scripted agent in a test repository. Check the work list and account labels for private information before replacing the file.
+
+`review-light.webp` and `review-dark.webp` show the paired browser at 1280 by 1040 CSS pixels, also at double resolution. Capture both from the same review. The example expands under the pairing command.
+
+If a window size changes, update the image dimensions in `index.html` and the checks in `check.mjs` together. Keep the screenshots free of overlays and edits.
 
 ## Browser checks
 
 With the existing [web development tools](../web/README.md) and Playwright Chromium installed, run `node --test site/check.mjs` from the repository root. A standalone test environment can set `SITE_PLAYWRIGHT` to an absolute path to an existing Playwright installation and `SITE_CHROMIUM` to a compatible browser executable. These are test-only options.
 
-The checks cover both themes, phone and desktop layouts, keyboard navigation, the picture of each theme, the copied commands against the Studio readme, and a visit without JavaScript. To update or revert, replace the static files together and reload.
+The checks cover both themes, narrow and wide layouts, keyboard navigation, reduced motion, the native and browser images, clipboard success and refusal, and a visit without JavaScript. They compare the build commands with the Studio readme. They do not build Studio or use a pairing code. To update or revert, replace the static files together and reload.
 
 ## Shared assets
 
