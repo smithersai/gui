@@ -18,7 +18,7 @@ const HOVER: u32 = 0xe8e7e0;
 const SELECTED: u32 = 0xe3e2d9;
 const SELECTED_HOVER: u32 = 0xdad9cf;
 const SHEET: u32 = 0xfffefa;
-const GOLD: u32 = 0x8b5604;
+pub(super) const GOLD: u32 = 0x8b5604;
 const RAIL_WIDTH: f32 = 236.;
 const RAIL_MIN: f32 = 940.;
 const TITLE_HEIGHT: f32 = 44.;
@@ -217,6 +217,9 @@ pub(super) fn waits(task: &Task) -> bool {
 }
 
 pub(super) fn phase(task: &Task) -> &'static str {
+    if let Some(issue) = review::CheckIssue::of(task) {
+        return issue.title();
+    }
     match task.phase {
         Phase::Starting => "Starting",
         Phase::Working => "Working",
@@ -314,7 +317,7 @@ impl Render for Help {
     }
 }
 
-fn tip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+pub(super) fn tip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
     let text = text.into();
     move |_, cx| cx.new(|_| Help(text.clone())).into()
 }
@@ -1191,10 +1194,10 @@ impl<P: Port> WorkingPage<P> {
                                         let repo = model
                                             .repo(&task.plan.repo)
                                             .map_or(&task.plan.repo, |r| &r.name);
-                                        let status = task.problem.as_deref().map_or_else(
-                                            || phase(task).into(),
-                                            |code| Problem::of(code).what,
-                                        );
+                                        let status = match task.problem.as_deref() {
+                                            Some(code) if review::CheckIssue::of(task).is_none() => Problem::of(code).what,
+                                            _ => phase(task).into(),
+                                        };
                                         let detail = format!("{repo} · {status}");
                                         Some(
                                             row()

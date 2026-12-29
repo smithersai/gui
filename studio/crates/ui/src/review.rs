@@ -7,7 +7,7 @@ use gpui::{
     ClickEvent, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, KeyboardButton,
     MouseButton, MouseDownEvent, Role as Aria, Stateful, StyledText, div, px, rgb,
 };
-use studio_model::{Flow, ProofKind, Repo, RunStatus, Verdict};
+use studio_model::{Flow, Proof, ProofKind, Repo, RunStatus, Verdict};
 
 /// Every character of code stays apart: the ligatures of Geist Mono join `--` and move it. They are
 /// `liga`, so GPUI's own switch, `calt`, leaves them on.
@@ -60,32 +60,157 @@ pub(super) fn default_pair_passed(task: &Task) -> bool {
             .any(|p| p.kind == ProofKind::Review && p.id == "model-review")
 }
 
+/// No user-supplied identifiers or command output enter these messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckIssue {
+    Unknown,
+    Input,
+    Unavailable,
+}
+
+impl CheckIssue {
+    pub(super) fn of(task: &Task) -> Option<Self> {
+        // A withdrawn run can outlive its revision without setting task.problem.
+        // Only merge-markers runs locally in this host.
+        if task.phase == Phase::Unknown
+            && task.runs.iter().any(|r| {
+                r.flow == Flow::Check
+                    && r.status == RunStatus::Unknown
+                    && r.reference
+                        .as_deref()
+                        .is_some_and(|id| id != "merge-markers")
+            })
+        {
+            return Some(Self::Unknown);
+        }
+        match task.problem.as_deref() {
+            Some("check_unknown") => Some(Self::Unknown),
+            Some("check_input_missing") => Some(Self::Input),
+            Some("check_unavailable") => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Unknown => "Check outcome unknown",
+            Self::Input => "Check input unavailable",
+            Self::Unavailable => "Check unavailable",
+        }
+    }
+
+    pub(super) fn advice(self) -> &'static str {
+        match self {
+            Self::Unknown => {
+                "Studio can’t confirm that the Cloudflare job stopped. Check cfbox. The job may still incur charges."
+            }
+            Self::Input => {
+                "A file was missing or couldn’t be sent. Review the check’s file list in settings.json."
+            }
+            Self::Unavailable => {
+                "The Cloudflare check couldn’t run. Check that cfbox is installed and signed in."
+            }
+        }
+    }
+}
+
+pub(super) fn problem_text(task: &Task) -> Option<String> {
+    match CheckIssue::of(task) {
+        Some(issue) => Some(issue.advice().to_owned()),
+        None => task.problem_text(),
+    }
+}
+
+pub(super) fn markers_only(task: &Task) -> bool {
+    matches!(task.proofs.as_slice(), [proof] if proof.id == "merge-markers" && proof.kind == ProofKind::Check)
+}
+
+pub(super) fn limited(task: &Task) -> bool {
+    task.evidence.consistent > 0
+        || task
+            .proofs
+            .iter()
+            .any(|p| p.verdict == Some(Verdict::Consistent))
+}
+
+pub(super) fn coverage_note(task: &Task) -> Option<Div> {
+    if !limited(task) {
+        return None;
+    }
+    let text = if task
+        .proofs
+        .iter()
+        .any(|p| p.verdict == Some(Verdict::Consistent) && p.log.is_some())
+    {
+        "A check passed with changes to the check itself or without all changed files. See its log in Evidence."
+    } else {
+        "A check passed with changes to the check itself or without all changed files."
+    };
+    Some(note(text).text_color(rgb(GOLD)))
+}
+
+pub(super) fn proof_kind(proof: &Proof) -> &'static str {
+    match proof.kind {
+        ProofKind::Check if proof.id == "merge-markers" => "Local check",
+        ProofKind::Check => "Cloudflare check",
+        ProofKind::Review if proof.independent => "Independent review",
+        ProofKind::Review => "Shared-provider review",
+    }
+}
+
+pub(super) fn proof_status(task: &Task, proof: &Proof) -> (&'static str, u32) {
+    match proof.verdict {
+        Some(Verdict::Passed) => ("Passed", GREEN),
+        Some(Verdict::Consistent) => ("Limited coverage", GOLD),
+        Some(Verdict::Failed) => ("Failed", RED),
+        None => {
+            let run = task.runs.iter().find(|run| {
+                run.reference.as_ref() == Some(&proof.id)
+                    && run.revision == task.revision
+                    && run.candidate.as_ref() == task.candidate.as_ref().map(|c| &c.digest)
+            });
+            match run {
+                Some(r) if r.status == RunStatus::Unknown => ("Unknown", RED),
+                Some(r) if !r.withdrawn => ("Pending", DIM),
+                _ => ("No result", DIM),
+            }
+        }
+    }
+}
+
 pub(super) fn summary(task: &Task) -> String {
     let e = task.evidence;
-    let checks = if e.checks == 0 {
-        "No required checks".into()
+    let mut parts = vec![if markers_only(task) {
+        "Merge marker check only · No project tests run".to_owned()
+    } else if e.checks == 0 {
+        "No required checks".to_owned()
     } else {
         let check = if e.checks == 1 { "check" } else { "checks" };
-        let definition = if e.consistent == 1 {
-            "definition"
-        } else {
-            "definitions"
-        };
         format!(
-            "{} of {} {check} passed unchanged · {} passed with changed {definition}",
-            e.passed, e.checks, e.consistent
+            "{} of {} {check} passed",
+            e.passed.saturating_add(e.consistent),
+            e.checks
         )
-    };
-    let review = if e.reviews == 1 { "review" } else { "reviews" };
-    let failure = if e.failures == 1 {
-        "failure"
-    } else {
-        "failures"
-    };
-    format!(
-        "{checks} · {} {review} passed · {} independent · {} earlier {failure}",
-        e.reviews, e.independent, e.failures
-    )
+    }];
+    if e.consistent > 0 {
+        parts.push(format!("{} with limited coverage", e.consistent));
+    }
+    if task.proofs.iter().any(|p| p.kind == ProofKind::Review) {
+        let review = if e.reviews == 1 { "review" } else { "reviews" };
+        parts.push(format!("{} {review} passed", e.reviews));
+        if e.independent > 0 {
+            parts.push(format!("{} independent", e.independent));
+        }
+    }
+    if e.failures > 0 {
+        let failure = if e.failures == 1 {
+            "failure"
+        } else {
+            "failures"
+        };
+        parts.push(format!("{} {failure} recorded", e.failures));
+    }
+    parts.join(" · ")
 }
 
 /// Pure projection views. They can be used without the port or the working page.
@@ -101,18 +226,10 @@ pub fn evidence(task: &Task) -> Div {
             )
             .child(note(summary(task))),
     );
+    body = body.children(coverage_note(task));
     for (index, proof) in task.proofs.iter().enumerate() {
-        let kind = match proof.kind {
-            ProofKind::Check => "Check",
-            ProofKind::Review if proof.independent => "Independent review",
-            ProofKind::Review => "Shared-provider review",
-        };
-        let (label, color) = match proof.verdict {
-            Some(Verdict::Passed) => ("Passed", GREEN),
-            Some(Verdict::Consistent) => ("Passed · Definition changed", DIM),
-            Some(Verdict::Failed) => ("Failed", RED),
-            None => ("Unchecked", DIM),
-        };
+        let kind = proof_kind(proof);
+        let (label, color) = proof_status(task, proof);
         body = body.child(
             row()
                 .id(("proof", index))
@@ -208,7 +325,7 @@ pub fn runs(task: &Task) -> Div {
     if let Some(message) = &task.note {
         body = body.child(summary_of_model(message).line_height(px(25.)));
     }
-    if let Some(problem) = task.problem_text() {
+    if let Some(problem) = problem_text(task) {
         body = body.child(note(problem).text_color(rgb(RED)));
     }
     if let Some(applied) = &task.applied {
@@ -226,9 +343,10 @@ pub fn runs(task: &Task) -> Div {
 /// Why no branch can be created now. The result above already says when one exists.
 fn hold<'a>(task: &Task, code: &'a str) -> Option<&'a str> {
     Some(match code {
-        "outcome_unknown" => {
-            "Studio is checking what happened. New work can start when the check ends."
+        "outcome_unknown" if CheckIssue::of(task) == Some(CheckIssue::Unknown) => {
+            "Branch creation on hold."
         }
+        "outcome_unknown" => "An earlier outcome is unknown. Branch creation is on hold.",
         "busy" if task.runs.iter().any(|run| run.withdrawn) => {
             "Earlier workers have not confirmed they stopped. Branch creation is on hold."
         }
@@ -237,7 +355,7 @@ fn hold<'a>(task: &Task, code: &'a str) -> Option<&'a str> {
         "proof_failed" => {
             "Required evidence failed. Read the results, then recheck or change the request."
         }
-        "proof_missing" => "Required evidence is incomplete. Recheck the missing results.",
+        "proof_missing" => "A required result is missing.",
         "already_applied" => return None,
         other => other,
     })
@@ -436,21 +554,33 @@ impl<P: Port> WorkingPage<P> {
         {
             let candidate = digest.clone();
             let expected = expect.clone();
-            actions = actions.child(button(
-                "recheck",
-                "Recheck",
-                model.is_live() && !self.busy(),
-                cx.listener(move |page, _, _, cx| {
-                    page.enqueue(
-                        Command::Recheck {
-                            expect: expected.clone(),
-                            candidate: &candidate,
-                        },
-                        Intent::Recheck,
-                        cx,
-                    );
+            let remote = task.proofs.iter().any(|proof| {
+                proof.kind == ProofKind::Check
+                    && proof.id != "merge-markers"
+                    && matches!(proof.verdict, None | Some(Verdict::Failed))
+            });
+            actions = actions.child(
+                button(
+                    "recheck",
+                    "Recheck",
+                    model.is_live() && !self.busy(),
+                    cx.listener(move |page, _, _, cx| {
+                        page.enqueue(
+                            Command::Recheck {
+                                expect: expected.clone(),
+                                candidate: &candidate,
+                            },
+                            Intent::Recheck,
+                            cx,
+                        );
+                    }),
+                )
+                .when(remote, |s| {
+                    let warning =
+                        "Rechecking sends the listed files again and may incur Cloudflare charges.";
+                    s.aria_description(warning).tooltip(tip(warning))
                 }),
-            ));
+            );
         }
         if let Some(decision) = &task.decision {
             let id = decision.id.clone();

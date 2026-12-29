@@ -1,0 +1,37 @@
+{
+  "apiVersion": 1,
+  "id": "handoff",
+  "version": "1.0.0",
+  "title": "Handoff",
+  "description": "Shows the next person what was asked, which branch holds it, what ran, what was proven and what to do next.",
+  "requires": { "api": "^1.0.0" },
+  "capabilities": [],
+  "contributes": {
+    "views": [
+      {
+        "id": "handoff/project",
+        "title": "Project handoff",
+        "scope": "app",
+        "path": "",
+        "sizes": ["full"],
+        "minimum": "anyone",
+        "render": {
+          "kind": "blocks",
+          "blocks": [
+            { "kind": "request" },
+            { "kind": "branch" },
+            { "kind": "runs" },
+            { "kind": "proofs" },
+            {
+              "kind": "text",
+              "text": "Next: read the changes, then open the evidence for every check that failed or has a limit. Decide in the task itself. This page approves nothing."
+            },
+            { "kind": "changes" },
+            { "kind": "evidence" },
+            { "kind": "activity" }
+          ]
+        }
+      }
+    ]
+  }
+}

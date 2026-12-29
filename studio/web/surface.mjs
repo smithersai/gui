@@ -1,5 +1,5 @@
 import {
-  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createReview, codeLine
+  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine
 } from "./review.mjs"
 import { compactReferences, matchingFiles, visibleSource } from "./diff.mjs"
 
@@ -114,6 +114,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   let previouslyFocused = null
   let source = null
   let lookup = null
+  let app = null
 
   const brand = node("div", "brand")
   const commandName = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "
@@ -130,7 +131,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
   }, "quiet square work-toggle", "panel")
   workButton.lastChild.className = "sr"
-  const back = button("Back", () => travel(history, forward), "quiet square history", "back")
+  const back = button("Back", () => app ? backFromApp() : travel(history, forward), "quiet square history", "back")
   const next = button("Forward", () => travel(forward, history), "quiet square history", "forward")
   for (const b of [back, next]) {
     b.lastChild.className = "sr"
@@ -174,7 +175,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const emptyWork = node("p", "meta")
   emptyWork.id = "work-empty"
   emptyWork.setAttribute("role", "status")
-  const rail = node("nav", "rail", newWork, searchBox, attention, taskList, hostInfo)
+  const apps = button("Apps", openApps, "quiet apps", "apps")
+  apps.hidden = true
+  apps.setAttribute("aria-controls", "installed-app")
+  apps.setAttribute("aria-expanded", "false")
+  const rail = node("nav", "rail", newWork, searchBox, apps, attention, taskList, hostInfo)
   rail.id = "work-list"
   workButton.setAttribute("aria-controls", rail.id)
   rail.setAttribute("aria-label", "Work")
@@ -278,7 +283,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const inspector = node("section", "source-inspector")
   inspector.setAttribute("aria-label", "Committed source")
   inspector.hidden = true
-  const page = node("main", "page", reading, inspector, composer)
+  const appPage = node("section", "app-page")
+  appPage.id = "installed-app"
+  appPage.setAttribute("aria-label", "Installed apps")
+  appPage.hidden = true
+  const page = node("main", "page", reading, inspector, appPage, composer)
   const workspace = node("div", "workspace", rail, page)
   root.replaceChildren(top, banner, workspace, live)
 
@@ -288,6 +297,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     press: task => dispatch("press", null, task),
     quote: includeLine,
     announce,
+    showInspector(active) {
+      if (!app) return null
+      appPage.hidden = active
+      reading.hidden = !active
+      return app.panel.exit
+    },
     error: text => {
       current.error = text
       draw()
@@ -530,7 +545,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function savePlace() {
     if (!current) return
     saveSelection()
-    current.scroll = source?.scroll ?? reading.scrollTop
+    current.scroll = app?.scroll ?? source?.scroll ?? reading.scrollTop
     current.editorScroll = field.scrollTop
     review.remember()
   }
@@ -566,6 +581,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     restoring = false
     rememberTask(id)
     closeDrawer()
+    closeApps(false)
     closeSource(false)
     if (current?.id === id) {
       if (current.editing) field.focus()
@@ -751,6 +767,76 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return dialog
   }
 
+  // One explicit read per visit. Bind it to the person session's live
+  // capability and request revision, allowing progress within that revision.
+  function appsAvailable() {
+    return view.status === "online" && view.apps === true && typeof port.apps === "function" &&
+      (current.id == null || tasks.has(current.id))
+  }
+
+  function activeApp(ticket) {
+    return app === ticket && !signal.aborted && !document.hidden && appsAvailable() &&
+      ticket.state === current && ticket.revision === tasks.get(current.id)?.revision
+  }
+
+  function syncApps() {
+    apps.hidden = !appsAvailable()
+    apps.disabled = Boolean(capture)
+    if (!app) return
+    if (!activeApp(app)) {
+      closeApps(appPage.contains(document.activeElement) || reading.contains(document.activeElement))
+      announce("Apps closed because the task or host changed.")
+    } else app.panel.update(tasks.get(current.id))
+  }
+
+  function backFromApp() {
+    if (review.focused) review.focusPanel("")
+    else closeApps()
+  }
+
+  function closeApps(focus = true) {
+    if (!app) return
+    const { scroll } = app
+    if (review.focused) review.focusPanel("", false)
+    app = null
+    appPage.replaceChildren()
+    appPage.hidden = true
+    apps.setAttribute("aria-expanded", "false")
+    reading.hidden = false
+    page.classList.remove("inspecting")
+    reading.scrollTop = scroll
+    if (signal.aborted) return
+    sizeEditor()
+    if (focus && !composing) (current.editing ? field : reading).focus({ preventScroll: true })
+  }
+
+  async function openApps(event) {
+    if (!event.isTrusted || !appsAvailable() || composing || capture || modal || document.hidden) return
+    closeDrawer()
+    if (app) return closeApps()
+    closeSource(false)
+    if (review.focused) review.focusPanel("")
+    const scroll = reading.scrollTop
+    reading.hidden = true
+    appPage.hidden = false
+    page.classList.add("inspecting")
+    apps.setAttribute("aria-expanded", "true")
+    const panel = createApps(appPage, () => closeApps(), name => {
+      if (activeApp(ticket) && !capture && !composing && !appPage.hidden) review.focusPanel(name)
+    })
+    const task = tasks.get(current.id)
+    const ticket = app = { state: current, revision: task?.revision, scroll, panel }
+    panel.update(task)
+    panel.exit.focus({ preventScroll: true })
+    sizeEditor()
+    try {
+      const items = await port.apps()
+      if (activeApp(ticket)) panel.loaded(items)
+    } catch {
+      if (activeApp(ticket)) panel.failed()
+    }
+  }
+
   // Resolve the committed tree from current host rows at both ends of each
   // request. A newer checkout cannot silently replace an older task's base.
   function sourceTarget() {
@@ -852,6 +938,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function pickSource() {
     const target = sourceTarget()
     if (!target || composing || capture || lookup || modal || drawer || openFile.hidden) return
+    closeApps()
     const previous = source?.previous ?? document.activeElement
     const scroll = source?.scroll ?? reading.scrollTop
     let timer
@@ -1224,7 +1311,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (pending(state)) return "Waiting for the host."
     if (state.id != null && !task) return "This task is missing from the current host view. Your draft is still here."
     if (task && state.draft.revision !== task.revision) return `Draft bound to r${state.draft.revision} · Now r${task.revision}. Compare before sending.`
-    if (task?.phase === "unknown") return "An outcome is unknown. Wait for the host to establish what happened."
+    if (task?.problem === "check_unknown" && task.phase === "unknown")
+      return "The Cloudflare job may still be running. Check cfbox and start new work for a new result."
+    if (task?.phase === "unknown") return "A run has no confirmed outcome. Changes to this task are on hold."
     if (task?.runs.some(run => run.flow === "apply")) return "Wait for the branch operation to settle."
     if (task && task.runs.length >= 24) return "Earlier workers are still stopping. Wait for them to finish."
     if (state.draft.text.length > limit || encoder.encode(state.draft.text).length > limit) return "The request exceeds 16 KiB. Shorten it before sending."
@@ -1592,6 +1681,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       case "back":
         if (source) source.back()
         else if (review.focused) review.focusPanel("")
+        else if (app) closeApps()
         else if (history.length) travel(history, forward)
         else return ["There’s no earlier view."]
         return ["Went back."]
@@ -1761,6 +1851,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const missing = !fresh && !task
     const known = task || state.last
     const busyStop = pending(state, "task.stop")
+    syncApps()
     syncReader()
     const ready = view.routes.filter(r => r.ready).length
     const title = fresh ? "New work" : short(known?.text || state.id)
@@ -1888,6 +1979,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (capture.status !== view.status) capture.changed = true
       if (voiceSubject(capture.state) !== capture.subject || view.voice.state === "unavailable") finishVoice(true)
     }
+    if (composing && app) syncApps()
     if (composing && (source || lookup)) syncReader()
     if (previous?.voice.state !== view.voice.state) {
       if (view.voice.state === "listening") announce("Listening on this device. Finish dictation to review your words.")
@@ -2006,6 +2098,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
     if (!capture && !source) review.handleKey(event)
     if (event.defaultPrevented) return
+    if (app && !capture && (event.key === "Escape" ||
+        (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowLeft"))) {
+      event.preventDefault()
+      if (!event.repeat) backFromApp()
+      return
+    }
     if (findWork) {
       event.preventDefault()
       if (!event.repeat) openWork()
@@ -2048,12 +2146,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   on(window, "pagehide", () => {
     speaker?.stop()
     finishVoice(true)
+    closeApps(false)
     savePlace()
   })
   on(document, "visibilitychange", () => {
     if (document.hidden) {
       speaker?.stop()
       finishVoice(true)
+      closeApps(false)
     }
   })
   on(narrow, "change", () => {
@@ -2083,6 +2183,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       try { port.stopDictation() } catch {}
     }
     modal?.close()
+    closeApps(false)
     closeSource(false)
     closeDrawer()
     review.dispose()

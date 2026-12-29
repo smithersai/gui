@@ -12,6 +12,7 @@
  * - `run/`            sockets, the pairing tokens and `session.json` for the native app and the CLI
  * - `workspaces/<id>` journal, evidence and checkouts of one exact permission
  * - `logs/`           see monitor.ts
+ * - `apps/`           optional views that the person installed, only read here. See apps.ts
  *
  * Permission and state
  * - A workspace belongs to one set of repositories, scopes, models, checks and author. Changing any of
@@ -36,6 +37,7 @@ import {
 } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
 import { isAbsolute, join } from "node:path"
+import { openApps } from "./apps.ts"
 import { openAttachment, scopedTasks } from "./attachment.ts"
 import type { FrameCredential } from "./catalog.ts"
 import { commandSpec } from "./checks.ts"
@@ -577,13 +579,16 @@ async function assemble(
     git: program, home: stateDir, repositories: settings.repositories, signal: stopping.signal,
     baseOf: (repo) => places.find(({ reason, settings: { id } }) => id === repo && reason === null)?.head ?? null
   })
+  // Null without an installed app, and then no client is told about apps at all.
+  const apps = await openApps(join(home, "apps"), monitor.fault)
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
-    // The server announces the capability of its reader. The history answers through the same one.
-    capabilities: [{ id: history.capability, state: "proven" }],
+    // The server announces the capability of its reader. The history and the apps answer through the same one.
+    capabilities: [history, ...(apps === null ? [] : [apps])].map(({ capability }) => ({ id: capability, state: "proven" as const })),
     reader: {
       capability: source.capability,
-      read: async (request, signal) => (await history.read(request, signal)) ?? source.read(request, signal)
+      read: async (request, signal) =>
+        (await history.read(request, signal)) ?? (await apps?.read(request, signal)) ?? source.read(request, signal)
     },
     service: {
       ...service,

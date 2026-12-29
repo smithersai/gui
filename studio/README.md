@@ -42,6 +42,12 @@ Studio checks for merge markers by default. To run a project test, list the exac
 
 Open **Evidence** to see the candidates, inputs, logs and verdicts. A passing check gives limited coverage if the change also edits the test or touches files the check didn’t receive. If the host loses contact and can’t confirm the remote job ended, check the job in Cloudflare before starting new work.
 
+## Install an optional app
+
+[Project handoff](protocol/APPS.md#install-an-app) collects the request, branch, running work and checks for a single task. After you install it, choose **Apps** on the task. Follow a link into the diff or evidence, then return to your draft. With nothing installed the button stays hidden.
+
+Studio uses the Smithers plugin manifest. The supported views describe blocks of live task data and navigation. They run no plugin code and cannot send prompts, edit a draft or approve a branch.
+
 ## Reuse a request
 
 Commit a [checklist](examples/checkout.flow.md) in an approved folder of your project. Use a name ending in `.flow.md`. Open it with **Open files** and choose **Open checklist**. Tick the steps you want, read the preview, then choose **Add to request**. The steps become ordinary text in the current draft. You can edit or undo them before starting a task.

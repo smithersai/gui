@@ -42,7 +42,7 @@ pub trait Port: 'static {
     /// Validate with the live Model::command and queue once on the person session.
     fn send(&mut self, command: Command<'_>) -> Result<Self::Ticket, String>;
     fn read_text(&mut self, digest: &str) -> Result<Self::Ticket, String>;
-    /// Reads committed files or earlier instructions through the person session.
+    /// Reads committed files, earlier instructions or installed apps through the person session.
     /// Resolve every ticket with Event::Found.
     fn lookup(&mut self, _query: studio_model::Lookup) -> Result<Self::Ticket, String> {
         Err("File browsing is unavailable on this host.".into())
@@ -545,6 +545,9 @@ impl<P: Port> WorkingPage<P> {
                 self.failed(ticket, detail.into());
                 self.follow(window, cx);
             }
+            Event::Found { ticket, result } if self.workspace.waiting_for_apps(ticket) => {
+                self.found_apps(result, window);
+            }
             Event::Found { ticket, result } if self.workspace.waiting_for_request(ticket) => {
                 self.found_request(result, window);
             }
@@ -623,6 +626,7 @@ impl<P: Port> WorkingPage<P> {
             self.files = None;
         }
         self.workspace.clear_request();
+        self.workspace.cancel_loading_apps();
         self.dialog = ScrollHandle::new();
         self.sheet = sheet;
         match self.sheet {
@@ -837,13 +841,19 @@ impl<P: Port> WorkingPage<P> {
             if !draft.bound_to(task) {
                 return Some("Review the new revision before sending.");
             }
+            if task.phase == Phase::Unknown {
+                return Some(
+                    if review::CheckIssue::of(task) == Some(review::CheckIssue::Unknown) {
+                        "Check the Cloudflare job in cfbox. This task is on hold."
+                    } else {
+                        "An earlier outcome is unknown. This task is on hold."
+                    },
+                );
+            }
             if task.text == draft.text && !matches!(task.phase, Phase::Failed | Phase::Stopped) {
                 return Some("Edit the full instruction to change this work.");
             }
-            if matches!(
-                task.phase,
-                Phase::Applying | Phase::Unknown | Phase::Stopping
-            ) {
+            if matches!(task.phase, Phase::Applying | Phase::Stopping) {
                 return Some("Wait for the host to resolve the current work.");
             }
         } else {

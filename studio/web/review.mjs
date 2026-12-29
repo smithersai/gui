@@ -2,6 +2,7 @@ import { indexDiff, diffPage, redundantHeader, requestSize, compactReferences, s
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
+  apps: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   speaker: "M3 9h4l6-5v16l-6-5H3ZM16 9a4.5 4.5 0 0 1 0 6M19 6a8.5 8.5 0 0 1 0 12",
   silence: "M3 9h4l6-5v16l-6-5H3ZM17 10l4 4m0-4-4 4",
   keyboard: "M2 5h20v14H2zM6 9h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M6 12h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M8 15h8",
@@ -171,8 +172,10 @@ function blocker(task) {
   // its phase tells us when the outstanding workers have finished.
   if (task.phase === "stopping") return task.runs.length === 1 ?
     "Waiting for the worker to stop." : "Waiting for workers to stop."
+  if (task.problem === "check_unknown" && task.blocked === "outcome_unknown")
+    return "Look for the job in cfbox. Start new work for a new result."
   const explanations = {
-    outcome_unknown: "Studio is checking what happened. New work can start when the check ends.",
+    outcome_unknown: "A run has no confirmed outcome. Changes to this task are on hold.",
     busy: task.runs.some(run => run.withdrawn) ?
       "Earlier workers have not confirmed they stopped. Branch creation is on hold." : "",
     stopped: task.phase === "stopped" ? "Work was stopped. Edit the request to start a new revision." : "",
@@ -184,12 +187,25 @@ function blocker(task) {
   return explanations[task.blocked] ?? (task.blocked || "")
 }
 
+const limited = "The check definition changed or the check did not receive every changed file. See the check log."
+function verdictOf(proof) {
+  return proof.verdict === "consistent" ? "Passed · Limited coverage" :
+    proof.verdict === "passed" ? "Passed" : proof.verdict === "failed" ? "Failed" : "No verdict"
+}
+
+function runState(run) {
+  if (run.status === "unknown") return run.withdrawn ? "Withdrawn · Outcome unknown" : "Outcome unknown"
+  return run.withdrawn ? "Withdrawn · Awaiting stop confirmation" :
+    run.status === "acknowledged" ? "Acknowledged" : "Requested"
+}
+const runLabels = { attempt: "Implementation", check: "Check", review: "Review", apply: "Create branch" }
+
 function evidenceText(task) {
   const e = task.evidence
   const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
   return [
-    e.checks ? `${e.passed} of ${e.checks} required checks passed unchanged` : "Unchecked · No required checks",
-    e.consistent ? `${e.consistent} passed with changed definitions` : "",
+    e.checks ? `${e.passed} of ${e.checks} required checks passed without reported limits` : "Unchecked · No required checks",
+    e.consistent ? `${e.consistent} passed with limited coverage. ${limited}` : "",
     requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
       "No independent review required",
     e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
@@ -876,6 +892,146 @@ function earlierRequests(article, port, announce) {
   }
 }
 
+// Installed views are data. Only Studio supplies controls, navigation targets
+// and live values. App copy is always literal and distinct from task results.
+export function createApps(parent, leave, inspect) {
+  const exit = button("Back to request", leave, "small quiet", "back")
+  exit.title = "Back to request (Escape)"
+  const other = button("All apps", list, "small quiet", "apps")
+  other.hidden = true
+  const status = node("span", "meta")
+  status.setAttribute("role", "status")
+  const body = node("div", "app-body")
+  const content = node("div", "app-content")
+  const toolbar = node("div", "app-toolbar row", exit, other,
+    node("span", "end meta", "Personal app · Read only"))
+  const title = node("h1", "literal", "Apps")
+  title.tabIndex = -1
+  const origin = node("div", "mono meta")
+  const heading = node("div", "app-heading", icon("apps"), node("div", "", title, origin), status)
+  body.append(heading, content)
+  parent.replaceChildren(toolbar, body)
+  let views = []
+  let task
+  let render = []
+  let choice = 0
+  status.textContent = "Loading apps…"
+
+  function list() {
+    other.hidden = true
+    render = []
+    put(title, "Apps")
+    put(origin, "Installed on this host")
+    put(status, "")
+    const choices = views.map((item, i) => {
+      const row = button(item.title, () => show(i), "app-choice quiet", "apps")
+      row.lastChild.className = "literal"
+      row.append(node("span", "mono meta", item.id), icon("forward"))
+      row.onkeydown = event => {
+        const to = { Home: 0, End: choices.length - 1, ArrowUp: i - 1, ArrowDown: i + 1 }[event.key]
+        if (typeof to !== "number") return
+        event.preventDefault()
+        choices[(to + choices.length) % choices.length].focus()
+      }
+      return row
+    })
+    content.replaceChildren(...choices)
+    if (parent.contains(document.activeElement) || document.activeElement === document.body) choices[choice].focus()
+  }
+
+  function show(index) {
+    choice = index
+    const item = views[index]
+    other.hidden = views.length < 2
+    put(title, item.title)
+    put(origin, item.id)
+    content.replaceChildren()
+    render = []
+    let links
+    const targets = { changes: "Show changes", activity: "Show activity", evidence: "Show evidence" }
+    const names = { request: "Request", branch: "Target branch", runs: "Runs", proofs: "Checks and reviews" }
+    for (const { kind, text } of item.blocks) {
+      if (Object.hasOwn(targets, kind)) {
+        if (!links) {
+          links = node("div", "app-links row")
+          content.append(links)
+        }
+        const go = button(targets[kind], event => {
+          if (event.isTrusted && !go.disabled && go.isConnected) inspect(kind)
+        }, "small", kind === "changes" ? "files" : kind)
+        links.append(go)
+        render.push(row => {
+          go.disabled = !row || (kind !== "activity" && !row.candidate)
+          go.title = !row ? "Open a task first." : go.disabled ? "No sealed change yet." : ""
+        })
+        continue
+      }
+      links = null
+      if (kind === "text") {
+        content.append(node("p", "app-copy literal bracket", text))
+        continue
+      }
+      if (!Object.hasOwn(names, kind)) continue
+      const block = node("div", "app-data")
+      content.append(node("section", "app-block", node("h2", "", names[kind]), block))
+      let stamp = null
+      render.push(row => {
+        const signature = JSON.stringify(row && (kind === "request" ? row.text : row[kind]))
+        if (stamp === signature) return
+        stamp = signature
+        if (!row) return put(block, "—")
+        if (kind === "request") block.replaceChildren(node("p", "literal", row.text))
+        if (kind === "branch") block.replaceChildren(node("span", "row", icon("branch"),
+          node("span", "mono", row.branch), node("span", "stamp", `r${row.revision}`)))
+        if (kind === "runs") {
+          block.replaceChildren(...row.runs.map(run => node("div", "app-result",
+            node("div", "", node("strong", "", runLabels[run.flow]),
+              node("div", "mono meta", `${run.ref ?? run.id} · r${run.revision}`)),
+            node("span", run.status === "unknown" ? "error" : "meta", runState(run)))))
+          if (!row.runs.length) put(block, "No outstanding runs.")
+        }
+        if (kind === "proofs") {
+          block.replaceChildren(...row.proofs.map(proof => node("div", "app-result",
+            node("div", "", node("strong", "", proof.id), node("div", "meta", [
+              proof.kind === "check" ? "Required check" : proof.independent ? "Independent review" : "Shared provider review",
+              proof.failures ? `${proof.failures} recorded failure${proof.failures === 1 ? "" : "s"}` : ""
+            ].filter(Boolean).join(" · "))),
+            node("span", proof.verdict === "failed" ? "error" : proof.verdict === "passed" ? "good" : "", verdictOf(proof)))))
+          if (!row.proofs.length) put(block, row.plan.requirements.length ?
+            "No check or review results yet." : "No checks or reviews required.")
+          if (row.proofs.some(p => p.verdict === "consistent")) block.append(node("p", "meta", limited))
+        }
+      })
+    }
+    refresh()
+    parent.scrollTop = 0
+    if (parent.contains(document.activeElement) || document.activeElement === document.body) title.focus({ preventScroll: true })
+  }
+
+  function refresh() {
+    if (!render.length) return put(status, "")
+    put(status, task ? `${task.plan.repo} · r${task.revision} · ${phaseName(task)}` : "Open a task to see its data.")
+    for (const draw of render) draw(task)
+  }
+  return {
+    exit,
+    update(row) {
+      if (row === task) return
+      task = row
+      if (render.length) refresh()
+    },
+    loaded(items) {
+      views = items
+      if (items.length === 1) show(0)
+      else list()
+    },
+    failed() {
+      put(status, "Apps could not be loaded.")
+      content.replaceChildren(node("p", "meta", "Go back and open Apps to try again."))
+    }
+  }
+}
+
 export function createReview(article, port, actions) {
   let task = null
   let repo = null
@@ -918,6 +1074,7 @@ export function createReview(article, port, actions) {
   const assigned = node("span", "meta assigned")
   const state = node("div", "status", icon("activity"), phase, acknowledgement, assigned)
   const status = node("section", "section stack live-run", stale, state, progress, problem, blocked, runList, activity)
+  status.tabIndex = -1
   const exit = button("Back to request", () => focusPanel(""), "quiet small", "back")
   exit.title = "Back to request (Escape)"
   const focusTitle = node("strong", "grow")
@@ -964,25 +1121,29 @@ export function createReview(article, port, actions) {
   // Expand the existing artifact. Keep the original controls, scroll and
   // line selection alive and leave the request editor mounted throughout.
   function focusPanel(name, returnToRequest = true) {
-    if (name && !task?.candidate) return
+    if (name && (!task || (name !== "activity" && !task.candidate))) return
     if (name) prior.close()
     const reading = article.parentElement
     if (name && !focus) restore = { element: document.activeElement, top: reading.scrollTop }
+    const fromApp = actions.showInspector?.(Boolean(name))
     focus = name
     focusBar.hidden = !focus
     article.dataset.focus = focus
     if (focus) {
-      put(focusTitle, `${name === "changes" ? "Sealed change" : "Evidence"} · r${task.revision} · ${task.plan.repo}`)
+      put(exit.lastChild, fromApp ? "Back to app" : "Back to request")
+      exit.title = exit.textContent + " (Escape)"
+      const label = { changes: "Sealed change", activity: "Activity", evidence: "Evidence" }[name]
+      put(focusTitle, `${label} · r${task.revision} · ${task.plan.repo}`)
       reading.scrollTop = 0
       if (name === "changes") {
         exit.focus({ preventScroll: true })
         diff.focus()
       }
-      else proofSection.focus({ preventScroll: true })
+      else (name === "activity" ? status : proofSection).focus({ preventScroll: true })
     } else {
       if (returnToRequest && restore) {
         reading.scrollTop = restore.top
-        const target = restore.element?.isConnected && !restore.element.disabled ? restore.element : reading
+        const target = restore.element?.isConnected && !restore.element.disabled ? restore.element : fromApp || reading
         target.focus({ preventScroll: true })
       }
       restore = null
@@ -1101,10 +1262,8 @@ export function createReview(article, port, actions) {
       runStamp = signature
       const existing = new Map(Array.from(runList.children, row => [row.dataset.id, row]))
       const rows = task.runs.map(run => {
-        const state = run.status === "unknown" ? "Outcome unknown" :
-          run.withdrawn ? "Withdrawn · Awaiting stop confirmation" :
-          run.status === "acknowledged" ? "Acknowledged" : "Requested"
-        const label = { attempt: "Implementation", check: "Check", review: "Review", apply: "Create branch" }[run.flow]
+        const state = runState(run)
+        const label = runLabels[run.flow]
         const row = existing.get(run.id) || node("details", "run", node("summary"))
         row.dataset.id = run.id
         row.classList.toggle("stale", run.revision !== task.revision)
@@ -1143,8 +1302,7 @@ export function createReview(article, port, actions) {
     const retained = new Map()
     const rows = task.proofs.map((proof, index) => {
       const requirement = task.plan.requirements[index]
-      const verdict = proof.verdict === "consistent" ? "Passed · Definition changed" :
-        proof.verdict === "passed" ? "Passed" : proof.verdict === "failed" ? "Failed" : "No verdict"
+      const verdict = verdictOf(proof)
       const kind = proof.kind === "review" ?
         (proof.independent ? "Independent review" : "Review · Shared provider") : "Required check"
       const record = node("section", "proof stack",
@@ -1225,7 +1383,8 @@ export function createReview(article, port, actions) {
     const sameFlags = Object.keys(nextFlags).every(key => flags[key] === nextFlags[key])
     if (previous === next && repo === nextRepo && sameFlags) return
     if (candidateChanged) {
-      if (focus) focusPanel("", false)
+      if (focus && (focus !== "activity" || changed || previous?.revision !== next?.revision))
+        focusPanel("", !changed && previous?.revision === next?.revision)
       if (previous && !changed) {
         article.parentElement.scrollTop = 0
         actions.announce("The request or change was updated. Review the latest revision.")

@@ -216,8 +216,8 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
   border-right: 1px solid var(--line);
   background: var(--rail);
 }
-.rail .new, .rail .attention { justify-content: flex-start; padding-inline: 10px; font-size: 13px }
-.rail .new[aria-current], .rail .attention[aria-pressed="true"] {
+.rail .new, .rail .attention, .rail .apps { justify-content: flex-start; padding-inline: 10px; font-size: 13px }
+.rail .new[aria-current], .rail .attention[aria-pressed="true"], .rail .apps[aria-expanded="true"] {
   background: var(--selected-row);
   border-color: transparent;
 }
@@ -547,7 +547,8 @@ button.gutter:focus-visible { outline-offset: -2px }
 .quote code { max-height: 5em; overflow: auto; white-space: pre-wrap; unicode-bidi: isolate }
 .frame:not(:empty) { min-height: 180px; overflow: hidden; pointer-events: none }
 .frame iframe, .frame canvas { max-width: 100%; border: none }
-article:is([data-focus="changes"], [data-focus="evidence"]) { width: 100%; padding-top: 8px }
+article:is([data-focus="changes"], [data-focus="evidence"], [data-focus="activity"]) { width: 100%; padding-top: 8px }
+article[data-focus="activity"] > :not(.focus-bar, .live-run),
 article[data-focus="changes"] > :not(.focus-bar, .changes),
 article[data-focus="evidence"] > :not(.focus-bar, .evidence),
 article[data-focus="changes"] .changes > .row,
@@ -557,6 +558,73 @@ article[data-focus="evidence"] .evidence > .row > :is(h2, button:last-child) { d
 article[data-focus="changes"] .patch .code-view, article[data-focus="evidence"] .code-view { max-height: 65dvh }
 article[data-focus="changes"] .file-list { max-height: 58dvh }
 article[data-focus="changes"] .patch[open] > summary { display: none }
+.app-page {
+  overflow: auto;
+  min-width: 0;
+  overscroll-behavior: contain;
+  scroll-padding-top: 66px;
+  scrollbar-gutter: stable;
+}
+.app-body, .app-toolbar {
+  width: min(100%, 840px);
+  padding-inline: var(--inset);
+  margin-inline: auto;
+}
+.app-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-block: 8px;
+  background: var(--paper);
+}
+.app-toolbar button:first-child { margin-inline-start: -8px }
+.app-body { padding-bottom: 32px }
+.app-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  padding-block: 16px;
+  border-bottom: 1px solid var(--rule);
+}
+.app-heading > .icon {
+  width: 34px;
+  height: 34px;
+  padding: 8px;
+  border-radius: 6px;
+  color: var(--on-signal);
+  background: var(--signal);
+}
+.app-heading > div { min-width: 0; flex: 1 1 160px }
+.app-heading h1 { font-size: 21px; font-weight: 580; letter-spacing: -.025em }
+.app-heading .mono, .app-choice .mono, .app-result .mono { font-size: 12px }
+.app-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0 12px;
+  text-align: start;
+  padding: 13px 8px;
+  width: 100%;
+}
+.app-choice .icon { grid-row: 1 / 3 }
+.app-choice .icon:last-child { grid-column: 3; color: var(--muted) }
+.app-choice .literal { font-size: 15px; font-weight: 580 }
+.app-choice + .app-choice { border-top-color: var(--line); border-radius: 0 }
+.app-copy { margin-block: 16px; font-size: 14px }
+.app-copy::before { border-color: var(--rule) }
+.app-block {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.app-block h2 { font-size: 13px; letter-spacing: 0; font-weight: 560; color: var(--muted) }
+.app-data > .literal { font-size: 15px; line-height: 1.55 }
+.app-data > .meta { margin-top: 8px }
+.app-result { display: flex; gap: 4px 12px; justify-content: space-between; flex-wrap: wrap; align-items: baseline }
+.app-result + .app-result { padding-top: 9px; margin-top: 9px; border-top: 1px solid var(--line) }
+.app-links { margin-block: 16px }
 .source-inspector {
   min-height: 0;
   min-width: 0;
@@ -678,6 +746,9 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .top.opening .brand span { display: inline }
 }
 @media (max-width: 760px) {
+  .app-block { grid-template-columns: minmax(0, 1fr); padding-block: 12px }
+  .app-toolbar .meta { font-size: 12px }
+  .app-heading { padding-block: 8px 12px }
   .crumb, .top .connection.online { display: none }
   .top { flex-wrap: wrap; padding-inline: 12px }
   .top button { padding-inline: 8px }

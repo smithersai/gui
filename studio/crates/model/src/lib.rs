@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+mod apps;
 pub mod checklist;
 mod lookup;
 mod problems;
@@ -50,6 +51,10 @@ use studio_wire::{
     Subject,
 };
 
+pub use apps::{
+    APPS_CAPABILITY, AppBlock, AppView, MAX_APP_BLOCKS, MAX_APP_TEXT_BYTES, MAX_APP_TITLE_BYTES,
+    MAX_APPS,
+};
 pub use lookup::{
     Found, HISTORY_CAPABILITY, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
     MAX_SOURCE_BYTES, is_path,
@@ -118,7 +123,7 @@ impl std::error::Error for Fault {}
 pub enum Rejection {
     /// The view is not [`Status::Live`].
     NotLive,
-    /// The connection is delegated, and only a person may confirm, read files or read requests.
+    /// The connection is delegated, and only a person may confirm or look anything up.
     PersonOnly,
     /// The task is not listed.
     TaskMissing,
@@ -145,6 +150,8 @@ pub enum Rejection {
     PathInvalid,
     /// The host does not list [`HISTORY_CAPABILITY`] as proven.
     HistoryUnavailable,
+    /// The host does not list [`APPS_CAPABILITY`] as proven.
+    AppsUnavailable,
 }
 
 impl fmt::Display for Rejection {
@@ -164,6 +171,7 @@ impl fmt::Display for Rejection {
             Self::FilterTooLong => "This filter is too long. Use fewer letters.",
             Self::PathInvalid => "This is not a file in the repository.",
             Self::HistoryUnavailable => "This host does not keep earlier requests.",
+            Self::AppsUnavailable => "This host has no installed views.",
         })
     }
 }
@@ -467,7 +475,8 @@ impl Model {
     ///
     /// A host that cannot answer refuses it with `unknown_tag`. One that can lists `repo.read` as
     /// proven, which [`capability`](Self::capability) reports. Earlier requests need
-    /// [`HISTORY_CAPABILITY`] instead, and a host without it is not asked at all.
+    /// [`HISTORY_CAPABILITY`] instead and installed views need [`APPS_CAPABILITY`]. A host without
+    /// them is not asked at all.
     pub fn lookup(&self, req: String, query: &Lookup) -> Result<ClientFrame, Rejection> {
         if !self.is_live() {
             return Err(Rejection::NotLive);
@@ -498,6 +507,7 @@ impl Model {
                 let args = json!({ "task": task, "revision": revision });
                 ("task.request", args, 1)
             }
+            Lookup::Apps => ("studio.views", json!({}), 1),
         };
         Ok(ClientFrame::Read {
             req,
@@ -511,6 +521,9 @@ impl Model {
     /// still listed with the revision. Ask again before using an answer, because the rows can
     /// change while the host reads. A newer revision does not outdate an earlier request, which
     /// never changes.
+    ///
+    /// For [`Lookup::Apps`] this checks everything that a question needs, which is a live view, a
+    /// person and a host with installed views. Show the way to them only while it passes.
     pub fn check_lookup(&self, query: &Lookup) -> Result<(), Rejection> {
         match query {
             Lookup::Files { repo, base, .. } | Lookup::Text { repo, base, .. } => {
@@ -523,6 +536,12 @@ impl Model {
                 }
                 Ok(())
             }
+            Lookup::Apps if !self.is_live() => Err(Rejection::NotLive),
+            Lookup::Apps if self.door() != Some(Door::Person) => Err(Rejection::PersonOnly),
+            Lookup::Apps => match self.capability(APPS_CAPABILITY) {
+                CapabilityState::Proven => Ok(()),
+                _ => Err(Rejection::AppsUnavailable),
+            },
         }
     }
 

@@ -16,6 +16,7 @@
     "@smthrs/flows": "1.0.0-rc.29",
     "@smthrs/platform-bun": "1.0.0-rc.29",
     "@smthrs/platform-node": "1.0.0-rc.29",
+    "@smthrs/plugin": "1.0.0-rc.29",
     "effect": "4.1.1"
   },
   "devDependencies": {

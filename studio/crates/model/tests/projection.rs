@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use studio_model::{
-    AUTO_BRANCH, Command, Fault, Found, Label, Lookup, MAX_CATALOG, MAX_FILTER_BYTES,
-    MAX_TEXT_BYTES, Model, Phase, Rejection, Route, Status,
+    APPS_CAPABILITY, AUTO_BRANCH, AppBlock, AppView, Command, Fault, Found, Label, Lookup,
+    MAX_CATALOG, MAX_FILTER_BYTES, MAX_TEXT_BYTES, Model, Phase, Rejection, Route, Status,
 };
 use studio_wire::{
     AUDIO_CAPABILITY, Capability, CapabilityState, Change, Door, HostFrame, JsonObject, Proto, Row,
@@ -488,11 +488,16 @@ fn asked(model: &Model, query: &Lookup) -> Result<Value, Rejection> {
 /// A view of task t1 at revision 3 without any repository. `state` is what the host says about its
 /// history.
 fn remembering(door: Door, state: CapabilityState) -> Model {
+    stating(door, "task.history", state)
+}
+
+/// The same view of a host that says this about one capability.
+fn stating(door: Door, capability: &str, state: CapabilityState) -> Model {
     let mut greeting = welcome("e1", door);
     let HostFrame::Welcome { capabilities, .. } = &mut greeting else {
         panic!("not a welcome");
     };
-    let id = "task.history".into();
+    let id = capability.into();
     capabilities.push(Capability { id, state });
     let mut model = Model::default();
     assert_eq!(send(&mut model, greeting), Ok(None));
@@ -595,6 +600,84 @@ fn only_a_person_asks_and_only_a_host_that_keeps_history() {
         let model = remembering(Door::Person, state);
         assert_eq!(asked(&model, &query), unavailable);
     }
+}
+
+#[test]
+fn installed_views_are_offered_only_while_the_view_is_live() {
+    let mut model = stating(Door::Person, APPS_CAPABILITY, CapabilityState::Proven);
+    let frame = json!({
+        "t": "read", "req": "r1", "query": "studio.views", "args": {}, "limit": 1
+    });
+    assert_eq!(asked(&model, &Lookup::Apps), Ok(frame.clone()));
+
+    // A question about the host itself does not depend on any task.
+    let changes = vec![gone("t1")];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    assert_eq!(model.check_lookup(&Lookup::Apps), Ok(()));
+
+    // An answer that arrives in one of these states is not used either.
+    let paused = |model: &Model| {
+        assert_eq!(asked(model, &Lookup::Apps), Err(Rejection::NotLive));
+        let checked = model.check_lookup(&Lookup::Apps);
+        assert_eq!(checked, Err(Rejection::NotLive));
+    };
+    let resync = HostFrame::Resync {
+        reason: "gap".into(),
+    };
+    assert_eq!(send(&mut model, resync), Ok(None));
+    paused(&model);
+    assert_eq!(send(&mut model, snapshot("c3", 0, 2, vec![])), Ok(None));
+    paused(&model);
+    assert_eq!(send(&mut model, snapshot("c3", 1, 2, vec![])), acked("c3"));
+    assert_eq!(asked(&model, &Lookup::Apps), Ok(frame));
+    model.disconnect();
+    paused(&model);
+
+    // The next host has to offer views again.
+    assert_eq!(send(&mut model, welcome("e1", Door::Person)), Ok(None));
+    paused(&model);
+    assert_eq!(send(&mut model, snapshot("c1", 0, 1, vec![])), acked("c1"));
+    let unavailable = Err(Rejection::AppsUnavailable);
+    assert_eq!(asked(&model, &Lookup::Apps), unavailable);
+}
+
+#[test]
+fn only_a_person_asks_for_views_and_only_a_host_that_has_them() {
+    let delegated = stating(Door::Frame, APPS_CAPABILITY, CapabilityState::Proven);
+    assert_eq!(asked(&delegated, &Lookup::Apps), Err(Rejection::PersonOnly));
+    let checked = delegated.check_lookup(&Lookup::Apps);
+    assert_eq!(checked, Err(Rejection::PersonOnly));
+
+    // Another capability says nothing about installed views.
+    let mut others = vec![
+        live(Door::Person),
+        remembering(Door::Person, CapabilityState::Proven),
+    ];
+    for state in [
+        CapabilityState::Absent,
+        CapabilityState::Detected,
+        CapabilityState::Configured,
+    ] {
+        others.push(stating(Door::Person, APPS_CAPABILITY, state));
+    }
+    for model in others {
+        let unavailable = Rejection::AppsUnavailable;
+        assert_eq!(asked(&model, &Lookup::Apps), Err(unavailable.clone()));
+        assert_eq!(model.check_lookup(&Lookup::Apps), Err(unavailable));
+    }
+}
+
+#[test]
+fn installed_views_can_be_logged_without_their_content() {
+    let text = "private words".to_owned();
+    let view = AppView {
+        id: "private/plan".into(),
+        title: "Private plan".into(),
+        blocks: vec![AppBlock::Text { text }, AppBlock::Runs],
+    };
+    let views = vec![view.clone(), view];
+    let logged = format!("{:?} {:?}", Lookup::Apps, Found::Apps { views });
+    assert_eq!(logged, "Apps Apps(2)");
 }
 
 #[test]

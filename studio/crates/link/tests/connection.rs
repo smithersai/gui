@@ -13,7 +13,8 @@ use studio_link::{
     Port, Reason, SendError, Session, TextError, Transport,
 };
 use studio_model::{
-    Command, Fault, Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
+    AppBlock, AppView, Command, Fault, Found, Lookup, MAX_APP_BLOCKS, MAX_APP_TEXT_BYTES,
+    MAX_APP_TITLE_BYTES, MAX_APPS, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
     MAX_SOURCE_BYTES, MAX_TEXT_BYTES, Rejection, Status,
 };
 use studio_wire::{
@@ -221,6 +222,21 @@ fn kept(revision: u64, text: Option<&str>) -> Found {
     }
 }
 
+/// One installed view with some of its fields replaced.
+fn view(edits: Value) -> Value {
+    let mut view = json!({
+        "id": "release/today", "title": "Release", "blocks": [{ "kind": "runs" }]
+    });
+    for (field, value) in edits.as_object().expect("fields") {
+        view[field.as_str()] = value.clone();
+    }
+    view
+}
+
+fn views_row(views: &[Value]) -> Value {
+    json!({ "table": "views", "id": "local", "rev": 1, "row": { "views": views } })
+}
+
 /// An answer to a lookup, read from the bytes that a host sends.
 fn rows(req: &str, rows: &[Value], next: Option<&str>) -> HostFrame {
     let mut reply = json!({ "t": "rows", "req": req, "rows": rows });
@@ -264,11 +280,16 @@ impl Desk {
 
     /// Joins a host that keeps earlier requests and holds only the task, at revision 3.
     fn remembering() -> Self {
+        Self::proving("task.history")
+    }
+
+    /// Joins a host that proves this capability and holds only the task, at revision 3.
+    fn proving(capability: &str) -> Self {
         let mut desk = Self::new();
         let mut greeting = welcome(Door::Person);
         if let HostFrame::Welcome { capabilities, .. } = &mut greeting {
             capabilities.push(Capability {
-                id: "task.history".into(),
+                id: capability.into(),
                 state: CapabilityState::Proven,
             });
         }
@@ -906,6 +927,309 @@ fn an_earlier_request_that_cannot_be_asked_for_sends_nothing() {
     assert_eq!(desk.session.disconnect().lookups, waiting);
     let offline = Err(SendError::Offline);
     assert_eq!(desk.session.lookup(past("t1", 1)), offline);
+}
+
+#[test]
+fn installed_views_are_asked_for_and_answered_in_wire_frames() {
+    let mut desk = Desk::proving("studio.apps");
+    assert!(desk.port.frames.is_empty());
+    let ticket = desk.session.lookup(Lookup::Apps).expect("queued");
+    let req = format!("{FIRST}-1");
+    let expected = json!({
+        "t": "read", "req": req, "query": "studio.views", "args": {}, "limit": 1
+    });
+    let text = desk.port.frames.try_recv().expect("a frame");
+    assert_eq!(text, canonical(&expected).expect("canonical JSON"));
+
+    let words = "<b>Ship</b> [caf\u{e9}](https://example.com) ";
+    let every = json!([
+        { "kind": "text", "text": words },
+        { "kind": "request" },
+        { "kind": "branch" },
+        { "kind": "runs" },
+        { "kind": "proofs" },
+        { "kind": "changes" },
+        { "kind": "activity" },
+        { "kind": "evidence" }
+    ]);
+    let twice = json!([{ "kind": "runs" }, { "kind": "runs" }]);
+    let listed = [
+        view(json!({ "blocks": every })),
+        view(json!({ "id": "ab/c", "title": "Again", "blocks": twice })),
+    ];
+    let text = words.to_owned();
+    let first = AppView {
+        id: "release/today".into(),
+        title: "Release".into(),
+        blocks: vec![
+            AppBlock::Text { text },
+            AppBlock::Request,
+            AppBlock::Branch,
+            AppBlock::Runs,
+            AppBlock::Proofs,
+            AppBlock::Changes,
+            AppBlock::Activity,
+            AppBlock::Evidence,
+        ],
+    };
+    let second = AppView {
+        id: "ab/c".into(),
+        title: "Again".into(),
+        blocks: vec![AppBlock::Runs, AppBlock::Runs],
+    };
+    let views = vec![first, second];
+    let found = Found::Apps { views };
+    let seen = desk.give(rows(&req, &[views_row(&listed)], None));
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+}
+
+#[test]
+fn the_largest_views_and_every_permitted_character_arrive_whole() {
+    let mut desk = Desk::proving("studio.apps");
+    let mut ask = |listed: &[Value]| {
+        desk.session.lookup(Lookup::Apps).expect("queued");
+        let req = request(desk.sent());
+        match desk.give(rows(&req, &[views_row(listed)], None)) {
+            Some(Observation::Found { found, .. }) => found,
+            other => panic!("not found but {other:?}"),
+        }
+    };
+
+    let title = "\u{e9}".repeat(MAX_APP_TITLE_BYTES / 2);
+    let text = "\u{e9}".repeat(MAX_APP_TEXT_BYTES / 2);
+    let id = |at: usize| format!("{}-{at}/{}", "a".repeat(38), "b".repeat(40));
+    let blocks = vec![json!({ "kind": "text", "text": text }); MAX_APP_BLOCKS];
+    let listed: Vec<Value> = (0..MAX_APPS)
+        .map(|at| view(json!({ "id": id(at), "title": title, "blocks": blocks })))
+        .collect();
+    let block = AppBlock::Text { text };
+    let views = (0..MAX_APPS)
+        .map(|at| AppView {
+            id: id(at),
+            title: title.clone(),
+            blocks: vec![block.clone(); MAX_APP_BLOCKS],
+        })
+        .collect();
+    assert_eq!(ask(&listed), Found::Apps { views });
+
+    // The neighbours of each refused range, which include the joiner of an emoji.
+    let near = "~\u{a0}\u{61b}\u{61d}\u{200d}\u{2010}\u{2027}\u{202f}\u{2065}\u{206a}\u{1f600}";
+    for text in [near, "\u{a0}", " x ", "x"] {
+        let blocks = json!([{ "kind": "text", "text": text }]);
+        let listed = view(json!({ "id": "a-/z-", "title": text, "blocks": blocks }));
+        let text = text.to_owned();
+        let shown = AppView {
+            id: "a-/z-".into(),
+            title: text.clone(),
+            blocks: vec![AppBlock::Text { text }],
+        };
+        let views = vec![shown];
+        assert_eq!(ask(&[listed]), Found::Apps { views });
+    }
+}
+
+#[test]
+fn views_that_break_the_contract_are_dropped_whole() {
+    let good = || views_row(&[view(json!({}))]);
+    let mut other = good();
+    other["id"] = json!("other");
+    let mut answers = vec![
+        (vec![], None),
+        (vec![good(), other], None),
+        (vec![good()], Some("more")),
+        (vec![], Some("more")),
+        (vec![request_row("t1", 1, "x")], None),
+    ];
+    let whole = view(json!({}));
+    for (field, value) in [
+        ("table", json!("apps")),
+        ("id", json!("Local")),
+        ("rev", json!(0)),
+        ("rev", json!(2)),
+        ("row", json!({})),
+        ("row", json!({ "apps": [whole] })),
+        ("row", json!({ "views": null })),
+        ("row", json!({ "views": whole })),
+        ("row", json!({ "views": "x" })),
+        ("row", json!({ "views": [] })),
+        ("row", json!({ "views": [whole], "next": null })),
+        ("row", json!({ "views": [whole], "path": "/tmp" })),
+    ] {
+        let mut row = good();
+        row[field] = value;
+        answers.push((vec![row], None));
+    }
+    let many: Vec<Value> = (0..=MAX_APPS)
+        .map(|at| view(json!({ "id": format!("release/v{at}") })))
+        .collect();
+    answers.push((vec![views_row(&many)], None));
+    let twins = [view(json!({})), view(json!({ "title": "Same name" }))];
+    answers.push((vec![views_row(&twins)], None));
+
+    let mut bad = vec![
+        json!(null),
+        json!("release/today"),
+        json!(1),
+        json!([]),
+        json!({}),
+        json!({ "title": "x", "blocks": [{ "kind": "runs" }] }),
+        json!({ "id": "ab/c", "blocks": [{ "kind": "runs" }] }),
+        json!({ "id": "ab/c", "title": "x" }),
+        view(json!({ "script": "alert(1)" })),
+        view(json!({ "url": "file:///etc/hosts" })),
+    ];
+    let long = format!("{}/b", "a".repeat(41));
+    let tail = format!("ab/{}", "b".repeat(41));
+    let shapes = ["", "release", "a/b", "ab/", "/ab", "ab/c/d", "ab//c"];
+    let letters = ["Ab/c", "ab/C", "1b/c", "ab/1", "-b/c", "ab/-", "a_b/c"];
+    let edges = [" ab/c", "ab/c ", "ab/c\n", "ab/c.d", "../ab"];
+    let others = ["\u{e1}b/c", &long, &tail];
+    for id in [&shapes[..], &letters, &edges, &others].concat() {
+        bad.push(view(json!({ "id": id })));
+    }
+    for field in ["id", "title", "blocks"] {
+        for value in [json!(null), json!(1), json!("  "), json!({}), json!([])] {
+            bad.push(view(json!({ field: value })));
+        }
+    }
+    let wide = |limit: usize| format!("{}x", "\u{e9}".repeat(limit / 2));
+    for title in [String::new(), wide(MAX_APP_TITLE_BYTES)] {
+        bad.push(view(json!({ "title": title })));
+    }
+    let crowd = vec![json!({ "kind": "runs" }); MAX_APP_BLOCKS + 1];
+    bad.push(view(json!({ "blocks": crowd })));
+    for block in [
+        json!(null),
+        json!("runs"),
+        json!([]),
+        json!({}),
+        json!({ "kind": null }),
+        json!({ "kind": "" }),
+        json!({ "kind": "Runs" }),
+        json!({ "kind": "terminal" }),
+        json!({ "kind": ["runs"] }),
+        json!({ "kind": "runs", "text": "x" }),
+        json!({ "kind": "runs", "id": "r1" }),
+        json!({ "kind": "text" }),
+        json!({ "text": "x" }),
+        json!({ "kind": "text", "text": null }),
+        json!({ "kind": "text", "text": ["x"] }),
+        json!({ "kind": "text", "text": "" }),
+        json!({ "kind": "text", "text": "  " }),
+        json!({ "kind": "text", "text": wide(MAX_APP_TEXT_BYTES) }),
+        json!({ "kind": "text", "text": "x", "href": "https://example.com" }),
+    ] {
+        // One bad block spoils the good one beside it.
+        bad.push(view(json!({ "blocks": [{ "kind": "runs" }, block] })));
+    }
+    let refused = ('\0'..='\u{1f}')
+        .chain('\u{7f}'..='\u{9f}')
+        .chain(['\u{61c}', '\u{200e}', '\u{200f}'])
+        .chain('\u{2028}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}');
+    for character in refused {
+        let text = format!("a{character}b");
+        bad.push(view(json!({ "title": text })));
+        let blocks = json!([{ "kind": "text", "text": text }]);
+        bad.push(view(json!({ "blocks": blocks })));
+    }
+    for broken in bad {
+        // One bad view spoils the good one beside it.
+        let listed = [view(json!({ "id": "good/view" })), broken];
+        answers.push((vec![views_row(&listed)], None));
+    }
+
+    let mut desk = Desk::proving("studio.apps");
+    for (at, (listed, next)) in answers.into_iter().enumerate() {
+        let ticket = desk.session.lookup(Lookup::Apps).expect("queued");
+        let reply = rows(&request(desk.sent()), &listed, next);
+        let error = LookupError::Damaged;
+        let seen = desk.give(reply);
+        let expected = Some(Observation::LookupFailed { ticket, error });
+        assert_eq!(seen, expected, "answer {at}: {listed:?}");
+    }
+    assert_eq!(desk.session.status(), Status::Live);
+    desk.session.lookup(Lookup::Apps).expect("queued");
+    let seen = desk.give(rows(&request(desk.sent()), &[good()], None));
+    assert!(matches!(seen, Some(Observation::Found { .. })));
+}
+
+#[test]
+fn installed_views_are_dropped_when_the_view_is_no_longer_live() {
+    let mut desk = Desk::proving("studio.apps");
+    let answer = |req: &str| rows(req, &[views_row(&[view(json!({}))])], None);
+    let updated = Some(Observation::Updated);
+    let ask = |desk: &mut Desk| {
+        let ticket = desk.session.lookup(Lookup::Apps).expect("queued");
+        (ticket, request(desk.sent()))
+    };
+
+    let (ticket, req) = ask(&mut desk);
+    let resync = HostFrame::Resync {
+        reason: "gap".into(),
+    };
+    assert_eq!(desk.give(resync), updated);
+    let error = LookupError::Outdated(Rejection::NotLive);
+    assert!(!error.to_string().contains("nothing was sent"));
+    let seen = desk.give(answer(&req));
+    assert_eq!(seen, Some(Observation::LookupFailed { ticket, error }));
+    let early = Err(SendError::Rejected(Rejection::NotLive));
+    assert_eq!(desk.session.lookup(Lookup::Apps), early);
+    assert!(desk.port.frames.is_empty());
+
+    // Views hold nothing of a task, so the caller decides whether a newer request outdates them.
+    assert_eq!(desk.give(state("c2", vec![task_row(6, 4)])), updated);
+    assert_eq!(desk.sent(), ack("c2"));
+    let (_, req) = ask(&mut desk);
+    let newer = task_change("c2", "c3", Some(task_row(7, 5)));
+    assert_eq!(desk.give(newer), updated);
+    assert_eq!(desk.sent(), ack("c3"));
+    let seen = desk.give(answer(&req));
+    assert!(matches!(seen, Some(Observation::Found { .. })));
+
+    // An answer that was already on its way when the person joined another host means nothing.
+    let (ticket, req) = ask(&mut desk);
+    desk.port.events.try_send(answer(&req)).expect("room");
+    let late = wait(desk.events.recv()).expect("an event");
+    let (transport, port) = Transport::pair(OTHER).expect("a transport");
+    let (events, lost) = desk.session.connect(transport);
+    assert_eq!(lost.lookups, vec![ticket]);
+    assert_eq!(desk.session.receive(late), None);
+    (desk.events, desk.port) = (events, port);
+    desk.greet("c1");
+    let unavailable = Err(SendError::Rejected(Rejection::AppsUnavailable));
+    assert_eq!(desk.session.lookup(Lookup::Apps), unavailable);
+    assert!(desk.port.frames.is_empty());
+}
+
+#[test]
+fn installed_views_that_cannot_be_asked_for_send_nothing() {
+    let offline = Err(SendError::Offline);
+    assert_eq!(Session::default().lookup(Lookup::Apps), offline);
+    let unavailable = Err(SendError::Rejected(Rejection::AppsUnavailable));
+    for mut desk in [Desk::live(), Desk::remembering()] {
+        assert_eq!(desk.session.lookup(Lookup::Apps), unavailable);
+        assert!(desk.port.frames.is_empty());
+        assert_eq!(desk.session.status(), Status::Live);
+    }
+
+    // They share the room of every other lookup, and leaving reports each of them once.
+    let mut desk = Desk::proving("studio.apps");
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_LOOKUPS {
+        waiting.push(desk.session.lookup(Lookup::Apps).expect("queued"));
+    }
+    assert_eq!(desk.session.lookup(Lookup::Apps), Err(SendError::Busy));
+    let ticket = waiting.remove(0);
+    let error = LookupError::Refused {
+        code: "busy".into(),
+        detail: "Wait.".into(),
+    };
+    let declined = refused(&request(desk.sent()));
+    let seen = desk.give(declined);
+    assert_eq!(seen, Some(Observation::LookupFailed { ticket, error }));
+    assert_eq!(desk.session.disconnect().lookups, waiting);
+    assert_eq!(desk.session.lookup(Lookup::Apps), offline);
 }
 
 #[test]

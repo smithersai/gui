@@ -22,13 +22,17 @@ export const LIMITS = {
   snapshotChars: 32 * 1024 * 1024,
   blobBytes: 8 * 1024 * 1024,
   pending: 64,
-  /** Lookups that may wait at once. The five sizes below are those of the native client. */
+  /** Lookups that may wait at once. The nine sizes below are those of the native client. */
   lookups: 4,
   filterBytes: 160,
   paths: 100,
   pathBytes: 512,
   sourceBytes: 128 * 1024,
   requestBytes: 16 * 1024,
+  apps: 8,
+  appBlocks: 8,
+  appTitleBytes: 64,
+  appTextBytes: 384,
   connectMs: 15_000,
   replyMs: 30_000,
   stableMs: 10_000,
@@ -43,6 +47,10 @@ const AUTO_BRANCH = "smithers/auto";
 const PAIRING = "studio.pairing.v1";
 /** A host that keeps earlier requests lists this capability as proven. No other host is asked. */
 const HISTORY = "task.history";
+/** A host with at least one installed view lists this capability as proven. No other host is asked. */
+const APPS = "studio.apps";
+/** The live parts of a task that an installed view can name. This page draws or opens each itself. */
+const SECTIONS = ["request", "branch", "runs", "proofs", "changes", "activity", "evidence"] as const;
 
 export type RepoRow = Readonly<{
   id: string; name: string; base: string; branch: string | null; excluded: number;
@@ -54,9 +62,17 @@ export type RouteRow = Readonly<{
   ready: boolean; reason: string | null;
 }>;
 export type Status = "unpaired" | "connecting" | "online" | "offline";
+/** Words of the view's author, which are never evidence, or the name of a live part of the task on screen. */
+export type AppBlock =
+  | Readonly<{ kind: "text"; text: string }>
+  | Readonly<{ kind: (typeof SECTIONS)[number] }>;
+/** A personal view installed on the host. It is data, so show its title and texts as literal text. */
+export type AppView = Readonly<{ id: string; title: string; blocks: readonly AppBlock[] }>;
 export type View = Readonly<{
   status: Status; notice: string | null; repos: readonly RepoRow[]; routes: readonly RouteRow[];
   tasks: readonly TaskRow[]; voice: VoiceView;
+  /** True only while a person is online with a host that has installed views. Show no way to them otherwise. */
+  apps?: boolean;
 }>;
 /** revision is the task revision the text edits, and zero under the key "new". */
 export type Draft = Readonly<{ text: string; anchor: number; head: number; revision: number }>;
@@ -84,6 +100,13 @@ export interface Port {
    * history rejects with the code unknown_tag, and an unknown task or revision with not_found.
    */
   request?(task: string, revision: number): Promise<string | null>;
+  /**
+   * Reads the views installed on this host, of which there is at least one. Call it only when a person
+   * opens them. The question names no task, so the caller must drop the answer once the task or revision
+   * on screen has changed or the person has closed the views. A host without views rejects with the code
+   * unknown_tag, and a connection that is lost or catching up with offline.
+   */
+  apps?(): Promise<readonly AppView[]>;
   draft(key: string): Draft | null;
   save(key: string, draft: Draft | null): void;
   allowMic(): Promise<void>;
@@ -175,6 +198,53 @@ async function pathOf({ table, id, rev, row }: Row, expected: "file" | "source",
   if (table !== expected || rev !== 1 || Object.keys(row).length !== size || !isPath(path)) throw unreadable();
   if (await sha256(encoder.encode(path)) !== id) throw unreadable();
   return path;
+}
+
+const APP_ID = /^[a-z][a-z0-9-]{1,39}\/[a-z][a-z0-9-]{0,39}$/;
+// Controls, lone surrogates and characters that change the direction or the lines of the text around them.
+const UNSAFE_TEXT = /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+const isShown = (text: Json | undefined, limit: number): text is string =>
+  typeof text === "string" && within(text, limit) && /[^ ]/.test(text) && !UNSAFE_TEXT.test(text);
+
+function recordOf(value: Json): JsonObject {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw unreadable();
+  return value;
+}
+
+/** A list that holds at least one item and at most limit. */
+function listOf(value: Json | undefined, limit: number): Json[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > limit) throw unreadable();
+  return value;
+}
+
+/** Only a text has a field besides its kind. */
+function readBlock(value: Json): AppBlock {
+  const block = recordOf(value);
+  const { kind, text } = block;
+  const size = Object.keys(block).length;
+  if (kind === "text" && size === 2 && isShown(text, LIMITS.appTextBytes)) return { kind, text };
+  const section = SECTIONS.find((name) => name === kind);
+  if (section === undefined || size !== 1) throw unreadable();
+  return { kind: section };
+}
+
+function readApp(value: Json): AppView {
+  const view = recordOf(value);
+  const { id, title, blocks } = view;
+  if (Object.keys(view).length !== 3 || typeof id !== "string" || !APP_ID.test(id)) throw unreadable();
+  if (!isShown(title, LIMITS.appTitleBytes)) throw unreadable();
+  return { id, title, blocks: listOf(blocks, LIMITS.appBlocks).map((block) => readBlock(block)) };
+}
+
+/** Reads all installed views or none of them. */
+function readApps(rows: readonly Row[], next: string | undefined): readonly AppView[] {
+  const [found] = rows;
+  if (found === undefined || rows.length > 1 || next !== undefined) throw unreadable();
+  const { table, id, rev, row } = found;
+  if (table !== "views" || id !== "local" || rev !== 1 || Object.keys(row).length !== 1) throw unreadable();
+  const views = listOf(row.views, LIMITS.apps).map((view) => readApp(view));
+  if (new Set(views.map((view) => view.id)).size !== views.length) throw unreadable();
+  return freeze(views);
 }
 
 /** Only this page's own host, over TLS or IPv4 loopback. */
@@ -421,6 +491,7 @@ type Link = {
   epoch: string | null;
   door: "person" | "frame" | null;
   history: boolean;
+  apps: boolean;
   cursor: string | null;
   acked: string | null;
   parts: Parts | null;
@@ -470,6 +541,7 @@ export class Session {
       files: (repo, base, filter) => this.#files(repo, base, filter),
       source: (repo, base, path) => this.#source(repo, base, path),
       request: (task, revision) => this.#earlier(task, revision),
+      apps: () => this.#apps(),
       draft: (key) => this.#drafts.get(key),
       save: (key, draft) => this.#drafts.save(key, draft),
       allowMic: () => deps.voice.allowMic(),
@@ -495,6 +567,7 @@ export class Session {
     return Object.freeze({
       status: this.#status, notice: notice === "" ? null : notice,
       repos: repo.rows, routes: route.rows, tasks: task.rows, voice: this.#deps.voice.view,
+      apps: this.#status === "online" && this.#link?.door === "person" && this.#link.apps,
     });
   }
 
@@ -580,7 +653,7 @@ export class Session {
       return done;
     }
     const link: Link = {
-      socket, epoch: null, door: null, history: false, cursor: null, acked: null, parts: null,
+      socket, epoch: null, door: null, history: false, apps: false, cursor: null, acked: null, parts: null,
       pending: new Map(), cancel: () => {},
     };
     this.#link = link;
@@ -648,7 +721,9 @@ export class Session {
       if (frame.t === "welcome") {
         link.epoch = frame.epoch;
         link.door = frame.door;
-        link.history = frame.capabilities.some(({ id, state }) => id === HISTORY && state === "proven");
+        const proven = (name: string) => frame.capabilities.some(({ id, state }) => id === name && state === "proven");
+        link.history = proven(HISTORY);
+        link.apps = proven(APPS);
         return;
       }
       if (frame.t !== "refused" || frame.req !== HELLO_REQUEST) throw damaged();
@@ -865,9 +940,20 @@ export class Session {
     });
   }
 
+  /** Reads the installed views. Only the connection that was asked can answer, and only while it is online. */
+  async #apps(): Promise<readonly AppView[]> {
+    const link = this.#link;
+    const current = () => {
+      if (link === null || this.#link !== link || this.#status !== "online") throw offline();
+      if (!link.apps) throw new StudioError("unknown_tag", "This host has no installed views.");
+    };
+    return this.#lookup("studio.views", {}, 1, current, async (rows, next) => readApps(rows, next));
+  }
+
   /** Asks once. An answer counts only while the check that allowed the question still passes. */
   async #lookup<T>(
-    query: "repo.files" | "repo.text" | "task.request", args: JsonObject, limit: number, current: () => void,
+    query: "repo.files" | "repo.text" | "task.request" | "studio.views",
+    args: JsonObject, limit: number, current: () => void,
     read: (rows: readonly Row[], next: string | undefined) => Promise<T>,
   ): Promise<T> {
     const link = this.#link;

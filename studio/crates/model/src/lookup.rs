@@ -1,10 +1,13 @@
-//! Questions about committed files and the earlier requests of a task, and their answers.
+//! Questions about committed files, the earlier requests of a task and the installed views, and
+//! their answers.
 //!
-//! An answer belongs to the exact commit or revision that its question names. Uncommitted work
-//! never appears.
+//! An answer about files or a request belongs to the exact commit or revision that its question
+//! names. Uncommitted work never appears.
 
 use std::fmt;
 use std::ops::RangeInclusive;
+
+use crate::AppView;
 
 /// A host that keeps earlier requests lists this capability as proven. No other host is asked.
 pub const HISTORY_CAPABILITY: &str = "task.history";
@@ -53,6 +56,9 @@ pub enum Lookup {
         /// From 1 to the task's current revision.
         revision: u64,
     },
+    /// Reads the views installed on this host. Ask only when a person opens them. The question
+    /// names no task, so drop the answer yourself if the task or revision on screen has changed.
+    Apps,
 }
 
 impl fmt::Debug for Lookup {
@@ -71,6 +77,7 @@ impl fmt::Debug for Lookup {
                 .field("task", task)
                 .field("revision", revision)
                 .finish(),
+            Self::Apps => f.write_str("Apps"),
         }
     }
 }
@@ -96,6 +103,10 @@ pub enum Found {
         /// `None` means that the revision existed and the host no longer keeps its text.
         text: Option<String>,
     },
+    Apps {
+        /// At least one view.
+        views: Vec<AppView>,
+    },
 }
 
 impl fmt::Debug for Found {
@@ -120,6 +131,7 @@ impl fmt::Debug for Found {
                 .field("revision", revision)
                 .field("bytes", &text.as_ref().map(String::len))
                 .finish(),
+            Self::Apps { views } => write!(f, "Apps({})", views.len()),
         }
     }
 }

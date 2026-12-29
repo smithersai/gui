@@ -32,27 +32,37 @@ enum Summary {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Checks {
+    issue: Option<review::CheckIssue>,
     default_pair: bool,
+    markers_only: bool,
     total: usize,
     passed: usize,
-    changed: usize,
+    limited: usize,
+    limited_log: bool,
     failed: usize,
+    failed_review: bool,
 }
 
 impl Checks {
     fn for_task(task: &Task) -> Self {
         let mut counts = Self {
+            issue: review::CheckIssue::of(task),
             default_pair: review::default_pair_passed(task),
+            markers_only: review::markers_only(task),
             ..Self::default()
         };
         for proof in &task.proofs {
             if proof.kind != ProofKind::Check {
+                counts.failed_review |= proof.verdict == Some(Verdict::Failed);
                 continue;
             }
             counts.total += 1;
             match proof.verdict {
                 Some(Verdict::Passed) => counts.passed += 1,
-                Some(Verdict::Consistent) => counts.changed += 1,
+                Some(Verdict::Consistent) => {
+                    counts.limited += 1;
+                    counts.limited_log |= proof.log.is_some();
+                }
                 Some(Verdict::Failed) => counts.failed += 1,
                 None => {}
             }
@@ -64,15 +74,37 @@ impl Checks {
         if self.default_pair {
             return " No new merge markers. Model review passed.".into();
         }
-        if self.failed > 0 {
-            return if self.failed == 1 {
-                " One required check failed.".into()
-            } else {
-                format!(" {} required checks failed.", self.failed)
+        if self.markers_only {
+            return match (self.passed, self.failed) {
+                (1, _) => " No new merge markers. No project tests ran.".into(),
+                (_, 1) => " Merge markers were found. No project tests ran.".into(),
+                _ => " The merge marker check has no result.".into(),
             };
         }
-        if self.changed > 0 {
-            return " A check definition changed.".into();
+        let mut issues = String::new();
+        if self.failed == 1 {
+            issues.push_str(" One required check failed.");
+        } else if self.failed > 1 {
+            issues.push_str(&format!(" {} required checks failed.", self.failed));
+        }
+        if self.failed_review {
+            issues.push_str(" A required review failed.");
+        }
+        if self.limited > 0 {
+            if self.limited == 1 {
+                issues.push_str(" One check passed with limited coverage.");
+            } else {
+                issues.push_str(&format!(
+                    " {} checks passed with limited coverage.",
+                    self.limited
+                ));
+            }
+            if self.limited_log {
+                issues.push_str(" See the log in Evidence.");
+            }
+        }
+        if !issues.is_empty() {
+            return issues;
         }
         match (self.passed, self.total) {
             (_, 0) => String::new(),
@@ -145,6 +177,9 @@ impl Summary {
                 status
             }
             Self::Current { phase, checks, .. } => {
+                if let Some(issue) = checks.issue {
+                    return issue.advice().into();
+                }
                 let state = match phase {
                     Phase::Starting => "This task is starting.",
                     Phase::Working => "This task is in progress.",

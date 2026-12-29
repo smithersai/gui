@@ -7,8 +7,10 @@ use crate::files::compact_references;
 use crate::review::{FOLDED_LINES, request_size, summary};
 use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
 use std::collections::VecDeque;
-use studio_model::{ProofKind, Verdict};
+use studio_model::Verdict;
 
+#[path = "apps.rs"]
+mod apps;
 #[path = "past.rs"]
 mod past;
 #[path = "reader.rs"]
@@ -28,6 +30,7 @@ pub(super) struct Reader {
 pub(super) enum View {
     #[default]
     Thread,
+    Apps,
     Activity,
     Change,
     Evidence,
@@ -58,6 +61,7 @@ pub(super) struct Workspace<T> {
     epoch: Option<String>,
     turns: VecDeque<Turn>,
     earlier: Option<past::Earlier<T>>,
+    apps: Option<apps::Installed<T>>,
     details: ScrollHandle,
     output: Option<Output<T>>,
     file_focus: FocusHandle,
@@ -72,6 +76,7 @@ impl<T> Workspace<T> {
             epoch: None,
             turns: VecDeque::new(),
             earlier: None,
+            apps: None,
             details: ScrollHandle::new(),
             output: None,
             file_focus: cx.focus_handle().tab_stop(true),
@@ -82,6 +87,7 @@ impl<T> Workspace<T> {
 
     pub fn close(&mut self) {
         self.view = View::Thread;
+        self.apps = None;
         self.clear_request();
         self.output = None;
         self.details = ScrollHandle::new();
@@ -125,6 +131,9 @@ impl<T> Workspace<T> {
             self.close();
             return;
         };
+        if self.apps.as_ref().is_some_and(|a| !a.matches(task, model)) {
+            self.close();
+        }
         self.check_request(task, model);
         self.remember(task);
         let digest = task.candidate.as_ref().map(|c| &c.diff);
@@ -136,7 +145,7 @@ impl<T> Workspace<T> {
             };
             place.diff = UniformListScrollHandle::new();
             place.diff_cursor = 0;
-            if self.view != View::Activity {
+            if !matches!(self.view, View::Activity | View::Apps) {
                 self.close();
             }
         }
@@ -245,6 +254,9 @@ impl<P: Port> WorkingPage<P> {
             self.workspace.close();
             self.editor.focus(w, cx);
         } else {
+            if view != View::Apps {
+                self.workspace.cancel_loading_apps();
+            }
             if self.workspace.view != View::Output && self.workspace.view != view {
                 self.workspace.details = ScrollHandle::new();
             }
@@ -274,8 +286,14 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn back_to_work(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        // Returning to the installed-app list can also change its selection.
+        if self.editor.marked(cx) || self.sheet.is_some() || self.recording.is_some() {
+            return;
+        }
         let target = if self.workspace.view == View::Output {
             View::Evidence
+        } else if self.workspace.return_to_apps() {
+            View::Apps
         } else {
             View::Thread
         };
@@ -348,6 +366,14 @@ impl<P: Port> WorkingPage<P> {
             self.inspect(view, w, cx);
             return true;
         }
+        if !m.modified()
+            && self.workspace.view == View::Apps
+            && self.heading.is_focused(w)
+            && self.workspace.scroll_apps(key)
+        {
+            w.refresh();
+            return true;
+        }
         if !m.modified() && self.workspace.file_focus.is_focused(w) {
             return self.file_key(key, w, cx);
         }
@@ -391,6 +417,7 @@ impl<P: Port> WorkingPage<P> {
         let mut page = column().flex_1().min_h_0().gap_0();
         if view != View::Thread {
             let title = match view {
+                View::Apps => "Apps",
                 View::Activity => "Activity",
                 View::Evidence => "Evidence",
                 View::Change => "Changes",
@@ -448,12 +475,17 @@ impl<P: Port> WorkingPage<P> {
             page = page.child(self.change(diff, wide, true, cx));
         } else {
             let content = match view {
+                View::Apps => self.installed_view(task, model, cx),
                 View::Activity => self.activity(task, model, cx),
                 View::Evidence => self.results(task, model, cx),
                 _ => self.conversation(task, model, wide, cx),
             };
             let scroll = if view == View::Thread {
                 &self.here.surface
+            } else if view == View::Apps
+                && let Some(apps) = &self.workspace.apps
+            {
+                &apps.scroll
             } else {
                 &self.workspace.details
             };
@@ -514,11 +546,13 @@ impl<P: Port> WorkingPage<P> {
                     .max_h(px(line * FOLDED_LINES as f32))
             })
             .child(shown);
+        let apps = self.apps_button(task, model, cx);
         let mut work = column()
             .gap(px(7.))
             .child(
                 row()
                     .gap(px(7.))
+                    .when(apps.is_some(), |bar| bar.flex_wrap())
                     .child(label("You"))
                     .child(note(format!("r{}", task.revision)))
                     .child(div().flex_1())
@@ -541,6 +575,7 @@ impl<P: Port> WorkingPage<P> {
                             .text_color(rgb(DIM)),
                         )
                     })
+                    .children(apps)
                     .child(self.inspect_button("activity", "Activity", View::Activity, cx)),
             )
             .child(request)
@@ -586,7 +621,7 @@ impl<P: Port> WorkingPage<P> {
         if let Some(note) = &task.note {
             work = work.child(summary_of_model(note).line_height(px(22.)));
         }
-        if let Some(problem) = task.problem_text() {
+        if let Some(problem) = review::problem_text(task) {
             work = work.child(note(problem).text_color(rgb(RED)));
         }
         if let Some(applied) = &task.applied {
@@ -617,14 +652,27 @@ impl<P: Port> WorkingPage<P> {
                 .filter(|v| *v == Some(Verdict::Passed))
                 .count();
             let total = task.proofs.len();
-            let named = review::default_pair_passed(task);
-            let (status, tint) = if total == 0 {
+            let pair = review::default_pair_passed(task);
+            let markers = review::markers_only(task);
+            let named = pair || markers;
+            let (status, tint) = if task.phase == Phase::Unknown {
+                ("Outcome unknown".to_owned(), RED)
+            } else if total == 0 {
                 ("No checks required".to_owned(), DIM)
+            } else if markers && failed > 0 {
+                ("Merge markers found".to_owned(), RED)
             } else if failed > 0 {
                 (format!("{failed} failed"), RED)
-            } else if task.evidence.consistent > 0 {
-                ("Definition changed".to_owned(), DIM)
-            } else if named {
+            } else if review::limited(task) {
+                ("Limited coverage".to_owned(), GOLD)
+            } else if markers && passed == 1 {
+                (
+                    "No new merge markers · No project tests run".to_owned(),
+                    DIM,
+                )
+            } else if markers {
+                ("Merge marker check · No result yet".to_owned(), DIM)
+            } else if pair {
                 ("No new merge markers · Model review passed".to_owned(), DIM)
             } else if passed == total && wide {
                 let checks = task.evidence.passed;
@@ -762,24 +810,20 @@ impl<P: Port> WorkingPage<P> {
 
     fn results(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
         let mut body = column().gap(px(12.)).child(label(phase(task)));
+        if let Some(issue) = review::CheckIssue::of(task) {
+            body = body.child(note(issue.advice()).text_color(rgb(RED)));
+        }
         if task.candidate.is_none() {
             return body
                 .child(note("Results appear when the worker returns a change."))
                 .child(self.running(task));
         }
-        body = body.child(note(summary(task)));
+        body = body
+            .child(note(summary(task)))
+            .children(review::coverage_note(task));
         for (i, proof) in task.proofs.iter().enumerate() {
-            let kind = match proof.kind {
-                ProofKind::Check => "Check",
-                ProofKind::Review if proof.independent => "Independent review",
-                ProofKind::Review => "Shared-provider review",
-            };
-            let (state, color) = match proof.verdict {
-                Some(Verdict::Passed) => ("Passed", GREEN),
-                Some(Verdict::Consistent) => ("Passed · Definition changed", DIM),
-                Some(Verdict::Failed) => ("Failed", RED),
-                None => ("Pending", DIM),
-            };
+            let kind = review::proof_kind(proof);
+            let (state, color) = review::proof_status(task, proof);
             let mut result = row()
                 .id(("result", i))
                 .flex_wrap()
@@ -794,7 +838,7 @@ impl<P: Port> WorkingPage<P> {
                         .child(label(&proof.id))
                         .child(note(kind))
                         .when(proof.failures > 0, |s| {
-                            s.child(note(format!("Earlier failures · {}", proof.failures)))
+                            s.child(note(format!("Failures recorded · {}", proof.failures)))
                         }),
                 )
                 .child(note(state).text_color(rgb(color)));

@@ -108,7 +108,7 @@ fn statuses_respect_check_verdicts_and_hide_obsolete_rows() {
     let mut model = live(vec![changed, failed]);
     assert_eq!(
         Summary::read(&model, Some("changed")).words(),
-        "This task needs review. A check definition changed."
+        "This task needs review. One check passed with limited coverage. See the log in Evidence."
     );
     assert_eq!(
         Summary::read(&model, Some("failed")).words(),
@@ -134,6 +134,7 @@ enum Action {
     Listen(u64),
     StopListening,
     History(String, u64),
+    Apps,
 }
 
 struct Fake {
@@ -155,10 +156,11 @@ impl Port for Fake {
         Ok(1)
     }
     fn lookup(&mut self, query: studio_model::Lookup) -> Result<u64, String> {
-        let studio_model::Lookup::Request { task, revision } = query else {
-            panic!("unexpected query")
-        };
-        self.actions.push(Action::History(task, revision));
+        self.actions.push(match query {
+            studio_model::Lookup::Request { task, revision } => Action::History(task, revision),
+            studio_model::Lookup::Apps => Action::Apps,
+            _ => panic!("unexpected query"),
+        });
         Ok(100 + self.actions.len() as u64)
     }
     fn reconnect(&mut self) -> Result<(), String> {
@@ -478,7 +480,7 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
     let port = f.port.borrow();
     let task = port.model.task("a").unwrap();
     let detail = review::summary(task);
-    assert!(detail.contains("1 of 1 check passed unchanged"));
+    assert!(detail.contains("1 of 1 check passed"));
     assert!(detail.contains("1 review passed"));
     for verdict in [None, Some(Verdict::Failed), Some(Verdict::Consistent)] {
         let mut other = task.clone();
@@ -497,6 +499,144 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
         Checks::for_task(&other).sentence(),
         " One required check passed."
     );
+}
+
+#[gpui::test]
+fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
+    let mut row = task("a", "review");
+    row.row.insert("decision".into(), Default::default());
+    row.row.get_mut("plan").unwrap()["requirements"][0]["id"] = "merge-markers".into();
+    row.row.get_mut("proofs").unwrap()[0]["id"] = "merge-markers".into();
+    let (f, cx) = Fixture::mount(cx, live(vec![row]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    for width in [1280., 390.] {
+        cx.simulate_resize(gpui::size(px(width), px(544.)));
+        let tree = accessible(cx);
+        assert!(tree.contains("No new merge markers · No project tests run"));
+        assert!(!tree.contains("Model review passed") && !tree.contains("Passed 1/1"));
+    }
+    press(cx, "shift-f8");
+    let id = f.playing(cx).unwrap();
+    assert_eq!(
+        f.port.borrow().actions,
+        [Action::Read(
+            id,
+            "This task needs review. No new merge markers. No project tests ran.".into()
+        )]
+    );
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("Merge marker check only") && tree.contains("Local check"));
+}
+
+fn limited_check() -> Row {
+    let mut row = task("a", "deciding");
+    row.row.get_mut("proofs").unwrap()[0]["verdict"] = "consistent".into();
+    let evidence = row.row.get_mut("evidence").unwrap();
+    evidence["passed"] = 0.into();
+    evidence["consistent"] = 1.into();
+    evidence["label"] = "consistent".into();
+    row
+}
+
+#[gpui::test]
+fn limited_coverage_explains_both_reasons_and_preserves_the_log(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, live(vec![limited_check()]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    assert!(accessible(cx).contains("Limited coverage"));
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("Limited coverage") && !tree.contains("Definition changed"));
+    assert!(tree.contains("changes to the check itself or without all changed files"));
+    assert!(tree.contains("See its log in Evidence") && tree.contains("View log for unit"));
+    assert!(tree.contains("Cloudflare check"));
+}
+
+#[gpui::test]
+fn approval_card_keeps_the_coverage_warning(cx: &mut TestAppContext) {
+    struct Approval(Task);
+    impl Render for Approval {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            review::evidence(&self.0)
+        }
+    }
+    let model = live(vec![limited_check()]);
+    let (_view, cx) = cx.add_window_view(|_, _| Approval(model.task("a").unwrap().clone()));
+    cx.simulate_accessibility_activation();
+    let tree = accessible(cx);
+    assert!(tree.contains("Limited coverage"));
+    assert!(tree.contains("without all changed files") && tree.contains("log in Evidence"));
+    assert!(!tree.contains("Definition changed"));
+}
+
+#[gpui::test]
+fn unknown_cloudflare_job_is_neither_pending_nor_safe_to_retry(cx: &mut TestAppContext) {
+    let mut row = task("a", "unknown");
+    row.row.insert("decision".into(), Default::default());
+    row.row.insert("problem".into(), "check_unknown".into());
+    row.row.insert("blocked".into(), "outcome_unknown".into());
+    let proof = &mut row.row.get_mut("proofs").unwrap()[0];
+    proof["verdict"] = Default::default();
+    proof["log"] = Default::default();
+    let evidence = row.row.get_mut("evidence").unwrap();
+    evidence["label"] = "unchecked".into();
+    evidence["passed"] = 0.into();
+    let (f, cx) = Fixture::mount(cx, live(vec![row]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("Cloudflare job stopped") && tree.contains("Check cfbox"));
+    assert!(!tree.contains("checking what happened") && !tree.contains("Recheck"));
+    assert!(!tree.contains("Wait for the host to resolve"));
+    press(cx, "shift-f8");
+    let id = f.playing(cx).unwrap();
+    assert_eq!(
+        f.port.borrow().actions,
+        [Action::Read(
+            id,
+            review::CheckIssue::Unknown.advice().into()
+        )]
+    );
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("Check cfbox") && !tree.contains("Pending"));
+}
+
+#[test]
+fn blocked_checks_explain_the_next_step_and_unknown_runs_survive_withdrawal() {
+    let model = live(vec![task("a", "unknown")]);
+    let mut task = model.task("a").unwrap().clone();
+    for (code, hint) in [
+        ("check_input_missing", "file list"),
+        ("check_unavailable", "installed and signed in"),
+    ] {
+        task.problem = Some(code.into());
+        assert!(review::problem_text(&task).unwrap().contains(hint));
+    }
+    task.problem = None;
+    task.runs.push(studio_model::Run {
+        id: "private-id".into(),
+        flow: studio_model::Flow::Check,
+        revision: 1,
+        candidate: task.candidate.as_ref().map(|c| c.digest.clone()),
+        reference: Some("unit".into()),
+        status: studio_model::RunStatus::Unknown,
+        withdrawn: true,
+        at: 1,
+    });
+    task.proofs[0].verdict = None;
+    assert_eq!(
+        review::CheckIssue::of(&task),
+        Some(review::CheckIssue::Unknown)
+    );
+    assert_eq!(review::proof_status(&task, &task.proofs[0]).0, "Unknown");
+    task.runs[0].reference = Some("merge-markers".into());
+    assert_eq!(review::CheckIssue::of(&task), None);
 }
 
 #[gpui::test]
@@ -714,3 +854,7 @@ fn request_history_rejects_wrong_late_and_failed_replies(cx: &mut TestAppContext
     assert!(!observed.contains("Older request"));
     assert_eq!(f.port.borrow().actions.len(), 6);
 }
+
+#[cfg(debug_assertions)]
+#[path = "apps_tests.rs"]
+mod installed;
