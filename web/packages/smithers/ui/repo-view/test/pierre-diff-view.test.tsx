@@ -100,6 +100,15 @@ describe("patchToCodeViewItems", () => {
     expect(model).toContain("const value = 2;");
   });
 
+  test("does not share a worker cache entry across revisions of the same path", () => {
+    for (const patch of [PATCH, PATCH.replace("value = 2", "value = 3")]) {
+      const [item] = patchToCodeViewItems(patch);
+      expect(item?.id).toBe("greet.ts");
+      expect(item?.type).toBe("diff");
+      if (item?.type === "diff") expect(item.fileDiff.cacheKey).toBeUndefined();
+    }
+  });
+
   test("selectedPath narrows a multi-file patch to the matching file", () => {
     expect(patchToCodeViewItems(TWO_FILE_PATCH).length).toBe(2);
     const only = patchToCodeViewItems(TWO_FILE_PATCH, "second.ts");
@@ -232,6 +241,26 @@ describe("PierreDiffView live render (happy-dom)", () => {
       expect(el.querySelector('[slot="header-metadata"]')?.textContent ?? "").toBe("");
     }, 90_000);
   }
+
+  test("updates the same file when a later patch adds another line", async () => {
+    const el = await mount(<PierreDiffView patch={PATCH} mode="light" />);
+    const count = () => header(el)?.querySelector("[data-additions-count]")?.textContent;
+    const lines = () =>
+      Array.from(el.querySelector("diffs-container")?.shadowRoot?.querySelectorAll("[data-line]") ?? [], (line) => line.textContent);
+    expect(count()).toBe("+1");
+    const next = PATCH.replace("+1,3", "+1,4").replace("+const value = 2;", "+const value = 3;\n+const extra = true;");
+    await act(async () => root!.render(<PierreDiffView patch={next} mode="light" />));
+    const deadline = Date.now() + HEADER_DEADLINE_MS;
+    while ((count() !== "+2" || !lines().includes("const extra = true;")) && Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    }
+    expect(count()).toBe("+2");
+    expect(lines()).toContain("const extra = true;");
+    expect(lines()).toContain("const value = 3;");
+    expect(lines()).not.toContain("const value = 2;");
+  }, 90_000);
 
   test("the default Pierre mode follows root data-theme toggles", async () => {
     const notifyThemeChanges: (() => void)[] = [];

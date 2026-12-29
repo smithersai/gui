@@ -33,6 +33,7 @@ import { flowGraphCss } from "./flow-graph/flowGraphCss.ts";
 import { reducedMotionCss } from "@smthrs/ui-styleguide";
 import { LOADING_DELAY_MS } from "./loading-delay.ts";
 import { tokens as t } from "./tokens.ts";
+import { focusBorderAndShadow, focusRing as fieldFocus } from "./focusRing.ts";
 import { statusColors } from "./status.ts";
 import { conversationFoundationCss } from "./chat/conversationFoundationCss.ts";
 import { promptAttachmentsCss } from "./prompt/promptAttachmentsCss.ts";
@@ -69,7 +70,6 @@ import { commandPaletteCss, kbdCss, segmentedControlCss } from "./commandCss.ts"
 
 const shadowCard = t.shadow2;
 const shadowOverlay = t.shadow3;
-const focusBorderAndShadow = `border-color:${t.ringBorder}; box-shadow:0 0 0 3px ${t.ring};`;
 const focusRing = `outline:none; ${focusBorderAndShadow}`;
 const insetFocusRing = `outline:none; box-shadow:inset 0 0 0 1px ${t.ringBorder}, inset 0 0 0 3px ${t.ring};`;
 /** The one house interaction speed for background/border/color feedback. */
@@ -182,12 +182,12 @@ export const cardCss = `
 /* -------------------------------------------------------------------------- */
 
 export const formCss = `
-.sui-input { min-width:0; min-height:${t.controlHeight}; padding:0 10px; border:1px solid ${t.input}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; outline:none; }
-.sui-input:focus-visible { ${focusRing} }
+.sui-input { min-width:0; min-height:${t.controlHeight}; padding:0 10px; border:1px solid ${t.textFaint}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; outline:none; }
+.sui-input:focus-visible { ${fieldFocus} }
 .sui-input::placeholder { color:${t.placeholder}; }
 .sui-input:disabled { cursor:not-allowed; opacity:.45; }
-.sui-textarea { min-width:0; min-height:88px; padding:10px 12px; border:1px solid ${t.input}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; line-height:1.45; resize:vertical; outline:none; }
-.sui-textarea:focus-visible { ${focusRing} }
+.sui-textarea { min-width:0; min-height:88px; padding:10px 12px; border:1px solid ${t.textFaint}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; line-height:1.45; resize:vertical; outline:none; }
+.sui-textarea:focus-visible { ${fieldFocus} }
 .sui-textarea::placeholder { color:${t.placeholder}; }
 .sui-textarea:disabled { cursor:not-allowed; opacity:.45; }
 .sui-textarea[data-code] { font-family:${t.fontMono}; font-size:12px; line-height:20px; white-space:pre; overflow:auto; tab-size:2; }
@@ -481,9 +481,9 @@ export const agenticPlanCss = `
 /* -------------------------------------------------------------------------- */
 
 export const selectCss = `
-.sui-select-trigger { min-width:0; min-height:${t.controlHeight}; display:inline-flex; align-items:center; justify-content:space-between; gap:8px; padding:0 10px; border:1px solid ${t.input}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; cursor:pointer; white-space:nowrap; ${interaction} }
+.sui-select-trigger { min-width:0; min-height:${t.controlHeight}; display:inline-flex; align-items:center; justify-content:space-between; gap:8px; padding:0 10px; border:1px solid ${t.textFaint}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; cursor:pointer; white-space:nowrap; ${interaction} }
 .sui-select-trigger:hover { background:${t.secondary}; }
-.sui-select-trigger:focus-visible { ${focusRing} }
+.sui-select-trigger:focus-visible { ${fieldFocus} }
 .sui-select-trigger:disabled { cursor:not-allowed; opacity:.45; }
 .sui-select-trigger[data-placeholder] { color:${t.placeholder}; }
 .sui-select-icon { color:${t.mutedForeground}; flex:none; }

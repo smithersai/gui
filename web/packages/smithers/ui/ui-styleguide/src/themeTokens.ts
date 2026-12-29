@@ -30,6 +30,7 @@ export const sharedTokens = [
   "--panel:var(--surface)",
   "--card:var(--surface)",
   "--line:var(--border-solid)",
+  "--control-border:var(--text-faint)",
   "--muted:var(--text-muted)",
   "--primary:var(--brand)",
   "--accent:var(--brand)",

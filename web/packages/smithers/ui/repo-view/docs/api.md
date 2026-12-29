@@ -275,7 +275,10 @@ the text the edit was made on, so the host can merge it past edits that
 arrived meanwhile (`SharedText.replace(value, { base, caret })`). A `value`
 that changes from outside goes in without coming back out as an edit.
 
-- `CodeEditor` is CodeMirror. An outside `value` goes in as one change that
+- `CodeEditor` is CodeMirror. Pass a stable `fileId` when one editor can show
+  several files. Changing it clears the selection and Undo history. Updating
+  the accessible name or receiving a peer edit keeps the history.
+  An outside `value` goes in as one change that
   CodeMirror maps the person's selection through. `onChange` also carries the
   selection after the edit, and `onSelectionChange` the selection when only it
   moves. Selection offsets count both characters of a CRLF pair. Edits preserve

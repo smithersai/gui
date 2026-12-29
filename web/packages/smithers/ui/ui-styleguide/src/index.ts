@@ -90,7 +90,7 @@ export const workflowUiPrimitiveCss = [
   ".button.danger,.danger { border-color:var(--danger-border); color:var(--danger); }",
   ".button.danger:hover:where(:not(:disabled)),.danger:hover:where(:not(:disabled)) { background:var(--danger-soft); }",
   ".button.danger:active:not(:disabled),.danger:active:not(:disabled) { background:var(--danger-soft); border-color:var(--danger-border-strong); box-shadow:inset 0 1px 2px rgb(var(--shadow-rgb) / 0.20); }",
-  ".input,.textarea,.prompt,textarea.prompt,input[type='text'],input[type='search'],input[type='number'],select { min-width:0; border:1px solid var(--line); border-radius:var(--r-1); background:var(--panel); color:var(--text); outline:none; }",
+  ".input,.textarea,.prompt,textarea.prompt,input[type='text'],input[type='search'],input[type='number'],select { min-width:0; border:1px solid var(--control-border); border-radius:var(--r-1); background:var(--panel); color:var(--text); outline:none; }",
   ".input,.prompt,input[type='text'],input[type='search'],input[type='number'],select { min-height:var(--ctl-h); padding:0 10px; }",
   ".textarea,textarea.prompt,textarea.input,textarea { padding:10px var(--sp-3); min-height:88px; resize:vertical; line-height:1.45; }",
   ".input::placeholder,.textarea::placeholder,.prompt::placeholder,textarea::placeholder,input::placeholder { color:var(--text-placeholder); }",
@@ -133,6 +133,7 @@ export const workflowUiPrimitiveCss = [
   // rules and input border shorthands cannot erase the keyboard indicator.
   // Forced colors suppress shadows but repaint transparent outlines in a system color.
   ".button:focus-visible,.primary:focus-visible,.secondary:focus-visible,.danger:focus-visible,.icon-button:focus-visible,.tab:focus-visible,.run-row:focus-visible,.doc-link:focus-visible,.segmented:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:2px solid transparent; border-color:var(--ring-border); box-shadow:0 0 0 3px var(--ring); }",
+  "input:focus-visible,textarea:focus-visible,select:focus-visible { outline-color:var(--ring-border); outline-offset:2px; }",
   // Higher-specificity hover and press states retain both the solid border
   // and the ring, composed with their elevation or selected-row stripe.
   ".button.primary:hover:focus-visible,.primary:hover:focus-visible { border-color:var(--ring-border); box-shadow:0 0 0 3px var(--ring), var(--shadow-2); }",

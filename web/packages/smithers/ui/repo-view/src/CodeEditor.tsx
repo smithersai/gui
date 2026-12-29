@@ -17,6 +17,8 @@ import { useLayoutEffect, useRef } from "react";
  * `ChatComposer`'s do, with `@smthrs/ui`'s styles on the page.
  */
 export type CodeEditorProps = {
+  /** The open file's identity. Change it when switching documents to reset selection and Undo history. */
+  readonly fileId?: string;
   readonly value: string;
   /** The person changed the text: the new text, the text it was made on, and their selection after. */
   readonly onChange?: (value: string, edit: { readonly base: string; readonly selection: FieldSelection }) => void;
@@ -109,11 +111,18 @@ function applyEdits(doc: Text, base: string, changes: ChangeSet): string {
   const lineBreak = base.match(/\r\n?|\n/)?.[0] ?? "\n";
   let next = "";
   let start = 0;
+  function append(part: string) {
+    // Joining a lone CR to a lone LF must still leave two breaks in CodeMirror.
+    if (next.endsWith("\r") && part.startsWith("\n")) next += "\n";
+    next += part;
+  }
   changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
-    next += base.slice(start, sourceOffset(doc, base, from)) + inserted.sliceString(0, inserted.length, lineBreak);
+    append(base.slice(start, sourceOffset(doc, base, from)));
+    append(inserted.sliceString(0, inserted.length, lineBreak));
     start = sourceOffset(doc, base, to);
   });
-  return next + base.slice(start);
+  append(base.slice(start));
+  return next;
 }
 
 /** The selection of `state`'s main range, as the host counts it. */
@@ -122,8 +131,15 @@ const selectionIn = (state: EditorState, value: string): FieldSelection => ({
   head: sourceOffset(state.doc, value, state.selection.main.head),
 });
 
+const editorAttributes = (readOnly: boolean, label: string | undefined) => [
+  EditorState.readOnly.of(readOnly),
+  EditorView.editable.of(!readOnly),
+  EditorView.contentAttributes.of({ "aria-label": label ?? "Code", "aria-multiline": "true" }),
+];
+
 /** Edits a file's text in CodeMirror, together with `collaborators`. */
 export function CodeEditor({
+  fileId,
   value,
   onChange,
   onSelectionChange,
@@ -151,8 +167,7 @@ export function CodeEditor({
           keymap.of([...defaultKeymap, ...historyKeymap]),
           theme,
           carets,
-          access.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
-          EditorView.contentAttributes.of({ "aria-label": label ?? "Code", "aria-multiline": "true" }),
+          access.current.of(editorAttributes(readOnly, label)),
           EditorView.updateListener.of((update) => {
             const typed = update.docChanged && !update.transactions.some((transaction) => transaction.annotation(outside));
             if (typed) {
@@ -174,7 +189,7 @@ export function CodeEditor({
       editor.current = null;
       view.destroy();
     };
-  }, []);
+  }, [fileId]);
 
   useLayoutEffect(() => {
     const view = editor.current!;
@@ -200,10 +215,10 @@ export function CodeEditor({
     view.dispatch({
       effects: [
         setCollaborators.of(people),
-        access.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+        access.current.reconfigure(editorAttributes(readOnly, label)),
       ],
     });
-  }, [value, collaborators, readOnly]);
+  }, [fileId, value, collaborators, readOnly, label]);
 
   return <div ref={host} data-slot="code-editor" className={className} />;
 }

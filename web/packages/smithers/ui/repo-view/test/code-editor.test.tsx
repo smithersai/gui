@@ -2,6 +2,7 @@
 // `LiveMarkdownEditor` renders the Markdown editor's controlled `<textarea>` fallback, as the Markdown editor's own
 // tests do. e2e/coedit.spec.ts in apps/mvp drives both in Chromium.
 import { afterEach, describe, expect, test } from "bun:test";
+import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import type { Collaborator, FieldSelection } from "@smthrs/ui";
 import { personLane } from "@smthrs/ui";
@@ -45,6 +46,59 @@ const carets = () =>
 const BEN: Collaborator = { id: "conn-ben", name: "ben", anchor: 2, head: 2 };
 
 describe("CodeEditor", () => {
+  test("switching ready files cannot undo the previous file's change against the new file", async () => {
+    const edits: Array<[string, string, string]> = [];
+    const show = (id: string, path: string, value: string) => render(
+      <CodeEditor fileId={id} aria-label={path} value={value} onChange={(next, edit) => edits.push([id, next, edit.base])} />,
+    );
+    await show("a", "alpha.ts", "alpha");
+    await act(async () => view().dispatch({ changes: { from: 0, insert: "// note\n" } }));
+    await show("a", "alpha.ts", "// note\nalpha");
+    await show("b", "beta.ts", "// note\nbeta");
+    await act(async () => { undo(view()); });
+    expect(view().state.doc.toString()).toBe("// note\nbeta");
+    expect(view().contentDOM.getAttribute("aria-label")).toBe("beta.ts");
+    expect(edits).toEqual([["a", "// note\nalpha", "alpha"]]);
+
+    // Even the same path in another branch is a new document.
+    await act(async () => view().dispatch({ changes: { from: 0, insert: "!" } }));
+    await show("c", "beta.ts", "!// note\nbeta");
+    await act(async () => { undo(view()); });
+    expect(view().state.doc.toString()).toBe("!// note\nbeta");
+    expect(edits.slice(1)).toEqual([["b", "!// note\nbeta", "// note\nbeta"]]);
+  });
+
+  test("renaming the same file and receiving a peer edit keeps local Undo and the new accessible name", async () => {
+    const edits: Array<[string, string]> = [];
+    const show = (name: string, value: string) => render(
+      <CodeEditor fileId="a" aria-label={name} value={value} onChange={(next, edit) => edits.push([next, edit.base])} />,
+    );
+    await show("alpha.ts", "alpha");
+    await act(async () => view().dispatch({ changes: { from: 0, insert: "!" } }));
+    await show("alpha.ts", "!alpha");
+    await show("renamed.ts", "!alpha peer");
+    expect(view().contentDOM.getAttribute("aria-label")).toBe("renamed.ts");
+    await act(async () => { undo(view()); });
+    expect(view().state.doc.toString()).toBe("alpha peer");
+    expect(edits).toEqual([["!alpha", "alpha"], ["alpha peer", "!alpha peer"]]);
+  });
+
+  test("preserves both breaks after deleting between CR and LF, accepting the edit and typing again", async () => {
+    const edits: Array<[string, { readonly base: string; readonly selection: FieldSelection }]> = [];
+    const show = (value: string) => render(<CodeEditor value={value} onChange={(next, edit) => edits.push([next, edit])} />);
+    const initial = "alpha\rb\ngamma";
+    await show(initial);
+    await act(async () => view().dispatch({ changes: { from: 6, to: 7 }, selection: { anchor: 6 } }));
+    expect(edits).toEqual([["alpha\r\n\ngamma", { base: initial, selection: { anchor: 7, head: 7 } }]]);
+    await show(edits[0]![0]);
+    expect(view().state.doc.toString()).toBe("alpha\n\ngamma");
+    await act(async () => view().dispatch({ changes: { from: 7, insert: "!" }, selection: { anchor: 8 } }));
+    expect(edits[1]).toEqual(["alpha\r\n\n!gamma", { base: "alpha\r\n\ngamma", selection: { anchor: 9, head: 9 } }]);
+    await show(edits[1]![0]);
+    expect(view().state.doc.toString()).toBe("alpha\n\n!gamma");
+    expect(edits).toHaveLength(2);
+  });
+
   test("keeps CRLF in the shared text and maps each person's selection through it", async () => {
     const value = "a\r\nbc\r\nd";
     const edits: Array<[string, { readonly base: string; readonly selection: FieldSelection }]> = [];
