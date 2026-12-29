@@ -13,6 +13,10 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod welcome;
 
+#[cfg(all(unix, test))]
+#[path = "welcome_fixture.rs"]
+mod fixture;
+
 #[cfg(unix)]
 mod app {
     use std::cell::RefCell;
@@ -47,10 +51,7 @@ mod app {
                 return ExitCode::FAILURE;
             }
         };
-        // Only a genuinely absent file opens setup. With existing settings
-        // (including a link or an unreadable file) the host owns validation.
-        let first_run = std::fs::symlink_metadata(home.join("settings.json"))
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        let first_run = settings_absent(&home);
         gpui_platform::application()
             .with_assets(Assets)
             .run(move |cx| {
@@ -78,6 +79,27 @@ mod app {
                 cx.activate(true);
             });
         ExitCode::SUCCESS
+    }
+
+    // Only a genuinely absent file opens a local draft. With existing settings
+    // (including a link or an unreadable file) the host owns validation.
+    fn settings_absent(home: &Path) -> bool {
+        std::fs::symlink_metadata(home.join("settings.json"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
+    #[test]
+    fn an_existing_settings_entry_always_uses_the_configured_path() {
+        let folder = env::temp_dir().join(format!("studio-path-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("settings.json");
+        assert!(settings_absent(&folder));
+        std::fs::write(&file, b"").unwrap();
+        assert!(!settings_absent(&folder));
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(folder.join("missing"), &file).unwrap();
+        assert!(!settings_absent(&folder));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     type Opened = (Live, async_channel::Receiver<studio_app::Message>, File);

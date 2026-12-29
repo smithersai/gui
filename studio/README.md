@@ -13,7 +13,7 @@ Studio is a voice-first coding workspace in development beside the existing Smit
 
 ## First task
 
-1. Open [Smithers Studio.app](#build-the-app-bundle). Choose **Open a draft** to try the composer, or **Choose repository** to connect a local Git checkout with a commit on `main`.
+1. Open [Smithers Studio.app](#build-the-app-bundle). The cursor starts in a local draft. Type or dictate your request, then choose **Set up** to connect a local Git checkout with a commit on `main`.
 2. Check the proposed source folders. Choose a signed-in Claude Code client on Max, an isolated Codex profile on ChatGPT, or both. With both, Claude Opus handles implementation and Astra handles interface work. Review the exact client, account, model and effort before saving. The code and request can leave your computer when you start work.
 3. Press **⌘P** to find a file at the current commit. Select a line and insert its reference. Ask for one change to that file, for example “Trim the title before converting it to a slug.” Without references, the model receives the entire approved scope if it fits. With references, it receives only those files and cannot create others. [How references work](host/CONTEXT.md)
 4. For voice, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
@@ -24,13 +24,23 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 ## Voice and local drafts
 
-You can start with **Open a draft** before choosing a project or signing in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
+The first window opens straight into a local draft, before you choose a project or sign in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
 While dictating, try “Smithers, what needs me?” or “Smithers, show me the changes.” Studio recognizes [six local requests](protocol/SPOKEN.md) for status and navigation. **Insert as text** puts a recognized request back into your draft. Everything else stays editable, including instructions to start work or create a branch.
 
 Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** stops playback and leaves running tasks alone. Studio speaks a short status and counts using the Mac’s speech service. The browser needs an English voice it identifies as local. Requests, file names, source text and model replies stay out of the spoken summary.
 
 Long source references shorten while you read. Editing and copying use the full commit and line reference. Choose **Show source IDs** to inspect the original instruction.
+
+## Review a correction
+
+Open **Activity** and choose **Earlier requests** to see what you asked for before a correction. The [private history](protocol/HISTORY.md) keeps up to 32 revisions of each task, including the current request. Reopen the same workspace on either client to read them. Older tasks can have gaps. Opening a revision leaves your draft alone.
+
+## Run a project check
+
+Studio checks for merge markers by default. To run a project test, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.
+
+Open **Evidence** to see the candidates, inputs, logs and verdicts. A passing check gives limited coverage if the change also edits the test or touches files the check didn’t receive. If the host loses contact and can’t confirm the remote job ended, check the job in Cloudflare before starting new work.
 
 ## Reuse a request
 
@@ -214,6 +224,6 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
-- The only built-in check looks for merge markers. Studio does not run your tests.
+- Project tests require an explicit file list and a Cloudflare sandbox. The list accepts source files only, so builds that need package manifests or lockfiles may need a separate CI run.
 - The `wasm32` check compiles code without running it.
 - The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.

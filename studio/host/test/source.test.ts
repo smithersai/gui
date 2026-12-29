@@ -83,7 +83,7 @@ test("the person browses committed source of the pinned base from both apps", as
   const app = await enter(f.studio)
   const page = await Peer.web(f.studio.url, f.studio.tokens.web)
   for (const peer of [app, page]) {
-    expect(peer.welcome).toMatchObject({ door: "person", capabilities: [{ id: "repo.read", state: "proven" }] })
+    expect(peer.welcome).toMatchObject({ door: "person", capabilities: expect.arrayContaining([{ id: "repo.read", state: "proven" }]) })
     const all = await read(peer, filesIn(f.base))
     expect(all).toEqual({ t: "rows", req: expect.any(String), rows: listOf(LISTED) })
     expect("next" in all).toBe(false)

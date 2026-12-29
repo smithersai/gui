@@ -42,7 +42,8 @@ pub trait Port: 'static {
     /// Validate with the live Model::command and queue once on the person session.
     fn send(&mut self, command: Command<'_>) -> Result<Self::Ticket, String>;
     fn read_text(&mut self, digest: &str) -> Result<Self::Ticket, String>;
-    /// Reads committed files through the person session. Resolve every ticket with Event::Found.
+    /// Reads committed files or earlier instructions through the person session.
+    /// Resolve every ticket with Event::Found.
     fn lookup(&mut self, _query: studio_model::Lookup) -> Result<Self::Ticket, String> {
         Err("File browsing is unavailable on this host.".into())
     }
@@ -544,6 +545,9 @@ impl<P: Port> WorkingPage<P> {
                 self.failed(ticket, detail.into());
                 self.follow(window, cx);
             }
+            Event::Found { ticket, result } if self.workspace.waiting_for_request(ticket) => {
+                self.found_request(result, window);
+            }
             Event::Found { ticket, result } => self.found(ticket, result, window, cx),
             Event::Text { ticket, result } => self.received_text(ticket, result, cx),
             Event::Saved {
@@ -618,6 +622,7 @@ impl<P: Port> WorkingPage<P> {
         if matches!(sheet, Some(Sheet::Repos)) {
             self.files = None;
         }
+        self.workspace.clear_request();
         self.dialog = ScrollHandle::new();
         self.sheet = sheet;
         match self.sheet {

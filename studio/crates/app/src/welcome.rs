@@ -1,19 +1,19 @@
-// The first page of a Studio window. Inspect and create run on the background
-// executor. The window keeps the same native frame when the editor takes over.
+// A first-run window is a normal working page. Only an explicit setup action
+// mounts the repository picker and review. Inspection and saving run off-thread.
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     MouseButton, PathPromptOptions, Role, ScrollAnchor, ScrollHandle, Stateful, Task, Text, Window,
-    WindowHandle, div, img, prelude::*, px, rgb,
+    div, img, prelude::*, px, rgb,
 };
 use studio_app::{
-    Live, Message, run_draft_window, run_window,
+    Live, Message, run_draft_window,
     setup::{self, Choices, Plan},
 };
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
-use studio_ui::{WorkingPage, window};
+use studio_ui::{Port, WorkingPage, window};
 
 const PAPER: u32 = 0xfaf9f6;
 const INK: u32 = 0x20211e;
@@ -31,61 +31,48 @@ pub(super) fn open(
     if let Err(error) = window::install_fonts(cx) {
         return Task::ready(Err(error));
     }
-    let (enter, entered) = async_channel::bounded(1);
-    let first = cx.open_window(window::options(cx), move |w, cx| {
-        cx.new(|cx| Welcome::new(home, enter, w, cx))
+    let editor = port.clone();
+    let opening = cx.open_window(window::options(cx), move |w, cx| {
+        cx.new(|cx| draft(home, editor, w, cx))
     });
-    cx.spawn(async move |cx| {
-        let first = first.await?;
-        // Closing the window before choosing a repository drops the sender.
-        let Ok(entry) = entered.recv().await else {
-            return Ok(());
-        };
-        first.update(cx, |welcome, w, cx| {
-            w.replace_root(cx, |w, cx| {
-                let page = WorkingPage::new(port.clone(), w, cx);
-                if entry == Entry::Draft {
-                    let home = welcome.home.clone();
-                    page.with_local_setup(move |w, cx| reopen(home.clone(), w, cx))
-                } else {
-                    page
-                }
-            });
-        })?;
-        let page = WindowHandle::new(first.window_id());
-        cx.update(|cx| {
-            let window = Task::ready(Ok(page));
-            match entry {
-                Entry::Draft => run_draft_window(cx, port, inbox, window),
-                Entry::Configured => run_window(cx, port, inbox, window),
-            }
-        })
-        .await
-    })
+    run_draft_window(cx, port, inbox, opening)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Entry {
-    Draft,
-    Configured,
+fn draft<P: Port>(
+    home: PathBuf,
+    port: Rc<RefCell<P>>,
+    w: &mut Window,
+    cx: &mut Context<WorkingPage<P>>,
+) -> WorkingPage<P> {
+    WorkingPage::new(port, w, cx).with_local_setup(move |w, cx| setup_view(home.clone(), w, cx))
 }
 
-// The draft page remains the window root and delivery target. This child
-// only owns the current setup session and returns one result to its parent.
-fn reopen(home: PathBuf, w: &mut Window, cx: &mut Context<WorkingPage<Live>>) -> gpui::AnyView {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Cancelled,
+    Saved,
+}
+
+// The draft stays mounted and keeps receiving save acknowledgements while
+// the picker or review has focus. Only a completed settings write connects it.
+fn setup_view<P: Port>(
+    home: PathBuf,
+    w: &mut Window,
+    cx: &mut Context<WorkingPage<P>>,
+) -> gpui::AnyView {
     let (send, receive) = async_channel::bounded(1);
     cx.spawn_in(w, async move |editor, cx| {
-        if let Ok(entry) = receive.recv().await {
+        if let Ok(outcome) = receive.recv().await {
             let _ = editor.update_in(cx, |page, w, cx| {
-                page.finish_setup(entry == Entry::Configured, w, cx);
+                page.finish_setup(outcome == Outcome::Saved, w, cx);
             });
         }
     })
     .detach();
     cx.new(|cx| {
-        let mut welcome = Welcome::new(home, send, w, cx);
-        welcome.from_draft = true;
-        welcome
+        let mut page = Welcome::new(home, send, w, cx);
+        page.pick(Folder::Repository, cx);
+        page
     })
     .into()
 }
@@ -102,7 +89,7 @@ enum Pending {
     Choosing,
     Inspect(u64),
     Save,
-    Enter,
+    Returning,
 }
 
 /// A frozen copy of the choices shown for review. Going back drops every grant.
@@ -194,8 +181,7 @@ impl Target {
 
 struct Welcome {
     home: PathBuf,
-    enter: Sender<Entry>,
-    from_draft: bool,
+    done: Sender<Outcome>,
     root: FocusHandle,
     scroll: ScrollHandle,
     change: Target,
@@ -214,7 +200,7 @@ struct Welcome {
 }
 
 impl Welcome {
-    fn new(home: PathBuf, enter: Sender<Entry>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(home: PathBuf, done: Sender<Outcome>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = cx.focus_handle();
         w.focus(&root, cx);
         cx.on_focus_lost(w, |page, w, cx| w.focus(&page.root, cx))
@@ -222,8 +208,7 @@ impl Welcome {
         let scroll = ScrollHandle::new();
         Self {
             home,
-            enter,
-            from_draft: false,
+            done,
             root,
             change: Target::new(&scroll, w, cx),
             claude: Target::new(&scroll, w, cx),
@@ -293,6 +278,9 @@ impl Welcome {
                             Folder::Claude => page.claude_profile = Some(path),
                             Folder::Codex => page.codex_profile = Some(path),
                         }
+                    }
+                    Ok(Ok(None)) if what == Folder::Repository && page.plan.is_none() => {
+                        page.finish(Outcome::Cancelled);
                     }
                     Ok(Ok(None)) => {}
                     _ => page.error = Some("Could not open the folder picker. Try again.".into()),
@@ -419,7 +407,7 @@ impl Welcome {
             let result = work.await;
             let _ = this.update_in(cx, |page, w, cx| {
                 match result {
-                    Ok(()) => page.enter(Entry::Configured),
+                    Ok(()) => page.finish(Outcome::Saved),
                     Err(message) => {
                         // A stale plan must be inspected and confirmed again.
                         page.pending = None;
@@ -434,9 +422,9 @@ impl Welcome {
         .detach();
     }
 
-    fn enter(&mut self, entry: Entry) {
-        self.pending = Some(Pending::Enter);
-        let _ = self.enter.try_send(entry);
+    fn finish(&mut self, outcome: Outcome) {
+        self.pending = Some(Pending::Returning);
+        let _ = self.done.try_send(outcome);
     }
 
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -444,18 +432,13 @@ impl Welcome {
             return;
         }
         match self.pending {
-            Some(Pending::Inspect(_)) => self.pending = None,
-            Some(_) => return,
-            None if self.from_draft && self.plan.is_none() => {
-                self.enter(Entry::Draft);
-                return;
-            }
+            // Cancelling Change keeps the previously inspected repository.
+            Some(Pending::Inspect(_)) if self.plan.is_some() => self.pending = None,
+            Some(Pending::Choosing | Pending::Save | Pending::Returning) => return,
             None if self.review.take().is_some() => {}
-            None => {
-                self.plan = None;
-                self.claude_profile = None;
-                self.codex_profile = None;
-                self.login = None;
+            _ => {
+                self.finish(Outcome::Cancelled);
+                return;
             }
         }
         self.error = None;
@@ -575,40 +558,6 @@ fn action(
         .on_click(click)
 }
 
-/// Static artwork. The microphone is never opened during setup.
-fn welcome_mark(compact: bool) -> Div {
-    let wave = |reverse: bool| {
-        let height = [
-            5., 11., 6., 20., 32., 16., 9., 28., 46., 34., 15., 8., 13., 26., 43., 56., 30., 18.,
-            9., 14., 7.,
-        ];
-        let count = if compact { 13 } else { height.len() };
-        row()
-            .gap(px(if compact { 4. } else { 5. }))
-            .children((0..count).map(|index| {
-                let i = if reverse { count - index - 1 } else { index };
-                let h = height[height.len() - count + i];
-                let color = if h >= 40. {
-                    0xe5ae0c
-                } else if i < 3 {
-                    0xbcbdb4
-                } else {
-                    INK
-                };
-                div()
-                    .w(px(3.))
-                    .h(px(h * if compact { 0.73 } else { 1. }))
-                    .rounded(px(2.))
-                    .bg(rgb(color))
-            }))
-    };
-    row()
-        .gap(px(if compact { 16. } else { 23. }))
-        .child(wave(false))
-        .child(img("mark.svg").size(px(if compact { 60. } else { 76. })))
-        .child(wave(true))
-}
-
 fn rule() -> Div {
     div().h(px(1.)).w_full().flex_none().bg(rgb(RULE))
 }
@@ -657,7 +606,11 @@ impl Welcome {
         let mut body = column()
             .gap(px(9.))
             .flex_none()
-            .child(text("clients", "Models").font_weight(FontWeight::SEMIBOLD));
+            .child(text("clients", "Models").font_weight(FontWeight::SEMIBOLD))
+            .child(note(
+                "recommendation",
+                "We recommend Claude Opus for implementation and Astra for UI work.",
+            ));
         if let Some(binary) = &plan.claude {
             body = body
                 .child(
@@ -764,15 +717,20 @@ impl Welcome {
         } else {
             body = body.child(note("no-codex", "Codex not found"));
         }
-        if self.login.is_none() && self.codex_profile.is_none() {
-            body = body.child(note("local", "Choose at least one signed-in client to save this workspace. Skip setup to draft without a model."));
-        } else {
-            body = body.child(note(
-                "availability",
-                "Studio checks the login and model before sending a request.",
-            ));
-        }
-        body
+        let guidance = match (self.login.is_some(), self.codex_profile.is_some()) {
+            (true, true) => {
+                "Choose one model for each task. Studio checks the login and model before sending your request."
+            }
+            (true, false) => "Only Opus is selected for implementation and UI work.",
+            (false, true) => "Only Astra is selected for implementation and UI work.",
+            (false, false) if plan.claude.is_none() && plan.codex.is_none() => {
+                "Studio needs Claude Code or Codex to start work. You can keep drafting locally."
+            }
+            (false, false) => {
+                "Choose one or both signed-in accounts. You’ll review access before saving."
+            }
+        };
+        body.child(note("availability", guidance))
     }
 
     fn consent(
@@ -881,121 +839,38 @@ impl Welcome {
         .child(note(
             "settings-target",
             format!(
-                "Save settings to {}",
+                "Save settings to {}. You’ll return to your draft before starting work.",
                 self.home.join("settings.json").display()
             ),
         ))
     }
 
-    fn contents(&self, compact: bool, cx: &Context<Self>) -> Div {
-        let idle = self.pending.is_none();
-        let mut body = column().flex_none().w_full().max_w(px(650.)).gap(px(15.));
-        if let Some(plan) = &self.plan {
-            let title = if self.review.is_some() {
-                "Review access"
-            } else {
-                "Set up this workspace"
-            };
-            body = body
-                .child(heading(title))
-                .child(self.repository(plan, cx))
-                .child(rule());
-            if let Some(grants) = &self.review {
-                body = body.child(self.confirmations(plan, grants, cx));
-            } else {
-                body = body.child(self.accounts(plan, cx));
-            }
+    fn contents(&self, cx: &Context<Self>) -> Div {
+        let body = column().flex_none().w_full().max_w(px(650.)).gap(px(15.));
+        let Some(plan) = &self.plan else {
+            return body
+                .child(heading("Choose a repository"))
+                .child(note("checkout", "Choose the root folder of a local Git repository. Your draft stays in this window."));
+        };
+        let title = if self.review.is_some() {
+            "Review access"
         } else {
-            let mac = cx.platform_info().is_mac();
-            let choose = action(
-                "choose",
-                "Choose repository",
-                idle,
-                true,
-                cx.listener(|p, _, _, cx| p.pick(Folder::Repository, cx)),
-            )
-            .h(px(39.))
-            .aria_keyshortcuts(if mac { "Meta+O" } else { "Control+O" })
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .child(if mac { "⌘O" } else { "Ctrl+O" }),
-            );
-            let draft = action(
-                "skip",
-                if self.from_draft {
-                    "Back to draft"
-                } else {
-                    "Open a draft"
-                },
-                idle,
-                false,
-                cx.listener(|p, _, _, cx| {
-                    if p.pending.is_none() {
-                        p.enter(Entry::Draft);
-                    }
-                    cx.notify();
-                }),
-            )
-            .h(px(39.))
-            .aria_description(if self.from_draft {
-                "Return to your draft without saving settings."
-            } else {
-                "Skip setup and draft without a model."
-            })
-            .when(self.from_draft, |s| s.aria_keyshortcuts("Escape"));
-            body = body
-                .max_w(px(568.))
-                .items_center()
-                .text_center()
-                .gap(px(11.))
-                .child(welcome_mark(compact))
-                .child(
-                    heading("Welcome to Smithers")
-                        .mt(px(if compact { 8. } else { 13. }))
-                        .text_size(px(if compact { 26. } else { 32. }))
-                        .line_height(px(if compact { 34. } else { 41. })),
-                )
-                .child(
-                    text(
-                        "intro",
-                        "Choose a local Git repository, then speak or type a request.",
-                    )
-                    .text_size(px(16.))
-                    .line_height(px(23.)),
-                )
-                .child(
-                    row()
-                        .mt(px(10.))
-                        .gap(px(10.))
-                        .justify_center()
-                        .flex_wrap()
-                        .child(choose)
-                        .child(draft),
-                )
-                .child(note(
-                    "first-access",
-                    "Review source access before saving. Dictation needs separate permission.",
-                ))
-                .when_some(self.error.as_ref(), |s, message| {
-                    s.child(text("setup-error", message).text_color(rgb(RED)))
-                });
+            "Set up this workspace"
+        };
+        let body = body
+            .child(heading(title))
+            .child(self.repository(plan, cx))
+            .child(rule());
+        if let Some(grants) = &self.review {
+            body.child(self.confirmations(plan, grants, cx))
+        } else {
+            body.child(self.accounts(plan, cx))
         }
-        body
     }
 }
 
 impl Render for Welcome {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.pending.is_none();
-        let first = self.plan.is_none();
-        let height = f32::from(w.viewport_size().height);
-        let compact = w.viewport_size().width < px(596.);
-        let top = if first {
-            (height * 0.44 - 150.).max(24.)
-        } else {
-            24.
-        };
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = column()
             .id("studio-welcome")
             .role(Role::Application)
@@ -1016,14 +891,12 @@ impl Render for Welcome {
                     .w_full()
                     .flex_none()
                     .pl(px(if cfg!(target_os = "macos") { 82. } else { 16. }))
-                    .when(!first, |s| {
-                        s.border_b_1()
-                            .border_color(rgb(RULE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(img("mark.svg").size(px(23.)))
-                            .child("Smithers")
-                            .child(note("welcome", "Setup"))
-                    })
+                    .border_b_1()
+                    .border_color(rgb(RULE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(img("mark.svg").size(px(23.)))
+                    .child("Smithers")
+                    .child(note("welcome", "Setup"))
                     .on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count == 2 {
                             window.titlebar_double_click()
@@ -1040,13 +913,12 @@ impl Render for Welcome {
                     .min_h_0()
                     .flex_1()
                     .items_center()
-                    .pt(px(top))
-                    .pb(px(24.))
+                    .py(px(24.))
                     .px(px(20.))
-                    .child(self.contents(compact, cx)),
+                    .child(self.contents(cx)),
             );
         let mut footer = column().gap(px(8.)).w_full().max_w(px(650.)).flex_none();
-        if !first && let Some(error) = &self.error {
+        if let Some(error) = &self.error {
             footer = footer.child(text("setup-error", error).text_color(rgb(RED)));
         }
         if let Some(busy) = self.pending {
@@ -1054,7 +926,7 @@ impl Render for Welcome {
                 Pending::Choosing => "Waiting for folder selection…",
                 Pending::Inspect(_) => "Reading repository…",
                 Pending::Save => "Saving settings…",
-                Pending::Enter => "Opening Studio…",
+                Pending::Returning => "Returning to your draft…",
             };
             footer = footer.child(row().justify_between().child(note("busy", label)).when(
                 matches!(busy, Pending::Inspect(_)),
@@ -1068,12 +940,16 @@ impl Render for Welcome {
                     ))
                 },
             ));
-        } else if !first {
+        } else {
             let mut nav = row().flex_wrap().justify_between().child(
                 action(
                     "back",
-                    "Back",
-                    ready,
+                    if self.review.is_some() {
+                        "Back"
+                    } else {
+                        "Back to draft"
+                    },
+                    true,
                     false,
                     cx.listener(|p, _, w, cx| p.back(w, cx)),
                 )
@@ -1090,52 +966,49 @@ impl Render for Welcome {
                     .child(note("approvals", format!("{checked} of {total} confirmed")))
                     .child(action(
                         "save",
-                        "Save and open",
+                        "Save setup",
                         grants.allowed(),
                         true,
                         cx.listener(|p, _, _, cx| p.save(cx)),
                     ));
-            } else if self.login.is_none() && self.codex_profile.is_none() {
-                nav = nav.child(action(
-                    "skip",
-                    if self.from_draft {
-                        "Back to draft"
+            } else if self.plan.is_none() {
+                // Reachable only after an invalid path or a picker failure.
+                nav = nav.child(
+                    action(
+                        "choose",
+                        "Choose repository",
+                        true,
+                        true,
+                        cx.listener(|p, _, _, cx| p.pick(Folder::Repository, cx)),
+                    )
+                    .aria_keyshortcuts(if cx.platform_info().is_mac() {
+                        "Meta+O"
                     } else {
-                        "Skip setup"
-                    },
-                    ready,
-                    false,
-                    cx.listener(|p, _, _, cx| {
-                        if p.pending.is_none() {
-                            p.enter(Entry::Draft);
-                        }
-                        cx.notify();
+                        "Control+O"
                     }),
-                ));
-            } else {
+                );
+            } else if self.login.is_some() || self.codex_profile.is_some() {
                 nav = nav.child(action(
                     "review",
                     "Review access",
-                    ready,
+                    true,
                     true,
                     cx.listener(|p, _, w, cx| p.review(w, cx)),
                 ));
             }
             footer = footer.child(nav);
         }
-        shell.when(!first || !ready, |s| {
-            s.child(
-                column()
-                    .flex_none()
-                    .items_center()
-                    .w_full()
-                    .px(px(20.))
-                    .py(px(13.))
-                    .border_t_1()
-                    .border_color(rgb(RULE))
-                    .child(footer),
-            )
-        })
+        shell.child(
+            column()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .px(px(20.))
+                .py(px(13.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .child(footer),
+        )
     }
 }
 

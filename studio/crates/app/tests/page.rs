@@ -1191,3 +1191,81 @@ esac
     assert_eq!(place.branches(), "main");
     assert_eq!(place.untouched(), before);
 }
+
+#[gpui::test]
+fn an_earlier_request_is_read_only_and_survives_a_new_window(cx: &mut TestAppContext) {
+    let place = Place::new("earlier");
+    let before = place.untouched();
+    let first = format!(
+        "{REQUEST}\nCheck `slug` 🌱 [Source src/slug.ts:1 · orchard@{}]",
+        place.base
+    );
+    let second = "append src/slug.ts export const limit = 80";
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.start(&first);
+    app.arrive(Phase::Review);
+    app.rewrite(second);
+    app.choose("Update scope");
+    app.until("the host accepts revision two", |live| {
+        live.model().tasks()[0].revision == 2
+    });
+    assert_eq!(app.arrive(Phase::Review).text, second);
+    let prompts = place.prompts();
+    let copies = |app: &mut App| {
+        app.controls()
+            .iter()
+            .filter(|c| c.role == "Label" && c.value == first)
+            .count()
+    };
+
+    // Revision one was already observed. Show it once, with the original source ID.
+    app.choose("Activity");
+    assert_eq!(copies(&mut app), 0);
+    app.choose("Earlier requests");
+    assert!(app.page().contains("Seen in this window"));
+    assert_eq!(copies(&mut app), 1);
+    assert_eq!(app.text(), second);
+    app.quit();
+
+    // Restart the fixture host too, so only the durable record can supply r1.
+    assert!(place.signal("-TERM"));
+    let shutdown = Instant::now() + Duration::from_secs(10);
+    while place.pid().is_some() {
+        assert!(Instant::now() < shutdown, "fixture host did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A new native instance only knows r2. Opening Activity itself must not
+    // disclose r1, and reading it must not disturb the unsent correction.
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.open_task();
+    assert_eq!(app.text(), second);
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(390.), gpui::px(760.)));
+    let unsent = "Keep my draft here.";
+    app.rewrite(unsent);
+    app.choose("Activity");
+    assert!(app.page().contains("Current request · r2"));
+    assert_eq!(copies(&mut app), 0);
+    app.choose("Earlier requests");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while copies(&mut app) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "r1 not available after reopening"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(copies(&mut app), 1);
+    assert!(!app.page().contains("Seen in this window"));
+    assert_eq!(app.text(), unsent);
+    app.choose("Hide earlier requests");
+    assert_eq!(copies(&mut app), 0);
+    app.press("escape");
+    assert_eq!(app.text(), unsent);
+    let task = app.task().unwrap();
+    assert_eq!((task.revision, task.text.as_str()), (2, second));
+    assert_eq!(place.prompts(), prompts);
+    assert_eq!(place.untouched(), before);
+}

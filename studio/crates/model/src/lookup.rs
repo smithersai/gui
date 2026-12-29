@@ -1,10 +1,13 @@
-//! Questions about the committed files of a repository, and their answers.
+//! Questions about committed files and the earlier requests of a task, and their answers.
 //!
-//! An answer belongs to the exact commit that its question names. Uncommitted work never appears.
+//! An answer belongs to the exact commit or revision that its question names. Uncommitted work
+//! never appears.
 
 use std::fmt;
 use std::ops::RangeInclusive;
 
+/// A host that keeps earlier requests lists this capability as proven. No other host is asked.
+pub const HISTORY_CAPABILITY: &str = "task.history";
 /// The longest filter in UTF-8 bytes.
 pub const MAX_FILTER_BYTES: usize = 160;
 /// The most paths in one answer. A narrower filter shows the rest.
@@ -27,8 +30,9 @@ const UNSAFE: [RangeInclusive<char>; 9] = [
     '\u{feff}'..='\u{feff}',
 ];
 
-/// What a person wants to see. Take `repo` and `base` from the [`Repo`](crate::Repo) row on screen.
-/// The debug output leaves out the filter and the path.
+/// What a person wants to see. Take `repo` and `base` from the [`Repo`](crate::Repo) row on screen,
+/// and `task` from the [`Task`](crate::Task) row. The debug output leaves out the filter and the
+/// path.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Lookup {
     /// Lists paths that contain `filter` in any case. An empty filter lists all of them.
@@ -43,32 +47,31 @@ pub enum Lookup {
         base: String,
         path: String,
     },
-}
-
-impl Lookup {
-    pub fn repo(&self) -> &str {
-        match self {
-            Self::Files { repo, .. } | Self::Text { repo, .. } => repo,
-        }
-    }
-
-    /// The commit that the answer belongs to.
-    pub fn base(&self) -> &str {
-        match self {
-            Self::Files { base, .. } | Self::Text { base, .. } => base,
-        }
-    }
+    /// Reads what a person asked for in one revision of a task. Ask only when a person wants it.
+    Request {
+        task: String,
+        /// From 1 to the task's current revision.
+        revision: u64,
+    },
 }
 
 impl fmt::Debug for Lookup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Files { .. } => "Files",
-            Self::Text { .. } => "Text",
-        };
-        f.debug_struct(name)
-            .field("repo", &self.repo())
-            .finish_non_exhaustive()
+        match self {
+            Self::Files { repo, .. } => f
+                .debug_struct("Files")
+                .field("repo", repo)
+                .finish_non_exhaustive(),
+            Self::Text { repo, .. } => f
+                .debug_struct("Text")
+                .field("repo", repo)
+                .finish_non_exhaustive(),
+            Self::Request { task, revision } => f
+                .debug_struct("Request")
+                .field("task", task)
+                .field("revision", revision)
+                .finish(),
+        }
     }
 }
 
@@ -86,6 +89,13 @@ pub enum Found {
         /// The whole file. Show it as literal text.
         text: String,
     },
+    Request {
+        task: String,
+        revision: u64,
+        /// The whole request. Show it as literal text, and never send or restore it on its own.
+        /// `None` means that the revision existed and the host no longer keeps its text.
+        text: Option<String>,
+    },
 }
 
 impl fmt::Debug for Found {
@@ -100,6 +110,16 @@ impl fmt::Debug for Found {
                 .debug_struct("Text")
                 .field("bytes", &text.len())
                 .finish_non_exhaustive(),
+            Self::Request {
+                task,
+                revision,
+                text,
+            } => f
+                .debug_struct("Request")
+                .field("task", task)
+                .field("revision", revision)
+                .field("bytes", &text.as_ref().map(String::len))
+                .finish(),
         }
     }
 }

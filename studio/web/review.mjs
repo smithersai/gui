@@ -751,6 +751,131 @@ function confirmation(root, task, repo, valid, press) {
   return { close, valid, dialog }
 }
 
+// A request is a read-only comparison, never a draft or an artifact of the
+// current revision. Keep one host result, only while the disclosure is open.
+function earlierRequests(article, port, announce) {
+  const summary = node("summary")
+  const body = node("div")
+  const details = node("details", "prior", summary, body)
+  let owner = null
+  let generation = 0
+  let unsupported = false
+
+  function close() {
+    generation++
+    details.open = false
+    body.replaceChildren()
+  }
+
+  function canRead() {
+    return owner?.online && !unsupported && typeof port.request === "function"
+  }
+
+  function availability() {
+    const count = owner?.seen.length ?? 0
+    details.hidden = !owner || owner.revision < 2 || (!canRead() && !count)
+    put(summary, canRead() ? "Earlier requests" : `Earlier requests (${count})`)
+  }
+
+  function local() {
+    body.replaceChildren(node("div", "meta", "Earlier revisions seen in this window."),
+      ...owner.seen.map(item => node("section", "prior-item", node("strong", "mono", `r${item.revision}`),
+        node("p", "literal", item.text))))
+  }
+
+  function compare() {
+    if (!canRead()) return local()
+    const { id, revision, seen } = owner
+    const picker = node("select", "mono")
+    picker.setAttribute("aria-label", "Earlier revision")
+    // The host's window of 32 includes the current request. Revision numbers
+    // are lookup targets, not claims that every text is still retained.
+    for (let r = revision - 1; r >= Math.max(1, revision - 31); r--)
+      picker.append(new Option(`r${r}`, String(r)))
+    const label = picker.length > 1 ? picker : node("strong", "mono", `r${revision - 1}`)
+    const note = node("span", "meta grow", `Compared with r${revision} above`)
+    const text = node("p", "literal")
+    const status = node("p", "meta")
+    status.setAttribute("role", "status")
+    const retry = button("Try again", event => { if (event.isTrusted) read() }, "small")
+    const bar = node("div", "row", label, note, retry)
+    body.replaceChildren(node("section", "prior-item bracket", bar, status, text))
+    if (revision > 32) body.append(node("p", "meta", "The host keeps up to 32 requests, including the current one."))
+
+    async function read() {
+      const earlier = Number(picker.value)
+      const token = ++generation
+      const active = () => token === generation && owner?.id === id && owner.revision === revision &&
+        Number(picker.value) === earlier &&
+        details.open && details.isConnected && !details.closest("[hidden]") && !document.hidden
+      if (!active() || earlier < 1 || earlier >= revision || !Number.isSafeInteger(earlier)) return
+      retry.hidden = true
+      message(text, "")
+      message(status, `Loading r${earlier}…`)
+      try {
+        const known = seen.find(item => item.revision === earlier)
+        const value = known ? known.text : await port.request(id, earlier)
+        if (!active()) return
+        if (value === null) {
+          message(status, `The host did not keep the text of r${earlier}.`)
+          return
+        }
+        if (typeof value !== "string" || value.length > 16384 || !value.trim() || !value.isWellFormed() ||
+            new TextEncoder().encode(value).length > 16384) throw new Error()
+        message(status, "")
+        message(text, value)
+      } catch (error) {
+        if (!active()) return
+        if (error?.code === "unknown_tag" || error?.code === "forbidden") {
+          unsupported = true
+          availability()
+          if (seen.length) local()
+          else {
+            close()
+            announce("Earlier requests are unavailable on this host.")
+          }
+          return
+        }
+        message(status, `Could not load r${earlier}.`)
+        retry.hidden = false
+      }
+    }
+    picker.onchange = event => { if (event.isTrusted) read() }
+    read()
+  }
+
+  summary.onclick = event => {
+    event.preventDefault()
+    if (details.open) return close()
+    if (!event.isTrusted || details.hidden || !owner) return
+    details.open = true
+    compare()
+  }
+  // Opening source hides the reading pane without replacing the active task.
+  const visibility = new MutationObserver(close)
+  visibility.observe(article.parentElement, { attributes: true, attributeFilter: ["hidden"] })
+  const onVisibility = () => { if (document.hidden) close() }
+  document.addEventListener("visibilitychange", onVisibility)
+  window.addEventListener("pagehide", close)
+  return {
+    details, close,
+    update(task, { online, prior = [] }) {
+      if (owner?.id === task?.id && owner?.revision === task?.revision &&
+          owner?.online === online && owner?.seen === prior) return
+      close()
+      if (!online) unsupported = false
+      owner = task && { id: task.id, revision: task.revision, online, seen: prior }
+      availability()
+    },
+    dispose() {
+      close()
+      visibility.disconnect()
+      document.removeEventListener("visibilitychange", onVisibility)
+      window.removeEventListener("pagehide", close)
+    }
+  }
+}
+
 export function createReview(article, port, actions) {
   let task = null
   let repo = null
@@ -769,7 +894,6 @@ export function createReview(article, port, actions) {
   let whole = false
   let focus = ""
   let restore = null
-  let priorStamp = null
   const logs = new Map()
 
   const stamp = node("div", "stamp")
@@ -778,8 +902,8 @@ export function createReview(article, port, actions) {
     whole = !whole
     renderRequest()
   }, "small unfold")
-  const prior = node("details", "prior", node("summary", "", "Earlier requests"))
-  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold, prior))
+  const prior = earlierRequests(article, port, actions.announce)
+  const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold, prior.details))
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
   const progress = node("p", "prose")
@@ -841,6 +965,7 @@ export function createReview(article, port, actions) {
   // line selection alive and leave the request editor mounted throughout.
   function focusPanel(name, returnToRequest = true) {
     if (name && !task?.candidate) return
+    if (name) prior.close()
     const reading = article.parentElement
     if (name && !focus) restore = { element: document.activeElement, top: reading.scrollTop }
     focus = name
@@ -1121,16 +1246,8 @@ export function createReview(article, port, actions) {
       runStamp = planStamp = branchStamp = lastStatus = ""
     }
     article.hidden = !task
+    prior.update(task, flags)
     if (!task) return
-    if (priorStamp !== flags.prior) {
-      priorStamp = flags.prior
-      prior.open = false
-      prior.hidden = !flags.prior.length
-      prior.replaceChildren(node("summary", "", `Earlier requests (${flags.prior.length})`),
-        node("div", "meta", "Earlier revisions seen in this window."),
-        ...flags.prior.map(item => node("section", "prior-item", node("strong", "mono", `r${item.revision}`),
-          node("p", "literal", item.text))))
-    }
     put(stamp, `r${task.revision}`)
     renderRequest()
     put(phase, phaseName(task))
@@ -1187,6 +1304,7 @@ export function createReview(article, port, actions) {
     remember,
     dispose() {
       decision?.close()
+      prior.dispose()
       flow.ontoggle = null
       releaseArtifacts()
       article.replaceChildren()

@@ -14,11 +14,11 @@ use studio_link::{
 };
 use studio_model::{
     Command, Fault, Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
-    MAX_SOURCE_BYTES, Rejection, Status,
+    MAX_SOURCE_BYTES, MAX_TEXT_BYTES, Rejection, Status,
 };
 use studio_wire::{
-    Change, ClientFrame, Door, HELLO_REQUEST, HostFrame, MAX_BLOB_BYTES, Proto, Row, Subject,
-    canonical, decode_client, decode_host,
+    Capability, CapabilityState, Change, ClientFrame, Door, HELLO_REQUEST, HostFrame,
+    MAX_BLOB_BYTES, Proto, Row, Subject, canonical, decode_client, decode_host,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -81,26 +81,54 @@ fn repo(base: &str) -> Row {
     }
 }
 
-/// A complete state holding a repository and the task documented in `protocol/TASKS.md`.
-fn snapshot(cursor: &str) -> HostFrame {
+/// The task documented in `protocol/TASKS.md` after `rev` steps, at this revision of its request.
+fn task_row(rev: u64, revision: u64) -> Row {
     let document = include_str!("../../../protocol/TASKS.md");
     let (_, rest) = document.split_once("```row\n").expect("a row example");
     let line = rest.lines().next().expect("a row");
-    let Ok(Value::Object(row)) = serde_json::from_str(line) else {
+    let Ok(Value::Object(mut row)) = serde_json::from_str(line) else {
         panic!("a row is an object");
     };
-    let row = Row {
+    row.insert("rev".into(), rev.into());
+    for field in ["revision", "updated"] {
+        row.insert(field.into(), revision.into());
+    }
+    Row {
         table: "task".into(),
         id: "t1".into(),
-        rev: 5,
+        rev,
         row,
-    };
+    }
+}
+
+/// A complete state holding a repository and the documented task.
+fn snapshot(cursor: &str) -> HostFrame {
+    state(cursor, vec![task_row(5, 1), repo(BASE)])
+}
+
+fn state(cursor: &str, rows: Vec<Row>) -> HostFrame {
     HostFrame::Snapshot {
         epoch: "e1".into(),
         cursor: cursor.into(),
         part: 0,
         parts: 1,
-        rows: vec![row, repo(BASE)],
+        rows,
+    }
+}
+
+/// Changes the task alone. `None` removes it.
+fn task_change(from: &str, to: &str, row: Option<Row>) -> HostFrame {
+    let change = Change {
+        table: "task".into(),
+        id: "t1".into(),
+        rev: row.as_ref().map_or(9, |row| row.rev),
+        row: row.map(|row| row.row),
+    };
+    HostFrame::Delta {
+        epoch: "e1".into(),
+        from: from.into(),
+        to: to.into(),
+        changes: vec![change],
     }
 }
 
@@ -173,6 +201,26 @@ fn source_row(path: &str, text: &str) -> Value {
     json!({ "table": "source", "id": id, "rev": 1, "row": { "path": path, "text": text } })
 }
 
+fn past(task: &str, revision: u64) -> Lookup {
+    Lookup::Request {
+        task: task.into(),
+        revision,
+    }
+}
+
+fn request_row(task: &str, revision: u64, text: &str) -> Value {
+    let row = json!({ "revision": revision, "text": text });
+    json!({ "table": "request", "id": task, "rev": revision, "row": row })
+}
+
+fn kept(revision: u64, text: Option<&str>) -> Found {
+    Found::Request {
+        task: "t1".into(),
+        revision,
+        text: text.map(str::to_owned),
+    }
+}
+
 /// An answer to a lookup, read from the bytes that a host sends.
 fn rows(req: &str, rows: &[Value], next: Option<&str>) -> HostFrame {
     let mut reply = json!({ "t": "rows", "req": req, "rows": rows });
@@ -211,6 +259,23 @@ impl Desk {
     fn live() -> Self {
         let mut desk = Self::new();
         desk.greet("c1");
+        desk
+    }
+
+    /// Joins a host that keeps earlier requests and holds only the task, at revision 3.
+    fn remembering() -> Self {
+        let mut desk = Self::new();
+        let mut greeting = welcome(Door::Person);
+        if let HostFrame::Welcome { capabilities, .. } = &mut greeting {
+            capabilities.push(Capability {
+                id: "task.history".into(),
+                state: CapabilityState::Proven,
+            });
+        }
+        for frame in [greeting, state("c1", vec![task_row(5, 3)])] {
+            assert_eq!(desk.give(frame), Some(Observation::Updated));
+        }
+        assert_eq!(desk.sent(), ack("c1"));
         desk
     }
 
@@ -671,6 +736,176 @@ fn a_lookup_ends_once_whatever_the_host_answers() {
     let reason = Reason::Unexpected;
     let seen = desk.give(answer);
     assert_eq!(seen, Some(Observation::Ended { reason, lost }));
+}
+
+#[test]
+fn an_earlier_request_is_asked_for_and_answered_in_wire_frames() {
+    let mut desk = Desk::remembering();
+    let [(first, one), (second, two)] = [1, 2].map(|revision| {
+        let ticket = desk.session.lookup(past("t1", revision)).expect("queued");
+        let req = format!("{FIRST}-{revision}");
+        let args = json!({ "task": "t1", "revision": revision });
+        let expected = json!({
+            "t": "read", "req": req, "query": "task.request", "args": args, "limit": 1
+        });
+        let text = desk.port.frames.try_recv().expect("a frame");
+        assert_eq!(text, canonical(&expected).expect("canonical JSON"));
+        (ticket, req)
+    });
+
+    // The host may answer in any order. No row means that this revision was not kept.
+    let text = "<b>Keep</b> \u{202e}slugs\0\n\tcaf\u{e9} ";
+    let seen = desk.give(rows(&two, &[request_row("t1", 2, text)], None));
+    let (ticket, found) = (second, kept(2, Some(text)));
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+    let seen = desk.give(rows(&one, &[], None));
+    let (ticket, found) = (first, kept(1, None));
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+
+    // The current request and the largest one arrive the same way.
+    for text in ["x".repeat(MAX_TEXT_BYTES), "\u{85}".into()] {
+        let ticket = desk.session.lookup(past("t1", 3)).expect("queued");
+        let reply = rows(&request(desk.sent()), &[request_row("t1", 3, &text)], None);
+        let found = kept(3, Some(&text));
+        let seen = desk.give(reply);
+        assert_eq!(seen, Some(Observation::Found { ticket, found }));
+    }
+}
+
+#[test]
+fn an_earlier_request_that_breaks_the_contract_is_dropped_whole() {
+    let good = || request_row("t1", 2, "x");
+    let mut answers = vec![
+        (vec![good(), request_row("t2", 2, "x")], None),
+        (vec![good()], Some("more")),
+        (vec![], Some("more")),
+        // Complete rows that answer another question.
+        (vec![request_row("t1", 1, "x")], None),
+        (vec![request_row("t2", 2, "x")], None),
+        (vec![source_row("src/a.rs", "x")], None),
+    ];
+    for (field, value) in [
+        ("table", json!("task")),
+        ("id", json!("T1")),
+        ("rev", json!(0)),
+        ("rev", json!(3)),
+        ("row", json!({})),
+        ("row", json!({ "text": "x" })),
+        ("row", json!({ "revision": 2 })),
+        ("row", json!({ "revision": 3, "text": "x" })),
+        ("row", json!({ "revision": -2, "text": "x" })),
+        ("row", json!({ "revision": "2", "text": "x" })),
+        ("row", json!({ "revision": null, "text": "x" })),
+        ("row", json!({ "revision": 2, "text": null })),
+        ("row", json!({ "revision": 2, "text": ["x"] })),
+        ("row", json!({ "revision": 2, "text": "x", "at": 1 })),
+    ] {
+        let mut row = good();
+        row[field] = value;
+        answers.push((vec![row], None));
+    }
+    let long = "x".repeat(MAX_TEXT_BYTES + 1);
+    let wide = format!("{}x", "\u{e9}".repeat(MAX_TEXT_BYTES / 2));
+    for text in ["", " \u{feff}\u{2028}\n", &long, &wide] {
+        answers.push((vec![request_row("t1", 2, text)], None));
+    }
+
+    let mut desk = Desk::remembering();
+    for (at, (listed, next)) in answers.into_iter().enumerate() {
+        let ticket = desk.session.lookup(past("t1", 2)).expect("queued");
+        let reply = rows(&request(desk.sent()), &listed, next);
+        let error = LookupError::Damaged;
+        let seen = desk.give(reply);
+        let expected = Some(Observation::LookupFailed { ticket, error });
+        assert_eq!(seen, expected, "answer {at}");
+    }
+    assert_eq!(desk.session.status(), Status::Live);
+    let ticket = desk.session.lookup(past("t1", 2)).expect("queued");
+    let reply = rows(&request(desk.sent()), &[good()], None);
+    let found = kept(2, Some("x"));
+    let seen = desk.give(reply);
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+}
+
+#[test]
+fn an_earlier_request_outlives_a_newer_one_but_not_its_task() {
+    let mut desk = Desk::remembering();
+    let ask = |desk: &mut Desk| {
+        let ticket = desk.session.lookup(past("t1", 2)).expect("queued");
+        (ticket, request(desk.sent()))
+    };
+    let answer = |req: &str| rows(req, &[request_row("t1", 2, "x")], None);
+
+    let (ticket, req) = ask(&mut desk);
+    let newer = task_change("c1", "c2", Some(task_row(6, 4)));
+    assert_eq!(desk.give(newer), Some(Observation::Updated));
+    assert_eq!(desk.sent(), ack("c2"));
+    let found = kept(2, Some("x"));
+    let seen = desk.give(answer(&req));
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+
+    let (ticket, req) = ask(&mut desk);
+    let removed = task_change("c2", "c3", None);
+    assert_eq!(desk.give(removed), Some(Observation::Updated));
+    assert_eq!(desk.sent(), ack("c3"));
+    let error = LookupError::Outdated(Rejection::TaskMissing);
+    let seen = desk.give(answer(&req));
+    assert_eq!(seen, Some(Observation::LookupFailed { ticket, error }));
+
+    // A complete state can also list the task without the revision that was asked for.
+    let restored = task_change("c3", "c4", Some(task_row(7, 2)));
+    assert_eq!(desk.give(restored), Some(Observation::Updated));
+    assert_eq!(desk.sent(), ack("c4"));
+    let (ticket, req) = ask(&mut desk);
+    let older = state("c5", vec![task_row(5, 1)]);
+    assert_eq!(desk.give(older), Some(Observation::Updated));
+    assert_eq!(desk.sent(), ack("c5"));
+    let error = LookupError::Outdated(Rejection::Changed);
+    let seen = desk.give(answer(&req));
+    assert_eq!(seen, Some(Observation::LookupFailed { ticket, error }));
+}
+
+#[test]
+fn an_earlier_request_that_cannot_be_asked_for_sends_nothing() {
+    // This host lists no capability, as every host did before it kept earlier requests.
+    let mut old = Desk::live();
+    let unavailable = Err(SendError::Rejected(Rejection::HistoryUnavailable));
+    assert_eq!(old.session.lookup(past("t1", 1)), unavailable);
+    assert!(old.port.frames.is_empty());
+    assert_eq!(old.session.status(), Status::Live);
+
+    let mut desk = Desk::remembering();
+    for (query, reason) in [
+        (past("t2", 1), Rejection::TaskMissing),
+        (past("t1", 0), Rejection::Changed),
+        (past("t1", 4), Rejection::Changed),
+    ] {
+        let rejected = Err(SendError::Rejected(reason));
+        assert_eq!(desk.session.lookup(query), rejected);
+    }
+    assert!(desk.port.frames.is_empty());
+
+    // It shares the room of every other lookup, and a lost connection reports it once.
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_LOOKUPS {
+        waiting.push(desk.session.lookup(past("t1", 1)).expect("queued"));
+    }
+    assert_eq!(desk.session.lookup(past("t1", 1)), Err(SendError::Busy));
+    let declined = HostFrame::Refused {
+        req: request(desk.sent()),
+        code: "not_found".into(),
+        detail: "That is no longer on this host.".into(),
+    };
+    let error = LookupError::Refused {
+        code: "not_found".into(),
+        detail: "That is no longer on this host.".into(),
+    };
+    let ticket = waiting.remove(0);
+    let refusal = Some(Observation::LookupFailed { ticket, error });
+    assert_eq!(desk.give(declined), refusal);
+    assert_eq!(desk.session.disconnect().lookups, waiting);
+    let offline = Err(SendError::Offline);
+    assert_eq!(desk.session.lookup(past("t1", 1)), offline);
 }
 
 #[test]

@@ -472,14 +472,38 @@ fn reading(path: &str) -> Lookup {
     }
 }
 
+fn past(task: &str, revision: u64) -> Lookup {
+    Lookup::Request {
+        task: task.into(),
+        revision,
+    }
+}
+
+fn asked(model: &Model, query: &Lookup) -> Result<Value, Rejection> {
+    let frame = model.lookup("r1".into(), query)?;
+    let text = encode_client(&frame).expect("a valid frame");
+    Ok(serde_json::from_str(&text).expect("JSON"))
+}
+
+/// A view of task t1 at revision 3 without any repository. `state` is what the host says about its
+/// history.
+fn remembering(door: Door, state: CapabilityState) -> Model {
+    let mut greeting = welcome("e1", door);
+    let HostFrame::Welcome { capabilities, .. } = &mut greeting else {
+        panic!("not a welcome");
+    };
+    let id = "task.history".into();
+    capabilities.push(Capability { id, state });
+    let mut model = Model::default();
+    assert_eq!(send(&mut model, greeting), Ok(None));
+    let rows = vec![task("t1", 5, json!({ "revision": 3, "updated": 3 }))];
+    assert_eq!(send(&mut model, snapshot("c1", 0, 1, rows)), acked("c1"));
+    model
+}
+
 #[test]
 fn a_lookup_names_the_commit_on_screen() {
     let mut model = live(Door::Person);
-    let asked = |model: &Model, query: &Lookup| -> Result<Value, Rejection> {
-        let frame = model.lookup("r1".into(), query)?;
-        let text = encode_client(&frame).expect("a valid frame");
-        Ok(serde_json::from_str(&text).expect("JSON"))
-    };
     let filter = "x".repeat(MAX_FILTER_BYTES);
     let args = json!({ "repo": "orchard", "base": BASE, "filter": filter });
     let frame = json!({
@@ -518,6 +542,73 @@ fn a_lookup_names_the_commit_on_screen() {
     assert_eq!(model.check_lookup(&query), unavailable);
     model.disconnect();
     assert_eq!(asked(&model, &query), Err(Rejection::NotLive));
+}
+
+#[test]
+fn an_earlier_request_names_a_revision_of_a_listed_task() {
+    let mut model = remembering(Door::Person, CapabilityState::Proven);
+    for revision in [1, 3] {
+        let args = json!({ "task": "t1", "revision": revision });
+        let frame = json!({
+            "t": "read", "req": "r1", "query": "task.request", "args": args, "limit": 1
+        });
+        assert_eq!(asked(&model, &past("t1", revision)), Ok(frame));
+    }
+    for (query, reason) in [
+        (past("t9", 1), Rejection::TaskMissing),
+        (past("", 1), Rejection::TaskMissing),
+        (past("t1", 0), Rejection::Changed),
+        (past("t1", 4), Rejection::Changed),
+        (past("t1", u64::MAX), Rejection::Changed),
+    ] {
+        assert_eq!(asked(&model, &query), Err(reason));
+    }
+
+    // A newer revision leaves an earlier request as it was. A task that is gone takes it along.
+    let changes = vec![put(task("t1", 6, json!({ "revision": 4, "updated": 4 })))];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    for revision in [3, 4] {
+        assert_eq!(model.check_lookup(&past("t1", revision)), Ok(()));
+    }
+    let changes = vec![gone("t1")];
+    assert_eq!(send(&mut model, delta("c2", "c3", changes)), acked("c3"));
+    let missing = Err(Rejection::TaskMissing);
+    assert_eq!(model.check_lookup(&past("t1", 3)), missing);
+    model.disconnect();
+    assert_eq!(asked(&model, &past("t1", 3)), Err(Rejection::NotLive));
+}
+
+#[test]
+fn only_a_person_asks_and_only_a_host_that_keeps_history() {
+    let query = past("t1", 1);
+    let delegated = remembering(Door::Frame, CapabilityState::Proven);
+    assert_eq!(asked(&delegated, &query), Err(Rejection::PersonOnly));
+
+    // An older host does not list the capability at all.
+    let unavailable = Err(Rejection::HistoryUnavailable);
+    assert_eq!(asked(&live(Door::Person), &query), unavailable);
+    for state in [
+        CapabilityState::Absent,
+        CapabilityState::Detected,
+        CapabilityState::Configured,
+    ] {
+        let model = remembering(Door::Person, state);
+        assert_eq!(asked(&model, &query), unavailable);
+    }
+}
+
+#[test]
+fn an_earlier_request_can_be_logged_without_its_text() {
+    let answer = |text: Option<&str>| Found::Request {
+        task: "t1".into(),
+        revision: 2,
+        text: text.map(str::to_owned),
+    };
+    let (kept, dropped) = (answer(Some("private words")), answer(None));
+    assert_ne!(kept, dropped);
+    let logged = format!("{:?} {kept:?} {dropped:?}", past("t1", 2));
+    assert!(logged.contains("t1") && logged.contains("13") && logged.contains("None"));
+    assert!(!logged.contains("private"));
 }
 
 #[test]

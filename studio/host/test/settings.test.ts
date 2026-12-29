@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { MAX_SETTINGS_BYTES, parseSettings, readSettings, SettingsError } from "../src/settings.ts"
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-settings-")))
@@ -32,7 +32,7 @@ function problem(value: unknown): string {
 test("a small file gets safe defaults and nothing more", () => {
   const found = parseSettings(settings())
   expect(found).toMatchObject({ checks: [], reviewer: null, agents: [], port: null })
-  expect(found.repositories).toEqual([{ id: "orchard", name: "Orchard", path: orchard, folders: ["src/"], files: [], create: [] }])
+  expect(found.repositories).toEqual([{ id: "orchard", name: "Orchard", path: orchard, folders: ["src/"], files: [], create: [], checks: [] }])
   expect(found.models[0]).toMatchObject({
     unconfirmed: [], route: { id: "opus", provider: "anthropic", family: "opus", account: "Personal Max", effort: "xhigh" }
   })
@@ -109,6 +109,113 @@ test("no folder or file setting can leave the repository", () => {
       expect(problem(settings({ repositories: [repository({ [name]: [entry] })] }))).toStartWith(`settings.repositories[0].${name}[0] `)
     }
   }
+})
+
+// Checks on Cloudflare. No program below is ever started.
+
+const CONSENT = "send-listed-files-to-cloudflare"
+/** Puts a small program at this path and returns the path. */
+function install(path: string, mode = 0o700): string {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, "#!/bin/sh\nexit 1\n")
+  chmodSync(path, mode)
+  return path
+}
+const cfbox = install(join(root, "tools/cfbox"))
+const AT = "settings.repositories[0].checks"
+const item = (changes: Json = {}): Json => ({
+  id: "tests", runner: cfbox, run: ["bun", "--no-install", "test"], files: ["src/slug.ts", "tests/slug.test.ts"],
+  confirmed: CONSENT, ...changes
+})
+const checks = (...entries: readonly unknown[]): Json => settings({ repositories: [repository({ checks: entries })] })
+const commandIn = (value: Json) => parseSettings(value).repositories[0]?.checks[0]?.command
+
+test("a check is exact consent for one runner, one command and its listed files", () => {
+  // Without the list nothing is sent, even though the runner is installed.
+  expect(parseSettings(settings()).repositories[0]?.checks).toEqual([])
+  expect(parseSettings(checks(item())).repositories[0]?.checks).toEqual([{
+    id: "tests",
+    command: {
+      runner: cfbox, run: ["bun", "--no-install", "test"], files: ["src/slug.ts", "tests/slug.test.ts"], minutes: 5,
+      confirmed: CONSENT
+    }
+  }])
+  const files = Array.from({ length: 512 }, (_, index) => `src/file-${index}.ts`)
+  const run = ["bun", ...Array.from({ length: 31 }, (_, index) => `--define=a.b:${index}`)]
+  expect(commandIn(checks(item({ files, run, minutes: 30 })))).toMatchObject({ files, run, minutes: 30 })
+  expect(parseSettings(checks(...Array.from({ length: 6 }, (_, index) => item({ id: `t${index}` })))).repositories[0]?.checks).toHaveLength(6)
+
+  const minutes = "[0].minutes must be a whole number from 1 to 30"
+  const word = "must be one plain word without spaces or shell characters"
+  const exact = "[0].files[0] must be the exact relative path of one source file"
+  const cases: ReadonlyArray<readonly [Json, string]> = [
+    [{ id: "Tests" }, "[0].id must hold 1 to 40 lowercase letters, digits or hyphens"],
+    [{ id: "merge-markers" }, "[0].id is a name that Studio uses itself"],
+    [{ id: "model-review" }, "[0].id is a name that Studio uses itself"],
+    // These would widen what leaves this computer, and the older local checks had some of them.
+    ...["artifact", "cache", "copy", "credentials", "env", "folders", "read", "shell"].map((name): readonly [Json, string] =>
+      [{ [name]: "SECRET-VALUE" }, `[0].${name} is not a known setting`]),
+    ...[true, "yes", "", null, [CONSENT], "send-repository-to-cloudflare"].map((confirmed): readonly [Json, string] =>
+      [{ confirmed }, `[0].confirmed must be one of ${CONSENT}`]),
+    [{ run: "bun test" }, "[0].run must be a list of at most 32 entries"],
+    [{ run: [...run, "more"] }, "[0].run must be a list of at most 32 entries"],
+    [{ run: [] }, "[0].run must hold a program and then its arguments"],
+    ...["", "a b", "a;b", "a|b", "a&b", "a>b", "$(id)", "$HOME", "`id`", "a*", "a?", "~", "a\nb", "a\0b", "a'b", 'a"b', "a\\b", "{a,b}", "#a", "!a", "é",
+      "x".repeat(201), 7, null].map((entry): readonly [Json, string] => [{ run: ["bun", entry] }, `[0].run[1] ${word}`]),
+    [{ run: ["--artifact", "."] }, "[0].run[0] must name a program"],
+    [{ run: ["KEY=value", "bun"] }, "[0].run[0] must name a program"],
+    [{ files: "src/slug.ts" }, "[0].files must be a list of at most 512 entries"],
+    [{ files: [...files, "src/more.ts"] }, "[0].files must be a list of at most 512 entries"],
+    [{ files: [] }, "[0].files must list every file that the command needs"],
+    ...["", ".", "./", "src", "src/", "/etc/a.ts", "../a.ts", "src/../a.ts", "./src/a.ts", "src//a.ts", "src/*.ts", "src/**", "src/?.ts",
+      "src/[ab].ts", "src/{a,b}.ts", "!src/a.ts", "-a.ts", ".env", "src/.hidden.ts", ".git/config", "src/secrets.ts", "id_rsa.txt",
+      "node_modules/a.ts", "src\\a.ts", "src/a\n.ts", 7, null].map((entry): readonly [Json, string] => [{ files: [entry] }, exact]),
+    [{ files: ["src/a.ts", "src/a.ts"] }, "[0].files must not repeat an entry"],
+    [{ files: ["src/a.ts", "src/A.ts"] }, "[0].files must not repeat an entry"],
+    ...[0, 31, 1.5, -1, "5", null].map((value): readonly [Json, string] => [{ minutes: value }, minutes])
+  ]
+  for (const [change, message] of cases) expect([change, problem(checks(item(change)))]).toEqual([change, `${AT}${message}`])
+  for (const name of ["id", "runner", "run", "files", "confirmed"]) {
+    const partial = Object.fromEntries(Object.entries(item()).filter(([key]) => key !== name))
+    expect(problem(checks(partial))).toBe(`${AT}[0].${name} is missing`)
+  }
+  expect(problem(checks(item(), item()))).toBe(`${AT} must not repeat an entry`)
+  expect(problem(checks(...Array.from({ length: 7 }, (_, index) => item({ id: `t${index}` }))))).toBe(`${AT} must be a list of at most 6 entries`)
+})
+
+test("only an installed cfbox that no other user and no repository can change may carry a check", () => {
+  const refused = (runner: unknown, message: string): void => {
+    expect([runner, problem(checks(item({ runner })))]).toEqual([runner, `${AT}[0].runner ${message}`])
+  }
+  refused("cfbox", "must be an absolute path")
+  refused(7, "must be an absolute path")
+  refused(join(root, "SECRET-VALUE/cfbox"), "does not exist or cannot be opened")
+  const untrusted = "must be the installed cfbox program, as a file that only you or the system can change"
+  refused("/bin/sh", untrusted)
+  refused(install(join(root, "other/cfbox-next")), untrusted)
+  for (const mode of [0o720, 0o702, 0o600]) refused(install(join(root, `mode-${mode}/cfbox`), mode), untrusted)
+  mkdirSync(join(root, "folder/cfbox"), { recursive: true })
+  refused(join(root, "folder/cfbox"), untrusted)
+
+  // A link is followed once and here, so the permission names the real file and a new link changes nothing.
+  const linked = join(root, "linked")
+  mkdirSync(linked)
+  symlinkSync(cfbox, join(linked, "box"))
+  expect(commandIn(checks(item({ runner: join(linked, "box") })))?.runner).toBe(cfbox)
+  symlinkSync("/bin/sh", join(linked, "cfbox"))
+  refused(join(linked, "cfbox"), untrusted)
+
+  // A model can change files in every listed repository, so the runner is outside all of them.
+  const outside = "must be outside every repository"
+  const meadow = join(root, "meadow")
+  const inside = install(join(meadow, "tools/cfbox"))
+  symlinkSync(inside, join(linked, "inside"))
+  refused(install(join(orchard, "cfbox")), outside)
+  const both = (runner: string): Json => settings({
+    repositories: [repository({ checks: [item({ runner })] }), repository({ id: "meadow", path: meadow })]
+  })
+  for (const runner of [inside, join(linked, "inside")]) expect(problem(both(runner))).toBe(`${AT}[0].runner ${outside}`)
+  expect(problem(both(cfbox))).toBe("accepted")
 })
 
 test("an alternate model shares the account, the payer and the destination of the first choice", () => {

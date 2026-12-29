@@ -80,7 +80,7 @@ Reports never come from a client frame.
 
 A candidate is `{ digest, tree, diff, files }`. `digest` identifies the sealed change, `diff` and `files` refer to blobs, and `tree` is a Git object ID.
 
-A check is `consistent` when it passed but the candidate touched files that define it. A review may only report `passed` or `failed`.
+A passing check is `consistent` when the change touches a file that defines the check or a file that the check did not receive. The evidence log identifies the limitation. A review may only report `passed` or `failed`.
 
 ```report
 {"revision":1,"run":"a1","t":"acknowledge","task":"t1"}

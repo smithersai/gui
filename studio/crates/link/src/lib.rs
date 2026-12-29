@@ -99,7 +99,8 @@ pub enum Observation {
         ticket: Ticket,
         error: TextError,
     },
-    /// The complete answer. The repository was still at the commit that the lookup named.
+    /// The complete answer. The repository was still at the commit that the lookup named, or the
+    /// task was still listed with the revision.
     Found {
         ticket: Ticket,
         found: Found,
@@ -233,7 +234,8 @@ pub enum LookupError {
     Refused { code: String, detail: String },
     /// The answer does not fit the question or its own identities.
     Damaged,
-    /// The repository moved to another commit or became unavailable while the host was reading.
+    /// The repository moved to another commit or became unavailable while the host was reading, or
+    /// the task or its revision is no longer listed.
     Outdated(Rejection),
 }
 
@@ -483,7 +485,8 @@ impl Session {
         Ok(ticket)
     }
 
-    /// Asks for committed files of a repository at the commit in its current row.
+    /// Asks for committed files of a repository at the commit in its current row, or for one
+    /// earlier request of a listed task.
     ///
     /// Each ticket gets exactly one of [`Observation::Found`], [`Observation::LookupFailed`] or a
     /// place in [`Lost`]. A lookup changes nothing on the host, so it can always be asked again.

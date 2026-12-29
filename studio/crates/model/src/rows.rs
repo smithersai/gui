@@ -302,7 +302,7 @@ pub enum ProofKind {
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
     Passed,
-    /// The check passed, but the change touched files that define it.
+    /// The check passed with changed definitions or without every changed file.
     Consistent,
     Failed,
 }

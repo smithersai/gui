@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test"
 import problems from "../../protocol/problems.json"
 import type { ChangeErrorCode } from "../src/changes.ts"
+import type { CheckErrorCode } from "../src/checks.ts"
 import type { EnactErrorCode } from "../src/enact.ts"
 import type { EvidenceErrorCode } from "../src/evidence.ts"
 import type { FlowErrorCode } from "../src/flows.ts"
@@ -32,4 +33,14 @@ test("every code of the host has one cause and one next action", () => {
       expect(sentence, code).toMatch(/^[A-Z][^_\n]*[.]$/)
     }
   }
+})
+
+test("a check without a verdict says whether something may still run on Cloudflare", () => {
+  const every: Record<CheckErrorCode, true> = {
+    cancelled: true, check_input_missing: true, check_unavailable: true, check_unknown: true
+  }
+  for (const code of Object.keys(every)) expect(Object.keys(problems)).toContain(code)
+  expect(problems.check_unknown.what).toBe("Studio cannot confirm that a check on Cloudflare has ended.")
+  // Checks no longer run on this computer, so no sentence may explain how to repair one that does.
+  expect(Object.keys(problems).filter((code) => /sandbox|check_copy/.test(code))).toEqual([])
 })

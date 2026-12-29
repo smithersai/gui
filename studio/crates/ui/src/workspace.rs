@@ -9,6 +9,8 @@ use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful
 use std::collections::VecDeque;
 use studio_model::{ProofKind, Verdict};
 
+#[path = "past.rs"]
+mod past;
 #[path = "reader.rs"]
 pub(crate) mod reader;
 
@@ -55,6 +57,7 @@ pub(super) struct Workspace<T> {
     view: View,
     epoch: Option<String>,
     turns: VecDeque<Turn>,
+    earlier: Option<past::Earlier<T>>,
     details: ScrollHandle,
     output: Option<Output<T>>,
     file_focus: FocusHandle,
@@ -68,6 +71,7 @@ impl<T> Workspace<T> {
             view: View::Thread,
             epoch: None,
             turns: VecDeque::new(),
+            earlier: None,
             details: ScrollHandle::new(),
             output: None,
             file_focus: cx.focus_handle().tab_stop(true),
@@ -78,6 +82,7 @@ impl<T> Workspace<T> {
 
     pub fn close(&mut self) {
         self.view = View::Thread;
+        self.clear_request();
         self.output = None;
         self.details = ScrollHandle::new();
     }
@@ -120,6 +125,7 @@ impl<T> Workspace<T> {
             self.close();
             return;
         };
+        self.check_request(task, model);
         self.remember(task);
         let digest = task.candidate.as_ref().map(|c| &c.diff);
         if digest != place.reader.digest.as_ref() || place.reader.revision != Some(task.revision) {
@@ -244,6 +250,9 @@ impl<P: Port> WorkingPage<P> {
             }
             if view != View::Output {
                 self.workspace.output = None;
+            }
+            if view != View::Activity {
+                self.workspace.clear_request();
             }
             self.workspace.view = view;
             let focus = match view {
@@ -439,7 +448,7 @@ impl<P: Port> WorkingPage<P> {
             page = page.child(self.change(diff, wide, true, cx));
         } else {
             let content = match view {
-                View::Activity => self.activity(task),
+                View::Activity => self.activity(task, model, cx),
                 View::Evidence => self.results(task, model, cx),
                 _ => self.conversation(task, model, wide, cx),
             };
@@ -736,9 +745,10 @@ impl<P: Port> WorkingPage<P> {
         rows
     }
 
-    fn activity(&self, task: &Task) -> Div {
+    fn activity(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
         let mut list = column()
             .gap(px(12.))
+            .children(self.earlier_requests(task, model, cx))
             .child(label(format!("Current request · r{}", task.revision)))
             .child(div().child(words(&task.text)))
             .child(runs(task))
@@ -746,32 +756,6 @@ impl<P: Port> WorkingPage<P> {
             .child(code().child(words(format!("Base {}", task.plan.base))));
         if let Some(candidate) = &task.candidate {
             list = list.child(code().child(words(format!("Change {}", candidate.digest))));
-        }
-        let previous = self
-            .workspace
-            .turns
-            .iter()
-            .rev()
-            .filter(|turn| turn.task == task.id && turn.revision < task.revision);
-        for (index, turn) in previous.enumerate() {
-            if index == 0 {
-                list = list.child(label("Earlier requests seen in this window"));
-            }
-            let status = if turn.acknowledged {
-                "Worker acknowledged"
-            } else {
-                "No acknowledgement observed"
-            };
-            list = list.child(
-                column()
-                    .id(("earlier-turn", index))
-                    .border_t_1()
-                    .border_color(rgb(RULE))
-                    .pt(px(12.))
-                    .child(note(format!("r{} · {status}", turn.revision)))
-                    .child(div().child(words(&turn.request)))
-                    .children(turn.note.as_ref().map(|text| summary_of_model(text))),
-            );
         }
         list
     }

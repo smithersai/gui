@@ -51,7 +51,8 @@ use studio_wire::{
 };
 
 pub use lookup::{
-    Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES, MAX_SOURCE_BYTES, is_path,
+    Found, HISTORY_CAPABILITY, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
+    MAX_SOURCE_BYTES, is_path,
 };
 pub use problems::Problem;
 use rows::Record;
@@ -117,11 +118,12 @@ impl std::error::Error for Fault {}
 pub enum Rejection {
     /// The view is not [`Status::Live`].
     NotLive,
-    /// The connection is delegated, and only a person may confirm or read files.
+    /// The connection is delegated, and only a person may confirm, read files or read requests.
     PersonOnly,
     /// The task is not listed.
     TaskMissing,
-    /// The revision, base, candidate or decision subject is no longer the selected one.
+    /// The revision, base, candidate or decision subject is no longer the selected one. A lookup
+    /// also gets this for a revision that the task does not have.
     Changed,
     /// The selected decision is not open.
     DecisionClosed,
@@ -141,6 +143,8 @@ pub enum Rejection {
     FilterTooLong,
     /// The path does not pass [`is_path`].
     PathInvalid,
+    /// The host does not list [`HISTORY_CAPABILITY`] as proven.
+    HistoryUnavailable,
 }
 
 impl fmt::Display for Rejection {
@@ -159,6 +163,7 @@ impl fmt::Display for Rejection {
             Self::TextTooLong => "This request is longer than 16 KiB.",
             Self::FilterTooLong => "This filter is too long. Use fewer letters.",
             Self::PathInvalid => "This is not a file in the repository.",
+            Self::HistoryUnavailable => "This host does not keep earlier requests.",
         })
     }
 }
@@ -461,7 +466,8 @@ impl Model {
     /// Builds the frame for a lookup, or says why the current rows rule it out.
     ///
     /// A host that cannot answer refuses it with `unknown_tag`. One that can lists `repo.read` as
-    /// proven, which [`capability`](Self::capability) reports.
+    /// proven, which [`capability`](Self::capability) reports. Earlier requests need
+    /// [`HISTORY_CAPABILITY`] instead, and a host without it is not asked at all.
     pub fn lookup(&self, req: String, query: &Lookup) -> Result<ClientFrame, Rejection> {
         if !self.is_live() {
             return Err(Rejection::NotLive);
@@ -485,6 +491,13 @@ impl Model {
                 let args = json!({ "repo": repo, "base": base, "path": path });
                 ("repo.text", args, 1)
             }
+            Lookup::Request { task, revision } => {
+                if self.capability(HISTORY_CAPABILITY) != CapabilityState::Proven {
+                    return Err(Rejection::HistoryUnavailable);
+                }
+                let args = json!({ "task": task, "revision": revision });
+                ("task.request", args, 1)
+            }
         };
         Ok(ClientFrame::Read {
             req,
@@ -494,10 +507,23 @@ impl Model {
         })
     }
 
-    /// Whether the repository is still ready at the commit that a lookup names. Ask again before
-    /// using an answer, because the repository can move while the host reads.
+    /// Whether the repository is still ready at the commit that a lookup names, or the task is
+    /// still listed with the revision. Ask again before using an answer, because the rows can
+    /// change while the host reads. A newer revision does not outdate an earlier request, which
+    /// never changes.
     pub fn check_lookup(&self, query: &Lookup) -> Result<(), Rejection> {
-        self.check_base(query.repo(), query.base())
+        match query {
+            Lookup::Files { repo, base, .. } | Lookup::Text { repo, base, .. } => {
+                self.check_base(repo, base)
+            }
+            Lookup::Request { task, revision } => {
+                let newest = self.task(task).ok_or(Rejection::TaskMissing)?.revision;
+                if !(1..=newest).contains(revision) {
+                    return Err(Rejection::Changed);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn check_base(&self, repo: &str, base: &str) -> Result<(), Rejection> {

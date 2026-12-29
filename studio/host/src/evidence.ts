@@ -69,8 +69,8 @@ export interface SealedEvidence {
   readonly revision: number
   readonly work: Work
   readonly candidate: Candidate
-  /** Exact changed paths, sorted. */
-  readonly paths: readonly string[]
+  /** What happened to each changed path, sorted by path. */
+  readonly files: ReadonlyArray<{ readonly change: string; readonly path: string }>
 }
 
 export type EvidenceErrorCode =
@@ -129,7 +129,7 @@ const DIFF_HEADER = "diff --git "
 const REGULAR_MODES: ReadonlySet<string> = new Set(["100644", "100755"])
 const CHANGES: readonly unknown[] = ["added", "deleted", "modified", "retyped"]
 const NO_FILE = "none"
-const SUMMARY_LINE = /^(?:added|deleted|modified) (?:none|\d{6}) (?:none|\d{6}) \+\d+ -\d+ (.+)$/
+const SUMMARY_LINE = /^(added|deleted|modified) (?:none|\d{6}) (?:none|\d{6}) \+\d+ -\d+ (.+)$/
 /** Printable ASCII without the space, the double quote and the backslash. */
 const PLAIN_PATH = /^[!#-[\]-~]+$/
 /** Characters that a reader cannot see, such as controls and direction overrides. */
@@ -235,7 +235,7 @@ export class EvidenceStore {
         revision: row.revision,
         work: { project: row.project, workId: row.work },
         candidate: candidateOf(row),
-        paths: readPaths(files)
+        files: readFiles(files)
       }
     })
   }
@@ -440,7 +440,6 @@ function isChangedFile(value: unknown): value is ChangedFile {
     (lines === null || (isObject(lines) && isCount(lines.added) && isCount(lines.deleted)))
 }
 
-
 /** The diff must be text and must show every changed file exactly once. */
 function requireReadable(patch: Uint8Array, files: number): void {
   if (patch.length > LIMITS.blobBytes) throw new EvidenceError("too_large")
@@ -479,13 +478,13 @@ function quotePath(path: string): string {
 }
 
 /** Recovers the exact paths from a stored summary, so no second copy can disagree with it. */
-function readPaths(summary: Uint8Array): string[] {
+function readFiles(summary: Uint8Array): Array<{ change: string; path: string }> {
   const text = decode(summary)
   if (text === null) throw new EvidenceError("corrupt")
   return text.slice(0, -1).split("\n").map((line) => {
-    const name = SUMMARY_LINE.exec(line)?.[1] ?? ""
+    const [, change = "", name = ""] = SUMMARY_LINE.exec(line) ?? []
     const path: unknown = name.startsWith('"') ? JSON.parse(name) : name
     if (typeof path !== "string" || path === "") throw new EvidenceError("corrupt")
-    return path
+    return { change, path }
   })
 }

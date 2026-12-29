@@ -28,7 +28,11 @@
  *   valid plan is the first proof that the request was read. Only then is the run acknowledged.
  * - A request with source references narrows its attempt to exactly those approved files, and nothing
  *   can be created. A reference that does not hold ends the attempt before any model. See context.ts.
- * - A check reads the sealed diff inside this process. It never runs repository code.
+ * - The merge marker check reads the sealed diff inside this process. A check that a person listed sends
+ *   only its listed files, as they are in the sealed tree, to Cloudflare and runs its command there. No
+ *   command of a project ever runs on this computer. See checks.ts.
+ * - A passing command counts as "consistent" and not as "passed" when the change edits how the check
+ *   works, or edits a file that the check did not get. Its log names the reason.
  * - A review sends the request and the sealed diff to one approved reviewer. Only an exact final
  *   verdict for the candidate counts. Anything else ends the run without a result.
  * - Apply records the commit in the evidence store and in the ledger before it creates the branch.
@@ -36,14 +40,16 @@
  *
  * How a launch without a result ends
  * - "ended" means that nothing is running and no result will come.
- * - "unknown" means that a prompt may have been sent without a proven answer, or that a branch may
- *   exist. This includes a stop that interrupts a sent prompt. Nothing here tries again.
+ * - "unknown" means that a prompt may have been sent without a proven answer, that a branch may exist, or
+ *   that a check may still run on Cloudflare. This includes a stop that interrupts a sent prompt.
+ *   Nothing here tries again.
  * - Codes are fixed words. Paths, prompts, replies and system messages never leave this module.
  *
  * After a restart
  * - Open with the same grant and folders. The workspace offers unfinished launches again.
  * - For an unknown attempt or review, confirm that its worker process is gone. For an unknown Apply,
- *   compare the branch with `evidence.planned(launch)`. Then call `workspace.reconcile`.
+ *   compare the branch with `evidence.planned(launch)`. Then call `workspace.reconcile`. An unknown
+ *   command check stays unknown, because a missing process here does not end a job on Cloudflare.
  *
  * What stays on disk
  * - `stateDir` keeps every attempt checkout, including refused ones, and the digest of the grant.
@@ -55,6 +61,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { link, open, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import type { CatalogOptions } from "./catalog.ts"
+import { type CheckCommand, CheckError, type CheckErrorCode, commandSpec, redefines, runCheck } from "./checks.ts"
 import {
   CHANGE_LIMITS, ChangeError, type Plan as ChangePlan, isFolder, isSourcePath, isWithin, SourceChange
 } from "./changes.ts"
@@ -100,10 +107,12 @@ export interface RouteGrant {
   readonly alternates?: readonly string[]
 }
 
-/** `spec` is the digest that the operator approved. Take it from MERGE_MARKERS or `reviewSpec`. */
+/** `spec` is the digest that the operator approved. Take it from MERGE_MARKERS, `reviewSpec` or `commandSpec`. */
 export type RequirementGrant =
   | { readonly kind: "check"; readonly id: string; readonly spec: string }
   | { readonly kind: "review"; readonly id: string; readonly spec: string; readonly route: string }
+  /** The digest covers the runner, the words, every file, the limit and the confirmation. It runs only for its repository. */
+  | { readonly kind: "command"; readonly id: string; readonly spec: string; readonly repo: string; readonly command: CheckCommand }
 
 /** Everything the operator approved, as plain data. */
 export interface Grant {
@@ -118,7 +127,7 @@ export interface EnactOptions {
   readonly grant: Grant
   /** A granted route without its exact worker stays closed. */
   readonly workers: readonly TextWorker[]
-  readonly git: Pick<GitWorkspaces, "inspect" | "prepare" | "tracked" | "seal" | "commit" | "apply">
+  readonly git: Pick<GitWorkspaces, "inspect" | "prepare" | "tracked" | "seal" | "commit" | "apply" | "export">
   /** The folder that was given to GitWorkspaces.open. */
   readonly stateDir: string
   readonly evidence: EvidenceStore
@@ -128,6 +137,8 @@ export interface EnactOptions {
   readonly now?: () => number
   /** Receives one record when a call to a model client ends. It is for the log, and its failure changes nothing. */
   readonly onRequest?: (request: ModelRequest) => void
+  /** Replaces the way to Cloudflare. Tests use this and the product never does. */
+  readonly runCheck?: typeof runCheck
 }
 
 export interface Enactment {
@@ -159,6 +170,7 @@ export type EnactErrorCode =
   | ContextErrorCode
   | WorkerErrorCode
   | GitErrorCode
+  | CheckErrorCode
 
 type Ending = "ended" | "unknown"
 
@@ -177,8 +189,13 @@ export class EnactError extends Error {
 
 type Check = Extract<Launch, { flow: "check" }>
 type Review = Extract<Launch, { flow: "review" }>
-type Requirement = Plan["requirements"][number]
-type Verdict = "passed" | "failed"
+/** A requirement as tasks see it, with the repository and the command that it belongs to. */
+interface Granted {
+  readonly requirement: Plan["requirements"][number]
+  readonly repo: string | null
+  readonly command: CheckCommand | null
+}
+type Verdict = "passed" | "consistent" | "failed"
 
 /** An approved route together with the one worker that serves exactly it. */
 interface Seat {
@@ -277,7 +294,8 @@ export function envelopeOf({ author, repos, requirements = [], routes }: Grant):
     // Without alternates this is the older form, so work that was sealed before keeps its permission.
     sorted(routes.map(({ alternates = [], role, route }) =>
       [role, factsOf(route), ...(alternates.length === 0 ? [] : [alternates])])),
-    sorted(requirements.map((item) => [item.kind, item.id, item.spec, item.kind === "review" ? item.route : null])),
+    sorted(requirements.map((item) => [item.kind, item.id, item.spec,
+      item.kind === "review" ? item.route : item.kind === "command" ? item.repo : null])),
     [author.name, author.email]
   ]))
 }
@@ -286,10 +304,11 @@ export function envelopeOf({ author, repos, requirements = [], routes }: Grant):
 export async function openEnactment(options: EnactOptions): Promise<Enactment> {
   const { baseOf, evidence, git, onRequest, stateDir, workers } = options
   const now = options.now ?? Date.now
+  const send = options.runCheck ?? runCheck
   // A private copy, so a later change to the caller's object cannot widen the permission.
   const grant = structuredClone(options.grant)
-  const requirements = requirementsOf(grant)
-  const plans = plansOf(grant, requirements)
+  const granted = grantedOf(grant)
+  const plans = plansOf(grant, granted)
   const envelope = envelopeOf(grant)
   await pin(stateDir, envelope)
   const entered = new Set<string>()
@@ -372,11 +391,13 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     return found
   }
 
-  function requireRequirement(launch: Check | Review): void {
-    const granted = requirements.some((item) =>
+  function requireRequirement(launch: Check | Review): Granted {
+    const found = granted.find(({ repo, requirement: item }) =>
       item.kind === launch.flow && item.id === launch.requirement && item.spec === launch.spec &&
+      (repo === null || repo === launch.repo) &&
       (item.kind === "check" || (launch.flow === "review" && item.route.id === launch.route)))
-    if (!granted) throw new EnactError("not_granted")
+    if (found === undefined) throw new EnactError("not_granted")
+    return found
   }
 
   async function requireBase({ project }: RepoGrant, { base }: Launch): Promise<void> {
@@ -390,8 +411,8 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     const { project, workId } = found.work
     if (project !== repo.project || !workId.startsWith(`${envelope}/`)) throw new EnactError("envelope_changed")
     const { create, files, folders = [] } = repo
-    const granted = new Set([...files, ...create])
-    if (!found.paths.every((path) => granted.has(path) || isWithin(path, folders))) {
+    const allowed = new Set([...files, ...create])
+    if (!found.files.every(({ path }) => allowed.has(path) || isWithin(path, folders))) {
       throw new EnactError("outside_scope")
     }
     return found
@@ -446,7 +467,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
       () => git.tracked(repo.project, launch.base)
     )
     // A revision starts from the base again, so an earlier edit outside the references would be lost.
-    if (cited !== null && seed !== null && !seed.paths.every((path) => cited.includes(path))) {
+    if (cited !== null && seed !== null && !seed.files.every(({ path }) => cited.includes(path))) {
       throw new ContextError("reference_incomplete")
     }
 
@@ -489,10 +510,28 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     return { t: "candidate", task, revision, run, candidate: evidence.seal(launch, work, snapshot) }
   }
 
-  function check(launch: Check): TerminalReport {
+  async function check(launch: Check, signal: AbortSignal): Promise<TerminalReport> {
     const repo = repoFor(launch)
-    requireRequirement(launch)
-    const added = addedLines(diffOf(named(repo, launch)))
+    const { command } = requireRequirement(launch)
+    const found = named(repo, launch)
+    if (command !== null) {
+      const { project } = repo
+      const { lines, verdict } = await send({ command, git, project, tree: launch.tree, stateDir, signal })
+      const redefined = redefines(found.files, command.run)
+      const unsent = found.files.map(({ path }) => path).filter((path) => !command.files.includes(path))
+      // A full pass needs a check that the change left alone and that got every changed file.
+      const weaker = verdict === "passed" && (redefined || unsent.length > 0)
+      return proved(launch, weaker ? "consistent" : verdict, `Command of ${launch.requirement}`, [
+        ...(redefined ? ["The change also edits how this check works, so a pass proves less."] : []),
+        ...(unsent.length === 0 ? [] : ["The check did not get these changed files, so a pass proves less."]),
+        ...unsent,
+        `Sent to Cloudflare for at most ${command.minutes} minutes, and nothing else from the repository:`,
+        ...command.files,
+        "",
+        ...lines
+      ])
+    }
+    const added = addedLines(diffOf(found))
     const marked = added.filter(({ text }) => MARKER.test(text))
     return proved(launch, marked.length === 0 ? "passed" : "failed", MERGE_MARKERS.title, [
       `${added.length} added lines read, ${marked.length} with a marker`,
@@ -561,7 +600,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     resolve: ({ base, repo, route }) => {
       const plan = plans.find((item) => item.repo === repo && item.route.id === route)
       if (plan === undefined || base !== baseOf(repo)) return null
-      const reviewers = requirements.flatMap((item) => (item.kind === "review" ? [item.route.id] : []))
+      const reviewers = plan.requirements.flatMap((item) => (item.kind === "review" ? [item.route.id] : []))
       const served = [route, ...reviewers].every((id) =>
         grant.routes.some((item) => item.route.id === id && workerFor(item.route) !== null))
       return served ? { ...plan, base } : null
@@ -576,7 +615,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
           case "attempt":
             return await attempt(launch, signal, channel)
           case "check":
-            return check(launch)
+            return await check(launch, signal)
           case "review":
             return await review(launch, signal)
           case "apply":
@@ -690,6 +729,8 @@ function requireActive(signal: AbortSignal): void {
 function settled({ run, task }: Launch, error: unknown): TerminalReport {
   const report = (outcome: Ending, code: string): TerminalReport => ({ t: "settled", task, run, outcome, code })
   if (error instanceof EnactError) return report(error.outcome, error.code)
+  // Only this code says that a job may still run on Cloudflare. After the others nothing does.
+  if (error instanceof CheckError) return report(error.code === "check_unknown" ? "unknown" : "ended", error.code)
   if (
     error instanceof ChangeError || error instanceof ContextError || error instanceof GitError ||
     error instanceof EvidenceError
@@ -752,7 +793,7 @@ function addedLines(diff: string): AddedLine[] {
 }
 
 /** The verdict comes last, so a reply that was cut short can never pass. */
-function readVerdict(reply: string, candidate: string): { verdict: Verdict; findings: string } {
+function readVerdict(reply: string, candidate: string): { verdict: "passed" | "failed"; findings: string } {
   if (!reply.isWellFormed() || Buffer.byteLength(reply) > REVIEW_BYTES) throw new EnactError("bad_review")
   const lines = reply.trim().split(/\r?\n/)
   const [, verdict, subject] = VERDICT.exec(lines.pop() ?? "") ?? []
@@ -764,27 +805,33 @@ function readVerdict(reply: string, candidate: string): { verdict: Verdict; find
 }
 
 /** Accepts only definitions that this build enacts, under the exact digest that was approved. */
-function requirementsOf({ requirements = [], routes }: Grant): Requirement[] {
-  return requirements.map((item): Requirement => {
+function grantedOf({ repos, requirements = [], routes }: Grant): Granted[] {
+  return requirements.map((item): Granted => {
     const { id, spec } = item
     if (item.kind === "check") {
       if (spec !== MERGE_MARKERS.spec) throw new EnactError("invalid_grant")
-      return { kind: "check", id, spec }
+      return { requirement: { kind: "check", id, spec }, repo: null, command: null }
+    }
+    if (item.kind === "command") {
+      if (spec !== commandSpec(item.command) || !repos.some((repo) => repo.id === item.repo)) throw new EnactError("invalid_grant")
+      return { requirement: { kind: "check", id, spec }, repo: item.repo, command: item.command }
     }
     const route = routes.find((other) => other.role === "review" && other.route.id === item.route)?.route
     if (route === undefined || spec !== reviewSpec(route)) throw new EnactError("invalid_grant")
-    return { kind: "review", id, spec, route: { id: route.id, provider: route.provider } }
+    return {
+      requirement: { kind: "review", id, spec, route: { id: route.id, provider: route.provider } }, repo: null, command: null
+    }
   })
 }
 
 /** Lists every plan that a person can choose, still without its base. Paths and files are checked later. */
-function plansOf({ author, repos, routes }: Grant, requirements: Requirement[]): Plan[] {
+function plansOf({ author, repos, routes }: Grant, granted: readonly Granted[]): Plan[] {
   const plans = repos.flatMap(({ id }) =>
     routes.filter(({ role }) => role !== "review").map(({ route }): Plan => ({
       repo: id,
       base: NO_BASE,
       route: { id: route.id, provider: route.provider },
-      requirements
+      requirements: granted.filter(({ repo }) => repo === null || repo === id).map(({ requirement }) => requirement)
     })))
   const valid = plans.every((plan) => isPlan(plan)) &&
     isUnique(repos.map(({ id }) => id)) &&

@@ -7,10 +7,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { taskBranch } from "../src/branch.ts"
 import { AUTO_BRANCH } from "../src/catalog.ts"
+import { type CheckCommand, CheckError, commandSpec } from "../src/checks.ts"
 import { CodexFailure, type CodexFailureCode } from "../src/codex.ts"
 import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
 import {
-  type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, reviewSpec
+  type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec
 } from "../src/enact.ts"
 import { type Apply, type Attempt, EvidenceStore } from "../src/evidence.ts"
 import type { TerminalReport } from "../src/flows.ts"
@@ -904,6 +905,114 @@ test("state and evidence made under one grant refuse every other grant", async (
   }
 })
 
+test("a listed command judges only its own repository, under the exact digest that was approved", async () => {
+  const f = await fixture()
+  const both = ["src/slug.ts", "src/slug.test.ts"]
+  /** The last word tells the scripted runner how to end. No program with this path exists. */
+  const commandOf = (word: string, changes: Partial<CheckCommand> = {}): CheckCommand => ({
+    runner: join(f.root, "tools/cfbox"), run: ["bun", "run", word], files: both, minutes: 5,
+    confirmed: "send-listed-files-to-cloudflare", ...changes
+  })
+  const listed = (id: string, command: CheckCommand, repo = "orchard"): RequirementGrant =>
+    ({ kind: "command", id, repo, command, spec: commandSpec(command) })
+  const commands = {
+    passes: commandOf("passes"), partial: commandOf("passes", { files: ["src/slug.test.ts"] }), breaks: commandOf("breaks"),
+    absent: commandOf("absent"), short: commandOf("short"), stopped: commandOf("stopped"), lost: commandOf("lost"),
+    crashes: commandOf("crashes")
+  }
+  type Runner = NonNullable<EnactOptions["runCheck"]>
+  const seen: Array<Parameters<Runner>[0]> = []
+  const runCheck: Runner = async (options) => {
+    seen.push(options)
+    switch (options.command.run.at(-1)) {
+      case "breaks": return { verdict: "failed", lines: ["1 fail"] }
+      case "absent": throw new CheckError("check_unavailable")
+      case "short": throw new CheckError("check_input_missing")
+      case "stopped": throw new CheckError("cancelled")
+      case "lost": throw new CheckError("check_unknown")
+      case "crashes": throw new Error("private words")
+      default: return { verdict: "passed", lines: ["1 pass"] }
+    }
+  }
+  const meadow = join(f.root, "meadow")
+  mkdirSync(meadow)
+  const grant: Grant = {
+    ...f.grant,
+    repos: [...f.grant.repos, { id: "meadow", project: meadow, files: ["src/slug.ts"], create: [] }],
+    // Two repositories may use the same name for different commands.
+    requirements: [...Object.entries(commands).map(([id, command]) => listed(id, command)), listed("passes", commands.breaks, "meadow")]
+  }
+  const { enactment, evidence, run } = await direct(f, { grant, runCheck })
+  const required = (repo: string) => enactment.resolve({ repo, base: f.base, route: "builder" })?.requirements
+  expect(required("orchard")?.map(({ id }) => id)).toEqual(Object.keys(commands))
+  expect(required("meadow")).toEqual([{ kind: "check", id: "passes", spec: commandSpec(commands.breaks) }])
+
+  const sealed = async (text: string) => {
+    const launch = attemptOf(f, { text })
+    return { launch, ...candidateOf(await run(launch)) }
+  }
+  const change = await sealed(TEXT)
+  const check = (id: keyof typeof commands, { digest, launch, tree } = change, changes: object = {}): Extract<Launch, { flow: "check" }> => ({
+    flow: "check", run: fresh("run"), task: launch.task, revision: 1, repo: "orchard", base: f.base, candidate: digest, tree,
+    requirement: id, spec: commandSpec(commands[id]), ...changes
+  })
+  const judged = async (id: keyof typeof commands, subject = change) => {
+    const report = await run(check(id, subject))
+    if (report.t !== "proved") throw new Error(`expected a verdict and got ${JSON.stringify(report)}`)
+    return { verdict: report.verdict, log: new TextDecoder().decode(evidence.read(report.log) ?? undefined) }
+  }
+  const before = fingerprint(f)
+  const sent = "Sent to Cloudflare for at most 5 minutes, and nothing else from the repository:"
+  const passed = await judged("passes")
+  expect(passed.verdict).toBe("passed")
+  expect(passed.log).toEndWith(`candidate ${change.digest}\nresult passed\n${sent}\n${both.join("\n")}\n\n1 pass\n`)
+  // The runner gets the approved command and the sealed tree, and nothing about the task or this host.
+  expect(seen).toHaveLength(1)
+  expect(seen[0]).toMatchObject({ command: commands.passes, project: f.project, tree: change.tree, stateDir: f.stateDir })
+  expect(Object.keys(seen[0] ?? {}).sort()).toEqual(["command", "git", "project", "signal", "stateDir", "tree"])
+  const broken = await judged("breaks")
+  expect(broken.verdict).toBe("failed")
+  expect(broken.log).toEndWith("\n\n1 fail\n")
+
+  // A pass is a weaker one when the check did not get the whole change, or when the change edits the tests.
+  const partial = await judged("partial")
+  expect(partial.verdict).toBe("consistent")
+  expect(partial.log).toContain(
+    `result consistent\nThe check did not get these changed files, so a pass proves less.\nsrc/slug.ts\n${sent}\nsrc/slug.test.ts\n`)
+  const tested = await judged("passes", await sealed("append src/slug.test.ts export const tested = true"))
+  expect(tested.verdict).toBe("consistent")
+  expect(tested.log).toContain("result consistent\nThe change also edits how this check works, so a pass proves less.\nSent to")
+
+  // Only a job that may still run is unknown. An error that nobody declared proves nothing either.
+  const settled = async (launched: Launch, outcome: "ended" | "unknown", code: string): Promise<void> => {
+    expect(await run(launched)).toEqual({ t: "settled", task: launched.task, run: launched.run, outcome, code })
+  }
+  await settled(check("absent"), "ended", "check_unavailable")
+  await settled(check("short"), "ended", "check_input_missing")
+  await settled(check("stopped"), "ended", "cancelled")
+  await settled(check("lost"), "unknown", "check_unknown")
+  await settled(check("crashes"), "unknown", "unexpected")
+  const calls = seen.length
+  await settled(check("passes", change, { spec: commandSpec(commands.breaks) }), "ended", "not_granted")
+  await settled(check("passes", change, { repo: "meadow" }), "ended", "not_granted")
+  await settled(check("passes", change, { tree: f.base }), "ended", "candidate_mismatch")
+  expect(seen).toHaveLength(calls)
+  expect(fingerprint(f)).toEqual(before)
+
+  // Every part of the consent is part of the permission, and a digest never stands for two of them.
+  const only = (item: RequirementGrant): Grant => ({ ...grant, requirements: [item] })
+  const { passes } = commands
+  const forms = [
+    listed("passes", passes), listed("passes", { ...passes, runner: join(f.root, "other/cfbox") }),
+    listed("passes", { ...passes, run: ["bun", "test"] }), listed("passes", { ...passes, files: ["src/slug.ts"] }),
+    listed("passes", { ...passes, minutes: 6 }), listed("passes", passes, "meadow"), listed("other", passes)
+  ]
+  expect(new Set(forms.map((item) => envelopeOf(only(item)))).size).toBe(forms.length)
+  for (const item of [{ ...listed("passes", passes), spec: hex("0") }, listed("passes", passes, "nowhere")]) {
+    await expect(direct(f, { grant: only(item) })).rejects.toThrow("invalid_grant")
+  }
+})
+
 test("stop refuses a late answer and holds a lost one as unknown", async () => {
   const f = await fixture()
   const app = await openApp(f)
@@ -1063,6 +1172,7 @@ test("a branch is planned before it exists and an unclear result is never repeat
     tracked: (project, commit) => f.git.tracked(project, commit),
     seal: (work) => f.git.seal(work),
     commit: (work, candidate, details) => f.git.commit(work, candidate, details),
+    export: (project, tree, folder) => f.git.export(project, tree, folder),
     apply: async (work, target) => {
       await f.git.apply(work, target)
       throw new GitError("timed_out")

@@ -14,13 +14,18 @@ fn main() {
 
 // Share the actual private binary view without exporting a production hook.
 #[cfg(target_os = "macos")]
+#[path = "welcome_fixture.rs"]
+mod fixture;
+
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod screens {
     include!("welcome.rs");
 
-    use gpui::{HeadlessAppContext, size};
+    use gpui::{AnyWindowHandle, HeadlessAppContext, size};
     use std::{path::Path, sync::Arc};
     use studio_composer::Selection;
+    use studio_ui::{Event, Microphone};
 
     fn plan() -> Plan {
         Plan {
@@ -44,18 +49,11 @@ mod screens {
         screen.allow_parking();
         screen.update(|cx| window::install_fonts(cx).unwrap());
         for (name, width, height) in [("wide", 1280., 810.), ("narrow", 390., 544.)] {
-            let (send, entered) = async_channel::bounded(1);
-            let home = "/Users/ada/Library/Application Support/Smithers Studio".into();
-            let handle = screen
-                .open_window(size(px(width), px(height)), |w, cx| {
-                    cx.new(|cx| Welcome::new(home, send, w, cx))
-                })
-                .unwrap();
-            let frame = |screen: &mut HeadlessAppContext, label: &str| {
+            let frame = |screen: &mut HeadlessAppContext, handle: AnyWindowHandle, label: &str| {
                 screen.run_until_parked();
-                handle.update(screen, |_, w, _| w.refresh()).unwrap();
+                screen.update_window(handle, |_, w, _| w.refresh()).unwrap();
                 screen.run_until_parked();
-                let pixels = screen.capture_screenshot(handle.into()).unwrap();
+                let pixels = screen.capture_screenshot(handle).unwrap();
                 assert!(
                     pixels.pixels().any(|p| p.0[0] < 128),
                     "empty {name}-{label}"
@@ -64,7 +62,31 @@ mod screens {
                 pixels.save(&file).unwrap();
                 println!("{}", file.display());
             };
-            frame(&mut screen, "open");
+            let home = PathBuf::from("/Users/ada/Library/Application Support/Smithers Studio");
+            let port = Rc::new(RefCell::new(super::fixture::Preview::new()));
+            let editor = screen
+                .open_window(size(px(width), px(height)), |w, cx| {
+                    cx.new(|cx| draft(home.clone(), port.clone(), w, cx))
+                })
+                .unwrap();
+            frame(&mut screen, editor.into(), "open");
+            port.borrow_mut().microphone = Microphone::Ready;
+            editor
+                .update(&mut screen, |page, w, cx| {
+                    page.observe(Event::Updated, w, cx)
+                })
+                .unwrap();
+            frame(&mut screen, editor.into(), "ready");
+            assert!(port.borrow().capture.is_none());
+            editor
+                .update(&mut screen, |_, w, _| w.remove_window())
+                .unwrap();
+            let (send, entered) = async_channel::bounded(1);
+            let handle = screen
+                .open_window(size(px(width), px(height)), |w, cx| {
+                    cx.new(|cx| Welcome::new(home, send, w, cx))
+                })
+                .unwrap();
             handle
                 .update(&mut screen, |page, _, cx| {
                     page.error =
@@ -72,7 +94,7 @@ mod screens {
                     cx.notify();
                 })
                 .unwrap();
-            frame(&mut screen, "error");
+            frame(&mut screen, handle.into(), "error");
             handle
                 .update(&mut screen, |page, w, cx| {
                     page.error = None;
@@ -80,7 +102,7 @@ mod screens {
                     page.reset_focus(w, cx);
                 })
                 .unwrap();
-            frame(&mut screen, "accounts");
+            frame(&mut screen, handle.into(), "accounts");
             handle
                 .update(&mut screen, |page, w, cx| {
                     page.toggle_login(w, cx);
@@ -93,21 +115,21 @@ mod screens {
                     cx.notify();
                 })
                 .unwrap();
-            frame(&mut screen, "selected");
+            frame(&mut screen, handle.into(), "selected");
             handle
                 .update(&mut screen, |page, _, cx| {
                     page.claude_profile = Some("/Users/ada/Profiles/max".into());
                     cx.notify();
                 })
                 .unwrap();
-            frame(&mut screen, "named");
+            frame(&mut screen, handle.into(), "named");
             handle
                 .update(&mut screen, |page, w, cx| {
                     page.review(w, cx);
                     assert!(!page.review.as_ref().unwrap().allowed());
                 })
                 .unwrap();
-            frame(&mut screen, "review");
+            frame(&mut screen, handle.into(), "review");
             handle
                 .update(&mut screen, |page, _, cx| {
                     let grants = page.review.as_mut().unwrap();
@@ -119,8 +141,8 @@ mod screens {
                     cx.notify();
                 })
                 .unwrap();
-            frame(&mut screen, "approved");
-            // Never call save or enter. The fixture cannot become a real setup.
+            frame(&mut screen, handle.into(), "approved");
+            // Never call save or finish. The fixture cannot become a real setup.
             assert!(entered.is_empty());
             handle
                 .update(&mut screen, |_, w, _| w.remove_window())

@@ -8,7 +8,16 @@
  *     "version": 1,
  *     "author": { "name": "Ada", "email": "ada@example.com" },
  *     "repositories": [
- *       { "id": "orchard", "name": "Orchard", "path": "/Users/ada/orchard", "folders": ["src/"] }
+ *       {
+ *         "id": "orchard", "name": "Orchard", "path": "/Users/ada/orchard", "folders": ["src/"],
+ *         "checks": [
+ *           {
+ *             "id": "tests", "runner": "/Users/ada/tools/cfbox", "run": ["bun", "--no-install", "test"],
+ *             "files": ["src/slug.ts", "tests/slug.test.ts"], "minutes": 5,
+ *             "confirmed": "send-listed-files-to-cloudflare"
+ *           }
+ *         ]
+ *       }
  *     ],
  *     "models": [
  *       {
@@ -23,13 +32,18 @@
  *     "agents": []
  *   }
  *
+ * The checks of a repository are optional, and nothing suggests or adds one. Each entry is the person's
+ * consent to send exactly its listed files to Cloudflare through a cfbox that is already installed.
+ * There is no setting for a folder, a pattern, a variable, a credential or a cache.
+ *
  * Every problem names the field and says what it must hold, so a person can fix the file without
  * reading this code. Unknown fields are refused, because a typo must not silently drop a limit.
  */
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
-import { isAbsolute } from "node:path"
+import { basename, isAbsolute, sep } from "node:path"
 import { PERMISSIONS, type Permission } from "./attachment.ts"
 import { isFolder, isSourcePath } from "./changes.ts"
+import type { CheckCommand } from "./checks.ts"
 import { CLAUDE_MAX_ROUTE, sharesBoundary, type WorkerRoute } from "./worker.ts"
 
 export const MAX_SETTINGS_BYTES = 256 * 1024
@@ -37,6 +51,17 @@ const MAX_ENTRIES = 32
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
 /** Agents wait at most this long before a person has to approve them again. */
 export const MAX_AGENT_HOURS = 24 * 7
+export const CHECK_LIMITS = { entries: 6, words: 32, wordBytes: 200, files: 512, usualMinutes: 5, mostMinutes: 30 } as const
+/** The words with which a person agrees that the listed files leave this computer. */
+export const CHECK_CONSENT = "send-listed-files-to-cloudflare"
+/** The only program that may carry a check to Cloudflare. */
+const RUNNER = "cfbox"
+/** Names of requirements that Studio defines itself. */
+const OWN_CHECKS = ["merge-markers", "model-review"] as const
+/** Characters without a meaning in any shell, so a word stays one word however it is passed on. */
+const PLAIN_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/
+/** A listed file is one exact name. These would look like a pattern or an option. */
+const NOT_EXACT = /[*?[\]{}!]|^-/
 
 /** What the operator confirms about each client, because no program can prove it. */
 export const CONFIRMATIONS = {
@@ -60,6 +85,8 @@ export interface RepositorySettings {
   readonly folders: readonly string[]
   readonly files: readonly string[]
   readonly create: readonly string[]
+  /** Commands that must pass on every change to this repository. They run on Cloudflare and never here. */
+  readonly checks: ReadonlyArray<{ readonly id: string; readonly command: CheckCommand }>
 }
 
 export interface ModelSettings {
@@ -160,8 +187,51 @@ function unique<T>(items: readonly T[], key: (item: T) => string, at: string): r
   return items
 }
 
+/** Returns the real file, so a link that moves later cannot put another program under this permission. */
+function runner(value: unknown, at: string): string {
+  const program = canonical(value, at)
+  const info = lstatSync(program, { throwIfNoEntry: false })
+  const isTrusted = info !== undefined && info.isFile() && (info.uid === 0 || info.uid === process.getuid?.()) &&
+    (info.mode & 0o022) === 0 && (info.mode & 0o111) !== 0
+  if (basename(program) !== RUNNER || !isTrusted) {
+    refuse(at, `must be the installed ${RUNNER} program, as a file that only you or the system can change`)
+  }
+  return program
+}
+
+/** One entry is the whole consent for one command, so nothing in it is guessed except the usual time limit. */
+function check(value: unknown, at: string): RepositorySettings["checks"][number] {
+  const item = fields(value, at, ["id", "runner", "run", "files", "confirmed"], ["minutes"])
+  const id = identifier(item.id, `${at}.id`)
+  if (OWN_CHECKS.some((name) => name === id)) refuse(`${at}.id`, "is a name that Studio uses itself")
+  const run = list(item.run, `${at}.run`, CHECK_LIMITS.words).map((entry, index) => {
+    if (typeof entry !== "string" || entry.length > CHECK_LIMITS.wordBytes || !PLAIN_WORD.test(entry)) {
+      refuse(`${at}.run[${index}]`, "must be one plain word without spaces or shell characters")
+    }
+    // An option would steer the runner, and a shell reads NAME=value as a variable.
+    if (index === 0 && /^-|=/.test(entry)) refuse(`${at}.run[0]`, "must name a program")
+    return entry
+  })
+  if (run.length === 0) refuse(`${at}.run`, "must hold a program and then its arguments")
+  const files = list(item.files, `${at}.files`, CHECK_LIMITS.files).map((entry, index) => {
+    if (typeof entry !== "string" || !isSourcePath(entry) || NOT_EXACT.test(entry)) {
+      refuse(`${at}.files[${index}]`, "must be the exact relative path of one source file")
+    }
+    return entry
+  })
+  if (files.length === 0) refuse(`${at}.files`, "must list every file that the command needs")
+  // Two spellings of one name would overwrite each other where the case of a letter does not count.
+  unique(files, (entry) => entry.normalize("NFKC").toLowerCase(), `${at}.files`)
+  const minutes = item.minutes === undefined ? CHECK_LIMITS.usualMinutes : item.minutes
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > CHECK_LIMITS.mostMinutes) {
+    refuse(`${at}.minutes`, `must be a whole number from 1 to ${CHECK_LIMITS.mostMinutes}`)
+  }
+  const confirmed = choice(item.confirmed, `${at}.confirmed`, [CHECK_CONSENT] as const)
+  return { id, command: { runner: runner(item.runner, `${at}.runner`), run, files, minutes, confirmed } }
+}
+
 function repository(value: unknown, at: string): RepositorySettings {
-  const item = fields(value, at, ["id", "name", "path"], ["folders", "files", "create"])
+  const item = fields(value, at, ["id", "name", "path"], ["folders", "files", "create", "checks"])
   const paths = (name: "create" | "files"): string[] =>
     list(item[name] ?? [], `${at}.${name}`, 256).map((entry, index) => {
       if (typeof entry !== "string" || !isSourcePath(entry)) {
@@ -180,9 +250,14 @@ function repository(value: unknown, at: string): RepositorySettings {
   if (folders.length + files.length + create.length === 0) {
     refuse(at, "must allow at least one folder or file, or no model can work in it")
   }
+  const id = identifier(item.id, `${at}.id`)
+  const name = text(item.name, `${at}.name`)
+  const project = canonical(item.path, `${at}.path`)
   return {
-    id: identifier(item.id, `${at}.id`), name: text(item.name, `${at}.name`), path: canonical(item.path, `${at}.path`),
-    folders, files, create
+    id, name, path: project, folders, files, create,
+    checks: unique(
+      list(item.checks ?? [], `${at}.checks`, CHECK_LIMITS.entries).map((entry, index) => check(entry, `${at}.checks[${index}]`)),
+      (entry) => entry.id, `${at}.checks`)
   }
 }
 
@@ -264,6 +339,14 @@ export function parseSettings(value: unknown): Settings {
   const models = list(root.models, "settings.models").map((item, index) => model(item, `settings.models[${index}]`))
   unique(repositories, ({ id }) => id, "settings.repositories")
   unique(repositories, (item) => item.path, "settings.repositories")
+  for (const [index, { checks }] of repositories.entries()) {
+    for (const [place, { command }] of checks.entries()) {
+      // A model can change files of any listed repository, and none of them may become the runner.
+      if (repositories.some((item) => command.runner.startsWith(item.path.endsWith(sep) ? item.path : item.path + sep))) {
+        refuse(`settings.repositories[${index}].checks[${place}].runner`, "must be outside every repository")
+      }
+    }
+  }
   unique(models, ({ route }) => route.id, "settings.models")
   for (const [index, { alternates, route }] of models.entries()) {
     for (const [place, id] of alternates.entries()) {

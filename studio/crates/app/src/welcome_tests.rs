@@ -1,4 +1,5 @@
 use super::*;
+
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 
 #[test]
@@ -41,7 +42,7 @@ fn a_malformed_login_never_means_use_a_default_account() {
 
 fn setup_window(
     cx: &mut TestAppContext,
-) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<Entry>) {
+) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<Outcome>) {
     let (send, receive) = async_channel::bounded(1);
     let (view, cx) = cx.add_window_view(|w, cx| Welcome::new(PathBuf::new(), send, w, cx));
     (view, cx, receive)
@@ -58,9 +59,9 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
 }
 
 #[gpui::test]
-fn canceling_the_native_picker_keeps_setup_available(cx: &mut TestAppContext) {
+fn cancelling_the_initial_picker_goes_directly_back_to_the_draft(cx: &mut TestAppContext) {
     let (view, cx, receive) = setup_window(cx);
-    press(cx, "enter");
+    view.update(cx, |p, cx| p.pick(Folder::Repository, cx));
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|options| {
         assert!(options.directories);
@@ -70,10 +71,10 @@ fn canceling_the_native_picker_keeps_setup_available(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     view.update(cx, |page, _| {
-        assert_eq!(page.pending, None);
+        assert_eq!(page.pending, Some(Pending::Returning));
         assert!(page.plan.is_none() && page.review.is_none() && page.error.is_none());
     });
-    assert!(receive.is_empty());
+    assert_eq!(receive.try_recv().unwrap(), Outcome::Cancelled);
 }
 
 #[gpui::test]
@@ -110,11 +111,11 @@ fn going_back_voids_consent_but_keeps_the_account_and_repository(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn skipping_setup_preserves_the_window_and_creates_no_settings(cx: &mut TestAppContext) {
+fn opening_a_local_draft_does_not_prompt_or_create_settings(cx: &mut TestAppContext) {
     use studio_app::{Host, Limits};
 
     cx.executor().allow_parking();
-    let home = std::env::temp_dir().join(format!("studio-skip-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("studio-draft-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
     let host = Host {
         home: home.clone(),
@@ -129,10 +130,14 @@ fn skipping_setup_preserves_the_window_and_creates_no_settings(cx: &mut TestAppC
     let mut visual = VisualTestContext::from_window(cx.windows()[0], cx);
     visual.simulate_accessibility_activation();
     visual.update(|w, _| w.activate_window());
-    activate(&mut visual, "Open a draft");
-    cx.run_until_parked();
+    assert!(!visual.did_prompt_for_paths());
+    assert!(!visual.has_pending_prompt());
+    check_local_draft(&mut visual, "");
+    visual.simulate_input("StartHere");
+    check_local_draft(&mut visual, "StartHere");
+    assert!(!visual.did_prompt_for_paths());
     assert_eq!(cx.windows().len(), 1);
-    let page = WindowHandle::<WorkingPage<Live>>::new(id);
+    let page = gpui::WindowHandle::<WorkingPage<Live>>::new(id);
     assert!(page.root(cx).is_ok());
     assert!(!home.join("settings.json").exists());
     port.borrow_mut().close();
@@ -228,7 +233,10 @@ fn check_local_draft(cx: &mut VisualTestContext, value: &str) {
         .values()
         .find(|node| node["aria"]["role"] == "MultilineTextInput")
         .unwrap();
-    assert_eq!(field["aria"]["value"], value);
+    // Empty inputs may omit the accessible value.
+    assert_eq!(field["aria"]["value"].as_str().unwrap_or_default(), value);
+    let focus = tree["gpui_focus"].as_str().expect("focused editor");
+    assert_eq!(nodes[focus]["aria"]["role"], "MultilineTextInput");
     assert!(nodes.values().any(|n| n["aria"]["label"] == "Set up"));
     for hidden in [
         "Reconnect",
@@ -237,13 +245,16 @@ fn check_local_draft(cx: &mut VisualTestContext, value: &str) {
         "Copy command",
         "No repositories listed",
         "Welcome to Smithers",
+        "Open a draft",
+        "Skip setup",
+        "Smithers setup",
     ] {
         assert!(!content.contains(hidden), "Local draft displayed {hidden}");
     }
 }
 
 #[gpui::test]
-fn skip_type_return_to_setup_and_cancel_preserves_the_draft(cx: &mut TestAppContext) {
+fn every_setup_entry_opens_the_picker_and_cancel_preserves_the_draft(cx: &mut TestAppContext) {
     use studio_app::{Host, Limits, Program};
 
     cx.executor().allow_parking();
@@ -261,27 +272,11 @@ fn skip_type_return_to_setup_and_cancel_preserves_the_draft(cx: &mut TestAppCont
     let running = cx.update(|cx| open(cx, home.clone(), port.clone(), inbox));
     cx.run_until_parked();
     let window = cx.windows()[0];
-    let setup = WindowHandle::<Welcome>::new(window.window_id());
-    // Skip from the account page. No client or repository inspection is run.
-    setup
-        .update(cx, |page, w, cx| {
-            page.plan = Some(Plan {
-                repository: "/example".into(),
-                folders: vec!["src/".into()],
-                author_name: "Example".into(),
-                author_email: "test@example.com".into(),
-                claude: None,
-                codex: None,
-            });
-            page.reset_focus(w, cx);
-        })
-        .unwrap();
     let mut visual = VisualTestContext::from_window(window, cx);
     visual.simulate_accessibility_activation();
     visual.update(|w, _| w.activate_window());
     let visual = &mut visual;
-    activate(visual, "Skip setup");
-    let page = WindowHandle::<WorkingPage<Live>>::new(window.window_id());
+    let page = gpui::WindowHandle::<WorkingPage<Live>>::new(window.window_id());
     let original = page.root(cx).unwrap();
     visual.simulate_input("DraftX");
     press(visual, "left");
@@ -293,24 +288,32 @@ fn skip_type_return_to_setup_and_cancel_preserves_the_draft(cx: &mut TestAppCont
         "ctrl-o"
     };
     press(visual, open);
-    let setup = controls(visual).to_string();
-    assert!(setup.contains("Welcome to Smithers"));
-    assert!(!setup.contains("MultilineTextInput"));
-    press(visual, "enter");
     assert!(visual.did_prompt_for_paths());
+    assert!(!controls(visual).to_string().contains("MultilineTextInput"));
+    // A second shortcut cannot stack another picker.
+    press(visual, open);
     visual.simulate_path_prompt_response(|_| None);
     visual.run_until_parked();
-    press(visual, "escape");
+    assert!(!visual.did_prompt_for_paths());
     check_local_draft(visual, "DraftX");
     // Proves the caret and the native input handler returned to the same editor.
     visual.simulate_input("!");
     check_local_draft(visual, "Draft!X");
     for button in ["Choose repository", "Set up models", "Set up"] {
         activate(visual, button);
-        assert!(controls(visual).to_string().contains("Welcome to Smithers"));
-        activate(visual, "Back to draft");
+        assert!(
+            visual.did_prompt_for_paths(),
+            "{button} should open the picker"
+        );
+        visual.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            None
+        });
+        visual.run_until_parked();
         check_local_draft(visual, "Draft!X");
     }
+    visual.simulate_input("Y");
+    check_local_draft(visual, "Draft!YX");
     assert_eq!(page.root(cx).unwrap().entity_id(), original.entity_id());
     assert_eq!(cx.windows().len(), 1);
     assert!(!home.join("settings.json").exists());
@@ -318,5 +321,100 @@ fn skip_type_return_to_setup_and_cancel_preserves_the_draft(cx: &mut TestAppCont
     port.borrow_mut().close();
     page.update(cx, |_, w, _| w.remove_window()).unwrap();
     drop(running);
+    let host = Host {
+        home: home.clone(),
+        program: None,
+    };
+    let (mut reopened, _) = Live::open(host, home.join("app"), None, Limits::HELPER).unwrap();
+    let saved = reopened.restore(None).expect("local draft persisted");
+    assert_eq!(saved.text, "Draft!YX");
+    assert_eq!(saved.selection, 7..7);
+    reopened.close();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[gpui::test]
+fn dictation_before_setup_is_explicit_and_the_result_stays_editable(cx: &mut TestAppContext) {
+    use studio_ui::{Event, Microphone, Speech};
+
+    let port = Rc::new(RefCell::new(crate::fixture::Preview::new()));
+    let (page, cx) = cx.add_window_view(|w, cx| draft(PathBuf::new(), port.clone(), w, cx));
+    cx.simulate_accessibility_activation();
+    cx.update(|w, _| w.activate_window());
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    check_local_draft(cx, "");
+    let tree = controls(cx).to_string();
+    assert!(tree.contains("Speak or type a request"));
+    assert!(tree.contains("Set up a repository and model to start."));
+    assert!(!cx.did_prompt_for_paths() && port.borrow().capture.is_none());
+    press(cx, "f8");
+    assert!(controls(cx).to_string().contains("Allow microphone"));
+    assert!(!cx.did_prompt_for_paths() && port.borrow().capture.is_none());
+    press(cx, "escape");
+    check_local_draft(cx, "");
+
+    // Only the fixture changes capability. Never ask the OS for permission.
+    port.borrow_mut().microphone = Microphone::Ready;
+    page.update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    assert!(controls(cx).to_string().contains("Hold F8 to speak"));
+    assert!(port.borrow().capture.is_none());
+    press(cx, "f8");
+    let id = port.borrow().capture.unwrap();
+    assert_eq!(port.borrow().stopped, Some(id));
+    let words = "Make project slugs unique and show how the schema changes.";
+    page.update_in(cx, |p, w, cx| {
+        p.observe(
+            Event::Speech {
+                id,
+                event: Speech::Final(words.into()),
+            },
+            w,
+            cx,
+        );
+    });
+    check_local_draft(cx, words);
+    assert!(!cx.did_prompt_for_paths());
+    activate(cx, "Set up");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    check_local_draft(cx, words);
+    cx.simulate_input("!");
+    check_local_draft(cx, &format!("{words}!"));
+}
+
+#[gpui::test]
+fn cancelling_a_repository_change_keeps_existing_choices(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = setup_window(cx);
+    cx.simulate_accessibility_activation();
+    view.update(cx, |p, cx| {
+        p.plan = Some(Plan {
+            repository: "/example".into(),
+            folders: vec!["src/".into()],
+            author_name: "Example".into(),
+            author_email: "test@example.com".into(),
+            claude: Some("/claude".into()),
+            codex: Some("/codex".into()),
+        });
+        p.codex_profile = Some("/profile".into());
+        cx.notify();
+    });
+    let tree = controls(cx).to_string();
+    assert!(tree.contains("Claude Opus for implementation and Astra for UI work"));
+    assert!(tree.contains("Only Astra is selected"));
+    activate(cx, "Change");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    view.update(cx, |p, _| {
+        assert_eq!(
+            p.plan.as_ref().unwrap().repository,
+            PathBuf::from("/example")
+        );
+        assert_eq!(p.codex_profile, Some("/profile".into()));
+        assert!(p.pending.is_none() && p.review.is_none());
+    });
+    assert!(outcome.is_empty());
+    activate(cx, "Back to draft");
+    assert_eq!(outcome.try_recv().unwrap(), Outcome::Cancelled);
 }

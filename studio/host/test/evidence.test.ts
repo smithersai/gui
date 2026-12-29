@@ -148,7 +148,7 @@ test("seals a snapshot and finds it again", () => {
     revision: 1,
     work,
     candidate: sealed,
-    paths: ["src/slug.ts"]
+    files: [{ change: "modified", path: "src/slug.ts" }]
   })
   expect(store.read(sha("never stored"))).toBeNull()
 })
@@ -191,7 +191,7 @@ test("summarizes files in one canonical and readable form", () => {
     'modified 100644 100644 +1 -1 "名前.ts"',
     ""
   ])
-  expect(store.find("t1", "orchard", base, digest, 1)?.paths).toEqual(files.map(({ path }) => path).sort())
+  expect(store.find("t1", "orchard", base, digest, 1)?.files.map(({ path }) => path)).toEqual(files.map(({ path }) => path).sort())
 
   // The order in which files arrive does not change the stored text.
   const again = store.seal(
@@ -378,7 +378,7 @@ test("shares no memory with its callers", () => {
   const [one, two] = [1, 1].map((revision) => store.find("t1", "orchard", base, digest, revision))
   expect(one).toEqual(two)
   expect(one).not.toBe(two)
-  expect(one?.paths).not.toBe(two?.paths)
+  expect(one?.files).not.toBe(two?.files)
   expect(one?.work).toEqual(work)
 })
 
@@ -661,7 +661,7 @@ test("records a real Git candidate from seal to apply", async () => {
     revision: 1,
     work: item,
     candidate: sealed,
-    paths: ["release notes.md", "slug.ts"]
+    files: [{ change: "added", path: "release notes.md" }, { change: "modified", path: "slug.ts" }]
   })
 
   const target = await git.commit(item, sealed.digest, {

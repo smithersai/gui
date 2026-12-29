@@ -22,12 +22,13 @@ export const LIMITS = {
   snapshotChars: 32 * 1024 * 1024,
   blobBytes: 8 * 1024 * 1024,
   pending: 64,
-  /** Lookups that may wait at once. The four sizes below are those of the native client. */
+  /** Lookups that may wait at once. The five sizes below are those of the native client. */
   lookups: 4,
   filterBytes: 160,
   paths: 100,
   pathBytes: 512,
   sourceBytes: 128 * 1024,
+  requestBytes: 16 * 1024,
   connectMs: 15_000,
   replyMs: 30_000,
   stableMs: 10_000,
@@ -40,6 +41,8 @@ export const LIMITS = {
 const BUILD = "studio-web-1";
 const AUTO_BRANCH = "smithers/auto";
 const PAIRING = "studio.pairing.v1";
+/** A host that keeps earlier requests lists this capability as proven. No other host is asked. */
+const HISTORY = "task.history";
 
 export type RepoRow = Readonly<{
   id: string; name: string; base: string; branch: string | null; excluded: number;
@@ -74,6 +77,13 @@ export interface Port {
   files?(repo: string, base: string, filter: string): Promise<{ paths: string[]; more: boolean }>;
   /** Reads one whole committed file. Show paths and text as literal text. */
   source?(repo: string, base: string, path: string): Promise<string>;
+  /**
+   * Reads what a person asked for in one revision of a listed task, from 1 to the current one. Call it
+   * only when a person wants to see it. Show the text as literal text, and never send or restore it on
+   * its own. Null means that the revision existed and the host no longer keeps its text. A host without
+   * history rejects with the code unknown_tag, and an unknown task or revision with not_found.
+   */
+  request?(task: string, revision: number): Promise<string | null>;
   draft(key: string): Draft | null;
   save(key: string, draft: Draft | null): void;
   allowMic(): Promise<void>;
@@ -410,6 +420,7 @@ type Link = {
   socket: SocketLike;
   epoch: string | null;
   door: "person" | "frame" | null;
+  history: boolean;
   cursor: string | null;
   acked: string | null;
   parts: Parts | null;
@@ -458,6 +469,7 @@ export class Session {
       blob: (digest) => this.#blob(digest),
       files: (repo, base, filter) => this.#files(repo, base, filter),
       source: (repo, base, path) => this.#source(repo, base, path),
+      request: (task, revision) => this.#earlier(task, revision),
       draft: (key) => this.#drafts.get(key),
       save: (key, draft) => this.#drafts.save(key, draft),
       allowMic: () => deps.voice.allowMic(),
@@ -568,7 +580,8 @@ export class Session {
       return done;
     }
     const link: Link = {
-      socket, epoch: null, door: null, cursor: null, acked: null, parts: null, pending: new Map(), cancel: () => {},
+      socket, epoch: null, door: null, history: false, cursor: null, acked: null, parts: null,
+      pending: new Map(), cancel: () => {},
     };
     this.#link = link;
     socket.onopen = () => this.#guard(link, () => socket.send(this.#hello(token)));
@@ -635,6 +648,7 @@ export class Session {
       if (frame.t === "welcome") {
         link.epoch = frame.epoch;
         link.door = frame.door;
+        link.history = frame.capabilities.some(({ id, state }) => id === HISTORY && state === "proven");
         return;
       }
       if (frame.t !== "refused" || frame.req !== HELLO_REQUEST) throw damaged();
@@ -804,7 +818,8 @@ export class Session {
     if (!within(filter, LIMITS.filterBytes)) {
       throw new StudioError("over_limit", "This filter is too long. Use fewer letters.");
     }
-    return this.#lookup("repo.files", { repo, base, filter }, LIMITS.paths, async (rows, next) => {
+    const current = () => this.#requireBase(repo, base);
+    return this.#lookup("repo.files", { repo, base, filter }, LIMITS.paths, current, async (rows, next) => {
       if (rows.length > LIMITS.paths || (next !== undefined && next !== "more")) throw unreadable();
       return { paths: await Promise.all(rows.map((row) => pathOf(row, "file", 1))), more: next === "more" };
     });
@@ -812,7 +827,8 @@ export class Session {
 
   async #source(repo: string, base: string, path: string): Promise<string> {
     if (!isPath(path)) throw new StudioError("invalid_payload", "This is not a file in the repository.");
-    return this.#lookup("repo.text", { repo, base, path }, 1, async (rows, next) => {
+    const current = () => this.#requireBase(repo, base);
+    return this.#lookup("repo.text", { repo, base, path }, 1, current, async (rows, next) => {
       const [row] = rows;
       if (row === undefined || rows.length > 1 || next !== undefined) throw unreadable();
       if (await pathOf(row, "source", 2) !== path) throw unreadable();
@@ -822,24 +838,51 @@ export class Session {
     });
   }
 
-  /** Asks once about one commit. An answer counts only while the repository is still at that commit. */
+  /**
+   * Reads one earlier request. A newer revision does not outdate the answer, because the text of a
+   * revision never changes. Another connection or a task that is gone does.
+   */
+  async #earlier(task: string, revision: number): Promise<string | null> {
+    if (!count(revision) || revision < 1) throw invalid();
+    const link = this.#link;
+    const current = () => {
+      if (link === null || this.#link !== link) throw offline();
+      if (!link.history) throw new StudioError("unknown_tag", "This host does not keep earlier requests.");
+      const row = this.#tables.task.rows.find(({ id }) => id === task);
+      if (row === undefined) throw new StudioError("not_found", "That task is no longer on this host.");
+      if (revision > row.revision) throw new StudioError("not_found", "This task does not have that request.");
+    };
+    return this.#lookup("task.request", { task, revision }, 1, current, async (rows, next) => {
+      if (rows.length > 1 || next !== undefined) throw unreadable();
+      const [found] = rows;
+      if (found === undefined) return null;
+      const { table, id, rev, row } = found;
+      if (table !== "request" || id !== task || rev !== revision) throw unreadable();
+      const { text } = row;
+      if (row.revision !== revision || Object.keys(row).length !== 2) throw unreadable();
+      if (typeof text !== "string" || text.trim() === "" || !within(text, LIMITS.requestBytes)) throw unreadable();
+      return text;
+    });
+  }
+
+  /** Asks once. An answer counts only while the check that allowed the question still passes. */
   async #lookup<T>(
-    query: "repo.files" | "repo.text", args: JsonObject & { repo: string; base: string }, limit: number,
+    query: "repo.files" | "repo.text" | "task.request", args: JsonObject, limit: number, current: () => void,
     read: (rows: readonly Row[], next: string | undefined) => Promise<T>,
   ): Promise<T> {
     const link = this.#link;
     if (link === null || this.#status !== "online") throw offline();
     if (link.door !== "person") {
-      throw new StudioError("forbidden", "This connection cannot read files. Pair as a person first.");
+      throw new StudioError("forbidden", "Only a person can read this. Pair as a person first.");
     }
-    this.#requireBase(args.repo, args.base);
+    current();
     if (this.#lookups >= LIMITS.lookups) throw busy();
     this.#lookups++;
     try {
       const reply = await this.#request({ t: "read", req: crypto.randomUUID(), query, args, limit });
       if (reply.t !== "rows") throw unreadable();
       const found = await read(reply.rows, reply.next);
-      this.#requireBase(args.repo, args.base);
+      current();
       return found;
     } finally {
       this.#lookups--;

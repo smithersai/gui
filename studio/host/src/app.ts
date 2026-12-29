@@ -17,11 +17,14 @@
  * - A workspace belongs to one set of repositories, scopes, models, checks and author. Changing any of
  *   them opens another workspace. The earlier folder stays as it is and opens again with the earlier
  *   settings. A person's own commit is no such change.
+ * - The journal keeps the last requests of each task for the person alone. See history.ts.
  *
  * Recovery
  * - `kill -9` at any point loses no accepted command. The next host reports work that was cut off as
  *   unknown and then looks for evidence. An Apply is settled by its branch. An attempt or a review is
  *   settled once no process of its workspace is left. Nothing is ever sent twice.
+ * - A check that runs on Cloudflare can outlive every process here. When its end is not confirmed it stays
+ *   unknown, also after a restart, and its task creates no branch.
  */
 import { Principal } from "@smthrs/app-core"
 import { Database } from "bun:sqlite"
@@ -35,12 +38,15 @@ import { createServer, type Server, type Socket } from "node:net"
 import { isAbsolute, join } from "node:path"
 import { openAttachment, scopedTasks } from "./attachment.ts"
 import type { FrameCredential } from "./catalog.ts"
+import { commandSpec } from "./checks.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
+import type { Launch } from "./domain.ts"
 import {
   clientCode, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE
 } from "./enact.ts"
 import { type Apply, EvidenceStore } from "./evidence.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
+import { openHistory } from "./history.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
 import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
@@ -214,6 +220,9 @@ const codeOf = (error: unknown): string =>
 
 function grantOf({ author, checks, models, repositories, reviewer }: Settings): Grant {
   const requirements: RequirementGrant[] = checks.map((id) => ({ kind: "check", id, spec: MERGE_MARKERS.spec }))
+  for (const { checks: own, id: repo } of repositories) {
+    for (const { command, id } of own) requirements.push({ kind: "command", id, repo, command, spec: commandSpec(command) })
+  }
   const review = models.find(({ route }) => route.id === reviewer)
   if (review !== undefined) {
     requirements.push({ kind: "review", id: "model-review", spec: reviewSpec(review.route), route: review.route.id })
@@ -313,6 +322,7 @@ async function assemble(
 
   const store = StateStore.open({ directory, outside: projects, workspace: workspaceId, owner: OWNER })
   undo.push(() => store.close())
+  const history = openHistory(store.db)
   const evidence = new EvidenceStore(store.db)
   const program = await findGit()
   const git = await GitWorkspaces.open({ git: program, stateDir })
@@ -452,8 +462,14 @@ async function assemble(
     return (await git.branch(place.path, { ...launch, commit: planned })).holds ? planned : null
   }
 
+  /** True for a check that a person sent to Cloudflare. Nothing on this computer shows whether it still runs there. */
+  const isElsewhere = (launch: Launch): boolean => launch.flow === "check" &&
+    settings.repositories.some(({ checks, id }) => id === launch.repo && checks.some((item) => item.id === launch.requirement))
+  /** What a look at this computer can settle. A failed delivery is only offered again, so it always counts. */
+  const inspectable = () => workspace.unresolved().filter(({ launch, reconcilable }) => !reconcilable || !isElsewhere(launch))
+
   async function inspectUnknown(): Promise<void> {
-    const open = workspace.unresolved()
+    const open = inspectable()
     if (open.length === 0) return
     // A child of the crashed host may still finish, so nothing is settled while one is alive.
     const held = await isHeldByOrphan(root).catch(() => true)
@@ -474,7 +490,7 @@ async function assemble(
     }
   }
 
-  /** Looks at once and then at intervals, but only while something is unresolved. */
+  /** Looks at once and then at intervals, but only while a look can still settle something. */
   function investigate(): void {
     if (closed || looking !== null || timer !== undefined || looks > INSPECT_LIMIT) return
     timer = setTimeout(() => {
@@ -483,7 +499,7 @@ async function assemble(
       looking = track(inspectUnknown().catch((error: unknown) => monitor.fault("inspect", codeOf(error))))
       void looking.finally(() => {
         looking = null
-        if (workspace.unresolved().length === 0) looks = 0
+        if (inspectable().length === 0) looks = 0
         else investigate()
       })
     }, looks === 0 ? SETTLE_MS : INSPECT_MS)
@@ -557,12 +573,18 @@ async function assemble(
     monitor.record(event, { ok: outcome.ok, code: outcome.ok ? undefined : outcome.code, ms: Math.round(performance.now() - started) })
     return outcome
   }
+  const source = openSource({
+    git: program, home: stateDir, repositories: settings.repositories, signal: stopping.signal,
+    baseOf: (repo) => places.find(({ reason, settings: { id } }) => id === repo && reason === null)?.head ?? null
+  })
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
-    reader: openSource({
-      git: program, home: stateDir, repositories: settings.repositories, signal: stopping.signal,
-      baseOf: (repo) => places.find(({ reason, settings: { id } }) => id === repo && reason === null)?.head ?? null
-    }),
+    // The server announces the capability of its reader. The history answers through the same one.
+    capabilities: [{ id: history.capability, state: "proven" }],
+    reader: {
+      capability: source.capability,
+      read: async (request, signal) => (await history.read(request, signal)) ?? source.read(request, signal)
+    },
     service: {
       ...service,
       submit: (command) => timed(`command.${command.tag}`, () => service.submit(command)),
@@ -641,7 +663,7 @@ async function assemble(
     tokens: identity.tokens,
     refresh: async () => {
       looks = 0
-      if (workspace.unresolved().length > 0) investigate()
+      if (inspectable().length > 0) investigate()
       await Promise.all([readRepositories(), readModels()])
     },
     idle: async () => {

@@ -355,6 +355,7 @@ impl<P: Port> WorkingPage<P> {
         else {
             return;
         };
+        self.workspace.clear_request();
         if let Some(b) = &mut self.files
             && b.pin == pin
         {

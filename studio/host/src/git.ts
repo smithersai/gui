@@ -347,6 +347,24 @@ export class GitWorkspaces {
   }
 
   /**
+   * Writes the files of a stored tree or commit into an existing empty folder, then reads them back. It
+   * rejects unless the folder holds exactly that tree. Nothing links the folder to the repository.
+   */
+  async export(project: string, tree: string, folder: string): Promise<void> {
+    requireObjectId("tree", tree)
+    await requireDirectory("folder", folder)
+    const gitDir = await this.#repository(project)
+    const wanted = await this.#resolve(gitDir, `${tree}^{tree}`)
+    if (wanted === null) throw new GitError("not_found")
+    await this.#withIndex(async (index) => {
+      await this.#exec(["read-tree", wanted], { gitDir, index })
+      await this.#exec(["checkout-index", "--all", `--prefix=${folder}/`], { gitDir, index })
+    })
+    const written = await this.#withIndex((index) => this.#snapshot({ gitDir, checkout: folder }, wanted, index))
+    if (written !== wanted) throw new GitError("unsupported", "files that do not check out unchanged")
+  }
+
+  /**
    * Observes the branch of one revision. `holds` tells whether it is at `commit` or grew from it, so a
    * person who already continued on the branch does not make a finished Apply look lost.
    */
@@ -633,7 +651,7 @@ export class GitWorkspaces {
   }
 
   /** Starts from an index without file times, so every file is compared by content. */
-  async #snapshot({ gitDir, checkout }: Place, base: string, index: string): Promise<string> {
+  async #snapshot({ gitDir, checkout }: Pick<Place, "checkout" | "gitDir">, base: string, index: string): Promise<string> {
     const files = { gitDir, workTree: checkout, index }
     await this.#exec(["read-tree", base], { gitDir, index })
     await this.#exec(["update-index", "-q", "--refresh"], { ...files, allow: [0, 1] })

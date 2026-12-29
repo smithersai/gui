@@ -33,6 +33,7 @@ pub(super) const RED: u32 = 0x9d302a;
 pub(super) const GREEN: u32 = 0x246441;
 pub(super) const WASH: u32 = 0xefefe9;
 const YELLOW: u32 = 0xffda45;
+const DRAFT_EXAMPLE: &str = "Try “Make project slugs unique and show how the schema changes.”";
 
 pub(super) fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0().gap(px(8.))
@@ -486,7 +487,7 @@ impl<P: Port> Render for WorkingPage<P> {
             (_, Some(_)) => "Starting microphone",
             (Microphone::Ready, _) if self.here.transcript.is_none() => "Hold F8 to speak",
             (Microphone::NeedsPermission, _) => "Speak or type a request",
-            _ if self.local_draft.is_some() => "Local draft",
+            _ if self.local_draft.is_some() => "Type a request",
             _ => "New work",
         };
         let show_voice = matches!(mic, Microphone::Ready | Microphone::NeedsPermission);
@@ -532,23 +533,36 @@ impl<P: Port> Render for WorkingPage<P> {
                             .max_w(px(720.))
                             .gap(px(if short { 10. } else { 22. }))
                             .when(self.key.is_some(), |s| s.child(heading("Unlisted work")))
-                            .when(!short && self.key.is_none(), |s| {
-                                s.child(
-                                    row()
-                                        .justify_center()
-                                        .gap(px(10.))
-                                        .when(show_voice, |s| {
-                                            s.child(row().gap(px(3.)).children(
-                                                [8., 17., 25., 13., 20., 8.].into_iter().map(|h| {
-                                                    div().w(px(3.)).h(px(h)).rounded(px(2.)).bg(
-                                                        rgb(if h > 18. { 0xe2ad0b } else { INK }),
-                                                    )
-                                                }),
-                                            ))
-                                        })
-                                        .child(heading(invitation).font_weight(FontWeight::MEDIUM)),
-                                )
-                            })
+                            .when(
+                                self.key.is_none() && (!short || self.local_draft.is_some()),
+                                |s| {
+                                    s.child(
+                                        row()
+                                            .justify_center()
+                                            .gap(px(10.))
+                                            .when(show_voice, |s| {
+                                                s.child(row().gap(px(3.)).children(
+                                                    [8., 17., 25., 13., 20., 8.].into_iter().map(
+                                                        |h| {
+                                                            div()
+                                                                .w(px(3.))
+                                                                .h(px(h))
+                                                                .rounded(px(2.))
+                                                                .bg(rgb(if h > 18. {
+                                                                    0xe2ad0b
+                                                                } else {
+                                                                    INK
+                                                                }))
+                                                        },
+                                                    ),
+                                                ))
+                                            })
+                                            .child(
+                                                heading(invitation).font_weight(FontWeight::MEDIUM),
+                                            ),
+                                    )
+                                },
+                            )
                             .child(dock),
                     ),
             );
@@ -706,6 +720,13 @@ impl<P: Port> WorkingPage<P> {
                 true,
                 cx.listener(|p, _, w, cx| p.show(Some(Sheet::Repos), w, cx)),
             )
+            .when(self.local_draft.is_some(), |s| {
+                s.aria_keyshortcuts(if cx.platform_info().is_mac() {
+                    "Meta+O"
+                } else {
+                    "Control+O"
+                })
+            })
             .tooltip(tip(label))
             .hover(|s| s.bg(rgb(WASH)))
             .child(icon(Glyph::Folder).text_color(rgb(DIM)))
@@ -764,6 +785,9 @@ impl<P: Port> WorkingPage<P> {
             true,
             cx.listener(|p, _, w, cx| p.show(Some(Sheet::Models), w, cx)),
         )
+        .when(self.local_draft.is_some(), |s| {
+            s.aria_description("Choose a repository first, then connect your models.")
+        })
         .tooltip(tip(model_label))
         .max_w(px(if narrow { 185. } else { 250. }))
         .hover(|s| s.bg(rgb(WASH)))
@@ -1448,7 +1472,7 @@ impl<P: Port> WorkingPage<P> {
                     .child(div().text_size(px(16.)).line_height(px(25.)).child(words(
                         "Audio stays on this device. Dictation edits your draft. Voice shortcuts only show information.",
                     )))
-                    .child(note(voice::HELP))
+                    .child(note(if self.local_draft.is_some() { DRAFT_EXAMPLE } else { voice::HELP }))
                     .child(note(format!(
                         "After allowing access, hold F8 to speak or press {} to start and stop dictation.",
                         dictation_toggle(cx)
@@ -1603,6 +1627,11 @@ impl<P: Port> WorkingPage<P> {
                         "Review the current revision before dictating.",
                     )
                 }
+                Microphone::Ready if self.local_draft.is_some() => (
+                    "Dictate",
+                    true,
+                    "Click to dictate or hold F8. Your words stay in the draft until you start work.",
+                ),
                 Microphone::Ready => (
                     "Dictate",
                     true,
@@ -1737,7 +1766,14 @@ impl<P: Port> WorkingPage<P> {
                 "Dictate on this device · Hold F8 or toggle with {} · Esc finishes",
                 dictation_toggle(cx)
             ));
-            details.push(voice::HELP.into());
+            details.push(
+                if self.local_draft.is_some() {
+                    DRAFT_EXAMPLE
+                } else {
+                    voice::HELP
+                }
+                .into(),
+            );
         }
         let open = self.here.details_open;
         let mut line = row().gap(px(4.)).justify_between();
@@ -1841,6 +1877,13 @@ impl<P: Port> WorkingPage<P> {
                         .text_size(px(12.)),
                     ),
             );
+        } else if self.local_draft.is_some() {
+            let hint = if narrow {
+                "Set up a repository and model to start."
+            } else {
+                "Draft here first. Set up a repository and model when you’re ready to start."
+            };
+            line = line.child(note(hint).min_w_0().text_size(px(12.)));
         } else if !narrow && matches!(mic, Microphone::Ready | Microphone::NeedsPermission) {
             line = line.child(note("On-device dictation").text_size(px(12.)));
         }

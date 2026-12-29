@@ -12,8 +12,12 @@ fn welcome() -> HostFrame {
 }
 
 fn live(rows: Vec<Row>) -> Model {
+    projection(welcome(), rows)
+}
+
+fn projection(hello: HostFrame, rows: Vec<Row>) -> Model {
     let mut model = Model::default();
-    model.apply(welcome()).unwrap();
+    model.apply(hello).unwrap();
     model
         .apply(HostFrame::Snapshot {
             epoch: "e1".into(),
@@ -129,6 +133,7 @@ enum Action {
     Silence,
     Listen(u64),
     StopListening,
+    History(String, u64),
 }
 
 struct Fake {
@@ -148,6 +153,13 @@ impl Port for Fake {
     }
     fn read_text(&mut self, _: &str) -> Result<u64, String> {
         Ok(1)
+    }
+    fn lookup(&mut self, query: studio_model::Lookup) -> Result<u64, String> {
+        let studio_model::Lookup::Request { task, revision } = query else {
+            panic!("unexpected query")
+        };
+        self.actions.push(Action::History(task, revision));
+        Ok(100 + self.actions.len() as u64)
     }
     fn reconnect(&mut self) -> Result<(), String> {
         panic!("speech never reconnects")
@@ -607,4 +619,98 @@ fn local_voice_answers_keep_task_labels_out_of_audio_and_stop_when_hidden(cx: &m
             .count(),
         1
     );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn request_history_rejects_wrong_late_and_failed_replies(cx: &mut TestAppContext) {
+    use studio_model::Found;
+    use studio_wire::{Capability, CapabilityState};
+
+    fn click(cx: &mut VisualTestContext, name: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(name).expect("visible history control");
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    let mut row = built_in_pair("a");
+    row.row.insert("revision".into(), 3.into());
+    row.row.insert("updated".into(), 3.into());
+    let mut hello = welcome();
+    if let HostFrame::Welcome { capabilities, .. } = &mut hello {
+        capabilities.push(Capability {
+            id: "task.history".into(),
+            state: CapabilityState::Proven,
+        });
+    }
+    let (f, cx) = Fixture::mount(cx, projection(hello, vec![row, built_in_pair("b")]));
+    cx.simulate_resize(gpui::size(px(1280.), px(810.)));
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(Some("a".into()), w, cx);
+        p.inspect(workspace::View::Activity, w, cx);
+    });
+    assert!(accessible(cx).contains("Earlier requests"));
+    assert!(f.port.borrow().actions.is_empty());
+    click(cx, "earlier-requests");
+    assert_eq!(f.port.borrow().actions, [Action::History("a".into(), 2)]);
+    f.event(
+        cx,
+        Event::Found {
+            ticket: 101,
+            result: Err("private failure".into()),
+        },
+    );
+    let error = accessible(cx);
+    assert!(error.contains("Retry request") && !error.contains("private failure"));
+
+    let reply = |ticket, id: &str, revision, text| Event::Found {
+        ticket,
+        result: Ok(Found::Request {
+            task: id.into(),
+            revision,
+            text,
+        }),
+    };
+    click(cx, "retry-request");
+    f.event(cx, reply(102, "b", 2, Some("other task".into())));
+    let refused = accessible(cx);
+    assert!(!refused.contains("other task") && refused.contains("Retry request"));
+    click(cx, "retry-request");
+    f.event(cx, reply(103, "a", 1, Some("wrong revision".into())));
+    assert!(!accessible(cx).contains("wrong revision"));
+    click(cx, "retry-request");
+    click(cx, "older-request");
+    f.event(cx, reply(104, "a", 2, Some("late text".into())));
+    assert!(!accessible(cx).contains("late text"));
+    f.event(cx, reply(105, "a", 1, None));
+    let missing = accessible(cx);
+    assert!(missing.contains("did not keep the text of r1") && !missing.contains("Retry request"));
+
+    click(cx, "newer-request");
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("b".into()), w, cx));
+    f.event(cx, reply(106, "a", 2, Some("abandoned text".into())));
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Activity, w, cx));
+    assert!(!accessible(cx).contains("abandoned text"));
+    assert_eq!(f.port.borrow().actions.len(), 6);
+
+    // An older host has no task.history capability. Its previous observations
+    // remain readable without guessing missing revisions or sending a query.
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    let mut next = built_in_pair("a");
+    next.row.insert("revision".into(), 4.into());
+    next.row.insert("updated".into(), 4.into());
+    next.row.insert("text".into(), "a new instruction".into());
+    f.port.borrow_mut().model = live(vec![next]);
+    f.event(cx, Event::Updated);
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Activity, w, cx));
+    click(cx, "earlier-requests");
+    let observed = accessible(cx);
+    assert!(observed.contains(REQUEST) && observed.contains("Seen in this window"));
+    assert!(!observed.contains("Older request"));
+    assert_eq!(f.port.borrow().actions.len(), 6);
 }
