@@ -76,7 +76,7 @@ function searchText(task, repo) {
   ].join(" ").toLocaleLowerCase()
 }
 
-export function mount(root, port, speaker = null, checklist = null, spoken = null) {
+export function mount(root, port, speaker = null, checklist = null, spoken = null, failureExcerpt = null) {
   const lifetime = new AbortController()
   const { signal } = lifetime
   const on = (target, name, fn, options = {}) =>
@@ -296,6 +296,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     command: (tag, payload, task) => dispatch(tag, payload, task),
     press: task => dispatch("press", null, task),
     quote: includeLine,
+    failureExcerpt,
+    failureDraft,
     announce,
     showInspector(active) {
       if (!app) return null
@@ -540,6 +542,39 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     field.focus()
     field.scrollTop = field.scrollHeight
     announce(`Diff line ${line} included in the editable request.`)
+  }
+
+  // Re-read both the host row and the editor at activation. Log reads may
+  // finish after edits, another check attempt or a whole new revision.
+  function failureDraft(target, excerpt, apply) {
+    const task = tasks.get(current.id)
+    if (signal.aborted || view.status !== "online" || !task || task.id !== target.task ||
+        task.revision !== target.revision || task.candidate?.digest !== target.candidate ||
+        task.phase === "unknown" || task.blocked === "outcome_unknown" ||
+        !task.proofs.some(p => p.id === target.check && p.kind === "check" &&
+          p.verdict === "failed" && p.log === target.log)) return null
+    if (composing || micBusy() || pending(current)) return "Finish the current action first."
+    if (current.editing && current.draft.revision !== task.revision)
+      return "Compare requests before adding the failure."
+    if (current.editing && current.draft.text !== field.value) return "Finish editing the draft first."
+    const text = current.editing ? field.value : task.text
+    if (text.includes(excerpt)) return "Already in request"
+    const addition = (text ? "\n\n" : "") + excerpt
+    if (text.length + addition.length > limit || encoder.encode(text + addition).length > limit)
+      return "Shorten the request to fit 16 KiB."
+    if (apply) {
+      if (document.hidden || reading.hidden || root.querySelector("dialog[open]")) return null
+      closeApps(false)
+      if (review.focused) review.focusPanel("", false)
+      if (!current.editing) beginEdit(false)
+      const end = field.value.length
+      field.setRangeText(addition, end, end, "end")
+      commitInput()
+      field.focus()
+      field.scrollTop = field.scrollHeight
+      announce("Failure added to your draft. Review it before sending.")
+    }
+    return ""
   }
 
   function savePlace() {

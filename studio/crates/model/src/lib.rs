@@ -37,6 +37,7 @@
 
 mod apps;
 pub mod checklist;
+mod failure;
 mod lookup;
 mod problems;
 mod rows;
@@ -55,6 +56,7 @@ pub use apps::{
     APPS_CAPABILITY, AppBlock, AppView, MAX_APP_BLOCKS, MAX_APP_TEXT_BYTES, MAX_APP_TITLE_BYTES,
     MAX_APPS,
 };
+pub use failure::failure_excerpt;
 pub use lookup::{
     Found, HISTORY_CAPABILITY, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
     MAX_SOURCE_BYTES, is_path,

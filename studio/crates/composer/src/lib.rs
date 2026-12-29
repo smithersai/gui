@@ -154,7 +154,8 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            // GPUI uses the tab stop on the explicit handle passed to track_focus.
+            focus: cx.focus_handle().tab_stop(true),
             guard_return: buffer.is_composing(),
             buffer,
             mode,
@@ -686,7 +687,6 @@ impl Render for Composer {
             .id("studio-composer")
             .key_context("StudioComposer")
             .track_focus(&self.focus)
-            .tab_stop(true)
             .role(match self.mode {
                 Mode::Search | Mode::FileSearch => Role::SearchInput,
                 Mode::Email => Role::EmailInput,

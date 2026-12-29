@@ -858,3 +858,64 @@ fn request_history_rejects_wrong_late_and_failed_replies(cx: &mut TestAppContext
 #[cfg(debug_assertions)]
 #[path = "apps_tests.rs"]
 mod installed;
+
+#[gpui::test]
+fn repair_action_tracks_the_proof_even_while_the_same_log_is_open(cx: &mut TestAppContext) {
+    let mut row = built_in_pair("a");
+    row.row.get_mut("proofs").unwrap()[0]["verdict"] = "failed".into();
+    let candidate = row.row["candidate"]["digest"].as_str().unwrap();
+    let spec = row.row["plan"]["requirements"][0]["spec"].as_str().unwrap();
+    let log = format!(
+        "Added lines contain no unresolved merge markers\n\
+        requirement merge-markers\nspec {spec}\ncandidate {candidate}\nresult failed\n\
+        1 added lines read, 1 with a marker\nsrc/slug.ts line 2 starts with {}\n",
+        "<".repeat(7)
+    );
+    let (f, cx) = Fixture::mount(cx, live(vec![row.clone()]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    // Complete the independent patch read before opening the first proof.
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(String::new()),
+        },
+    );
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
+    cx.run_until_parked();
+    press(cx, "tab");
+    cx.run_until_parked();
+    press(cx, "enter");
+    let loading = accessible(cx);
+    assert!(
+        loading.contains("Loading verified output") && !loading.contains("Add failure to request")
+    );
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(log),
+        },
+    );
+    assert!(accessible(cx).contains("Add failure to request"));
+
+    let mut unknown = row.clone();
+    unknown.row.insert("phase".into(), "unknown".into());
+    let mut review = row.clone();
+    review.row.get_mut("proofs").unwrap()[0]["kind"] = "review".into();
+    let mut passed = row.clone();
+    passed.row.get_mut("proofs").unwrap()[0]["verdict"] = "passed".into();
+    for changed in [unknown, review, passed] {
+        f.port.borrow_mut().model = live(vec![changed]);
+        f.event(cx, Event::Updated);
+        let page = accessible(cx);
+        assert!(page.contains("Verified output lines") && !page.contains("Add failure to request"));
+    }
+    row.row.get_mut("candidate").unwrap()["digest"] = "f".repeat(64).into();
+    f.port.borrow_mut().model = live(vec![row]);
+    f.event(cx, Event::Updated);
+    assert!(!accessible(cx).contains("Verified output lines"));
+    assert!(f.port.borrow().actions.is_empty());
+}

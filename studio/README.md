@@ -36,6 +36,8 @@ Long source references shorten while you read. Editing and copying use the full 
 
 Open **Activity** and choose **Earlier requests** to see what you asked for before a correction. The [private history](protocol/HISTORY.md) keeps up to 32 revisions of each task, including the current request. Reopen the same workspace on either client to read them. Older tasks can have gaps. Opening a revision leaves your draft alone.
 
+When a check fails, open its log in **Evidence** and choose **Add failure to request**. Studio appends a [short quote](protocol/FAILURE.md) to your current draft. It can include output from project code. Read it and remove any private information before sending the correction. Nothing runs until you send it.
+
 ## Run a project check
 
 Studio checks for merge markers by default. To run a project test, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.

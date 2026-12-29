@@ -572,6 +572,9 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     get state() {
       return details.open || loadState === "ready" ? loadState : "closed"
     },
+    get displayedText() {
+      return !disposed && details.open && loadState === "ready" ? content : null
+    },
     remember,
     enable(value) {
       allowQuote = value
@@ -1295,6 +1298,44 @@ export function createReview(article, port, actions) {
     }
   }
 
+  function proofLog(key, proof) {
+    const label = proof.verdict === null ? "Earlier log" : "View log"
+    if (proof.kind !== "check" || proof.verdict !== "failed" || !actions.failureExcerpt)
+      return artifact(port, label, proof.log, flags.memory, false)
+
+    const target = { task: task.id, revision: task.revision, candidate: task.candidate.digest,
+      check: proof.id, log: proof.log }
+    const log = artifact(port, label, proof.log, flags.memory, false, null, refresh)
+    let excerpt
+    const add = button("Add failure to request", event => {
+      if (!event.isTrusted || !add.isConnected || add.disabled || !excerpt ||
+          logs.get(key) !== log || log.displayedText === null) return
+      actions.failureDraft(target, excerpt, true)
+    }, "small", "plus")
+    const hint = node("span", "meta grow")
+    const row = node("div", "row failure-action", add, hint)
+    function refresh() {
+      if (logs.get(key) !== log || log.displayedText === null) return row.remove()
+      // Transform only once, from the full verified blob, never screen text.
+      if (excerpt === undefined) excerpt = actions.failureExcerpt(
+        target.check, target.revision, target.candidate, log.displayedText)
+      if (!excerpt) return
+      const reason = actions.failureDraft(target, excerpt, false)
+      if (reason === null) return row.remove()
+      const duplicate = reason === "Already in request"
+      put(add.lastChild, duplicate ? reason : "Add failure to request")
+      add.disabled = Boolean(reason)
+      message(hint, duplicate ? "" : reason || "Adds a quoted excerpt to your draft.")
+      if (!row.parentNode) log.element.append(row)
+    }
+    log.refreshFailure = refresh
+    return log
+  }
+
+  function refreshFailures() {
+    for (const log of logs.values()) log.refreshFailure?.()
+  }
+
   function renderProofs() {
     const signature = JSON.stringify([task.proofs, task.plan.requirements])
     if (signature === proofStamp) return
@@ -1314,9 +1355,8 @@ export function createReview(article, port, actions) {
           ["Route", requirement.route?.id], ["Provider", requirement.route?.provider], ["Log", proof.log]]))
       record.append(details)
       if (proof.log) {
-        const key = `${proof.id}/${proof.log}/${proof.verdict}`
-        const log = logs.get(key) || artifact(port,
-          proof.verdict === null ? "Earlier log" : "View log", proof.log, flags.memory, false)
+        const key = `${proof.id}/${proof.kind}/${proof.log}/${proof.verdict}`
+        const log = logs.get(key) || proofLog(key, proof)
         retained.set(key, log)
         record.append(log.element)
       }
@@ -1381,7 +1421,7 @@ export function createReview(article, port, actions) {
       previous?.candidate?.diff !== next?.candidate?.diff ||
       previous?.candidate?.files !== next?.candidate?.files
     const sameFlags = Object.keys(nextFlags).every(key => flags[key] === nextFlags[key])
-    if (previous === next && repo === nextRepo && sameFlags) return
+    if (previous === next && repo === nextRepo && sameFlags) return refreshFailures()
     if (candidateChanged) {
       if (focus && (focus !== "activity" || changed || previous?.revision !== next?.revision))
         focusPanel("", !changed && previous?.revision === next?.revision)
@@ -1448,6 +1488,7 @@ export function createReview(article, port, actions) {
       diff.enable(!flags.capture && !flags.busy && !flags.stale)
       put(evidence, evidenceText(task))
       renderProofs()
+      refreshFailures()
       recheck.hidden = task.stopRequested || task.runs.length > 0 ||
         !task.proofs.some(p => p.verdict === null || p.verdict === "failed")
       recheck.disabled = !canRecheck()

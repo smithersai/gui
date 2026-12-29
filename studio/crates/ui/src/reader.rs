@@ -118,6 +118,18 @@ pub(crate) fn tokens(text: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     highlights
 }
 
+// The toolbar can check the byte budget without copying an excerpt on every frame.
+fn failure_addition<'a>(before: &str, excerpt: &'a str) -> Result<[&'a str; 2], &'static str> {
+    if before.contains(excerpt) {
+        return Err("Already in request");
+    }
+    let separator = if before.is_empty() { "" } else { "\n\n" };
+    if before.len() + separator.len() + excerpt.len() > MAX_TEXT_BYTES {
+        return Err("Shorten the request to fit 16 KiB.");
+    }
+    Ok([separator, excerpt])
+}
+
 impl<P: Port> WorkingPage<P> {
     pub(super) fn change(&self, diff: &Diff, wide: bool, focused: bool, cx: &Cx<P>) -> Div {
         if diff.len() == 0 {
@@ -547,24 +559,88 @@ impl<P: Port> WorkingPage<P> {
         )
     }
 
+    fn loaded_failure(&self, model: &Model) -> Option<&Rc<str>> {
+        let out = self.workspace.output.as_ref()?;
+        let task = self.current(model)?;
+        if self.workspace.view != View::Output
+            || !model.is_live()
+            || model.door() != Some(Door::Person)
+            || self.workspace.epoch.as_ref() != Some(&model.resume()?.epoch)
+            || out.data.as_ref()?.digest != out.digest
+            || !out.failed_check(task)
+            || !self.here.draft.bound_to(task)
+            || self.here.draft.oversized()
+        {
+            return None;
+        }
+        out.excerpt.as_ref()
+    }
+
+    fn can_append_failure(&self, cx: &Cx<P>) -> bool {
+        self.sheet.is_none()
+            && self.files.is_none()
+            && self.recording.is_none()
+            && !self.busy()
+            && !self.editor.marked(cx)
+    }
+
+    fn add_failure(&mut self, expected: &Rc<str>, w: &mut Window, cx: &mut Cx<P>) {
+        // Match this load, including when the same log has been reopened. Read the
+        // settled editor now so that every intervening edit survives the append.
+        if !w.is_visible()
+            || !self.can_append_failure(cx)
+            || !self
+                .loaded_failure(self.port.borrow().model())
+                .is_some_and(|e| Rc::ptr_eq(e, expected))
+        {
+            return;
+        }
+        let Ok(addition) = failure_addition(self.editor.text(cx), expected) else {
+            return;
+        };
+        if self.editor.append_paragraph(&addition.concat(), w, cx) {
+            self.changed(cx);
+            self.inspect(View::Thread, w, cx);
+        }
+    }
+
     pub(super) fn output_view(&self, model: &Model, cx: &Cx<P>) -> Div {
         let Some(out) = &self.workspace.output else {
             return note("No output selected.");
         };
-        let panel = column().flex_1().min_h_0().gap_0().child(
-            row()
-                .flex_none()
-                .flex_wrap()
-                .px(px(14.))
-                .py(px(8.))
-                .child(label(&out.id))
-                .child(
-                    note(format!("Log {}", out.digest))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                ),
-        );
+        let bar = row().flex_none().px(px(14.)).py(px(6.));
+        let status = self.current(model).and_then(|task| {
+            let (state, color) = review::proof_status(task, out.proof(task)?);
+            Some(note(state).flex_none().text_color(rgb(color)))
+        });
+        let title = row()
+            .gap(px(6.))
+            .child(label(&out.id).min_w_0().truncate())
+            .children(status);
+        let log = note(format!("Log {}", out.digest)).min_w_0().truncate();
+        let bar = if let Some(excerpt) = self.loaded_failure(model) {
+            let issue = failure_addition(self.editor.text(cx), excerpt).err();
+            let enabled = issue.is_none() && self.can_append_failure(cx);
+            let expected = excerpt.clone();
+            let add = button(
+                "add-failure",
+                issue.unwrap_or("Add failure to request"),
+                enabled,
+                cx.listener(move |p, _, w, cx| p.add_failure(&expected, w, cx)),
+            )
+            .debug_selector(|| "add-failure".into())
+            .flex_none()
+            .when(enabled, |b| {
+                b.border_color(rgb(EDGE)).aria_description(
+                    "Append a quoted excerpt to the draft for review before sending.",
+                )
+            });
+            bar.child(column().flex_1().gap_0().child(title).child(log))
+                .child(add)
+        } else {
+            bar.child(title).child(log.flex_1())
+        };
+        let panel = column().flex_1().min_h_0().gap_0().child(bar);
         if let Some(error) = &out.error {
             let (id, digest) = (out.id.clone(), out.digest.clone());
             return panel.child(
@@ -662,6 +738,18 @@ impl<P: Port> WorkingPage<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_paragraph_respects_existing_text_and_exact_utf8_budget() {
+        let excerpt = "Fix the failed check\n> 🌱";
+        let before = "x".repeat(MAX_TEXT_BYTES - 2 - excerpt.len());
+        let addition = failure_addition(&before, excerpt).unwrap().concat();
+        assert_eq!(addition, format!("\n\n{excerpt}"));
+        assert_eq!(before.len() + addition.len(), MAX_TEXT_BYTES);
+        assert!(failure_addition(&(before + "x"), excerpt).is_err());
+        assert!(failure_addition(&format!("before{addition}\nafter"), excerpt).is_err());
+        assert_eq!(failure_addition("", excerpt).unwrap().concat(), excerpt);
+    }
 
     #[test]
     fn token_ranges_are_ordered_utf8_boundaries() {

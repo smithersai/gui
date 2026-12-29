@@ -7,7 +7,7 @@ use crate::files::compact_references;
 use crate::review::{FOLDED_LINES, request_size, summary};
 use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
 use std::collections::VecDeque;
-use studio_model::Verdict;
+use studio_model::{Proof, ProofKind, Verdict};
 
 #[path = "apps.rs"]
 mod apps;
@@ -46,14 +46,44 @@ struct Turn {
 }
 
 struct Output<T> {
+    subject: Subject,
+    candidate: String,
     id: String,
     digest: String,
+    excerpt: Option<Rc<str>>,
     ticket: Option<T>,
     error: Option<String>,
     data: Option<Diff>,
     scroll: UniformListScrollHandle,
     cursor: usize,
     indexing: Option<gpui::Task<()>>,
+}
+
+impl<T> Output<T> {
+    fn proof<'a>(&self, task: &'a Task) -> Option<&'a Proof> {
+        if self.subject.task != task.id
+            || self.subject.revision != task.revision
+            || task.candidate.as_ref()?.digest != self.candidate
+        {
+            return None;
+        }
+        task.proofs
+            .iter()
+            .find(|p| p.id == self.id && p.log.as_ref() == Some(&self.digest))
+    }
+
+    fn failed_check(&self, task: &Task) -> bool {
+        task.phase != Phase::Unknown
+            && review::CheckIssue::of(task) != Some(review::CheckIssue::Unknown)
+            && !task.runs.iter().any(|r| {
+                r.revision == task.revision
+                    && r.reference.as_ref() == Some(&self.id)
+                    && r.status == studio_model::RunStatus::Unknown
+            })
+            && self
+                .proof(task)
+                .is_some_and(|p| p.kind == ProofKind::Check && p.verdict == Some(Verdict::Failed))
+    }
 }
 
 pub(super) struct Workspace<T> {
@@ -149,12 +179,11 @@ impl<T> Workspace<T> {
                 self.close();
             }
         }
-        if self.output.as_ref().is_some_and(|out| {
-            !task
-                .proofs
-                .iter()
-                .any(|p| p.id == out.id && p.log.as_ref() == Some(&out.digest))
-        }) {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|out| out.proof(task).is_none())
+        {
             self.output = None;
             self.view = View::Evidence;
         }
@@ -177,16 +206,21 @@ impl<P: Port> WorkingPage<P> {
         result: Result<String, String>,
         cx: &mut Cx<P>,
     ) {
-        let (digest, plain) =
+        let (digest, plain, failure) =
             if let Some((_, digest)) = self.blob.as_ref().filter(|(t, _)| *t == ticket) {
-                (digest.clone(), false)
+                (digest.clone(), false, None)
             } else if let Some(out) = self
                 .workspace
                 .output
                 .as_ref()
                 .filter(|o| o.ticket == Some(ticket))
             {
-                (out.digest.clone(), true)
+                let port = self.port.borrow();
+                let failure = self
+                    .current(port.model())
+                    .filter(|t| out.failed_check(t))
+                    .map(|t| (out.id.clone(), t.revision, out.candidate.clone()));
+                (out.digest.clone(), true, failure)
             } else {
                 return;
             };
@@ -206,14 +240,21 @@ impl<P: Port> WorkingPage<P> {
                 return;
             }
         };
-        let index = if plain { Diff::output } else { Diff::new };
-        if text.len() < 64 * 1024 {
-            self.indexed(ticket, index(digest, text));
+        // Parse once from the exact verified bytes, before splitting long rows for display.
+        // Large logs follow the same background path as the reader's index.
+        let small = text.len() < 64 * 1024;
+        let index = move || {
+            let excerpt = failure.and_then(|(id, revision, candidate)| {
+                studio_model::failure_excerpt(&id, revision, &candidate, &text)
+            });
+            let build = if plain { Diff::output } else { Diff::new };
+            (build(digest, text), excerpt)
+        };
+        if small {
+            self.indexed(ticket, index());
             return;
         }
-        let background = cx
-            .background_executor()
-            .spawn(async move { index(digest, text) });
+        let background = cx.background_executor().spawn(async move { index() });
         let job = cx.spawn(async move |page, cx| {
             let data = background.await;
             let _ = page.update(cx, |page, cx| {
@@ -230,7 +271,7 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
-    fn indexed(&mut self, ticket: P::Ticket, data: Diff) {
+    fn indexed(&mut self, ticket: P::Ticket, (data, excerpt): (Diff, Option<String>)) {
         if self
             .blob
             .take_if(|(t, d)| *t == ticket && *d == data.digest)
@@ -242,6 +283,7 @@ impl<P: Port> WorkingPage<P> {
             && out.digest == data.digest
         {
             out.ticket = None;
+            out.excerpt = excerpt.map(Rc::from);
             out.data = Some(data);
         }
     }
@@ -306,20 +348,28 @@ impl<P: Port> WorkingPage<P> {
         }
         let live = self.port.borrow();
         let model = live.model();
+        let Some(task) = self.current(model) else {
+            return;
+        };
+        let Some(candidate) = &task.candidate else {
+            return;
+        };
         if !model.is_live()
-            || !self.current(model).is_some_and(|task| {
-                task.candidate.is_some()
-                    && task
-                        .proofs
-                        .iter()
-                        .any(|p| p.id == id && p.log.as_ref() == Some(&digest))
-            })
+            || !task
+                .proofs
+                .iter()
+                .any(|p| p.id == id && p.log.as_ref() == Some(&digest))
         {
             return;
         }
+        let subject = task.binding();
+        let candidate = candidate.digest.clone();
         drop(live);
         let ticket = self.port.borrow_mut().read_text(&digest);
         self.workspace.output = Some(Output {
+            subject,
+            candidate,
+            excerpt: None,
             id,
             digest,
             ticket: ticket.as_ref().ok().copied(),

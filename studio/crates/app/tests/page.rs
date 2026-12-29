@@ -706,6 +706,7 @@ fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestApp
     app.choose("View log for merge-markers");
     app.reach("Verified output lines");
     let log = app.page();
+    assert!(!log.contains("Add failure to request"));
     for line in [
         "requirement merge-markers",
         "result passed",
@@ -716,6 +717,7 @@ fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestApp
     app.press("escape");
     app.choose("View log for model-review");
     app.reach("Verified output lines");
+    assert!(!app.page().contains("Add failure to request"));
     assert!(
         app.page()
             .contains("I read the diff and found nothing that has to be fixed.")
@@ -1268,4 +1270,107 @@ fn an_earlier_request_is_read_only_and_survives_a_new_window(cx: &mut TestAppCon
     assert_eq!((task.revision, task.text.as_str()), (2, second));
     assert_eq!(place.prompts(), prompts);
     assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn add_failure_keeps_edits_and_only_prepares_a_correction(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    let place = Place::new("repair");
+    let before = place.untouched();
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.cx.simulate_resize(size(px(390.), px(760.)));
+    let request = format!("append src/slug.ts {} ours", "<".repeat(7));
+    app.start(&request);
+    let task = app.arrive(Phase::Review);
+    assert_eq!(task.blocked.as_deref(), Some("proof_failed"));
+    let inspect = |app: &mut App| {
+        app.choose("Evidence");
+        app.choose("View log for merge-markers");
+        app.reach("Verified output lines");
+        assert!(app.page().contains("result failed"));
+    };
+    inspect(&mut app);
+    assert_eq!(app.text(), request);
+    // The draft and selection change after the verified log has been read.
+    let edited = "Keep the first line 🌱";
+    // The log is the last reader tab stop. Tab must enter the correction editor.
+    app.press("tab");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "MultilineTextInput" && c.focused)
+    );
+    app.rewrite(edited);
+    app.press("shift-left");
+    #[cfg(debug_assertions)]
+    {
+        let b = app.cx.debug_bounds("add-failure").unwrap();
+        assert!(
+            b.left() >= px(0.) && b.right() <= px(390.) && b.bottom() <= px(760.),
+            "{b:?}"
+        );
+    }
+    app.choose("Add failure to request");
+    let correction = app.text();
+    assert!(
+        correction.starts_with(&format!("{edited}\n\nFix the failed check")),
+        "{correction}"
+    );
+    assert!(correction.contains("merge-markers"), "{correction}");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "MultilineTextInput" && c.focused)
+    );
+    assert!(!app.page().contains("Verified output lines"));
+    app.cx.simulate_input("!");
+    assert_eq!(app.text(), format!("{correction}!"));
+    app.press("cmd-z");
+    assert_eq!(app.text(), correction);
+    app.press("cmd-z");
+    assert_eq!(app.text(), edited);
+    app.press("cmd-c");
+    assert_eq!(
+        app.cx
+            .read_from_clipboard()
+            .and_then(|i| i.text())
+            .as_deref(),
+        Some("🌱")
+    );
+    app.press("cmd-shift-z");
+    assert_eq!(app.text(), correction);
+
+    inspect(&mut app);
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.label == "Already in request" && c.description == "Unavailable")
+    );
+    assert_eq!(app.text(), correction);
+    assert_eq!(app.task().unwrap().revision, 1);
+    assert_eq!(place.prompts(), 2);
+    assert_eq!(place.untouched(), before);
+
+    // The focus shortcut also works directly from the output reader.
+    let focus = if app.cx.update(|_, cx| cx.platform_info().is_mac()) {
+        "cmd-l"
+    } else {
+        "ctrl-l"
+    };
+    app.press(focus);
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "MultilineTextInput" && c.focused)
+    );
+    assert!(app.page().contains("Verified output lines"));
+    // Another surface replaces the scope while we read. No old action survives.
+    app.rewrite(edited);
+    app.reach("Add failure to request");
+    app.revise_elsewhere(REQUEST);
+    let page = app.page();
+    assert!(!page.contains("Add failure to request") && !page.contains("Verified output lines"));
+    assert_eq!(app.text(), edited);
 }

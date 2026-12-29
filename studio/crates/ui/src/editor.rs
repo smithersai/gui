@@ -160,6 +160,22 @@ impl Editor {
 
     /// One undoable edit at the end, even when earlier text is selected.
     pub fn append(&self, token: &Token, text: &str, w: &mut Window, cx: &mut App) -> bool {
+        self.append_text(token, text, true, w, cx)
+    }
+
+    /// Leave the caret after the new paragraph. Undo restores the old selection.
+    pub fn append_paragraph(&self, text: &str, w: &mut Window, cx: &mut App) -> bool {
+        self.append_text(&self.token(cx), text, false, w, cx)
+    }
+
+    fn append_text(
+        &self,
+        token: &Token,
+        text: &str,
+        keep_selection: bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         self.0.update(cx, |input, cx| {
             let len = input.text().len();
             if input.is_composing()
@@ -175,7 +191,7 @@ impl Editor {
             if input.text().len() != len + text.len() {
                 return false;
             }
-            if saved != Selection::caret(end) {
+            if keep_selection && saved != Selection::caret(end) {
                 input.set_selected_text_range(saved.anchor..saved.head, w, cx);
             }
             true
