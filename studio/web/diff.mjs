@@ -27,6 +27,29 @@ export function requestSize(text) {
   return { long: chars > 240, folds: chars > 600 || lines > 6 }
 }
 
+const bytes = new TextEncoder()
+const reference = /^([^:]+):([1-9]\d{0,15}) · ([a-zA-Z0-9][a-zA-Z0-9_.:-]*)@([0-9a-f]{40}(?:[0-9a-f]{24})?)\]/
+const unsafePath = /[\p{Cc}\p{Cs}\\\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u
+
+/**
+ * Display only. As in the native editor, keep the whole request literal
+ * if even one source token is incomplete or ambiguous.
+ * @param {string} text
+ */
+export function compactReferences(text) {
+  const parts = text.split("[Source ")
+  if (parts.length === 1) return null
+  for (let i = 1; i < parts.length; i++) {
+    const match = reference.exec(parts[i])
+    if (!match) return null
+    const [token, path, line, repo, base] = match
+    if (bytes.encode(path).length > 512 || unsafePath.test(path) || !Number.isSafeInteger(Number(line)) ||
+        path.split("/").some(part => !part || part.startsWith(".") || part !== part.trim())) return null
+    parts[i] = "[" + path + ":" + line + " · " + repo + "@" + base.slice(0, 8) + "…]" + parts[i].slice(token.length)
+  }
+  return parts.join("")
+}
+
 /**
  * Splits text at names between backticks. A name stays on one line and is not empty. Every other backtick
  * is plain text.

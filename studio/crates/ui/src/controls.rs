@@ -1953,6 +1953,23 @@ impl<P: Port> WorkingPage<P> {
             .border_1()
             .border_color(rgb(if self.recording.is_some() { RED } else { EDGE }))
             .child(self.editor.element());
+        if self
+            .here
+            .checklist_added
+            .as_ref()
+            .is_some_and(|token| *token == self.editor.token(cx))
+        {
+            let done = "Checklist added to draft";
+            frame = frame.child(
+                small()
+                    .id("checklist-added")
+                    .role(Aria::Status)
+                    .aria_label(done)
+                    .px(px(12.))
+                    .text_color(rgb(GREEN))
+                    .child(done),
+            );
+        }
         if let Some(r) = &self.recording {
             let state = if r.stopping {
                 "Ending dictation"

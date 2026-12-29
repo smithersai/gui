@@ -969,3 +969,110 @@ fn source_ids_are_exact_for_editing_copy_and_approval(cx: &mut TestAppContext) {
     );
     assert_eq!(place.branches(), "main");
 }
+
+#[gpui::test]
+fn a_committed_checklist_only_appends_reviewed_steps_to_the_current_draft(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    let place = Place::new("checklist");
+    let path = "src/release.flow.md";
+    fs::write(
+        place.project.join(path),
+        "# Improve checkout\n- [ ] Test cancel\n- [ ] Handle tax\n- [ ] Review the diff\n",
+    )
+    .unwrap();
+    git(&place.project, &["add", path]);
+    git(
+        &place.project,
+        &["commit", "-q", "-m", "Checklist", "--only", "--", path],
+    );
+    let base = git(&place.project, &["rev-parse", "HEAD"]);
+    fs::write(
+        place.project.join(path),
+        "# Private edit\n- [ ] Do not show\n",
+    )
+    .unwrap();
+    let before = place.untouched();
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.cx.simulate_resize(size(px(390.), px(760.)));
+    let original = "Retain this 🌱 draft";
+    app.cx.simulate_input(original);
+    app.press("shift-left");
+
+    let open = |app: &mut App| {
+        app.choose("Open files");
+        app.cx.simulate_input("release.flow");
+        app.press("enter");
+        app.reach("Committed source lines");
+        assert!(app.page().contains("Insert reference to line 1"));
+        app.choose("Open checklist");
+        app.reach("Checklist steps");
+        let page = app.page();
+        assert!(page.contains(path) && page.contains(&base[..8]), "{page}");
+        assert!(
+            page.contains("Improve checkout") && !page.contains("Private edit"),
+            "{page}"
+        );
+        assert!(
+            app.controls()
+                .iter()
+                .any(|c| c.label == "Add to request" && c.description == "Unavailable")
+        );
+    };
+    open(&mut app);
+    app.press("space");
+    app.press("escape");
+    app.reach("Committed source lines");
+    app.choose("Open checklist");
+    assert!(app.page().contains("1 of 3 selected"));
+    app.choose("Back to source");
+    app.press("escape");
+    assert_eq!(app.text(), original);
+
+    // Leaving the file drops its choices. No selected text is replaced.
+    open(&mut app);
+    app.press("end");
+    app.press("space");
+    app.press("home");
+    app.press("enter");
+    let preview = "Improve checkout\n- Test cancel\n- Review the diff";
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Label" && c.value == preview)
+    );
+    assert_eq!(app.text(), original);
+    for id in ["checklist-steps", "checklist-preview", "add-checklist"] {
+        let bounds = app.cx.debug_bounds(id).expect("visible checklist region");
+        assert!(
+            bounds.size.height > px(24.)
+                && bounds.left() >= px(0.)
+                && bounds.right() <= px(390.)
+                && bounds.bottom() <= px(760.),
+            "{id}: {bounds:?}"
+        );
+    }
+    app.choose("Add to request");
+    assert_eq!(app.text(), format!("{original}\n{preview}"));
+    assert!(app.page().contains("Checklist added to draft"));
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "MultilineTextInput" && c.focused)
+    );
+    app.press("cmd-c");
+    assert_eq!(
+        app.cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("t")
+    );
+    app.press("cmd-z");
+    assert_eq!(app.text(), original);
+    assert!(!app.page().contains("Checklist added to draft"));
+    assert_eq!(place.prompts(), 0);
+    assert!(app.live.borrow().model().tasks().is_empty());
+    assert_eq!(place.untouched(), before);
+}

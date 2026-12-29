@@ -1,4 +1,4 @@
-import { indexDiff, diffPage, redundantHeader, requestSize, splitNames, visibleSource, sourceParts } from "./diff.mjs"
+import { indexDiff, diffPage, redundantHeader, requestSize, compactReferences, splitNames, visibleSource, sourceParts } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
@@ -893,12 +893,16 @@ export function createReview(article, port, actions) {
 
   function renderRequest() {
     const { long, folds } = requestSize(task.text)
-    put(request, task.text)
+    const preview = compactReferences(task.text)
+    put(request, whole ? task.text : preview ?? task.text)
+    if (preview) request.setAttribute("aria-label", task.text)
+    else request.removeAttribute("aria-label")
     request.classList.toggle("long", long)
     request.classList.toggle("folded", folds && !whole)
-    unfold.hidden = !folds
+    unfold.hidden = !folds && !preview
     unfold.setAttribute("aria-expanded", String(whole))
-    put(unfold.lastChild, whole ? "Show less" : "Show the whole request")
+    put(unfold.lastChild, folds ? (whole ? "Show less" : "Show the whole request") :
+      (whole ? "Hide source IDs" : "Show source IDs"))
   }
 
   function renderNote() {
@@ -1054,9 +1058,9 @@ export function createReview(article, port, actions) {
       decision.close()
       actions.announce("The branch decision changed or became unavailable. Review the current state again.")
     }
+    if (changed || previous?.revision !== next?.revision) whole = false
     if (changed) {
       activity.open = false
-      whole = false
       runStamp = planStamp = branchStamp = lastStatus = ""
     }
     article.hidden = !task

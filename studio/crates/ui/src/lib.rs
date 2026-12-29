@@ -161,6 +161,7 @@ struct Place {
     surface: ScrollHandle,
     reader: Reader,
     details_open: bool,
+    checklist_added: Option<editor::Token>,
     diff: UniformListScrollHandle,
     diff_cursor: usize,
     message: Option<String>,

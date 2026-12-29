@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { taskBranch } from "../src/branch.ts"
 import { AUTO_BRANCH } from "../src/catalog.ts"
+import { CodexFailure } from "../src/codex.ts"
 import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
 import {
   type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, reviewSpec
@@ -14,6 +15,7 @@ import {
 import { type Apply, type Attempt, EvidenceStore } from "../src/evidence.ts"
 import type { TerminalReport } from "../src/flows.ts"
 import { GitError, GitWorkspaces } from "../src/git.ts"
+import type { ModelRequest, RequestOutcome } from "../src/monitor.ts"
 import type { SubmitCommand } from "../src/server.ts"
 import { StateStore } from "../src/store.ts"
 import type { Row } from "../src/wire.ts"
@@ -523,6 +525,185 @@ test("an approved alternate takes over only while nothing was sent, and says so"
   move(f)
   expect(await late.run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "head_moved" })
   expect(backup.prompts).toHaveLength(1)
+})
+
+/** The record of one request to the builder. `more` holds its outcome and whatever differs. */
+const requestOf = ({ revision, run, task }: Attempt, more: Partial<ModelRequest>): ModelRequest => ({
+  task, run, revision, role: "builder", requestedRoute: "builder", selectedRoute: "builder",
+  model: BUILDER.model, effort: BUILDER.effort, outcome: "unknown", ms: expect.any(Number), ...more
+})
+const servedBy = ({ effort, model }: WorkerRoute): Partial<ModelRequest> =>
+  ({ outcome: "answered", servedModel: model, servedEffort: effort })
+
+test("each request to a builder or a reviewer leaves one record with its own run and revision", async () => {
+  const f = await fixture()
+  const seen: ModelRequest[] = []
+  const { run } = await direct(f, { onRequest: (request) => void seen.push(request) })
+  const first = attemptOf(f)
+  const { digest } = candidateOf(await run(first))
+  const second = attemptOf(f, { task: first.task, revision: 2, seed: digest, text: "append src/slug.ts export const next = 2" })
+  const candidate = candidateOf(await run(second))
+  expect(seen.splice(0)).toEqual([requestOf(first, servedBy(BUILDER)), requestOf(second, servedBy(BUILDER))])
+
+  const { base, repo, revision, task, text } = second
+  const review = (): Extract<Launch, { flow: "review" }> => ({
+    flow: "review", run: fresh("run"), task, revision, repo, base, candidate: candidate.digest, tree: candidate.tree,
+    requirement: "second-look", spec: reviewSpec(REVIEWER), route: "reviewer", text
+  })
+  const reviewed = (launch: Launch, more: Partial<ModelRequest>): ModelRequest => ({
+    ...requestOf(second, {}), run: launch.run, role: "reviewer", requestedRoute: "reviewer", selectedRoute: "reviewer",
+    model: REVIEWER.model, effort: REVIEWER.effort, ...more
+  })
+  const passed = review()
+  expect(await run(passed)).toMatchObject({ t: "proved", verdict: "passed" })
+  // The service answered, and the launch ends without a verdict because the answer has none.
+  f.reviewer.reply = () => "Looks good."
+  const vague = review()
+  expect(await run(vague)).toMatchObject({ outcome: "ended", code: "bad_review" })
+  f.reviewer.reply = judge
+  f.reviewer.served = { effort: "low" }
+  const weaker = review()
+  expect(await run(weaker)).toMatchObject({ outcome: "ended", code: "effort_mismatch" })
+  expect(seen.splice(0)).toEqual([
+    reviewed(passed, servedBy(REVIEWER)), reviewed(vague, servedBy(REVIEWER)),
+    reviewed(weaker, { outcome: "rejected", code: "effort_mismatch" })
+  ])
+
+  // Neither a built-in check nor a launch that stops before it calls a client is a request.
+  expect(await run({
+    flow: "check", run: fresh("run"), task, revision, repo, base, candidate: candidate.digest, tree: candidate.tree,
+    requirement: "merge-markers", spec: MERGE_MARKERS.spec
+  })).toMatchObject({ t: "proved" })
+  expect(await run(attemptOf(f), AbortSignal.abort())).toMatchObject({ code: "cancelled" })
+  expect(await run({ ...review(), spec: hex("0") })).toMatchObject({ code: "not_granted" })
+  expect(seen).toEqual([])
+})
+
+test("a record tells a prompt that was not sent from one that may have been, and claims no unproven model", async () => {
+  const f = await fixture()
+  const { builder } = f
+  const seen: ModelRequest[] = []
+  const { run } = await direct(f, { onRequest: (request) => void seen.push(request) })
+  const honest = { answer: builder.answer, reply: builder.reply, served: {} }
+  const early = (error: Error): Partial<Fake> => ({ answer: async () => { throw error } })
+  const admitted = (error: Error): Partial<Fake> => ({
+    answer: async (_prompt, _signal, ready) => {
+      await ready()
+      throw error
+    }
+  })
+  const secret = "ada@example.invalid read /Users/ada/orchard"
+  type Settled = [outcome: "ended" | "unknown", code: string]
+  const cases: Array<[outcome: RequestOutcome, code: string, launch: Settled, change: Partial<Fake>]> = [
+    ["not_sent", "login_mismatch", ["ended", "login_mismatch"], early(new WorkerError("login_mismatch"))],
+    ["not_sent", "client_failed", ["ended", "client_failed"], admitted(new WorkerError("client_failed", "admitted"))],
+    ["not_sent", "worker_failed", ["ended", "worker_failed"], early(new Error(secret))],
+    ["lost", "timeout", ["unknown", "timeout"], admitted(new WorkerError("timeout", "sent"))],
+    ["lost", "model_mismatch", ["unknown", "model_mismatch"], admitted(new WorkerError("model_mismatch", "sent"))],
+    ["unknown", "worker_failed", ["unknown", "worker_failed"], admitted(new Error(secret))],
+    // The launch keeps its cautious ending. The record holds what the Codex client itself reported.
+    ["not_sent", "account_unavailable", ["ended", "worker_failed"], early(new CodexFailure("account_unavailable"))],
+    ["not_sent", "client_changed", ["unknown", "worker_failed"], admitted(new CodexFailure("client_changed"))],
+    ["lost", "service_unproven", ["unknown", "worker_failed"], admitted(new CodexFailure("service_unproven", true))],
+    ["rejected", "model_mismatch", ["ended", "model_mismatch"], { served: { model: "fixture-build-2" } }],
+    ["rejected", "effort_mismatch", ["ended", "effort_mismatch"], { served: { effort: "low" } }],
+    ["rejected", "admission_missing", ["ended", "admission_missing"],
+      { answer: async () => ({ model: BUILDER.model, effort: BUILDER.effort, text: secret }) }]
+  ]
+  for (const [outcome, code, [ending, reason], change] of cases) {
+    Object.assign(builder, honest, change)
+    const launch = attemptOf(f)
+    expect(await run(launch), code).toMatchObject({ outcome: ending, code: reason })
+    // The comparison is exact, so a served model, a private word or any other field would fail it.
+    expect(seen.splice(0), code).toEqual([requestOf(launch, { outcome, code })])
+  }
+
+  // An answer that arrives after a stop is never compared with the route, so no served model is named.
+  Object.assign(builder, honest)
+  const stopping = new AbortController()
+  builder.reply = (prompt) => {
+    stopping.abort()
+    return build(prompt)
+  }
+  const stopped = attemptOf(f)
+  expect(await run(stopped, stopping.signal)).toMatchObject({ outcome: "ended", code: "cancelled" })
+  // The host refuses admission itself, so the record names its reason and not the client's.
+  const moved = attemptOf(f)
+  Object.assign(builder, honest, {
+    answer: async (_prompt: string, _signal: AbortSignal, ready: () => Promise<void>) => {
+      move(f)
+      await ready().catch(() => { throw new WorkerError("admission_refused") })
+    }
+  })
+  expect(await run(moved)).toMatchObject({ outcome: "ended", code: "head_moved" })
+  expect(seen).toEqual([
+    requestOf(stopped, { outcome: "rejected", code: "cancelled" }), requestOf(moved, { outcome: "not_sent", code: "head_moved" })
+  ])
+})
+
+test("a record of an alternate names the requested route and why it did not do the work", async () => {
+  const f = await fixture()
+  const grant = withAlternates(f)
+  const seen: ModelRequest[] = []
+  const onRequest = (request: ModelRequest): void => void seen.push(request)
+  const backup = fake(BACKUP, build)
+  const broken = [down(BUILDER, "model_not_newest"), down(THIRD, "client_failed")]
+  const chain = await direct(f, { grant, onRequest, workers: [...broken, backup, f.reviewer] })
+  const launch = attemptOf(f)
+  candidateOf(await chain.run(launch))
+  const reason = "model_not_newest"
+  expect(seen.splice(0)).toEqual([
+    requestOf(launch, { outcome: "not_sent", code: "model_not_newest" }),
+    requestOf(launch, {
+      role: "alternate", selectedRoute: "third", reason, model: THIRD.model, outcome: "not_sent", code: "client_failed"
+    }),
+    requestOf(launch, { role: "alternate", selectedRoute: "backup", reason, model: BACKUP.model, ...servedBy(BACKUP) })
+  ])
+
+  // Without a client the requested route gets no request, and its alternate still says why it was asked.
+  const absent = await direct(f, { grant, onRequest, workers: [backup, f.reviewer] })
+  const next = attemptOf(f)
+  candidateOf(await absent.run(next))
+  expect(seen.splice(0)).toEqual([requestOf(next, {
+    role: "alternate", selectedRoute: "backup", reason: "route_unavailable", model: BACKUP.model, ...servedBy(BACKUP)
+  })])
+
+  // A prompt that may have been sent goes to nobody else, so there is no second record.
+  const lost = await direct(f, { grant, onRequest, workers: [down(BUILDER, "service_failed", "sent"), backup, f.reviewer] })
+  const last = attemptOf(f)
+  expect(await lost.run(last)).toMatchObject({ outcome: "unknown", code: "service_failed" })
+  expect(seen).toEqual([requestOf(last, { outcome: "lost", code: "service_failed" })])
+})
+
+test("a log that fails or meddles changes no answer, no alternate and no ending", async () => {
+  const f = await fixture()
+  const grant = withAlternates(f)
+  let calls = 0
+  const handlers: Array<NonNullable<EnactOptions["onRequest"]>> = [
+    () => {
+      calls += 1
+      throw new Error("the log is broken")
+    },
+    async () => {
+      calls += 1
+      throw new Error("the log is broken later")
+    },
+    (request) => {
+      calls += 1
+      Object.assign(request, { selectedRoute: "third", model: "other", outcome: "lost" })
+    }
+  ]
+  for (const onRequest of handlers) {
+    const backup = fake(BACKUP, build)
+    const works = await direct(f, { grant, onRequest, workers: [down(BUILDER, "client_failed"), backup, f.reviewer] })
+    candidateOf(await works.run(attemptOf(f)))
+    expect(backup.prompts).toHaveLength(1)
+    expect(works.notes[0]).toContain(`The approved alternate ${BACKUP.model} did this work.`)
+    const lost = await direct(f, { grant, onRequest, workers: [down(BUILDER, "timeout", "sent"), backup, f.reviewer] })
+    expect(await lost.run(attemptOf(f))).toMatchObject({ outcome: "unknown", code: "timeout" })
+    expect(backup.prompts).toHaveLength(1)
+  }
+  expect(calls).toBe(9)
 })
 
 test("an alternate is part of the permission and never changes who pays or where data goes", async () => {

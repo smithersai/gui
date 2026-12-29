@@ -1,5 +1,9 @@
 //! Committed sources share the conversation's working surface. Search requests are coalesced
-//! while a lookup is in flight. File text has no path to submission, execution, or draft storage.
+//! while a lookup is in flight. Only explicit reference and checklist actions can edit a
+//! draft here. Neither can submit it.
+
+#[path = "checklist.rs"]
+mod checklist;
 
 use super::*;
 use crate::controls::*;
@@ -182,6 +186,7 @@ struct Source {
     cursor: usize,
     scroll: UniformListScrollHandle,
     jumping: bool,
+    checklist: Option<checklist::Choices>,
 }
 
 impl Source {
@@ -190,6 +195,7 @@ impl Source {
             return None;
         }
         Some(Self {
+            checklist: checklist::Choices::parse(&path, &text),
             path,
             empty: text.is_empty(),
             doc: Diff::source(text),
@@ -197,6 +203,10 @@ impl Source {
             scroll: UniformListScrollHandle::new(),
             jumping: false,
         })
+    }
+
+    fn in_checklist(&self) -> bool {
+        self.checklist.as_ref().is_some_and(|c| c.open)
     }
 
     fn line(&self) -> Option<usize> {
@@ -406,6 +416,16 @@ impl<P: Port> WorkingPage<P> {
             return true;
         }
         self.interrupt();
+        if let Some(b) = &mut self.files
+            && let Some(c) = b.source.as_mut().and_then(|src| src.checklist.as_mut())
+            && c.open
+        {
+            c.open = false;
+            b.error = None;
+            w.focus(&b.source_focus, cx);
+            cx.notify();
+            return true;
+        }
         self.files = None;
         self.editor.focus(w, cx);
         cx.notify();
@@ -627,6 +647,9 @@ impl<P: Port> WorkingPage<P> {
             }
             return true;
         }
+        if b.source.as_ref().is_some_and(Source::in_checklist) {
+            return b.checklist_key(e, w);
+        }
         if b.source.is_some() && m.secondary(cx) && !m.shift && !m.alt && key == "g" && !e.is_held {
             self.jump_box(true, w, cx);
             return true;
@@ -667,6 +690,7 @@ impl<P: Port> WorkingPage<P> {
         let inset = px(if wide { 24. } else { 14. });
         let repo = model.repo(&b.pin.repo)?;
         let title = b.source.as_ref().map_or("Open file", |s| s.path.as_str());
+        let in_checklist = b.source.as_ref().is_some_and(Source::in_checklist);
         let bar = row()
             .px(inset)
             .py(px(5.))
@@ -682,7 +706,11 @@ impl<P: Port> WorkingPage<P> {
                         p.leave_files(w, cx);
                     }),
                 )
-                .aria_label("Back to request")
+                .aria_label(if in_checklist {
+                    "Back to source"
+                } else {
+                    "Back to request"
+                })
                 .aria_keyshortcuts("Escape"),
             )
             .child(
@@ -708,6 +736,9 @@ impl<P: Port> WorkingPage<P> {
             );
         let mut panel = column().flex_1().min_h_0().gap_0().child(bar);
         if let Some(source) = &b.source {
+            if let Some(choices) = source.checklist.as_ref().filter(|choices| choices.open) {
+                return Some(panel.child(self.checklist_view(b, choices, wide, cx)));
+            }
             return Some(panel.child(self.source_view(b, source, wide, cx)));
         }
         let count = b.rows.len();
@@ -871,6 +902,18 @@ impl<P: Port> WorkingPage<P> {
                 )
                 .aria_keyshortcuts("Meta+G"),
             )
+            .when(src.checklist.is_some(), |bar| {
+                bar.child(
+                    button(
+                        "open-checklist",
+                        "Open checklist",
+                        !src.jumping && self.recording.is_none(),
+                        cx.listener(|p, _, w, cx| p.open_checklist(w, cx)),
+                    )
+                    .bg(rgb(SELECTED))
+                    .px(px(7.)),
+                )
+            })
             .child(div().flex_1());
         if let Some(reference) = src.reference(&b.pin) {
             let pin = b.pin.clone();

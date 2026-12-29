@@ -129,9 +129,36 @@ test("open only committed source, reference one line, and close the view when th
     await tab.shows("Only referenced files are in scope. The worker cannot create new files.");
     const reference = `[Source src/slug.ts:1 · orchard@${place.base}]`;
     expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(request + reference);
+    const compact = request + `[src/slug.ts:1 · orchard@${place.base.slice(0, 8)}…]`;
+    const preview = 'document.querySelector(".source-preview")';
+    await tab.read(`{ const f = document.querySelector("#request"); f.setSelectionRange(5, 5); f.blur() }`);
+    await tab.until("unfocused draft abbreviates source IDs", `${preview}.checkVisibility()`);
+    expect(await tab.read(`${preview}.textContent`)).toBe(compact);
+    const at = await tab.read<{ x: number; y: number }>(`(() => {
+      const { left, top } = document.querySelector("#request").getBoundingClientRect()
+      return { x: left + 3, y: top + 8 }
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await tab.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+    }
+    expect(await tab.read(`[document.activeElement.id, document.activeElement.selectionStart, ${preview}.hidden]`))
+      .toEqual(["request", 5, true]);
+    await tab.read('document.querySelector("#request").select()');
+    expect(await tab.read(`document.activeElement.value.slice(document.activeElement.selectionStart,
+      document.activeElement.selectionEnd)`)).toBe(request + reference);
     expect(place.prompts()).toEqual([]);
     await tab.click("Start");
     await tab.shows("+export const limit = 40");
+    const heading = 'document.querySelector("h1.scope")';
+    expect(await tab.read(`${heading}.textContent`)).toBe(compact);
+    expect(await tab.read(`${heading}.getAttribute("aria-label")`)).toBe(request + reference);
+    await tab.click("Show source IDs");
+    expect(await tab.read(`${heading}.textContent`)).toBe(request + reference);
+    await tab.click("Hide source IDs");
+    await tab.click("Create branch…");
+    await tab.click("Review decision…");
+    expect(await tab.read('document.querySelector("dialog[open] .prose").textContent')).toBe(request + reference);
+    await tab.click("Cancel");
     await tab.click("Open file");
     await tab.type(".file-picker input", "other");
     await tab.until("one matching file in this task", `document.querySelectorAll(".source-option").length === 1`);

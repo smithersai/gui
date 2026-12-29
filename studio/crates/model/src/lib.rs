@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checklist;
 mod lookup;
 mod problems;
 mod rows;

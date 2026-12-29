@@ -394,7 +394,7 @@ async function assemble(
   }
 
   const { enact, resolve } = await openEnactment({
-    grant, git, stateDir, evidence, now,
+    grant, git, stateDir, evidence, now, onRequest: monitor.request,
     workers: seats.flatMap(({ worker }) => (worker === null ? [] : [worker])),
     baseOf: (repo) => places.find(({ settings: { id } }) => id === repo)?.head ?? null
   })

@@ -305,7 +305,8 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
 }
 .editor:focus-within { border-color: var(--rule) }
 .editor:has(textarea:focus-visible) { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink) }
-textarea {
+textarea, .source-preview {
+  grid-area: 1 / 1;
   display: block;
   width: 100%;
   resize: none;
@@ -318,7 +319,16 @@ textarea {
   caret-color: var(--ink);
   max-height: 9em;
 }
-.fresh:not(.inspecting) textarea { min-height: 4.5em; font-size: 19px }
+.source-preview {
+  contain: size;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+  overflow: hidden;
+  z-index: 1;
+  background: var(--surface);
+}
+.fresh:not(.inspecting) :is(textarea, .source-preview) { min-height: 4.5em; font-size: 19px }
 .fresh:not(.inspecting) .editor { padding: 18px 18px 12px }
 textarea::placeholder { color: var(--muted); opacity: 1 }
 .editor-footer { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
@@ -577,6 +587,41 @@ article[data-focus="changes"] .patch[open] > summary { display: none }
 .source-option span { unicode-bidi: isolate }
 .source-option:hover { background: var(--wash) }
 .source-option[aria-selected="true"] { background: var(--selected) }
+.source-page { display: contents }
+.checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  align-items: start;
+  gap: 20px;
+  padding-block: 12px;
+  border-top: 1px solid var(--line);
+}
+.steps h2 { font-size: 20px }
+.steps p { margin: 4px 0 12px }
+.steps label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  min-height: 44px;
+  border-radius: 5px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.steps label:hover { background: var(--wash) }
+.steps label:has(:checked) { background: var(--selected) }
+.steps input { flex: none; min-height: 0; width: 17px; height: 17px; margin: 0; accent-color: var(--signal) }
+.checklist-preview {
+  position: sticky;
+  top: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.checklist-preview .literal { font-size: 14px; margin-block: 4px }
+.checklist-preview .meta { flex: 1 1 110px }
+.checklist-preview button { margin-inline-start: auto }
 dialog {
   width: min(580px, calc(100% - 32px));
   max-height: calc(100dvh - 40px);

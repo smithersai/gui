@@ -114,6 +114,19 @@ test("a task moves from the native app to the browser and ends in a proven branc
   const log = readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
   for (const event of ["host.started", "launch.started", "launch.ended", "command.task.start", "command.press"]) expect(log).toContain(event)
   for (const secret of ["limit = 40", f.project, studio.tokens.web, studio.tokens.native, "Fixture", PRIVATE]) expect(log).not.toContain(secret)
+
+  // Each model request names what was asked and what was proven, inside the launch that made it.
+  const lines = log.trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line))
+  const requests = lines.filter(({ event }) => event === "model.request")
+  const requested = (role: string, route: string): Record<string, unknown> => ({
+    at: expect.any(Number), event: "model.request", task: id, run: expect.any(String), revision: 1, role,
+    requestedRoute: route, selectedRoute: route, model: `${route}-1`, effort: "high",
+    servedModel: `${route}-1`, servedEffort: "high", outcome: "answered", ms: expect.any(Number)
+  })
+  expect(requests).toEqual([requested("builder", "builder"), requested("reviewer", "second")])
+  for (const { run } of requests) {
+    expect(lines.filter((line) => line.run === run).map(({ event }) => event)).toEqual(["launch.started", "model.request", "launch.ended"])
+  }
 })
 
 test("a changed requirement refuses the reply that the first one still earns", async () => {

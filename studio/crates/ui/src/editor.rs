@@ -3,7 +3,7 @@
 //! ComposerEvent::Changed, so observe those separately for Back and Forward.
 
 use super::*;
-use gpui::Entity;
+use gpui::{Entity, EntityInputHandler};
 use studio_composer::{Buffer, Composer, ComposerEvent, EditToken, Mode, Selection};
 
 pub(super) type Token = EditToken;
@@ -156,6 +156,30 @@ impl Editor {
         draft.selection = selection.range();
         draft.reversed = reversed;
         true
+    }
+
+    /// One undoable edit at the end, even when earlier text is selected.
+    pub fn append(&self, token: &Token, text: &str, w: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |input, cx| {
+            let len = input.text().len();
+            if input.is_composing()
+                || &input.edit_token() != token
+                || text.is_empty()
+                || len.saturating_add(text.len()) > MAX_TEXT_BYTES
+            {
+                return false;
+            }
+            let saved = input.selection();
+            let end = input.text().encode_utf16().count();
+            input.replace_text_in_range(Some(end..end), text, w, cx);
+            if input.text().len() != len + text.len() {
+                return false;
+            }
+            if saved != Selection::caret(end) {
+                input.set_selected_text_range(saved.anchor..saved.head, w, cx);
+            }
+            true
+        })
     }
 
     pub fn insert(&self, token: Token, text: &str, w: &mut Window, cx: &mut App) -> bool {

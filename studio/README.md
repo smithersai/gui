@@ -28,7 +28,13 @@ You can start with **Open a draft** before choosing a project or signing in. Use
 
 Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** stops playback and leaves running tasks alone. Studio speaks a short status and counts using the Mac’s speech service. The browser needs an English voice it identifies as local. Requests, file names, source text and model replies stay out of the spoken summary.
 
-On the Mac, long source references shorten while you read. Editing and copying use the full commit and line reference.
+Long source references shorten while you read. Editing and copying use the full commit and line reference. Choose **Show source IDs** to inspect the original instruction.
+
+## Reuse a request
+
+Commit a [checklist](examples/checkout.flow.md) in an approved folder of your project. Use a name ending in `.flow.md`. Open it with **Open files** and choose **Open checklist**. Tick the steps you want, read the preview, then choose **Add to request**. The steps become ordinary text in the current draft. You can edit or undo them before starting a task.
+
+The [file format](protocol/CHECKLIST.md) accepts a title and a short list of unchecked steps. Studio never runs commands from the file. A checklist prepares the request, and Smithers handles the work when you press **Start**.
 
 ## Run the host
 
@@ -64,6 +70,8 @@ claude mcp add studio -- bun "$PWD/src/main.ts" mcp helper
 - The agent sees and changes tasks only in that repository, on its current commit and with that model. `may` lists what it can do. Reading status is always allowed.
 - `task__wait` answers when a task needs somebody, so the agent does not poll. `nextStep` tells it what can happen now.
 - `propose` only asks for a branch. No tool can approve one. A person does that in Studio.
+
+To check who handled a task, see the [model request log](host/MONITORING.md). Entries include the requested and selected routes, verified model and effort when available, duration and outcome. The log excludes prompts, replies and file contents.
 
 To keep work moving when a model is unavailable, give it an ordered list of other `build` or `ui` models from the same file.
 

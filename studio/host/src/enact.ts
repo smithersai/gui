@@ -58,12 +58,14 @@ import type { CatalogOptions } from "./catalog.ts"
 import {
   CHANGE_LIMITS, ChangeError, type Plan as ChangePlan, isFolder, isSourcePath, isWithin, SourceChange
 } from "./changes.ts"
+import { CodexFailure, type CodexFailureCode } from "./codex.ts"
 import { citedFiles, citedLines, ContextError, type ContextErrorCode, referencesIn } from "./context.ts"
 import { isPlan, type Launch, type Plan } from "./domain.ts"
 import problems from "../../protocol/problems.json" with { type: "json" }
 import { type Apply, type Attempt, EvidenceError, type EvidenceStore, type SealedEvidence } from "./evidence.ts"
 import type { TerminalReport } from "./flows.ts"
 import { type Candidate as Snapshot, GitError, type GitErrorCode, type GitWorkspaces } from "./git.ts"
+import type { ModelRequest, RequestOutcome } from "./monitor.ts"
 import {
   type ServiceAnswer,
   sharesBoundary,
@@ -124,6 +126,8 @@ export interface EnactOptions {
   readonly baseOf: (repo: string) => string | null
   /** Milliseconds. Used only for commit dates. */
   readonly now?: () => number
+  /** Receives one record when a call to a model client ends. It is for the log, and its failure changes nothing. */
+  readonly onRequest?: (request: ModelRequest) => void
 }
 
 export interface Enactment {
@@ -181,6 +185,16 @@ interface Seat {
   readonly route: WorkerRoute
   readonly worker: TextWorker
 }
+
+/** What the host saw of its own admission during one call to a client. */
+interface Gate {
+  used: boolean
+  passed: boolean
+  refusal: unknown
+}
+
+/** Tells the log how one call to a client ended. It decides nothing and never throws. */
+type Tell = (outcome: RequestOutcome, code?: EnactErrorCode | CodexFailureCode) => void
 
 const PIN = "envelope"
 /** Stands in until a person picks the plan. It is never a real commit. */
@@ -257,7 +271,7 @@ export function envelopeOf({ author, repos, requirements = [], routes }: Grant):
 
 /** Checks the grant and binds `stateDir` to it. Rejects when the folder belongs to another grant. */
 export async function openEnactment(options: EnactOptions): Promise<Enactment> {
-  const { baseOf, evidence, git, stateDir, workers } = options
+  const { baseOf, evidence, git, onRequest, stateDir, workers } = options
   const now = options.now ?? Date.now
   // A private copy, so a later change to the caller's object cannot widen the permission.
   const grant = structuredClone(options.grant)
@@ -292,19 +306,38 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     }
   }
 
+  /** Starts the clock for one call to a client. `reason` says why an alternate is asked. */
+  function watch(launch: Attempt | Review, { route }: Seat, reason?: EnactErrorCode): Tell {
+    const started = performance.now()
+    return (outcome, code) => {
+      // Both were just compared with the answer. Without that proof the log claims neither.
+      const served = outcome === "answered" ? { servedModel: route.model, servedEffort: route.effort } : {}
+      const report = async (): Promise<void> => onRequest?.({
+        task: launch.task, run: launch.run, revision: launch.revision,
+        role: launch.flow === "review" ? "reviewer" : route.id === launch.route ? "builder" : "alternate",
+        requestedRoute: launch.route, selectedRoute: route.id, reason,
+        model: route.model, effort: route.effort, ...served,
+        outcome, code, ms: Math.round(performance.now() - started)
+      })
+      // This runs at once and turns a throw into a rejection, so a broken log cannot reach the work.
+      report().catch(() => {})
+    }
+  }
+
   /**
    * Asks the chosen model, or the next approved alternate when a model is unavailable. Once the run was
    * admitted, a prompt may have been sent, so from then on nobody else is asked. `standIn` tells the
    * person that an alternate answered and why.
    */
-  async function askAny(id: string, prompt: string, signal: AbortSignal, ready: () => Promise<void>) {
+  async function askAny(launch: Attempt, prompt: string, signal: AbortSignal, ready: () => Promise<void>) {
+    const id = launch.route
     const first = grant.routes.find(({ route }) => route.id === id)
     let why: EnactErrorCode | undefined
     for (const next of [id, ...first?.alternates ?? []]) {
       let admitted = false
       try {
         const seat = seatFor(next, "build", "ui")
-        const reply = await ask(seat, prompt, signal, () => {
+        const reply = await ask(seat, prompt, signal, watch(launch, seat, why), () => {
           admitted = true
           return ready()
         })
@@ -423,7 +456,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
       ...(cited === null ? [] : [quoted(REFERENCED_LINES, change.brief, await citedLines(references, workspace.checkout))]),
       ...(earlier === null ? [] : [quoted(EARLIER_ATTEMPT, change.brief, earlier)])
     ].join("\n")
-    const { reply, standIn } = await askAny(launch.route, prompt, signal, () => requireBase(repo, launch))
+    const { reply, standIn } = await askAny(launch, prompt, signal, () => requireBase(repo, launch))
 
     // A valid plan repeats the brief, so the worker has read exactly this request and these files.
     const plan = planOf(change, reply)
@@ -467,7 +500,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
       quoted("REQUEST", candidate, text),
       quoted("DIFF", candidate, diffOf(named(repo, launch)))
     ].join("\n")
-    const { findings, verdict } = readVerdict(await ask(seat, prompt, signal), candidate)
+    const { findings, verdict } = readVerdict(await ask(seat, prompt, signal, watch(launch, seat)), candidate)
     const { effort, id, model, provider } = seat.route
     return proved(launch, verdict, REVIEW.title, [
       `route ${id}, provider ${provider}, model ${model}, effort ${effort}`,
@@ -570,17 +603,19 @@ function quoted(title: string, marker: string, text: string): string {
 
 /**
  * Sends one prompt once and returns the reply only when the exact approved route served it.
- * `ready` runs after the worker has checked its service and before any source leaves.
+ * `ready` runs after the worker has checked its service and before any source leaves. `tell` hears once
+ * about every call to the worker.
  */
 async function ask(
   { route, worker }: Seat,
   prompt: string,
   signal: AbortSignal,
+  tell: Tell,
   ready: () => Promise<void> = async () => {}
 ): Promise<string> {
   if (Buffer.byteLength(prompt) > WORKER_LIMITS.promptBytes) throw new EnactError("prompt_too_large")
   requireActive(signal)
-  const gate: { used: boolean; passed: boolean; refusal: unknown } = { used: false, passed: false, refusal: null }
+  const gate: Gate = { used: false, passed: false, refusal: null }
   const admitted = async (): Promise<void> => {
     if (gate.used) throw new EnactError("admission_refused")
     gate.used = true
@@ -598,17 +633,37 @@ async function ask(
   try {
     answer = await worker.answer(prompt, signal, admitted)
   } catch (error) {
+    tell(...failureOf(error, gate))
     // A worker error knows whether the prompt left. Any other error is judged by its admission.
     const known = error instanceof WorkerError
     const code = known ? error.code : "worker_failed"
     if (known ? error.phase === "sent" : gate.passed) throw new EnactError(code, "unknown")
     throw gate.refusal ?? new EnactError(code)
   }
-  if (!gate.passed) throw new EnactError("admission_missing")
-  requireActive(signal)
-  if (answer.model !== route.model) throw new EnactError("model_mismatch")
-  if (answer.effort !== route.effort) throw new EnactError("effort_mismatch")
+  try {
+    if (!gate.passed) throw new EnactError("admission_missing")
+    requireActive(signal)
+    if (answer.model !== route.model) throw new EnactError("model_mismatch")
+    if (answer.effort !== route.effort) throw new EnactError("effort_mismatch")
+  } catch (error) {
+    tell("rejected", error instanceof EnactError ? error.code : "unexpected")
+    throw error
+  }
+  tell("answered")
   return answer.text
+}
+
+/**
+ * What a failed call says about its prompt, for the log only. Both clients report whether they handed the
+ * prompt over. For any other error only the admission is known, and nothing may be sent before it.
+ */
+function failureOf(error: unknown, { passed, refusal }: Gate): Parameters<Tell> {
+  const known = error instanceof WorkerError || error instanceof CodexFailure
+  const code = known ? error.code : "worker_failed"
+  if (!known && passed) return ["unknown", code]
+  if (known && (error instanceof WorkerError ? error.phase === "sent" : error.uncertain)) return ["lost", code]
+  // The host's own refusal is the cause. The client only repeats that it was refused.
+  return ["not_sent", refusal instanceof EnactError || refusal instanceof GitError ? refusal.code : code]
 }
 
 function requireActive(signal: AbortSignal): void {

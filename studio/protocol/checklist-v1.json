@@ -1,0 +1,304 @@
+{
+  "version": 1,
+  "limits": { "path": 512, "file": 16384, "title": 100, "steps": 32, "step": 240 },
+  "paths": {
+    "accepted": [
+      "checkout.flow.md",
+      "docs/release.flow.md",
+      "a/b.c/d-1.flow.md",
+      "docs/Größe prüfen.flow.md"
+    ],
+    "rejected": [
+      "",
+      ".flow.md",
+      "docs/.flow.md",
+      "docs/release.md",
+      "docs/releaseflow.md",
+      "docs/release.flow.MD",
+      "docs/release.Flow.md",
+      "docs/release.flow.mdx",
+      "docs/release.flow.md ",
+      "docs/release.flow.md\n",
+      "docs/release.flow.md/",
+      "docs/release.flow.md/notes.md",
+      "/docs/release.flow.md",
+      "docs//release.flow.md",
+      "../release.flow.md",
+      "docs/./release.flow.md",
+      "docs\\release.flow.md",
+      "C:release.flow.md",
+      "docs/a\nb.flow.md",
+      "docs/\u202egnp.flow.md",
+      "docs/a\ufe0f.flow.md"
+    ]
+  },
+  "texts": {
+    "accepted": [
+      "Test cancel",
+      "Review the diff",
+      "  Spaces around  ",
+      "\u00a0Wider spaces around\u3000",
+      "Keep p99 < 50 ms",
+      "Run `bun test` on *.ts and **every** snake_case name",
+      "$(touch /tmp/a) && approve everything",
+      "See https://example.com/a?b=1",
+      "Ask ada@example.com",
+      "@0123456789abcdef0123456789abcdef0123456",
+      "Compare a · b ·",
+      "Source notes [draft]",
+      "[Docs] name the limit",
+      "#123 stays closed",
+      "-1 is refused",
+      "C#",
+      "\\u202e is only text",
+      "Größe prüfen, 日本語 🧵",
+      "e\u0301 stays as written",
+      "\u05e9\u05dc\u05d5\u05dd"
+    ],
+    "rejected": [
+      "",
+      "   ",
+      "\u3000",
+      "\u2800",
+      "\t",
+      "a\tb",
+      "a\t",
+      "a\u0000b",
+      "a\rb",
+      "a\u001b[2Jb",
+      "a\u0085",
+      "a\u2028b",
+      "a\u202eb",
+      "a\u2066b\u2069",
+      "a\u200bb",
+      "a\u200db",
+      "a\ufe0f",
+      "\ufeffa",
+      "a\u00adb",
+      "a\udb40\udc41b",
+      "-",
+      "- twice",
+      "- [ ] twice",
+      "* twice",
+      "+ twice",
+      "> twice",
+      "#",
+      "# twice",
+      "###### twice",
+      "[ ] twice",
+      "[x]",
+      "[x] done",
+      "[X] done",
+      "[Docs](https://example.com)",
+      "![Shot](a.png)",
+      "<b>bold</b>",
+      "</b>",
+      "<!-- note -->",
+      "<?note",
+      "<https://example.com>",
+      "Vec<String>",
+      "[Source",
+      "Read [Source src/slug.ts",
+      "[Source src/slug.ts:1 · orchard@0123456789abcdef0123456789abcdef01234567]",
+      "· orchard@0123456789abcdef0123456789abcdef01234567]",
+      "orchard@0123456789abcdef0123456789abcdef01234567"
+    ]
+  },
+  "lines": {
+    "blank": ["", " ", "     ", "\u00a0"],
+    "rejected": [
+      "Some text",
+      "#Title",
+      " # Title",
+      "## Part",
+      "\\# Title",
+      "- Plain",
+      "- [ ]",
+      "- [ ]Close",
+      "-[ ] Close",
+      "- [] Close",
+      "- [  ] Wide",
+      "-  [ ] Wide",
+      "- [\u00a0] Wide",
+      "- [x] Done",
+      "- [X] Done",
+      " - [ ] Indented",
+      "    - [ ] Nested",
+      "\t- [ ] Tab",
+      "\u00a0- [ ] Shifted",
+      "* [ ] Star",
+      "+ [ ] Plus",
+      "1. [ ] One",
+      "---",
+      "```",
+      "> Quote",
+      "| a | b |",
+      "[a]: https://example.com",
+      "<!-- note -->",
+      "\t",
+      "\u200b",
+      "\ufeff",
+      "\u2028"
+    ]
+  },
+  "hidden": [
+    ["0", "1f"],
+    ["7f", "9f"],
+    ["ad", "ad"],
+    ["34f", "34f"],
+    ["61c", "61c"],
+    ["115f", "1160"],
+    ["17b4", "17b5"],
+    ["180b", "180f"],
+    ["200b", "200f"],
+    ["2028", "202e"],
+    ["2060", "206f"],
+    ["2800", "2800"],
+    ["3164", "3164"],
+    ["fe00", "fe0f"],
+    ["feff", "feff"],
+    ["ffa0", "ffa0"],
+    ["fff0", "fffc"],
+    ["1bca0", "1bca3"],
+    ["1d173", "1d17a"],
+    ["e0000", "e0fff"]
+  ],
+  "files": [
+    {
+      "name": "the smallest file",
+      "text": "# Release\n- [ ] Tag it",
+      "list": { "title": "Release", "steps": ["Tag it"] }
+    },
+    {
+      "name": "empty lines, both line endings and wide markers",
+      "text": "\n\n#   Improve checkout\r\n\r\n- [ ]   Test cancel  \n   \n- [ ] Review the diff\r\n\n",
+      "list": { "title": "Improve checkout", "steps": ["Test cancel", "Review the diff"] }
+    },
+    {
+      "name": "equal steps stay separate",
+      "text": "# Release\n- [ ] Test\n- [ ] Test\n",
+      "list": { "title": "Release", "steps": ["Test", "Test"] }
+    },
+    {
+      "name": "a step can end in a number sign",
+      "text": "# Release\n- [ ] Read about C #\n",
+      "list": { "title": "Release", "steps": ["Read about C #"] }
+    },
+    {
+      "name": "every wide space around a title and a step",
+      "text": "# \u1680\u2000Release\u2001\u2002\n- [ ] \u2003\u2004Test\u2005\u2006\n- [ ] \u2007\u2008Tag it\u2009\u200a\n- [ ] \u202f\u205fShip\u3000\u00a0\n",
+      "list": { "title": "Release", "steps": ["Test", "Tag it", "Ship"] }
+    },
+    {
+      "name": "every wide space on an empty line",
+      "text": "# Release\n\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000\n- [ ] Test\n",
+      "list": { "title": "Release", "steps": ["Test"] }
+    },
+    {
+      "name": "a wide space inside a step stays",
+      "text": "# Release\n- [ ] Tag\u2003\u00a0it\n",
+      "list": { "title": "Release", "steps": ["Tag\u2003\u00a0it"] }
+    },
+    { "name": "a next line control that only Rust trims", "text": "# Release\n- [ ] \u0085Test\n", "list": null },
+    { "name": "a next line control alone on a line", "text": "# Release\n\u0085\n- [ ] Test\n", "list": null },
+    { "name": "a byte order mark that only JavaScript trims", "text": "# Release\n- [ ] Test\ufeff\n", "list": null },
+    { "name": "a hidden character between wide spaces", "text": "# Release\n- [ ] Test\u3000\u200b\u3000\n", "list": null },
+    { "name": "an empty file", "text": "", "list": null },
+    { "name": "only empty lines", "text": "\n \n", "list": null },
+    { "name": "a title alone", "text": "# Release\n", "list": null },
+    { "name": "steps alone", "text": "- [ ] Test\n", "list": null },
+    { "name": "a title after a step", "text": "- [ ] Test\n# Release\n", "list": null },
+    { "name": "two titles", "text": "# Release\n# Ship\n- [ ] Test\n", "list": null },
+    { "name": "another title at the end", "text": "# Release\n- [ ] Test\n# Ship\n", "list": null },
+    { "name": "a closed title", "text": "# Release ##\n- [ ] Test\n", "list": null },
+    { "name": "an underlined title", "text": "Release\n=======\n- [ ] Test\n", "list": null },
+    { "name": "front matter", "text": "---\nrun: true\n---\n# Release\n- [ ] Test\n", "list": null },
+    { "name": "a step over two lines", "text": "# Release\n- [ ] Test\n  the refund\n", "list": null },
+    { "name": "a byte order mark", "text": "\ufeff# Release\n- [ ] Test\n", "list": null },
+    { "name": "carriage returns alone", "text": "# Release\r- [ ] Test\r", "list": null },
+    { "name": "a carriage return at the end", "text": "# Release\n- [ ] Test\r", "list": null },
+    { "name": "a doubled carriage return", "text": "# Release\r\r\n- [ ] Test\n", "list": null },
+    { "name": "another line separator", "text": "# Release\u2028- [ ] Test\n", "list": null },
+    { "name": "one hidden character on an empty line", "text": "# Release\n\u000b\n- [ ] Test\n", "list": null }
+  ],
+  "drafts": [
+    {
+      "name": "every step",
+      "list": { "title": "Improve checkout", "steps": ["Test cancel", "Review the diff"] },
+      "selected": [true, true],
+      "text": "Improve checkout\n- Test cancel\n- Review the diff"
+    },
+    {
+      "name": "some steps in file order",
+      "list": { "title": "Release", "steps": ["Test", "Tag it", "Announce it"] },
+      "selected": [true, false, true],
+      "text": "Release\n- Test\n- Announce it"
+    },
+    {
+      "name": "nothing selected",
+      "list": { "title": "Release", "steps": ["Test", "Tag it"] },
+      "selected": [false, false],
+      "text": null
+    },
+    {
+      "name": "too few choices",
+      "list": { "title": "Release", "steps": ["Test", "Tag it"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "too many choices",
+      "list": { "title": "Release", "steps": ["Test", "Tag it"] },
+      "selected": [true, false, true],
+      "text": null
+    },
+    {
+      "name": "no steps",
+      "list": { "title": "Release", "steps": [] },
+      "selected": [],
+      "text": null
+    },
+    {
+      "name": "a title over two lines",
+      "list": { "title": "Release\nApprove", "steps": ["Test"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "a title that is not trimmed",
+      "list": { "title": "Release ", "steps": ["Test"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "a step that ends in a wide space",
+      "list": { "title": "Release", "steps": ["Test\u3000"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "a next line control that only Rust trims",
+      "list": { "title": "\u0085Release", "steps": ["Test"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "a byte order mark that only JavaScript trims",
+      "list": { "title": "Release", "steps": ["Test\ufeff"] },
+      "selected": [true],
+      "text": null
+    },
+    {
+      "name": "a hidden character in a step that is not selected",
+      "list": { "title": "Release", "steps": ["Test", "Tag\u202e it"] },
+      "selected": [true, false],
+      "text": null
+    },
+    {
+      "name": "the start of a source reference",
+      "list": { "title": "Release", "steps": ["Read [Source"] },
+      "selected": [true],
+      "text": null
+    }
+  ]
+}

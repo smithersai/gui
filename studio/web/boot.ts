@@ -5,6 +5,7 @@
 import { mount } from "./surface.mjs";
 import { browserDictation, type Later } from "./dictation.ts";
 import { browserStatusReader } from "./read-aloud.ts";
+import * as checklist from "./checklist.ts";
 import { Session } from "./session.ts";
 
 const later: Later = (work, ms) => {
@@ -33,7 +34,7 @@ const session = new Session({
   later,
   report: (error) => reportError(error),
 });
-const unmount: unknown = mount(root, session.port, browserStatusReader(later));
+const unmount: unknown = mount(root, session.port, browserStatusReader(later), checklist);
 void voice.prepare();
 
 document.addEventListener("visibilitychange", () => {

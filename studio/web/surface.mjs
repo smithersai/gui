@@ -1,7 +1,7 @@
 import {
   node, button, icon, put, message, sheet, facts, phaseName, problemOf, createReview, codeLine
 } from "./review.mjs"
-import { matchingFiles, visibleSource } from "./diff.mjs"
+import { compactReferences, matchingFiles, visibleSource } from "./diff.mjs"
 
 const encoder = new TextEncoder()
 const limit = 16384
@@ -76,7 +76,7 @@ function searchText(task, repo) {
   ].join(" ").toLocaleLowerCase()
 }
 
-export function mount(root, port, speaker = null) {
+export function mount(root, port, speaker = null, checklist = null) {
   const lifetime = new AbortController()
   const { signal } = lifetime
   const on = (target, name, fn, options = {}) =>
@@ -191,6 +191,9 @@ export function mount(root, port, speaker = null) {
   field.setAttribute("aria-describedby", "source-scope request-context request-state")
   field.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter Alt+Space")
   field.spellcheck = true
+  const draftPreview = node("div", "source-preview")
+  draftPreview.setAttribute("aria-hidden", "true")
+  draftPreview.hidden = true
   const partial = node("div", "partial")
   partial.setAttribute("aria-live", "off")
   const mic = button("Turn on microphone", toggleVoice, "quiet dictate", "mic")
@@ -212,7 +215,7 @@ export function mount(root, port, speaker = null) {
   const sendHint = node("kbd", "send-hint", commandName + "↵")
   sendHint.setAttribute("aria-hidden", "true")
   const footer = node("div", "editor-footer", micRow, sendHint, start)
-  const editor = node("div", "editor", field, partial, footer)
+  const editor = node("div", "editor", field, draftPreview, partial, footer)
   const cancel = button("Cancel edit", cancelEdit, "quiet")
   const edit = button("Edit request", () => beginEdit(), "", "edit")
   const repoPicker = node("div", "picker", icon("folder"), repoSelect)
@@ -335,12 +338,29 @@ export function mount(root, port, speaker = null) {
   }
 
   function saveSelection() {
+    paintPreview()
     if (!current?.editing || composing || field.value !== current.draft.text) return
     const range = selection(field)
     if (sameSelection(current.draft, range)) return
     Object.assign(current.draft, range)
     if (capture && capture.state === current && !sameSelection(capture, range)) capture.changed = true
     if (current.draft.text || current.id != null) remember(current)
+  }
+
+  // The textarea retains its full text, geometry, selection and native undo
+  // history. Only paint over it while idle and both versions fit unscrolled.
+  function paintPreview() {
+    const idle = current?.editing && !composing && !capture && document.activeElement !== field &&
+      field.selectionStart === field.selectionEnd && field.value === current.draft.text
+    const preview = idle && compactReferences(field.value)
+    if (!preview || !field.clientHeight || field.scrollTop || field.scrollHeight > field.clientHeight) {
+      if (!draftPreview.hidden) draftPreview.hidden = true
+      return
+    }
+    put(draftPreview, preview)
+    draftPreview.hidden = false
+    if (draftPreview.scrollHeight > draftPreview.clientHeight || draftPreview.scrollWidth > draftPreview.clientWidth)
+      draftPreview.hidden = true
   }
 
   function sizeEditor() {
@@ -351,6 +371,7 @@ export function mount(root, port, speaker = null) {
     const height = parseFloat(getComputedStyle(field).lineHeight) || 30
     field.rows = Math.min(6, Math.max(min, Math.ceil(field.scrollHeight / height)))
     field.scrollTop = top
+    paintPreview()
   }
 
   function loadEditor(focus = false) {
@@ -754,6 +775,29 @@ export function mount(root, port, speaker = null) {
     field.focus()
   }
 
+  // Check again at activation. The draft can change while the source is open.
+  function checklistDraft(target, text, apply) {
+    if (source?.target !== target || !canReference(target) || micBusy())
+      return "Wait for the current action to finish."
+    if (!current.editing) return "Edit the request to add these steps."
+    if (current.draft.text !== field.value) return "Finish editing the draft first."
+    const end = field.value.length
+    const addition = (end && !field.value.endsWith("\n") ? "\n" : "") + text
+    if (end > limit || encoder.encode(field.value + addition).length > limit)
+      return "This would exceed 16 KiB. Shorten the request or select fewer steps."
+    if (apply) {
+      const prior = selection(field)
+      closeSource(false)
+      field.setRangeText(addition, end, end, "end")
+      if (prior.anchor !== end || prior.head !== end) setSelection(field, prior)
+      current.checklistAddedAt = current.version + 1
+      commitInput()
+      field.focus()
+      announce("Checklist added to your draft.")
+    }
+    return ""
+  }
+
   function pickSource() {
     const target = sourceTarget()
     if (!target || composing || capture || lookup || modal || drawer || openFile.hidden) return
@@ -842,7 +886,8 @@ export function mount(root, port, speaker = null) {
       inspector.hidden = false
       inspector.scrollTop = 0
       source = { target, previous, scroll, ...showSource(inspector, target, path, text,
-        () => closeSource(), number => referenceLine(target, path, number)) }
+        () => closeSource(), number => referenceLine(target, path, number),
+        checklist, (text, apply) => checklistDraft(target, text, apply)) }
       source.enable(canReference(target))
       sizeEditor()
     }
@@ -1582,7 +1627,8 @@ export function mount(root, port, speaker = null) {
     recover.hidden = !state.accepted || !tasks.has(state.accepted)
     reconcile.hidden = !stale || Boolean(op)
     reconcile.disabled = Boolean(capture)
-    message(quoteHint, state.quote ? state.quote.split("\n", 1)[0] : "")
+    message(quoteHint, state.checklistAddedAt === state.version ? "Checklist added to your draft." :
+      state.quote ? state.quote.split("\n", 1)[0] : "")
     message(scopeHint, state.editing && state.draft.text.includes("[Source ") ? sourceScope(!fresh) : "")
     message(repoInfo, repo ? `${fresh ? "" : repoLabel(repo) + " · "}Isolated copy${repo.excluded ?
       ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
@@ -1601,6 +1647,7 @@ export function mount(root, port, speaker = null) {
     stateLine.classList.toggle("stale", stale || missing)
     message(problem, state.error)
     drawVoice()
+    paintPreview()
     paintReader()
     if (restored) {
       loadEditor()
@@ -1675,8 +1722,17 @@ export function mount(root, port, speaker = null) {
     draw()
   })
   on(routeSelect, "change", () => selectRoute(routeSelect.value))
+  on(field, "pointerdown", event => {
+    if (draftPreview.hidden || !event.isPrimary || event.button !== 0) return
+    // Coordinates in abbreviated text cannot identify a literal offset.
+    event.preventDefault()
+    field.focus({ preventScroll: true })
+  })
+  on(field, "focus", () => { draftPreview.hidden = true })
   on(field, "compositionstart", () => {
     composing = true
+    draftPreview.hidden = true
+    if (source) syncReader()
     if (capture) capture.changed = true
   })
   on(field, "compositionend", () => {
@@ -1731,7 +1787,7 @@ export function mount(root, port, speaker = null) {
     }
     if (!capture && source && event.key === "Escape") {
       event.preventDefault()
-      closeSource()
+      if (!event.repeat) source.back()
       return
     }
     if (source && !capture && command && !event.shiftKey && event.key.toLowerCase() === "g") {
@@ -1825,10 +1881,9 @@ export function mount(root, port, speaker = null) {
   }
 }
 
-// A source view has no write capability. The caller rechecks the owner and
-// constructs a reference on explicit activation. Only the visible page
-// allocates rows, including for a file made of thousands of short lines.
-function showSource(parent, target, path, text, back, reference) {
+// The caller owns draft writes and rechecks the target on each activation.
+// Only the visible page allocates rows, even for thousands of short lines.
+function showSource(parent, target, path, text, back, reference, checklist, editDraft) {
   const lines = text === "" ? [] : text.split("\n")
   if (lines.at(-1) === "") lines.pop()
   const pageSize = 160
@@ -1871,7 +1926,10 @@ function showSource(parent, target, path, text, back, reference) {
   const hint = node("p", "meta", "Inserting references limits the worker to those files and prevents file creation.")
   hint.id = "insert-scope"
   insert.setAttribute("aria-describedby", hint.id)
-  parent.replaceChildren(node("div", "row source-head", exit, title, insert), pin, view, error, tools, hint)
+  const head = node("div", "row source-head", exit, title, insert)
+  parent.replaceChildren(head, pin, view, error, tools, hint)
+  const list = checklist?.parse(path, text)
+  const app = list && showChecklist(parent, head, path, target.base, list, checklist.draft, editDraft)
   function move(number, focus) {
     if (number < 1 || number > lines.length) return
     const start = 1 + Math.floor((number - 1) / pageSize) * pageSize
@@ -1936,11 +1994,87 @@ function showSource(parent, target, path, text, back, reference) {
   if (lines.length) block.firstChild.firstChild.focus({ preventScroll: true })
   else exit.focus({ preventScroll: true })
   return {
-    enable(value) { insert.disabled = !value || !lines.length },
+    enable(value) {
+      insert.disabled = !value || !lines.length
+      app?.refresh()
+    },
+    back() { if (!app?.leave()) back() },
     find() {
+      app?.leave()
       if (find.disabled) return
       find.focus()
       find.select()
     }
   }
+}
+
+// The list and its selections live exactly as long as this committed file.
+function showChecklist(parent, head, path, base, list, draft, editDraft) {
+  const open = button("Open checklist", () => {
+    file.hidden = true
+    app.hidden = false
+    parent.scrollTop = 0
+    refresh()
+    checks[0].focus({ preventScroll: true })
+  }, "small", "evidence")
+  head.append(open)
+  const file = node("div", "source-page", ...parent.childNodes)
+  const pin = node("span", "meta mono", base.slice(0, 8))
+  pin.title = base
+  const header = node("div", "row source-head", button("Back to source", leave, "small quiet", "back"),
+    node("div", "source-title", icon("file"), node("span", "mono", path)), node("div", "source-pin", icon("branch"), pin))
+  const title = node("h2", "", list.title)
+  title.id = "checklist-title"
+  const steps = node("div", "steps", title, node("p", "meta", "Choose steps to append to your draft."))
+  steps.setAttribute("role", "group")
+  steps.setAttribute("aria-labelledby", title.id)
+  const checks = list.steps.map((text, index) => {
+    const box = node("input")
+    box.type = "checkbox"
+    box.onchange = refresh
+    box.onkeydown = event => {
+      if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+      if (event.key === "Enter") {
+        event.preventDefault()
+        if (!event.repeat) box.click()
+      } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault()
+        checks[index + (event.key === "ArrowUp" ? -1 : 1)]?.focus()
+      }
+    }
+    steps.append(node("label", "", box, node("span", "literal", text)))
+    return box
+  })
+  const preview = node("div", "literal")
+  const note = node("p", "meta")
+  note.setAttribute("role", "status")
+  const add = button("Add to request", event => {
+    if (!event.isTrusted || app.hidden || !app.isConnected) return
+    const shown = preview.textContent
+    const text = refresh()
+    if (text && text === shown) editDraft(text, true)
+  }, "primary", "plus")
+  const output = node("div", "stack checklist-preview", node("h3", "", "What will be added"), preview,
+    node("div", "row", note, add))
+  const app = node("div", "stack", header, node("div", "checklist", steps, output))
+  app.hidden = true
+  parent.replaceChildren(file, app)
+  function refresh() {
+    if (app.hidden) return null
+    const selected = checks.map(box => box.checked)
+    const text = draft(list, selected)
+    const problem = text ? editDraft(text, false) : "No steps selected."
+    message(preview, text ?? "")
+    put(note, problem || `${selected.filter(Boolean).length} of ${selected.length} selected`)
+    add.disabled = Boolean(problem)
+    return add.disabled ? null : text
+  }
+  function leave() {
+    if (app.hidden) return false
+    app.hidden = true
+    file.hidden = false
+    open.focus()
+    return true
+  }
+  return { refresh, leave }
 }
