@@ -1,6 +1,8 @@
 /**
  * Temporary access for one ChatGPT voice conversation. A person opens it for one repository, one commit and
  * one model. It ends after an hour, on request, with this host, or as soon as one of the three changes.
+ * The person can put one task there in focus. Then no other task is in reach and none can be started. Access
+ * follows that task through later revisions and ends when the task moves to another model.
  *
  *   const voice = await openVoice({ control, socket, now, monitor, refresh, problem, frame, view })
  *   workspace.onCommit(voice.check)
@@ -9,6 +11,7 @@
  * Two sockets in the private `run` folder, which only this user can open
  * - `voice.ctl`  takes one command as a line of JSON and answers with one line. The command line uses it.
  *                ["status"]   ["open", repository, model, base]   ["close"]
+ *                ["focus", repository, model, base, task, revision]
  * - `voice.sock` carries MCP for ChatGPT and nothing else. See attachment.ts.
  *
  * They are separate because ChatGPT chooses every byte that reaches `voice.sock`. No such byte can open,
@@ -18,9 +21,11 @@
 import { randomUUID } from "node:crypto"
 import { chmodSync, lstatSync, unlinkSync } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
-import { openAttachment, type Permission, type PublicView, scopedTasks } from "./attachment.ts"
+import { openAttachment, type Permission, scopedTasks } from "./attachment.ts"
 import type { FrameClient } from "./catalog.ts"
+import { isCommand, type TaskRow } from "./domain.ts"
 import type { Monitor } from "./monitor.ts"
+import type { Row, Subject } from "./wire.ts"
 
 /** Neither name is longer than `native.sock`, so a folder whose path fits that socket also fits these. */
 export const VOICE_CONTROL = "voice.ctl"
@@ -36,8 +41,10 @@ const REFRESH_MS = 15_000
 const MAX_CONNECTIONS = 4
 /** In addition to status and wait. It cannot read task text, change a scope or ask for a branch. */
 const MAY: readonly Permission[] = ["start", "followup", "stop"]
+const MAY_IN_FOCUS: readonly Permission[] = ["followup", "stop"]
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const DECIMAL = /^[1-9][0-9]*$/
 
 /** The only sentences that a caller ever gets. None of them repeats an argument. */
 export const VOICE_PROBLEMS = {
@@ -45,6 +52,9 @@ export const VOICE_PROBLEMS = {
   repository_unavailable: "That repository is not ready in Studio.",
   head_moved: "That is not the current commit of the repository. Look again before you open voice access.",
   model_unavailable: "That model is not ready in Studio.",
+  invalid_task: "Name the task and its current revision exactly as Studio lists them.",
+  task_unavailable: "That task is not available on this repository, commit and model.",
+  task_changed: "That task changed. Look at it again before you open voice access.",
   already_open: "Voice access is already open. Close it before you open it again.",
   unavailable: "Studio did not confirm this. Check voice-status before you try again.",
   unsupported: "The running host does not offer voice access. Stop it and start it again.",
@@ -65,10 +75,15 @@ export interface VoiceScope {
   readonly repository: string
   readonly model: string
   readonly base: string
+  /** The only task in reach, at the revision that the person saw. Without it every task of the scope is. */
+  readonly focus?: Subject
 }
 export type VoiceState =
   | (VoiceScope & { readonly active: true; readonly expiresAt: number })
-  | { readonly active: false; readonly repository: null; readonly model: null; readonly base: null; readonly expiresAt: null }
+  | {
+    readonly active: false; readonly repository: null; readonly model: null; readonly base: null
+    readonly focus?: undefined; readonly expiresAt: null
+  }
 export type VoiceReply = { readonly ok: true; readonly state: VoiceState } | { readonly ok: false; readonly code: VoiceProblem }
 
 export interface VoiceOptions {
@@ -79,11 +94,11 @@ export interface VoiceOptions {
   readonly monitor: Pick<Monitor, "fault" | "record">
   /** Reads the current commit of every repository again. */
   readonly refresh: () => Promise<void>
-  /** Why this scope cannot be used at this moment, or null. It is asked again before every use. */
+  /** Why the repository, commit or model cannot be used at this moment, or null. Asked again before every use. */
   readonly problem: (scope: VoiceScope) => VoiceProblem | null
   /** A client that acts as VOICE_ACTOR and has no way to press. */
   readonly frame: (grant: string) => FrameClient
-  readonly view: () => PublicView
+  readonly view: () => { readonly rows: readonly Row[] }
   /** Tests use a shorter one and the product never does. */
   readonly lifetimeMs?: number
 }
@@ -139,7 +154,7 @@ async function listen(path: string, accept: (peer: Socket) => void): Promise<Ser
 
 /** Resolves once both sockets accept connections. Access starts closed. */
 export async function openVoice(options: VoiceOptions): Promise<Voice> {
-  const { monitor, now, problem } = options
+  const { monitor, now } = options
   const lifetime = options.lifetimeMs ?? VOICE_MS
   const connected = new Set<Promise<unknown>>()
   const servers: Server[] = []
@@ -155,6 +170,25 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     revoked.abort()
     monitor.record("voice.ended", { code })
   }
+
+  /** The tasks in reach of a scope. A focus drops every other one before anything else reads them. */
+  const tasksIn = ({ base, focus, model, repository }: VoiceScope): (() => TaskRow[]) => scopedTasks(() => {
+    const { rows } = options.view()
+    return { rows: focus === undefined ? rows : rows.filter(({ id }) => id === focus.task) }
+  }, { repo: repository, base, route: model })
+
+  /** The task in focus, or undefined once it is out of reach. A workspace that cannot be read proves no task. */
+  function focused(scope: VoiceScope): TaskRow | undefined {
+    try {
+      return tasksIn(scope)()[0]
+    } catch {
+      monitor.fault("voice/focus", "unreadable")
+      return undefined
+    }
+  }
+
+  const problem = (scope: VoiceScope): VoiceProblem | null => options.problem(scope) ??
+    (scope.focus === undefined || focused(scope) !== undefined ? null : "task_unavailable")
 
   /** The grant if all of it still holds. Otherwise it ends for good, even if the change is undone later. */
   function current(): Session | null {
@@ -172,7 +206,9 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
   }
 
   async function open(peer: Socket, scope: VoiceScope): Promise<VoiceReply> {
+    const { focus } = scope
     if (!ID.test(scope.repository) || !ID.test(scope.model) || !COMMIT.test(scope.base)) return refuse("invalid")
+    if (focus !== undefined && !isCommand({ t: "stop", ...focus })) return refuse("invalid_task")
     if (current() !== null) return refuse("already_open")
     const before = closes
     // The person chose this commit on a screen that can be old.
@@ -182,6 +218,8 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     if (current() !== null) return refuse("already_open")
     const found = problem(scope)
     if (found !== null) return refuse(found)
+    // Only here. Once access is open, it stays with the task through every later revision.
+    if (focus !== undefined && focused(scope)?.revision !== focus.revision) return refuse("task_changed")
     session = {
       id: `voice-${randomUUID()}`, scope, expiresAt: now() + lifetime, revoked: new AbortController(),
       timer: setTimeout(() => end("expired"), lifetime)
@@ -192,8 +230,13 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
 
   async function answer(peer: Socket, line: string): Promise<VoiceReply> {
     const [action, ...words] = read(line)
-    const [repository = "", model = "", base = ""] = words
+    const [repository = "", model = "", base = "", task = "", revision = ""] = words
     if (action === "open" && words.length === 3) return open(peer, { repository, model, base })
+    if (action === "focus" && words.length === 5) {
+      // Any other spelling of a number becomes 0. No task has that revision, so `open` refuses it.
+      const focus = { task, revision: DECIMAL.test(revision) ? Number(revision) : 0 }
+      return open(peer, { repository, model, base, focus })
+    }
     if (words.length > 0 || (action !== "status" && action !== "close")) return refuse("invalid")
     if (action === "close") {
       closes += 1
@@ -220,14 +263,17 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
   function attach(peer: Socket): void {
     const granted = current()
     if (granted === null) return void peer.destroy()
-    const { expiresAt, id, revoked, scope: { base, model, repository } } = granted
-    const scope = { repo: repository, base, route: model }
+    const { expiresAt, id, revoked, scope } = granted
+    const { base, focus, model, repository } = scope
     // Asked on every call, because a commit can move between two looks at the repository.
     const holds = (): boolean => current() === granted
     const client = options.frame(id)
-    const tasks = scopedTasks(options.view, scope)
+    const tasks = tasksIn(scope)
     const attachment = openAttachment({
-      grant: { id, caller: VOICE_ACTOR, ...scope, may: MAY, expiresAt },
+      grant: {
+        id, caller: VOICE_ACTOR, repo: repository, base, route: model, expiresAt,
+        may: focus === undefined ? MAY : MAY_IN_FOCUS
+      },
       client: {
         submit: async (frame) => holds() ? client.submit(frame)
           : { t: "refused", req: frame.req, code: "forbidden", detail: VOICE_PROBLEMS.ended }

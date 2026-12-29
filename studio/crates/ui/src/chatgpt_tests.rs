@@ -4,6 +4,8 @@ use studio_wire::{HostFrame, Json, Proto, Row};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMAND: &str = "registration command from the native adapter";
+const PATCH: &str = "diff --git a/find b/find\n--- a/find\n+++ b/find\n@@ -1 +1 @@\n-old\n+new\n";
+const PATCH_DIGEST: &str = "5c1eede666746e3d46a75d3c4f55b1dfa25f9d4fca9758a5c5d115bf54861598";
 
 fn catalog(door: Door, payer: &str) -> Model {
     let row = |table: &str, id: &str, fields: &[(&str, Json)]| Row {
@@ -65,9 +67,46 @@ fn catalog(door: Door, payer: &str) -> Model {
     live
 }
 
+fn with_task(revision: u64, route: &str, applied: bool) -> Model {
+    let mut live = catalog(Door::Person, "Personal");
+    let example = include_str!("../../../protocol/TASKS.md")
+        .split_once("```row\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let mut delta = studio_wire::decode_host(format!(
+        r#"{{"changes":[{{"id":"t1","rev":5,"row":{example},"table":"task"}}],"epoch":"e1","from":"c1","t":"delta","to":"c2"}}"#
+    ))
+    .unwrap();
+    let HostFrame::Delta { changes, .. } = &mut delta else {
+        unreachable!()
+    };
+    let task = changes[0].row.as_mut().unwrap();
+    task["candidate"]["diff"] = PATCH_DIGEST.into();
+    task["plan"]["route"]["id"] = route.into();
+    task.insert("revision".into(), revision.into());
+    task.insert("updated".into(), revision.into());
+    task.insert("text".into(), "Fix the search box".into());
+    if applied {
+        task["phase"] = "applied".into();
+        task["blocked"] = "already_applied".into();
+        task["applied"]["revision"] = revision.into();
+        task["applied"]["candidate"] = task["candidate"]["digest"].clone();
+        task["applied"]["branch"] = task["branch"].clone();
+        task["applied"]["commit"] = "89abcdef0123456789abcdef0123456789abcdef".into();
+        task["applied"]["decision"] = task["decision"]["id"].clone();
+        task["decision"] = Json::Null;
+    }
+    live.apply(delta).unwrap();
+    live
+}
+
 struct Fake {
     model: Model,
     calls: RefCell<Vec<Request>>,
+    active: RefCell<Option<Target>>,
     launches: std::cell::Cell<usize>,
     hold_launch: bool,
     fail: bool,
@@ -75,13 +114,15 @@ struct Fake {
 
 impl Access for Fake {
     fn request(&self, request: Request) -> Reply {
-        let grant = match &request {
-            Request::Open(target) => Some(Grant {
-                target: target.clone(),
-                expires: SystemTime::now() + Duration::from_secs(3570),
-            }),
-            _ => None,
-        };
+        match &request {
+            Request::Open(target) => *self.active.borrow_mut() = Some(target.clone()),
+            Request::Close => *self.active.borrow_mut() = None,
+            Request::Status => {}
+        }
+        let grant = self.active.borrow().clone().map(|target| Grant {
+            target,
+            expires: SystemTime::now() + Duration::from_secs(3570),
+        });
         self.calls.borrow_mut().push(request);
         Box::pin(std::future::ready((!self.fail).then_some(Status {
             grant,
@@ -117,8 +158,9 @@ impl Port for Fake {
     fn send(&mut self, _: Command<'_>) -> Result<u64, String> {
         panic!("no task or approval")
     }
-    fn read_text(&mut self, _: &str) -> Result<u64, String> {
-        panic!("no files")
+    fn read_text(&mut self, digest: &str) -> Result<u64, String> {
+        assert_eq!(digest, PATCH_DIGEST);
+        Ok(1)
     }
     fn reconnect(&mut self) -> Result<(), String> {
         panic!("no reconnect")
@@ -153,6 +195,7 @@ impl Fixture {
         let port = Rc::new(RefCell::new(Fake {
             model: catalog(door, "Personal"),
             calls: RefCell::default(),
+            active: RefCell::default(),
             launches: std::cell::Cell::default(),
             hold_launch: false,
             fail: false,
@@ -165,6 +208,24 @@ impl Fixture {
         page.update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
         cx.run_until_parked();
         (Self { page, port }, cx)
+    }
+
+    fn show_task_voice(&self, cx: &mut VisualTestContext) {
+        self.port.borrow_mut().model = with_task(2, "builder", false);
+        self.page.update_in(cx, |p, w, cx| {
+            p.go(Some("t1".into()), w, cx);
+            // Selecting the task independently requests its candidate diff.
+            p.observe(
+                Event::Text {
+                    ticket: 1,
+                    result: Ok(PATCH.into()),
+                },
+                w,
+                cx,
+            );
+            assert!(p.diff.is_some() && p.blob.is_none());
+            p.show_chatgpt(w, cx);
+        });
     }
 
     fn calls(&self, expected: &[Request]) {
@@ -183,7 +244,111 @@ fn target() -> Target {
         repository: "orchard".into(),
         route: "builder".into(),
         base: BASE.into(),
+        focus: None,
     }
+}
+
+fn focused() -> Target {
+    Target {
+        focus: Some(Subject {
+            task: "t1".into(),
+            revision: 2,
+        }),
+        ..target()
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    let offered = tree(cx);
+    assert!(offered.contains("Fix the search box") && offered.contains("One task only · t1"));
+    assert!(offered.contains("Allow this task for 1 hour"));
+    assert!(offered.contains("can’t start new tasks or access other tasks"));
+    assert!(!offered.contains("any matching task"));
+    let bounds = cx.debug_bounds("chatgpt-allow").unwrap();
+    cx.simulate_click(bounds.center(), Default::default());
+    assert!(tree(cx).contains("Access active"));
+    f.port.borrow_mut().model = with_task(3, "builder", false);
+    f.page
+        .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    assert!(tree(cx).contains("Access active"));
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    let active = tree(cx);
+    assert!(active.contains("One task only · t1") && active.contains("Open ChatGPT"));
+    assert!(!active.contains("any matching task"));
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(tree(cx).contains("Fix the search box"));
+    let disconnect = cx.debug_bounds("chatgpt-disconnect").unwrap();
+    assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(390.));
+    assert!(disconnect.top() >= px(44.) && disconnect.bottom() <= px(544.));
+    cx.simulate_resize(size(px(1280.), px(810.)));
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(target()), w, cx);
+        p.voice_access(Request::Close, w, cx);
+    });
+    assert!(tree(cx).contains("Allow for 1 hour"));
+    f.calls(&[
+        Request::Status,
+        Request::Open(focused()),
+        Request::Status,
+        Request::Close,
+    ]);
+}
+
+#[gpui::test]
+fn a_task_with_a_branch_can_disconnect_but_cannot_grant_access(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(focused()), w, cx)
+    });
+    assert!(tree(cx).contains("Access active"));
+    f.port.borrow_mut().model = with_task(2, "builder", true);
+    f.page
+        .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    assert!(tree(cx).contains("Disconnect"));
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Close, w, cx);
+    });
+    let closed = tree(cx);
+    assert!(closed.contains("This task already has a branch."));
+    assert!(!closed.contains("for 1 hour") && !closed.contains("any matching task"));
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(focused()), w, cx);
+        p.voice_access(Request::Open(target()), w, cx);
+    });
+    f.calls(&[Request::Status, Request::Open(focused()), Request::Close]);
+}
+
+#[gpui::test]
+fn a_stale_or_rerouted_task_never_offers_repository_access(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    assert!(tree(cx).contains("Allow this task for 1 hour"));
+    for model in [with_task(3, "builder", false), with_task(3, "other", false)] {
+        f.port.borrow_mut().model = model;
+        f.page.update_in(cx, |p, w, cx| {
+            p.observe(Event::Updated, w, cx);
+            p.voice_access(Request::Open(focused()), w, cx);
+            p.voice_access(Request::Open(target()), w, cx);
+        });
+        let stale = tree(cx);
+        assert!(!stale.contains("for 1 hour") && !stale.contains("any matching task"));
+    }
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        p.here.draft.route = p.port.borrow().model.route("builder").cloned();
+        p.show_chatgpt(w, cx);
+    });
+    assert!(!tree(cx).contains("for 1 hour"));
+    f.calls(&[Request::Status, Request::Status]);
 }
 
 #[cfg(debug_assertions)]

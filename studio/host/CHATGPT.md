@@ -44,6 +44,7 @@ bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app re
 |---|---|
 | `voice-status` | Shows whether access is open |
 | `voice-open REPO MODEL BASE` | Opens access for 60 minutes. `REPO` and `MODEL` are ids from `settings.json`. `BASE` is the full current commit |
+| `voice-focus REPO MODEL BASE TASK REVISION` | Opens access for 60 minutes to [one task](#limit-access-to-one-task) and nothing else |
 | `voice-close` | Ends access and drops every connection. Without open access it changes nothing |
 | `voice-mcp` | Connects ChatGPT over standard input and output. ChatGPT starts this one |
 
@@ -51,7 +52,7 @@ Open access before you start the conversation, because the server ends at once w
 
 If the host is not running, `voice-mcp` ends with the next step on standard error. The app's copy tells you to open Smithers Studio, or to choose **Reconnect** if it is already open. A checkout, or a host with another private folder, prints a start command that works from any folder. Then open access, because a new host starts without it.
 
-`voice-status`, `voice-open` and `voice-close` print exactly one line of JSON with these fields.
+`voice-status`, `voice-open`, `voice-focus` and `voice-close` print exactly one line of JSON with these fields.
 
 | Field | Value |
 |---|---|
@@ -59,8 +60,27 @@ If the host is not running, `voice-mcp` ends with the next step on standard erro
 | `repository`, `model`, `base` | What it is open for, or `null` |
 | `expiresAt` | When it ends, in UTC milliseconds since 1970, or `null` |
 | `connect` | The command that registers Studio. It is always present |
+| `focus` | `{"task":"<id>","revision":N}` while access is limited to one task. Otherwise the field is missing |
 
 A problem prints one line to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
+
+### Limit access to one task
+
+Open the task in Studio and choose **ChatGPT Voice**. If access is already active, disconnect it first. Check the title and task ID, then choose **Allow this task for 1 hour**. Choose **Open ChatGPT** and start voice chat in a new local Codex task. Ask “Use Smithers Studio to check this task.” Selecting a different task in Studio leaves access where you granted it.
+
+To let ChatGPT start other tasks, disconnect first and open **ChatGPT Voice** from **New work**.
+
+From a terminal, you can give access to one task with `voice-focus`.
+
+```sh
+bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app rev-parse HEAD)" 1f0c2a9b-5d3e-4c1a-9b7f-2e6d8a4c0b13 2
+```
+
+- `TASK` is the task id alone, without `@`. `REVISION` is its current revision as a plain number. Once a model has finished with that revision, its [model request](MONITORING.md) in the host log names both.
+- Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
+- ChatGPT can read, wait for, follow up and stop this task. It cannot start another one. Any other task looks to it like one that does not exist.
+- Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
+- To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
 ## What ChatGPT can do
 
@@ -68,14 +88,15 @@ A problem prints one line to standard error and nothing to standard output. The 
 |---|---|
 | `task__status` | Read the state of the tasks |
 | `task__wait` | Wait up to 25 seconds until a task needs somebody |
-| `task__start` | Start a task from a complete description |
+| `task__start` | Start a task from a complete description. Missing while access is limited to one task |
 | `task__followup` | Add a message to the same task on the same model |
 | `task__stop` | Stop a task |
 
 - A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
 - After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
 - A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`, and ChatGPT is told to send you to the changed tests, check definitions and check log before you approve a branch.
-- It sees every task on that repository, commit and model, including those you started, and it can follow up or stop them.
+- After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
+- A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.
 - It has no tool that reads the text of a request, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
 - What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. Once a branch exists, it also holds the branch name, which contains words of the request.
 
@@ -88,8 +109,9 @@ Access ends at the first of these, and every connection is dropped.
 - The host stops or crashes. Access is never written to disk, so a new host always starts without it.
 - The current commit of the repository changes, or Studio cannot read the repository.
 - The model becomes unavailable. A configured alternate does not take its place here. Open access for the alternate instead.
+- Access is limited to one task, and you move that task to another model or Studio cannot read it.
 
-Access that ended stays closed, even if the old commit or model comes back. To change anything, close it and open it again. Tasks that Studio already accepted continue.
+Access that ended stays closed, even if the old commit, model or task comes back. To change anything, close it and open it again. Tasks that Studio already accepted continue.
 
 `voice-mcp` exits when access ends, so ChatGPT has to start the server again after you open new access. A new conversation or a restart of ChatGPT does that.
 
@@ -97,7 +119,7 @@ Access that ended stays closed, even if the old commit or model comes back. To c
 
 - Only ChatGPT desktop tasks that support local MCP servers can use this. OpenAI decides which ones do, and other ChatGPT apps cannot reach your computer this way.
 - The microphone inside Studio is separate. It writes into your draft and is not ChatGPT voice.
-- Every program that runs as you can run `voice-open`, just as it can read your other private files. Do not give an agent an unrestricted shell on this account if it must not be able to do that.
+- Every program that runs as you can run `voice-open` and `voice-focus`, just as it can read your other private files. Do not give an agent an unrestricted shell on this account if it must not be able to do that.
 
 ## In the host log
 
@@ -107,6 +129,6 @@ Access that ended stays closed, even if the old commit or model comes back. To c
 |---|---|
 | `voice.opened` | You opened access |
 | `voice.connected`, `voice.disconnected` | A client came or left. `code` is `closed`, `revoked`, `expired` or `too_large` |
-| `voice.ended` | Access ended. `code` is `closed`, `expired`, `host_stopped`, `head_moved`, `repository_unavailable` or `model_unavailable` |
+| `voice.ended` | Access ended. `code` is `closed`, `expired`, `host_stopped`, `head_moved`, `repository_unavailable`, `model_unavailable` or `task_unavailable` |
 
 [`src/voice-session.ts`](src/voice-session.ts) holds the rules and [`src/voice-client.ts`](src/voice-client.ts) the command line side.

@@ -1,4 +1,4 @@
-//! Adapter for the bundled host's three short-lived, person-only voice commands.
+//! Adapter for the bundled host's short-lived, person-only voice commands.
 //! No shell, browser credentials, microphone, or edits to the Codex configuration.
 
 use std::io::Read;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer};
 use studio_ui::chatgpt::{Access, Grant, Reply, Request, Status, Target};
+use studio_wire::Subject;
 
 use crate::Host;
 
@@ -67,11 +68,21 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
         .arg(&program.entry);
     match request {
         Request::Status => command.arg("voice-status"),
-        Request::Open(target) => command
-            .arg("voice-open")
-            .arg(&target.repository)
-            .arg(&target.route)
-            .arg(&target.base),
+        Request::Open(target) => {
+            let scope = [&target.repository, &target.route, &target.base];
+            if let Some(focus) = &target.focus {
+                if !valid_focus(focus) {
+                    return None;
+                }
+                command
+                    .arg("voice-focus")
+                    .args(scope)
+                    .arg(&focus.task)
+                    .arg(focus.revision.to_string())
+            } else {
+                command.arg("voice-open").args(scope)
+            }
+        }
         Request::Close => command.arg("voice-close"),
     };
     command.arg("--home").arg(&host.home);
@@ -130,6 +141,27 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     Option::deserialize(d)
 }
 
+fn valid_focus(focus: &Subject) -> bool {
+    id(&focus.task)
+        && !matches!(focus.task.as_str(), "constructor" | "prototype")
+        && (1..=studio_wire::MAX_INTEGER).contains(&focus.revision)
+}
+
+// Only omission means repository access. Reject null and positional arrays.
+fn focus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Subject>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Focus {
+        Task { task: String, revision: u64 },
+    }
+    let Focus::Task { task, revision } = Focus::deserialize(d)?;
+    let subject = Subject { task, revision };
+    if !valid_focus(&subject) {
+        return Err(serde::de::Error::custom("invalid task binding"));
+    }
+    Ok(Some(subject))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Output {
@@ -143,9 +175,14 @@ struct Output {
     #[serde(deserialize_with = "present")]
     expires_at: Option<u64>,
     connect: String,
+    #[serde(default, deserialize_with = "focus")]
+    focus: Option<Subject>,
 }
 
 fn decode(host: &Host, request: &Request, bytes: &[u8], now: SystemTime) -> Option<Status> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
     let row: Output = serde_json::from_slice(bytes).ok()?;
     registration(host, &row.connect)?;
     let grant = match (
@@ -155,7 +192,11 @@ fn decode(host: &Host, request: &Request, bytes: &[u8], now: SystemTime) -> Opti
         row.base,
         row.expires_at,
     ) {
-        (false, None, None, None, None) if !matches!(request, Request::Open(_)) => None,
+        (false, None, None, None, None)
+            if row.focus.is_none() && !matches!(request, Request::Open(_)) =>
+        {
+            None
+        }
         (true, Some(repository), Some(route), Some(base), Some(ms)) => {
             let expires = UNIX_EPOCH.checked_add(Duration::from_millis(ms))?;
             let left = expires.duration_since(now).ok()?;
@@ -163,6 +204,7 @@ fn decode(host: &Host, request: &Request, bytes: &[u8], now: SystemTime) -> Opti
                 repository,
                 route,
                 base,
+                focus: row.focus,
             };
             if left.is_zero()
                 || left > Duration::from_secs(3600)

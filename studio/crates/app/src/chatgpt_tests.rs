@@ -25,6 +25,17 @@ fn target() -> Target {
         repository: "orchard".into(),
         route: "builder".into(),
         base: BASE.into(),
+        focus: None,
+    }
+}
+
+fn focused() -> Target {
+    Target {
+        focus: Some(Subject {
+            task: "task-7".into(),
+            revision: 3,
+        }),
+        ..target()
     }
 }
 
@@ -72,6 +83,47 @@ fn only_a_matching_grant_or_confirmed_revocation_counts() {
         let mut row = on();
         row[key] = value;
         assert!(answer(&open, &row).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn focused_access_requires_the_exact_task_and_opening_revision() {
+    let open = Request::Open(focused());
+    let mut row = on();
+    row["focus"] = json!({"task":"task-7", "revision":3});
+    for request in [&open, &Request::Status] {
+        assert_eq!(
+            answer(request, &row).unwrap().grant.unwrap().target,
+            focused()
+        );
+    }
+    assert!(answer(&open, &on()).is_none());
+    assert!(answer(&Request::Open(target()), &row).is_none());
+    assert!(answer(&Request::Close, &row).is_none());
+    let mut closed = off();
+    closed["focus"] = row["focus"].clone();
+    assert!(answer(&Request::Status, &closed).is_none());
+    assert!(answer(&Request::Close, &closed).is_none());
+    for other in [
+        json!({"task":"task-8", "revision":3}),
+        json!({"task":"task-7", "revision":4}),
+    ] {
+        row["focus"] = other;
+        assert!(answer(&open, &row).is_none());
+    }
+    for invalid in [
+        Value::Null,
+        json!(["task-7", 3]),
+        json!({"task":"task-7@3", "revision":3}),
+        json!({"task":"constructor", "revision":3}),
+        json!({"task":"task-7"}),
+        json!({"task":"task-7", "revision":"3"}),
+        json!({"task":"task-7", "revision":0}),
+        json!({"task":"task-7", "revision":studio_wire::MAX_INTEGER + 1}),
+        json!({"task":"task-7", "revision":3, "extra":true}),
+    ] {
+        row["focus"] = invalid;
+        assert!(answer(&Request::Status, &row).is_none(), "{row}");
     }
 }
 
@@ -144,6 +196,14 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
     assert!(run(&host, &Request::Status, LIMIT).is_none());
     fs::remove_file(home.join("fail")).unwrap();
     // An inactive response never confirms a grant, even with exit status zero.
+    assert!(run(&host, &Request::Open(focused()), LIMIT).is_none());
+    assert_eq!(
+        fs::read_to_string(home.join("words")).unwrap(),
+        format!(
+            "--cwd=/\n--no-env-file\n--no-install\n/Studio App/main.js\nvoice-focus\norchard\nbuilder\n{BASE}\ntask-7\n3\n--home\n{}\n",
+            home.display()
+        ),
+    );
     let mut target = target();
     target.repository = "dir; exit 7".into();
     assert!(run(&host, &Request::Open(target), LIMIT).is_none());

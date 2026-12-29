@@ -17,6 +17,8 @@ pub struct Target {
     pub repository: String,
     pub route: String,
     pub base: String,
+    /// The revision is checked once on open. Follow-ups stay on this task.
+    pub focus: Option<Subject>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -105,7 +107,16 @@ impl Panel {
                         || self
                             .choice
                             .as_ref()
-                            .is_some_and(|choice| choice.target == *target && r != &choice.route)
+                            .is_some_and(|choice| choice.route.id == r.id && r != &choice.route)
+                        || target.focus.as_ref().is_some_and(|focus| {
+                            model.task(&focus.task).is_none_or(|task| {
+                                task.plan.repo != target.repository
+                                    || task.plan.base != target.base
+                                    || task.plan.route.id != r.id
+                                    || task.plan.route.provider != r.provider
+                                    || task.revision < focus.revision
+                            })
+                        })
                 })
         });
         if (changed || stale) && matches!(self.state, State::Known(_)) {
@@ -144,9 +155,7 @@ impl<P: Port> WorkingPage<P> {
     fn voice_choice(&self, model: &Model) -> Option<Choice> {
         epoch(model)?;
         let draft = &self.here.draft;
-        if self.local_draft.is_some()
-            || (self.key.is_some() && self.current(model).is_none_or(|task| !draft.bound_to(task)))
-        {
+        if self.local_draft.is_some() {
             return None;
         }
         let (repository, base) = draft.target.as_ref()?;
@@ -155,11 +164,29 @@ impl<P: Port> WorkingPage<P> {
             return None;
         }
         let route = draft.chosen(model)?;
+        // Only New work can offer a repository grant. Never widen a stale task.
+        let focus = match &self.key {
+            Some(id) => {
+                let task = model.task(id)?;
+                if task.phase == Phase::Applied
+                    || !draft.bound_to(task)
+                    || task.plan.route.id != route.id
+                    || task.plan.route.provider != route.provider
+                    || !(1..=studio_wire::MAX_INTEGER).contains(&task.revision)
+                {
+                    return None;
+                }
+                Some(task.binding())
+            }
+            None if draft.revision.is_none() && !draft.follow_up => None,
+            None => return None,
+        };
         Some(Choice {
             target: Target {
                 repository: repository.clone(),
                 route: route.id.clone(),
                 base: base.clone(),
+                focus,
             },
             route: route.clone(),
         })
@@ -270,6 +297,15 @@ impl<P: Port> WorkingPage<P> {
             _ if self.chatgpt.active() => (GREEN, "Access active. Check time left or disconnect."),
             _ => (INK, "Set up voice chat in the ChatGPT desktop app."),
         };
+        let hint = match self.chatgpt.grant().and_then(|g| g.target.focus.as_ref()) {
+            Some(focus) if color == GREEN => {
+                format!(
+                    "Access to task {} only. Disconnect to change access.",
+                    focus.task
+                )
+            }
+            _ => hint.to_owned(),
+        };
         Some(
             button(
                 "chatgpt-voice",
@@ -280,7 +316,7 @@ impl<P: Port> WorkingPage<P> {
             .debug_selector(|| "chatgpt-voice".into())
             .flex_none()
             .px(px(if narrow { 5. } else { 9. }))
-            .aria_description(hint)
+            .aria_description(hint.clone())
             .tooltip(tip(hint))
             .text_color(rgb(color))
             .when(!narrow, |s| {
@@ -369,17 +405,33 @@ impl<P: Port> WorkingPage<P> {
                 None => ("Access off".into(), DIM),
             },
         };
+        let can_disconnect = grant.is_some() || matches!(self.chatgpt.state, State::Unknown);
+        let actions = row()
+            .child(button(
+                "chatgpt-refresh",
+                "Refresh",
+                !matches!(self.chatgpt.state, State::Pending(_)),
+                cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
+            ))
+            .when(can_disconnect, |s| {
+                s.child(
+                    button(
+                        "chatgpt-disconnect",
+                        "Disconnect",
+                        true,
+                        cx.listener(|page, _, w, cx| page.voice_access(Request::Close, w, cx)),
+                    )
+                    .debug_selector(|| "chatgpt-disconnect".into())
+                    .text_color(rgb(RED))
+                    .border_color(rgb(EDGE)),
+                )
+            });
         let mut access = column().flex_none().gap(px(10.)).child(
             row()
                 .flex_wrap()
                 .justify_between()
                 .child(status_line("chatgpt-status", &status, color))
-                .child(button(
-                    "chatgpt-refresh",
-                    "Refresh",
-                    !matches!(self.chatgpt.state, State::Pending(_)),
-                    cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
-                )),
+                .child(actions),
         );
         let target = self.reviewed_target(model);
         if matches!(self.chatgpt.state, State::Known(_))
@@ -394,12 +446,30 @@ impl<P: Port> WorkingPage<P> {
                 .and_then(|repo| repo.branch.as_deref())
                 .map(|branch| format!(" · {branch}"))
                 .unwrap_or_default();
+            let task = target.focus.as_ref().map(|focus| {
+                let title = model
+                    .task(&focus.task)
+                    .and_then(|task| task.text.lines().map(str::trim).find(|s| !s.is_empty()))
+                    .unwrap_or("Untitled task");
+                let title =
+                    crate::files::compact_references(title).unwrap_or_else(|| title.to_owned());
+                column()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .line_clamp(2)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(words(title)),
+                    )
+                    .child(note(format!("One task only · {}", focus.task)))
+            });
             access = access.child(
                 column()
                     .gap(px(4.))
                     .rounded(px(6.))
                     .bg(rgb(WASH))
                     .p(px(12.))
+                    .children(task)
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -410,37 +480,27 @@ impl<P: Port> WorkingPage<P> {
                         |route| format!("{} · {}", route.name, terms(route)),
                     ))),
             );
-        }
-        access = access.child(words(
-            "For up to one hour, local Codex tasks in ChatGPT can check status, start work, and follow up on or stop any matching task. Only you can approve a branch in Studio.",
-        ));
-        if matches!(self.chatgpt.state, State::Known(_)) {
+            access = access.child(words(if target.focus.is_some() {
+                "ChatGPT can check progress, wait, follow up, or stop this task. It can’t start new tasks or access other tasks. Only you can approve a branch in Studio."
+            } else {
+                "For up to one hour, local Codex tasks in ChatGPT can check status, start work, and follow up on or stop any matching task. Only you can approve a branch in Studio."
+            }));
             access = access.child(note("ChatGPT receives task status and branch names. Running tasks continue after you disconnect."));
         }
         if matches!(self.chatgpt.state, State::Unknown) {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));
         }
-        if grant.is_some() || matches!(self.chatgpt.state, State::Unknown) {
-            access = access.child(
-                row().justify_end().child(
-                    button(
-                        "chatgpt-disconnect",
-                        "Disconnect",
-                        true,
-                        cx.listener(|page, _, w, cx| page.voice_access(Request::Close, w, cx)),
-                    )
-                    .debug_selector(|| "chatgpt-disconnect".into())
-                    .text_color(rgb(RED))
-                    .border_color(rgb(EDGE)),
-                ),
-            );
-        } else if matches!(self.chatgpt.state, State::Known(_)) {
+        if grant.is_none() && matches!(self.chatgpt.state, State::Known(_)) {
             if let Some(target) = target.cloned() {
                 access = access.child(
                     row().child(primary(
                         control(
                             "chatgpt-allow",
-                            "Allow for 1 hour",
+                            if target.focus.is_some() {
+                                "Allow this task for 1 hour"
+                            } else {
+                                "Allow for 1 hour"
+                            },
                             true,
                             cx.listener(move |page, _, w, cx| {
                                 page.voice_access(Request::Open(target.clone()), w, cx);
@@ -451,10 +511,17 @@ impl<P: Port> WorkingPage<P> {
                     )),
                 );
             } else {
-                access = access.child(
-                    note("Choose a current repository and model in New work, then reopen ChatGPT Voice.")
-                        .text_color(rgb(GOLD)),
-                );
+                let message = if self
+                    .current(model)
+                    .is_some_and(|t| t.phase == Phase::Applied)
+                {
+                    "This task already has a branch."
+                } else if self.key.is_some() {
+                    "Check this task’s revision, repository and model, then reopen ChatGPT Voice."
+                } else {
+                    "Choose a current repository and model in New work, then reopen ChatGPT Voice."
+                };
+                access = access.child(note(message).text_color(rgb(GOLD)));
             }
         }
         let available = self.chatgpt.active()
@@ -491,7 +558,7 @@ impl<P: Port> WorkingPage<P> {
             .child(note("Try “Use Smithers Studio to check my work.” If the tools are missing, restart ChatGPT."));
         let setup = self.registration(cx);
         let body = column().gap(px(18.)).flex_none();
-        if grant.is_some() || matches!(self.chatgpt.state, State::Unknown) {
+        if can_disconnect {
             body.child(access).child(next).child(setup)
         } else {
             body.child(setup).child(access).child(next)

@@ -1,6 +1,7 @@
 /** Opens voice access the way a person does and uses it the way ChatGPT does. No real account takes part. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { execFileSync, spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs"
@@ -9,9 +10,13 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
 import { openStudio, type Studio } from "../src/app.ts"
+import { type Task, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
 import { askVoice, registration } from "../src/voice-client.ts"
-import { MAX_CONTROL_BYTES, openVoice, VOICE_CONTROL, VOICE_MS, VOICE_SOCKET } from "../src/voice-session.ts"
+import {
+  MAX_CONTROL_BYTES, openVoice, VOICE_CONTROL, VOICE_MS, VOICE_PROBLEMS, VOICE_SOCKET, type VoiceOptions
+} from "../src/voice-session.ts"
+import type { JsonObject, Subject } from "../src/wire.ts"
 import { WorkerError } from "../src/worker.ts"
 import { launch, makePlace } from "./support/hosts.ts"
 import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
@@ -153,6 +158,20 @@ async function desk(name = "home", now: () => number = Date.now) {
   }
   return { base, home, model, open, project, root }
 }
+
+/** Sends a command from the person's own window, waits until the work has ended and returns the task. */
+async function act(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
+  const answer = await studio.workspace.service.submit({
+    via: "web", client: "window", req: randomUUID(), tag: `task.${name}`, payload, expect: seen
+  })
+  if (!answer.ok) throw new Error(answer.code)
+  await studio.idle()
+  return answer.run
+}
+const begins = (studio: Studio, base: string, route = "builder", text = REQUEST): Promise<string> =>
+  act(studio, "start", { text, repo: "orchard", base, route, branch: "smithers/auto" })
+const rowOf = (studio: Studio, task: string) =>
+  studio.workspace.service.view().rows.find(({ id, table }) => table === "task" && id === task)?.row
 
 test("the registration keeps Bun out of the current folder and quotes only what a shell would change", () => {
   expect(registration("/opt/bun-1.3/bun", "/app/src/main.ts", "/Users/ada/studio_1")).toBe(
@@ -303,6 +322,159 @@ test("a change of the commit, the model or the time ends a live connection for g
   expect(JSON.stringify(lines)).not.toMatch(/orchard|builder|[0-9a-f]{40}/)
 })
 
+test("a focus reaches one task through all its revisions while another on the same scope is out of reach", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const run = (...words: string[]) => cli(f.home, ...words)
+  const scope = ["orchard", "builder", f.base]
+  const mine = await begins(studio, f.base)
+  const other = await begins(studio, f.base, "builder", "append src/slug.ts export const hidden = 1")
+  const untouched = rowOf(studio, other)
+
+  const opened = await run("voice-focus", ...scope, mine, "1")
+  const { connect: command, expiresAt, ...shown } = JSON.parse(opened.out)
+  expect(shown).toEqual({
+    active: true, repository: "orchard", model: "builder", base: f.base, focus: { task: mine, revision: 1 }
+  })
+  expect(Math.abs(expiresAt - Date.now() - VOICE_MS)).toBeLessThan(60_000)
+
+  const chat = begin(BUN, ["--no-install", MAIN, "voice-mcp", "--home", f.home], f.root)
+  const client = speak(chat.child.stdin, chat.child.stdout)
+  await client.greet()
+  const { tools } = await client.ask("tools/list")
+  expect(tools.map(({ name }: { name: string }) => name).sort())
+    .toEqual(["task__followup", "task__status", "task__stop", "task__wait"])
+  for (const name of ["start", "text", "revise", "recheck", "propose", "press", "focus"]) {
+    expect(await client.tool(`task__${name}`, { key: "voice-key-1", text: REQUEST })).toMatchObject({ message: "Unknown tool" })
+  }
+  expect(await client.tool("task__status")).toMatchObject({ next: null, tasks: [{ task: `${mine}@1`, phase: "review" }] })
+
+  // Named exactly, the other task still looks like one that does not exist.
+  for (const [name, more] of [
+    ["status", {}], ["wait", {}], ["followup", { key: "voice-key-2", text: REQUEST }], ["stop", { key: "voice-key-3" }]
+  ] as const) {
+    const answer = await client.tool(`task__${name}`, { task: `${other}@1`, ...more })
+    expect(answer).toMatchObject({ code: "not_found" })
+    expect(await client.tool(`task__${name}`, { task: "elsewhere@1", ...more })).toEqual(answer)
+  }
+
+  // ChatGPT and the person both change the task. Access stays with it, and what was opened stays as it was.
+  const follow = (key: string, revision: number) =>
+    client.tool("task__followup", { key, task: `${mine}@${revision}`, text: `append src/slug.ts export const more${revision} = 1` })
+  const second = await follow("voice-key-4", 1)
+  expect(second).toEqual({ outcome: "accepted", task: `${mine}@2` })
+  expect(await client.tool("task__wait", { task: second.task })).toMatchObject({ tasks: [{ task: second.task, phase: "review" }] })
+  await act(studio, "revise", { text: REQUEST, route: "builder" }, { task: mine, revision: 2 })
+  expect(await run("voice-status")).toEqual(opened)
+  expect(await follow("voice-key-5", 2)).toMatchObject({ code: "stale_subject" })
+
+  const builder = f.model("builder")
+  // The client proves that it stopped before the prompt left. After any other error the run is unknown at first.
+  builder.reply = (_prompt, signal) => new Promise((_, fail) =>
+    signal.addEventListener("abort", () => fail(new WorkerError("cancelled", "admitted"))))
+  const asked = builder.prompts.length
+  const fourth = await follow("voice-key-6", 3)
+  expect(fourth).toEqual({ outcome: "accepted", task: `${mine}@4` })
+  await until(() => builder.prompts.length > asked)
+  expect(await client.tool("task__stop", { key: "voice-key-7", task: fourth.task })).toEqual(fourth)
+  expect(await client.tool("task__wait", { task: fourth.task })).toMatchObject({ tasks: [{ task: fourth.task, phase: "stopped" }] })
+
+  expect(rowOf(studio, other)).toEqual(untouched)
+  expect(studio.workspace.service.view().rows.filter(({ table }) => table === "task")).toHaveLength(2)
+  for (const secret of [other, "limit = 40", "hidden = 1", studio.tokens.web, studio.tokens.native]) {
+    expect(client.heard()).not.toContain(secret)
+  }
+
+  // Only the person moves access to another task, and only by closing it first.
+  const busy = { code: 1, out: "", err: `${VOICE_PROBLEMS.already_open}\n` }
+  expect(await run("voice-focus", ...scope, other, "1")).toEqual(busy)
+  expect(await run("voice-open", ...scope)).toEqual(busy)
+  expect(await run("voice-status")).toEqual(opened)
+  expect(await run("voice-close")).toEqual({ code: 0, out: `${JSON.stringify({ ...CLOSED, connect: command })}\n`, err: "" })
+  expect(await chat.result).toMatchObject({ code: 1, err: `${VOICE_PROBLEMS.ended}\n` })
+  expect(JSON.parse((await run("voice-focus", ...scope, other, "1")).out).focus).toEqual({ task: other, revision: 1 })
+  const next = await attach(f.home)
+  expect(await next.tool("task__status")).toMatchObject({ tasks: [{ task: `${other}@1` }] })
+  expect(await next.tool("task__status", { task: `${mine}@4` })).toMatchObject({ code: "not_found" })
+})
+
+test("a focus opens only on the task exactly as it is now and never on the whole repository instead", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const mine = await begins(studio, f.base)
+  const elsewhere = await begins(studio, f.base, "backup")
+  await act(studio, "revise", { text: REQUEST, route: "builder" }, { task: mine, revision: 1 })
+
+  const scope = ["orchard", "builder", f.base]
+  const { invalid_task: invalid, task_changed: changed, task_unavailable: gone } = VOICE_PROBLEMS
+  const refusals: Array<[words: string[], problem: string]> = [
+    // The person looked at revision 1. A later one than the current is no better.
+    [[...scope, mine, "1"], changed], [[...scope, mine, "3"], changed],
+    [[...scope, elsewhere, "1"], gone], [[...scope, "nobody", "1"], gone], [[...scope, "orchard", "1"], gone],
+    [["orchard", "backup", f.base, mine, "2"], gone],
+    [["orchard", "second", f.base, mine, "2"], VOICE_PROBLEMS.model_unavailable],
+    [["nowhere", "builder", f.base, mine, "2"], VOICE_PROBLEMS.repository_unavailable],
+    [["orchard", "builder", "0".repeat(40), mine, "2"], VOICE_PROBLEMS.head_moved],
+    [[...scope, `${mine}@2`, "2"], invalid], [[...scope, "", "2"], invalid],
+    ...["", "0", "02", "2.0", "2e0", " 2", "0x2", "-2", "9007199254740992"]
+      .map((revision): [string[], string] => [[...scope, mine, revision], invalid])
+  ]
+  for (const [words, problem] of refusals) {
+    const answer = await askVoice(f.home, "focus", ...words).then(() => "opened", (error: unknown) => String(error))
+    expect([words, answer]).toEqual([words, `VoiceError: ${problem}`])
+  }
+  expect(await cli(f.home, "voice-focus", ...scope, mine)).toMatchObject({ code: 2, out: "" })
+  expect(await cli(f.home, "voice-focus", ...scope, mine, "1")).toEqual({ code: 1, out: "", err: `${changed}\n` })
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+  expect(await askVoice(f.home, "focus", ...scope, mine, "2")).toMatchObject({ active: true, focus: { task: mine, revision: 2 } })
+})
+
+test("a focus ends for good with its task, its time or its commit and leaves nothing else open", async () => {
+  let skipped = 0
+  const f = await desk("home", () => Date.now() + skipped)
+  const studio = await f.open()
+  const mine = await begins(studio, f.base)
+  // It stays on the same repository, commit and model, so wider access would show it.
+  await begins(studio, f.base)
+  const focus = (revision: number) => askVoice(f.home, "focus", "orchard", "builder", f.base, mine, String(revision))
+  const move = (route: string, revision: number) => act(studio, "revise", { text: REQUEST, route }, { task: mine, revision })
+  const isOver = async (live: Awaited<ReturnType<typeof attach>>): Promise<void> => {
+    await until(live.isClosed)
+    expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+    expect(await raw(join(f.home, "run", VOICE_SOCKET), `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`)).toBe("")
+  }
+
+  await focus(1)
+  const first = await attach(f.home)
+  await move("backup", 1)
+  await isOver(first)
+  await expect(focus(2)).rejects.toThrow(VOICE_PROBLEMS.task_unavailable)
+  // The task comes back, and the access does not.
+  await move("builder", 2)
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+
+  await focus(3)
+  const second = await attach(f.home)
+  // The greeting ends with a notification. If time ran out before the host read it, the host would hang up
+  // without a reply to the next call. This answer proves that it was read.
+  expect(await second.tool("task__status")).toMatchObject({ tasks: [{ task: `${mine}@3` }] })
+  skipped = VOICE_MS
+  expect(await second.tool("task__followup", { key: "voice-key-1", task: `${mine}@3`, text: "Too late" }))
+    .toMatchObject({ code: -32001 })
+  await isOver(second)
+  expect(rowOf(studio, mine)).toMatchObject({ revision: 3, text: REQUEST })
+
+  await focus(3)
+  const third = await attach(f.home)
+  git(f.project, "commit", "--quiet", "--message", "mine")
+  await isOver(third)
+
+  const lines = voiceLines(f.home)
+  expect(lines.filter(({ event }) => event === "voice.ended").map(({ code }) => code))
+    .toEqual(["task_unavailable", "expired", "head_moved"])
+  expect(JSON.stringify(lines)).not.toContain(mine)
+})
+
 test("access never outlives its host, however the host ends", async () => {
   const f = await desk()
   const studio = await f.open()
@@ -342,12 +514,16 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
   const opened = await askVoice(f.home, "open", "orchard", "builder", f.base)
   expect(opened).toMatchObject({ active: true, model: "builder" })
   const live = await attach(f.home)
-  for (const words of [["close"], ["open", "orchard", "backup", f.base]]) live.socket.write(line(words))
-  await until(() => live.heard().split("Invalid request").length === 3)
+  const focus = ["focus", "orchard", "builder", f.base, "task-1"]
+  for (const words of [["close"], ["open", "orchard", "backup", f.base], [...focus, "1"]]) live.socket.write(line(words))
+  await until(() => live.heard().split("Invalid request").length === 4)
   expect(await askVoice(f.home, "status")).toEqual(opened)
 
-  // The control socket takes exactly its three commands and never more than one line.
-  for (const words of [null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["close", 1], ["toString"]]) {
+  // The control socket takes exactly its four commands and never more than one line.
+  for (const words of [
+    null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["close", 1], ["toString"],
+    ["focus"], focus, [...focus, 1], [...focus, "1", "now"], ["open", ...focus.slice(1), "1"]
+  ]) {
     expect(JSON.parse(await raw(control, line(words)))).toEqual({ ok: false, code: "invalid" })
   }
   expect(JSON.parse(await raw(control, "{\n"))).toEqual({ ok: false, code: "invalid" })
@@ -358,7 +534,7 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
 })
 
 /** The two sockets alone, with a repository that is read only when the test says so. */
-async function bench(lifetimeMs?: number) {
+async function bench(lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] })) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
   cleanups.push(() => rmSync(home, { recursive: true, force: true }))
   mkdirSync(join(home, "run"), { mode: 0o700 })
@@ -371,7 +547,7 @@ async function bench(lifetimeMs?: number) {
       reads += 1
       return gate.promise
     },
-    problem: () => null, view: () => ({ rows: [] }),
+    problem: () => null, view,
     frame: () => ({ submit: () => Promise.reject(new Error("not used")) })
   })
   cleanups.push(() => voice.close())
@@ -401,6 +577,40 @@ test("a close wins over an open that is still in progress, and only one open suc
   const both = await Promise.allSettled([askVoice(home, ...SCOPE), askVoice(home, ...SCOPE)])
   expect(both.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"])
   expect(voiceLines(home)).toEqual([{ event: "voice.opened" }])
+})
+
+test("a focus is compared once the repository was read, and a workspace that cannot be read ends it", async () => {
+  const task: Task = {
+    id: "task-1", rev: 1, at: 0, revision: 1, updated: 0, text: "Private words", branch: "smithers/task-1",
+    plan: { repo: SCOPE[1], base: SCOPE[3], route: { id: SCOPE[2], provider: "anthropic" }, requirements: [] },
+    seed: null, stopRequested: false, problem: null, note: null, runs: [], candidate: null, proofs: [],
+    decision: null, applied: null
+  }
+  let revision = 1
+  let isReadable = true
+  const { gate, home, reads } = await bench(undefined, () => {
+    if (!isReadable) throw new Error("Private words")
+    return { rows: [{ table: "task", id: task.id, rev: 1, row: taskRow({ ...task, revision }) }] }
+  })
+  const focus = (seen: string) => askVoice(home, "focus", ...SCOPE.slice(1), task.id, seen)
+  const early = focus("1").then(() => "opened", (error: unknown) => String(error))
+  await until(() => reads() === 1)
+  revision = 2
+  gate.resolve()
+  expect(await early).toBe(`VoiceError: ${VOICE_PROBLEMS.task_changed}`)
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+
+  expect(await focus("2")).toMatchObject({ active: true, focus: { task: task.id, revision: 2 } })
+  const live = await attach(home)
+  revision = 3
+  expect(await live.tool("task__status")).toMatchObject({ tasks: [{ task: "task-1@3" }] })
+  isReadable = false
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+  await until(live.isClosed)
+  await expect(focus("3")).rejects.toThrow(VOICE_PROBLEMS.task_unavailable)
+  isReadable = true
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+  expect(readFileSync(join(home, "logs/host.jsonl"), "utf8")).not.toContain("Private")
 })
 
 test("an idle connection ends when its time is over", async () => {

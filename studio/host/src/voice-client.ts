@@ -2,6 +2,7 @@
  * The command line side of voice access. It asks the running host and decides nothing itself.
  *
  *   const state = await askVoice(home, "open", repository, model, base)
+ *   const state = await askVoice(home, "focus", repository, model, base, task, revision)
  *   await bridgeVoice(home)
  *   const command = registration(process.execPath, entry, home)
  *

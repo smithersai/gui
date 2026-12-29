@@ -28,11 +28,13 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 ## Voice and local drafts
 
-For hands-free delegation, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Start a voice chat in a new local Codex task in the ChatGPT desktop app. ChatGPT handles audio. Studio runs the work.
+To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Start a voice chat in a new local Codex task in the ChatGPT desktop app. ChatGPT handles audio. Studio runs the work.
 
 Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” Then say “Also show the CSS count on the same task.” Ask “What passed?” Check the diff and the evidence in Studio. Only a person can confirm a branch.
 
-The grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work alone. Closing a conversation in ChatGPT does not revoke access in Studio.
+This repository grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work alone. Closing a conversation in ChatGPT does not revoke access in Studio.
+
+To [limit access to one task](host/CHATGPT.md#limit-access-to-one-task), open the task in the Mac app, choose **ChatGPT Voice**, check its title and choose **Allow this task for 1 hour**. ChatGPT then follows that task through its revisions, cannot see the others and cannot start new work. Close that access before you choose another task.
 
 The first window opens straight into a local draft, before you choose a project or sign in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
@@ -90,6 +92,7 @@ bun src/main.ts serve
 | `status` | Shows whether the host runs and its last log lines |
 | `stop` | Ends the host and keeps all work |
 | `voice-status` | Shows the current grant and the one-time setup command |
+| `voice-focus REPO MODEL BASE TASK REVISION` | Lets ChatGPT work on [one existing task](host/CHATGPT.md#limit-access-to-one-task) and nothing else |
 | `voice-close` | Ends access from ChatGPT immediately |
 | `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |
 

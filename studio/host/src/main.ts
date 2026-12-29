@@ -9,10 +9,12 @@
  *   bun src/main.ts status                tells whether the host runs and what it recorded last
  *   bun src/main.ts stop                  ends the host and keeps all work
  *
- * Access for ChatGPT voice, which CHATGPT.md explains. The first three print one line of JSON.
+ * Access for ChatGPT voice, which CHATGPT.md explains. The first four print one line of JSON.
  *
  *   bun src/main.ts voice-status                    tells whether it is open, for what and until when
  *   bun src/main.ts voice-open REPO MODEL BASE      opens it for one repository, model and commit
+ *   bun src/main.ts voice-focus REPO MODEL BASE TASK REVISION
+ *                                                   opens it for one task there and nothing else
  *   bun src/main.ts voice-close                     ends it and drops its connections
  *   bun src/main.ts voice-mcp                       connects ChatGPT over standard input and output
  *
@@ -61,10 +63,12 @@ ChatGPT voice, explained in CHATGPT.md
   voice-status       print whether access is open, and the command that registers Studio once
   voice-open REPO MODEL BASE
                      let ChatGPT start, follow up and stop tasks there for up to 60 minutes
+  voice-focus REPO MODEL BASE TASK REVISION
+                     let ChatGPT follow up and stop only this task for up to 60 minutes
   voice-close        end that access and drop its connections
   voice-mcp          connect ChatGPT over standard input and output while access is open`
 /** How many words a command takes, including its own name. Every other one stands alone. */
-const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4 }
+const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4, "voice-focus": 6 }
 
 /** Carries a message for the person who typed the command. */
 class Stop extends Error {}
@@ -148,9 +152,10 @@ async function voiceHome(home: string): Promise<string> {
 /** Prints one line for the native app. Only the person runs its `connect`, once, and nothing here ever does. */
 async function voice(home: string, ...words: readonly string[]): Promise<void> {
   const folder = await voiceHome(home)
-  const { active, base, expiresAt, model, repository } = await askVoice(folder, ...words)
+  const { active, base, expiresAt, focus, model, repository } = await askVoice(folder, ...words)
   const register = registration(process.execPath, ENTRY, folder)
-  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register }))
+  // Without a focus the line has no such key at all.
+  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register, focus }))
 }
 
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
@@ -278,6 +283,7 @@ async function main(): Promise<number> {
       case "stop": await stop(home); break
       case "voice-status": await voice(home, "status"); break
       case "voice-open": await voice(home, "open", ...words.slice(1)); break
+      case "voice-focus": await voice(home, "focus", ...words.slice(1)); break
       case "voice-close": await voice(home, "close"); break
       case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
       default:
