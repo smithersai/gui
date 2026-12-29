@@ -16,7 +16,7 @@ If a window size changes, update the image dimensions in `index.html` and the ch
 
 With the existing [web development tools](../web/README.md) and Playwright Chromium installed, run `node --test site/check.mjs` from the repository root. A standalone test environment can set `SITE_PLAYWRIGHT` to an absolute path to an existing Playwright installation and `SITE_CHROMIUM` to a compatible browser executable. These are test-only options.
 
-The checks cover both themes, narrow and wide layouts, keyboard navigation, reduced motion, the native and browser images, clipboard success and refusal, and a visit without JavaScript. They compare the build commands with the Studio readme. They do not build Studio or use a pairing code. To update or revert, replace the static files together and reload.
+The checks cover both themes, narrow and wide layouts, keyboard navigation, reduced motion, the native and browser images, and clipboard success and refusal. They check that the first request and project test disclosure work without JavaScript. They also distinguish the macOS 26 build guide from the macOS 27 commands and compare the commands with the Studio readme. They do not build Studio or use a pairing code. To update or revert, replace the static files together and reload.
 
 ## Shared assets
 

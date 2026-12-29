@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Smithers Studio · A native coding workspace for Mac</title>
-    <meta name="description" content="Give a coding agent a task by voice or keyboard. Review the diff and create a local Git branch in Smithers Studio for Mac or a paired browser.">
+    <meta name="description" content="Dictate or type a coding task on your Mac. Review the agent’s diff and check results before creating a local Git branch in Studio or a paired browser.">
     <link rel="icon" href="paper/mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="paper/paper.css">
     <link rel="stylesheet" href="site.css">
@@ -26,7 +26,7 @@
     <main id="main" tabindex="-1">
       <div class="intro">
         <h1>Smithers <em>Studio</em></h1>
-        <p class="lead">A native Mac app for coding with agents. Dictate a task or type it. Review the diff before creating a local Git branch.</p>
+        <p class="lead">Dictate a coding task on your Mac or type it. Review the agent’s diff before you create a local Git branch.</p>
         <div class="actions">
           <a class="sui-button sui-button-lg build" href="#mac">Build for Mac
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>
@@ -36,32 +36,54 @@
       </div>
 
       <figure>
-        <a class="preview" href="studio-mac.webp" aria-label="Open the full-size Mac screenshot">
-          <img src="studio-mac.webp" width="1120" height="720" fetchpriority="high" alt="Studio for Mac showing the request, proposed code changes and Create branch action together, with the work list on the left.">
+        <a class="preview" href="studio-mac.webp" aria-label="Open the full-size Mac screenshot" aria-describedby="review-description">
+          <img src="studio-mac.webp" width="1120" height="720" fetchpriority="high" id="review-description" alt="Studio for Mac showing the request, proposed code changes and Create branch action together, with the work list on the left.">
         </a>
-        <figcaption>Studio for Mac uses GPUI, Zed’s UI framework. This review uses a test repository and a scripted agent.</figcaption>
+        <figcaption>Studio for Mac uses GPUI, Zed’s UI framework. This example uses a scripted agent in a test repository.</figcaption>
       </figure>
 
-      <ul class="keys" aria-label="Mac shortcuts">
-        <li><kbd>F8</kbd> Hold to dictate</li>
-        <li><kbd aria-label="Command Return">⌘ ↵</kbd> Start work</li>
-        <li><kbd aria-label="Command P">⌘ P</kbd> Open files</li>
-        <li><kbd aria-label="Command K">⌘ K</kbd> Search</li>
-      </ul>
+      <section id="request" aria-labelledby="request-title">
+        <div>
+          <h2 id="request-title">Your first request</h2>
+          <blockquote>“Turn spaces into hyphens in title slugs.”</blockquote>
+          <ul class="keys" role="list" aria-label="Mac shortcuts">
+            <li><kbd>F8</kbd> Hold to talk</li>
+            <li><kbd><span aria-hidden="true">⇧ F8</span><span class="sr">Shift F8</span></kbd> Read status</li>
+            <li><kbd><span aria-hidden="true">⌘ O</span><span class="sr">Command O</span></kbd> Set up</li>
+            <li><kbd><span aria-hidden="true">⌘ P</span><span class="sr">Command P</span></kbd> Open files</li>
+            <li><kbd><span aria-hidden="true">⌘ ↵</span><span class="sr">Command Return</span></kbd> Start work</li>
+            <li><kbd><span aria-hidden="true">⌘ K</span><span class="sr">Command K</span></kbd> Search work</li>
+            <li><kbd><span aria-hidden="true">⇧⌘D</span><span class="sr">Shift Command D</span></kbd> Changes</li>
+            <li><kbd><span aria-hidden="true">⇧⌘E</span><span class="sr">Shift Command E</span></kbd> Evidence</li>
+          </ul>
+        </div>
+        <div>
+          <p>Studio opens to an editable local draft. Turn on the microphone and hold <strong>F8</strong> to dictate, or type right away. Dictation never submits your request.</p>
+          <p>Choose <strong>Set up</strong> when you’re ready. Pick a Git repository and review the folders your agent can read. Connect Claude Code on Max, an isolated Codex profile signed in with ChatGPT, or both.</p>
+          <p>Press <strong>Start</strong> to send your request and approved code to the model. Review the diff or edit the same request to make a correction.</p>
+          <p>Say “Smithers, show evidence” or open <strong>Evidence</strong> to see what ran and read the logs. By default, Studio only checks for merge markers.</p>
+          <details id="checks">
+            <summary>How do I run project tests?</summary>
+            <p>Opt in by listing a command and exact source files in Studio’s settings for the repository. Each run uses your signed-in <code>cfbox</code> to send the command and those files to Cloudflare. Charges may apply. Changes outside the file list go untested.</p>
+            <a href="https://github.com/smithersai/gui/tree/main/studio#run-a-project-check">Project check guide <span aria-hidden="true">↗</span></a>
+          </details>
+          <p>Confirm <strong>Create branch</strong> to keep the change locally. Your working files stay untouched.</p>
+        </div>
+      </section>
 
       <section id="mac" aria-labelledby="mac-title" tabindex="-1">
         <div>
           <h2 id="mac-title">Build for Mac</h2>
-          <p>Build from source on Apple silicon with macOS 27, Xcode command line tools, Git 2.32+, Bun 1.4.1 and Rust 1.100.0.</p>
-          <p>On first launch, choose a Git repository and review which folders your agent can read. Use Claude Code with a Max plan or an isolated Codex profile signed in with ChatGPT.</p>
+          <p>Build from source on Apple silicon with Xcode command line tools, Git 2.32+, Bun 1.4.1 and Rust 1.100.0.</p>
+          <p>These commands use the system SQLite on <strong>macOS 27</strong>. For <strong>macOS 26</strong>, follow the guide to bundle SQLite 3.51.3 or newer.</p>
           <a href="https://github.com/smithersai/gui/tree/main/studio#build-the-app-bundle">Build guide <span aria-hidden="true">↗</span></a>
         </div>
         <div class="terminal">
           <div class="bar">
-            <span>Terminal</span>
+            <span>Terminal · macOS 27</span>
             <button class="copy" type="button" aria-controls="commands" aria-describedby="mac-title" aria-live="polite" hidden>Copy</button>
           </div>
-          <pre id="commands" tabindex="0" aria-label="Build and open Studio for Mac"><code>git clone https://github.com/smithersai/gui &amp;&amp;
+          <pre id="commands" tabindex="0" aria-label="Build and open Studio for macOS 27"><code>git clone https://github.com/smithersai/gui &amp;&amp;
 cd gui/studio/host &amp;&amp;
 bun install --frozen-lockfile --ignore-scripts &amp;&amp;
 cd .. &amp;&amp;
@@ -73,7 +95,7 @@ open ~/Applications/"Smithers Studio.app"</code></pre>
       <section id="browser" aria-labelledby="browser-title" tabindex="-1">
         <div>
           <h2 id="browser-title">Pair a browser</h2>
-          <p>With Studio running, use this command on your Mac. Open the address it prints and enter the pairing code to pick up the same work.</p>
+          <p>After setup, keep Studio open and run this command on your Mac. Open the address it prints and enter the pairing code to pick up the same work.</p>
           <p>Keep the code private. Anyone with it can approve a branch as you.</p>
           <a href="https://github.com/smithersai/gui/tree/main/studio#run-the-host">Run the host without the app <span aria-hidden="true">↗</span></a>
         </div>
@@ -98,7 +120,7 @@ open ~/Applications/"Smithers Studio.app"</code></pre>
 
       <aside class="limits" aria-labelledby="limits">
         <h2 id="limits">In development</h2>
-        <p>Studio is available as source only. Dictation needs microphone and speech recognition access. We haven’t verified it with a live microphone. Run your project’s tests on the new branch before merging.</p>
+        <p>The app includes its host, browser client and dictation helper. The local build uses an ad hoc signature and isn’t notarized. Dictation requires microphone and speech recognition access. We haven’t verified it with a live microphone.</p>
       </aside>
     </main>
 

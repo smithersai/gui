@@ -38,7 +38,9 @@ test("the native review leads in both themes and the paired browser matches the 
   assert.equal(await page.locator(".preview").getAttribute("href"), "studio-mac.webp")
   assert.deepEqual(await preview.evaluate(img => [img.naturalWidth, img.naturalHeight]), [2240, 1440])
   assert.ok(await page.locator("picture img").isHidden())
-  await page.locator("summary").press("Enter")
+  await page.locator("#browser summary").press("Enter")
+  // Open both disclosures so the target and layout checks include their contents.
+  await page.locator("#checks summary").press("Enter")
   await page.locator("picture img").scrollIntoViewIfNeeded()
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme })
@@ -54,6 +56,9 @@ test("the native review leads in both themes and the paired browser matches the 
       assert.ok(await page.evaluate(() =>
         [...document.querySelectorAll("header a, main a, button, summary, footer a")].every(el =>
           el.offsetWidth >= 44 && el.offsetHeight >= 44)), `Targets at ${width}px`)
+      assert.ok(await page.locator(".keys kbd").evaluateAll(keys => keys.every(key =>
+        key.scrollWidth <= key.clientWidth && key.parentElement.scrollWidth <= key.parentElement.clientWidth
+      )), `Shortcuts clipped at ${width}px`)
       assert.ok(await page.locator(".terminal").evaluateAll(panels => panels.every(panel => {
         const button = panel.querySelector(".copy").getBoundingClientRect()
         const commands = panel.querySelector("pre")
@@ -61,6 +66,33 @@ test("the native review leads in both themes and the paired browser matches the 
       })), `Commands clipped or covered at ${width}px`)
     }
   }
+})
+
+test("drafting precedes setup and project tests are opt-in even without scripts", async t => {
+  const page = await open(t, { javaScriptEnabled: false, viewport: { width: 320, height: 640 } })
+  const request = page.getByRole("region", { name: "Your first request" })
+  const flow = await request.innerText()
+  assert.match(flow, /editable local draft.*F8.*never submits.*Set up.*Git repository.*Start.*model/s)
+  assert.match(flow, /Smithers, show evidence.*logs.*only checks for merge markers/s)
+  const keys = request.getByRole("list", { name: "Mac shortcuts" })
+  assert.deepEqual(await keys.locator("kbd").evaluateAll(caps =>
+    caps.map(cap => (cap.querySelector(".sr") ?? cap).textContent)
+  ), ["F8", "Shift F8", "Command O", "Command P", "Command Return", "Command K", "Shift Command D", "Shift Command E"])
+
+  const checks = page.locator("#checks")
+  const description = checks.locator("p")
+  assert.ok(await description.isHidden())
+  await checks.locator("summary").press("Enter")
+  assert.ok(await description.isVisible())
+  assert.match(await description.innerText(), /Opt in.*command.*source files.*cfbox.*Cloudflare.*Charges may apply/s)
+  assert.ok(await page.locator("picture img").isHidden())
+  await page.keyboard.press("Tab")
+  const guide = checks.getByRole("link", { name: "Project check guide" })
+  assert.ok(await guide.evaluate(el => el.matches(":focus-visible")))
+  assert.equal(await guide.getAttribute("href"), "https://github.com/smithersai/gui/tree/main/studio#run-a-project-check")
+  await page.keyboard.press("Shift+Tab")
+  await page.keyboard.press("Space")
+  assert.ok(await description.isHidden())
 })
 
 test("the keyboard reaches both setup sections without motion", async t => {
@@ -106,6 +138,10 @@ test("each button copies just its own commands, even when they wrap", async t =>
     assert.equal(commands, await section.locator("code").textContent())
     return commands.split(" &&\n")
   }
+  const mac = page.locator("#mac")
+  assert.match(await mac.locator(".bar").innerText(), /macOS 27/)
+  assert.match(await mac.innerText(), /macOS 26.*guide.*SQLite 3\.51\.3 or newer/s)
+  assert.match(await page.locator(".limits").innerText(), /ad hoc signature.*isn’t notarized/s)
   const build = await copy("#mac")
   assert.deepEqual(build, [
     "git clone https://github.com/smithersai/gui",
@@ -141,7 +177,7 @@ test("without JavaScript the commands, links and limits are readable", async t =
   for (const selector of ["#commands", "#pair", "nav a", "figure img", ".keys", ".limits", "footer a"]) {
     assert.ok(await page.locator(selector).first().isVisible())
   }
-  await page.locator("summary").press("Enter")
+  await page.locator("#browser summary").press("Enter")
   assert.ok(await page.locator("picture img").isVisible())
   assert.equal(await page.getByRole("button").count(), 0)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)

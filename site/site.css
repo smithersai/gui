@@ -18,7 +18,7 @@ body { width: min(1120px, 100% - clamp(32px, 8vw, 96px)); margin: 0 auto }
 a { text-decoration: none; color: inherit; text-underline-offset: 4px }
 a:hover { text-decoration: underline }
 button { cursor: pointer }
-.skip {
+.skip, .sr {
   position: absolute;
   inline-size: 1px;
   block-size: 1px;
@@ -68,7 +68,7 @@ p { margin: 12px 0 0; font-size: 16px; line-height: 1.55; color: var(--sm-muted)
 .actions .sui-button { font-size: 16px; font-weight: 600; letter-spacing: -.018em }
 .actions .build { color: var(--sm-onSignal); background: var(--sm-signal); border-color: #dda721 }
 .actions .sui-button-ghost { border-color: var(--sm-line) }
-figure { margin: clamp(32px, 5.5vh, 60px) 0 0 }
+figure { margin: clamp(32px, 5.5vh, 60px) 0 clamp(28px, 4vw, 48px) }
 .preview {
   display: block;
   cursor: zoom-in;
@@ -77,24 +77,35 @@ figure { margin: clamp(32px, 5.5vh, 60px) 0 0 }
 }
 main img { display: block; width: 100%; height: auto; border: 1px solid var(--sm-line); border-radius: var(--sm-card) }
 figcaption { margin-top: 16px; text-align: center; color: var(--sm-muted); text-wrap: balance }
-.keys {
-  display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
-  list-style: none;
-  padding: 0;
-  gap: 16px clamp(24px, 4vw, 52px);
-  margin: clamp(24px, 4vw, 40px) auto clamp(36px, 5vw, 60px);
+strong { color: var(--sm-ink); font-weight: 600 }
+blockquote {
+  margin: 18px 0 24px;
+  padding-inline-start: 14px;
+  border-inline-start: 3px solid var(--sm-signal);
+  font-size: clamp(20px, 2vw, 24px);
+  line-height: 1.35;
+  letter-spacing: -.025em;
+  text-wrap: balance;
 }
-.keys li { display: flex; gap: 10px; align-items: center; font-weight: 520 }
+.keys {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 390px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  gap: 10px 14px;
+}
+.keys li { display: flex; gap: 8px; align-items: center; font-weight: 520 }
 kbd {
+  flex: 0 0 48px;
   border: 1px solid var(--sm-line);
   border-bottom-width: 2px;
   border-radius: var(--sm-control);
   background: var(--sm-wash);
   font-size: 13px;
-  min-width: 44px;
-  padding: 3px 6px;
+  white-space: nowrap;
+  padding: 3px;
   text-align: center;
 }
 section, .limits, footer { border-top: 1px solid var(--sm-line) }
@@ -107,6 +118,7 @@ section, .limits {
   scroll-margin-top: 12px;
 }
 section > div { min-width: 0 }
+#request p:first-child, #checks p { margin-top: 0 }
 h2 { margin: 0; font-size: 30px; font-weight: 650; line-height: 1.2; letter-spacing: -.04em }
 section a, summary, footer a { min-height: var(--sm-target); font-weight: 550 }
 section a { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; color: var(--sm-brand) }
@@ -153,7 +165,7 @@ footer span { margin-right: auto }
 @media (max-width: 900px) {
   section, .limits { grid-template-columns: minmax(0, 1fr); row-gap: 16px }
   section, .limits, footer { max-width: 660px; margin: 0 auto }
-  .keys { gap: 16px 24px }
+  #request { row-gap: 24px }
 }
 @media (max-width: 790px) {
   header { padding-top: 16px; gap: 10px }
@@ -161,8 +173,6 @@ footer span { margin-right: auto }
   .intro { padding-top: 32px }
 }
 @media (max-width: 670px) {
-  .keys { display: grid; grid-template-columns: auto auto; gap: 12px clamp(16px, 5vw, 32px) }
-  .keys li { gap: 8px }
   .actions { gap: 8px }
   .actions .sui-button { font-size: 15px; padding-inline: 14px }
 }
@@ -184,7 +194,7 @@ footer span { margin-right: auto }
   .actions .sui-button { padding-inline: 10px; font-size: 14px }
   .keys { gap: 10px; font-size: 13px }
   .keys li { gap: 6px }
-  kbd { min-width: 38px; font-size: 12px; padding-inline: 4px }
+  kbd { flex-basis: 42px; font-size: 12px }
 }
 @media (max-width: 310px) {
   header, nav { gap: 4px }
