@@ -542,6 +542,67 @@ fn limited_check() -> Row {
 }
 
 #[gpui::test]
+fn limited_coverage_stays_beside_the_branch_action_on_long_follow_ups(cx: &mut TestAppContext) {
+    let mut row = limited_check();
+    row.row.insert("phase".into(), "review".into());
+    row.row.insert("decision".into(), Default::default());
+    row.row.insert("revision".into(), 3.into());
+    row.row.insert("updated".into(), 3.into());
+    row.row.insert(
+        "text".into(),
+        format!("{REQUEST}\n\nFollow-up:\nKeep aliases.\n\nFollow-up:\nTest more pages.").into(),
+    );
+    row.row
+        .insert("note".into(), "Earlier result.\n".repeat(40).into());
+    let hello = HostFrame::Welcome {
+        proto: Proto,
+        door: Door::Person,
+        epoch: "e1".into(),
+        capabilities: vec![studio_wire::Capability {
+            id: studio_model::FOLLOW_UP_CAPABILITY.into(),
+            state: studio_wire::CapabilityState::Proven,
+        }],
+    };
+    let (f, cx) = Fixture::mount(cx, projection(hello, vec![row]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    f.event(
+        cx,
+        Event::Text {
+            ticket: 1,
+            result: Ok(RECAP_DIFF.into()),
+        },
+    );
+    for width in [1280., 390.] {
+        cx.simulate_resize(gpui::size(px(width), px(544.)));
+        let tree = accessible(cx);
+        assert!(tree.contains("Earlier turns") && tree.contains("Local branch only · r3"));
+        assert_eq!(tree.matches("Limited coverage").count(), 1);
+        assert!(tree.contains("changes to the check itself or without all changed files"));
+        assert_eq!(
+            tree.contains("ran without some changed files"),
+            width > 800.
+        );
+        #[cfg(debug_assertions)]
+        {
+            let surface = f.page.update(cx, |p, _| p.here.surface.clone());
+            let warning = cx.debug_bounds("branch-coverage").unwrap();
+            let branch = cx.debug_bounds("create-branch").unwrap();
+            assert!(warning.top() >= surface.bounds().bottom());
+            assert!(warning.left() >= px(0.) && warning.right() <= branch.left());
+            assert!(branch.right() <= px(width) && branch.bottom() <= px(544.));
+            surface.scroll_to_bottom();
+            accessible(cx);
+            assert!(surface.offset().y < px(0.));
+            assert_eq!(cx.debug_bounds("branch-coverage").unwrap(), warning);
+        }
+    }
+    f.port.borrow_mut().model = live(vec![built_in_pair("a")]);
+    f.event(cx, Event::Updated);
+    assert!(!accessible(cx).contains("Limited coverage"));
+}
+
+#[gpui::test]
 fn limited_coverage_explains_both_reasons_and_preserves_the_log(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, live(vec![limited_check()]));
     f.page

@@ -133,11 +133,13 @@ pub(super) fn limited(task: &Task) -> bool {
             .any(|p| p.verdict == Some(Verdict::Consistent))
 }
 
-pub(super) fn coverage_note(task: &Task) -> Option<Div> {
-    if !limited(task) {
-        return None;
-    }
-    let text = if task
+/// Only move this warning out of Changes when the fixed branch bar can show it.
+pub(super) fn pinned_coverage(task: &Task) -> bool {
+    task.blocked.is_none() && matches!(task.phase, Phase::Review | Phase::Deciding) && limited(task)
+}
+
+fn coverage_reason(task: &Task) -> &'static str {
+    if task
         .proofs
         .iter()
         .any(|p| p.verdict == Some(Verdict::Consistent) && p.log.is_some())
@@ -145,8 +147,11 @@ pub(super) fn coverage_note(task: &Task) -> Option<Div> {
         "A check passed with changes to the check itself or without all changed files. See its log in Evidence."
     } else {
         "A check passed with changes to the check itself or without all changed files."
-    };
-    Some(note(text).text_color(rgb(GOLD)))
+    }
+}
+
+pub(super) fn coverage_note(task: &Task) -> Option<Div> {
+    limited(task).then(|| note(coverage_reason(task)).text_color(rgb(GOLD)))
 }
 
 pub(super) fn proof_kind(proof: &Proof) -> &'static str {
@@ -531,19 +536,46 @@ impl<P: Port> WorkingPage<P> {
                 .is_some_and(|c| self.diff.as_ref().is_some_and(|d| d.digest == c.diff))
     }
 
-    pub(super) fn review_actions(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
+    pub(super) fn review_actions(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
         let Some(candidate) = &task.candidate else {
             return div();
         };
         let expect = task.binding();
         let digest = candidate.digest.clone();
         let ready = self.ready_for_branch(task, model, cx);
-        let mut actions = row().flex_wrap().justify_between().child(
-            note(format!("Local branch only · r{}", task.revision))
-                .min_w_0()
+        let local = note(format!("Local branch only · r{}", task.revision))
+            .min_w_0()
+            .truncate();
+        let caption = if pinned_coverage(task) {
+            let reason = coverage_reason(task);
+            let warning = if wide {
+                "Limited coverage · The check changed or ran without some changed files."
+            } else {
+                "Limited coverage"
+            };
+            // Two compact lines fit the height of the existing action buttons.
+            column()
+                .gap_0()
                 .flex_1()
-                .truncate(),
-        );
+                .min_w(px(118.))
+                .child(
+                    small()
+                        .id("branch-coverage")
+                        .debug_selector(|| "branch-coverage".into())
+                        .role(Aria::Label)
+                        .aria_value(warning)
+                        .aria_description(reason)
+                        .tooltip(tip(reason))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(GOLD))
+                        .child(warning),
+                )
+                .child(local.text_size(px(12.)).line_height(px(16.)))
+        } else {
+            local.flex_1()
+        };
+        let mut actions = row().flex_wrap().justify_between().child(caption);
         if task
             .proofs
             .iter()
@@ -668,7 +700,8 @@ impl<P: Port> WorkingPage<P> {
                             cx,
                         );
                     }),
-                ),
+                )
+                .debug_selector(|| "create-branch".into()),
                 enabled,
             ));
         }

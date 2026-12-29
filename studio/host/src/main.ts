@@ -35,8 +35,16 @@ import { VoiceError } from "./voice-session.ts"
 const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
 /** Studio installs no command of its own, so a next step repeats the way that the person started this one. */
 const quoted = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
-const near = relative(process.cwd(), process.argv[1] ?? "")
-const PROGRAM = [process.argv0, near.startsWith("..") ? process.argv[1] ?? "" : near].map(quoted).join(" ")
+const ENTRY = resolve(process.argv[1] ?? "")
+const near = relative(process.cwd(), ENTRY)
+/**
+ * ChatGPT starts `voice-mcp` in `/`, and a person then pastes the next step in any folder. So from there both
+ * paths are absolute, and Bun is kept out of that folder as in `registration`.
+ */
+const PROGRAM = (process.cwd() === "/"
+  ? [process.execPath, "--cwd=/", "--no-env-file", "--no-install", ENTRY]
+  : [process.argv0, near.startsWith("..") ? ENTRY : near]).map(quoted).join(" ")
+const IN_APP = ENTRY.endsWith(".app/Contents/Resources/studio/host/src/main.js")
 const HOME = join(homedir(), process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio")
 const next = (home: string, command: string): string =>
   `${PROGRAM} ${command}${home === HOME ? "" : ` --home ${quoted(home)}`}`
@@ -90,8 +98,11 @@ async function readSession(home: string): Promise<Session | null> {
 
 async function requireSession(home: string): Promise<Session> {
   const session = await readSession(home)
-  if (session === null) throw new Stop(`Studio is not running. Start it with: ${next(home, "serve")}`)
-  return session
+  if (session !== null) return session
+  // The app starts the host of the usual folder by itself. Any other folder needs the command.
+  throw new Stop(`Studio is not running. ${IN_APP && home === HOME
+    ? "Open Smithers Studio, or choose Reconnect if it is already open."
+    : `Start it with: ${next(home, "serve")}`}`)
 }
 
 const settingsFile = (home: string): string => join(home, "settings.json")
@@ -138,7 +149,7 @@ async function voiceHome(home: string): Promise<string> {
 async function voice(home: string, ...words: readonly string[]): Promise<void> {
   const folder = await voiceHome(home)
   const { active, base, expiresAt, model, repository } = await askVoice(folder, ...words)
-  const register = registration(process.execPath, resolve(process.argv[1] ?? ""), folder)
+  const register = registration(process.execPath, ENTRY, folder)
   say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register }))
 }
 

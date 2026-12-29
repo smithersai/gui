@@ -58,8 +58,9 @@ const ROWS: Row[] = [
   route("other"),
 ];
 
-/** Every launch ends normally. Only the verdict of a check can be chosen. */
-const work = (verdict: () => "passed" | "failed" = () => "passed"): WorkspaceEnact =>
+type Verdict = "passed" | "consistent" | "failed";
+/** Every launch ends normally. Only the verdict of each check can be chosen. */
+const work = (verdict: (requirement: string) => Verdict = () => "passed"): WorkspaceEnact =>
   async (launch, _signal, accept, channel) => {
     const { run, task } = launch;
     switch (launch.flow) {
@@ -68,7 +69,7 @@ const work = (verdict: () => "passed" | "failed" = () => "passed"): WorkspaceEna
         return { t: "candidate", task, revision: launch.revision, run, candidate: CANDIDATE };
       case "check":
       case "review":
-        return { t: "proved", task, run, candidate: launch.candidate, verdict: verdict(), log: hex("e") };
+        return { t: "proved", task, run, candidate: launch.candidate, verdict: verdict(launch.requirement), log: hex("e") };
       case "apply":
         accept(COMMIT);
         return { t: "applied", task, run, commit: COMMIT };
@@ -93,7 +94,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const open = async (enact: WorkspaceEnact = work()) => {
+const open = async (enact: WorkspaceEnact = work(), checks: readonly string[] = ["unit"]) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-attachment-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "state");
@@ -107,7 +108,7 @@ const open = async (enact: WorkspaceEnact = work()) => {
     person: PERSON,
     resolve: ({ base, repo, route: id }) => ({
       repo, base, route: { id, provider: "anthropic" },
-      requirements: [{ kind: "check", id: "unit", spec: hex("a") }],
+      requirements: checks.map((check) => ({ kind: "check", id: check, spec: hex("a") })),
     }),
     rows: ROWS,
     readBlob: () => null,
@@ -432,6 +433,11 @@ test("a follow-up whose reply was lost is added once, even when the task has mov
   expect(await link.call("task__propose", { key: "propose-01", task: revised, candidate: CANDIDATE.digest }))
     .toEqual({ outcome: "accepted", task: revised });
   expect(await link.call("task__followup", change)).toEqual({ outcome: "accepted", task: revised });
+  // The key covers the task name too. New access knows no old key, and there the old name keeps it from a second turn.
+  expect(await link.call("task__followup", { ...change, task: revised }))
+    .toMatchObject({ code: "identity_conflict", outcome: "refused" });
+  const renewed = await attach(app, { id: "grant-2", may });
+  expect(await renewed.call("task__followup", change)).toMatchObject({ code: "stale_subject", outcome: "refused" });
   await app.idle();
   expect(app.tasks()).toMatchObject([{
     revision: 2, phase: "deciding", text: "Make slugs unique\n\nFollow-up:\nKeep the old links",
@@ -571,6 +577,65 @@ test("the next step names only what this harness may do", async () => {
   expect(await next(await attach(app, { may: ["followup"] }))).toEndWith("Call task__followup to say what to correct.");
 });
 
+test("a change that edits its own checks sends the person to Studio before any approval", async () => {
+  const verdicts: Record<string, Verdict> = { unit: "consistent", types: "failed" };
+  const usual = work((requirement) => verdicts[requirement] ?? "passed");
+  const app = await open(async (launch, ...rest) => {
+    if (launch.flow !== "apply") return usual(launch, ...rest);
+    return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "branch_exists" };
+  }, ["unit", "types"]);
+  app.start();
+  const voice = await attach(app, { may: ["start", "followup", "stop"] });
+  const harness = await attach(app);
+  const settled = async (link: typeof voice, task: string) => {
+    await app.idle();
+    return (await link.call("task__wait", { task })).tasks[0];
+  };
+  const inspect = "At least one required check passed but proves less, because the change edits its definition or it did not " +
+    "get every changed file. Tell the person to inspect every changed test or check definition and the check log in Studio " +
+    "before they approve a branch.";
+  const more = "To add something to the request, call task__followup.";
+
+  // A failed check still comes first, because it leaves nothing to approve.
+  const { task } = await voice.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  expect(await settled(voice, task)).toMatchObject({
+    phase: "review", blocked: "proof_failed", checks: { required: 2, passed: 0, definitionsChanged: 1 }, failures: 1,
+    nextStep: "A required check failed or has no result, so no branch is possible yet. Call task__followup to say what to correct.",
+  });
+
+  // The weaker pass has its own count, and no wait is suggested once everything has ended.
+  verdicts.types = "passed";
+  const candidate = CANDIDATE.digest;
+  expect(await harness.call("task__recheck", { key: "recheck-01", task, candidate })).toEqual({ outcome: "accepted", task });
+  expect(await settled(voice, task)).toMatchObject({
+    phase: "review", blocked: null, checks: { required: 2, passed: 1, definitionsChanged: 1 },
+    reviews: { passed: 0, independent: 0 }, failures: 1,
+    nextStep: `The change is ready and nothing is running. ${inspect} The person can create its branch in Studio. ${more}`,
+  });
+  expect((await settled(harness, task)).nextStep).toBe(
+    `The change is ready and nothing is running. ${inspect} To ask the person for its branch, call task__propose with this candidate.`,
+  );
+
+  // The branch was approved and could not be created. The person can approve again, so the advice stays.
+  expect(await harness.call("task__propose", { key: "propose-01", task, candidate })).toEqual({ outcome: "accepted", task });
+  const decision = app.tasks()[0]?.decision;
+  if (!decision) throw new Error("expected a decision");
+  const { id: opened, subject } = decision;
+  expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: opened, subject }))
+    .toMatchObject({ ok: true });
+  const kept = await settled(voice, task);
+  expect(kept).toMatchObject({ phase: "review", blocked: null, problem: "branch_exists", created: null });
+  expect(kept.nextStep).toEndWith(inspect);
+
+  // The next change leaves the checks alone, so it needs no such advice.
+  verdicts.unit = "passed";
+  const next = await voice.call("task__followup", { key: "follow-0001", task, text: "Leave the tests as they were" });
+  expect(await settled(voice, next.task)).toMatchObject({
+    task: next.task, checks: { required: 2, passed: 2, definitionsChanged: 0 }, failures: 0,
+    nextStep: `The change is ready and nothing is running. The person can create its branch in Studio. ${more}`,
+  });
+});
+
 test("nothing runs before the handshake, from a notification or from malformed input", async () => {
   const app = await open();
   const link = connect(app);
@@ -644,7 +709,11 @@ test("only the approved tools exist", async () => {
   expect(followup).toMatchObject({
     name: "task__followup", inputSchema: { required: ["key", "task", "text"], additionalProperties: false },
   });
-  expect(followup.description).toContain("Send only the new message");
+  // A model has only this text to learn what a follow-up does to running work and how to repeat a lost call.
+  for (const rule of [
+    "Continues the same task", "Send only the new message", "this replaces that work", "unfinished edits are lost",
+    "also the old task name, with the same key", "never runs twice", "A used key with other arguments is refused",
+  ]) expect(followup.description).toContain(rule);
   expect(await follower.code(toolCall(5, "task__revise", follow))).toBe(-32602);
 
   const starter = await attach(app, { may: ["start"] });

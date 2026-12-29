@@ -2,7 +2,7 @@
 
 Speak or type a coding request, inspect the proposed change, and create a local branch when you’re ready. The Mac app uses Zed’s GPUI on Metal. A paired browser sees the same tasks and checks.
 
-**Developer preview.** We tested a real Opus response through a test bridge, including a Cloudflare check and browser approval after a restart. We haven’t verified connecting a personal account through Set up end to end or dictating with a live microphone. Start with a small repository you can share with your selected provider.
+**Developer preview.** We tested three successive Opus turns on each of two real repositories, including a host restart, a project check in Cloudflare and local branch creation in a paired browser. We also tested the packaged host with a disposable Codex configuration. We have yet to verify the account setup screens and the complete spoken conversation with a live microphone.
 
 | Path | Contents |
 |---|---|
@@ -18,7 +18,7 @@ Speak or type a coding request, inspect the proposed change, and create a local 
 1. Open [Smithers Studio.app](#build-the-app-bundle). The cursor starts in a local draft. Type or dictate your request, then choose **Set up** to connect a local Git checkout with a commit on `main`.
 2. Check the proposed source folders. Choose a signed-in Claude Code client on Max, an isolated Codex profile on ChatGPT, or both. With both, Claude Opus handles implementation and Astra handles interface work. Review the exact client, account, model and effort before saving. The code and request can leave your computer when you start work.
 3. Press **⌘P** to find a file at the current commit. Select a line and insert its reference. Ask for one change to that file, for example “Trim the title before converting it to a slug.” Without references, the model receives the entire approved scope if it fits. With references, it receives only those files and cannot create others. [How references work](host/CONTEXT.md)
-4. For voice, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
+4. For a conversation, use [ChatGPT Voice](#voice-and-local-drafts). For dictation, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
 5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A correction replaces the full instruction.
 6. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. Quit and reopen Studio to find the task and the branch again.
 
@@ -27,6 +27,12 @@ The default check looks for new merge markers. To run your own tests, [configure
 Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
 
 ## Voice and local drafts
+
+For hands-free delegation, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Start a voice chat in a new local Codex task in the ChatGPT desktop app. ChatGPT handles audio. Studio runs the work.
+
+Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” Then say “Also show the CSS count on the same task.” Ask “What passed?” Check the diff and the evidence in Studio. Only a person can confirm a branch.
+
+The grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work alone. Closing a conversation in ChatGPT does not revoke access in Studio.
 
 The first window opens straight into a local draft, before you choose a project or sign in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
@@ -37,6 +43,8 @@ Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** 
 Long source references shorten while you read. Editing and copying use the full commit and line reference. Choose **Show source IDs** to inspect the original instruction.
 
 ## Review a correction
+
+**Follow up** adds a message to the same task and model. The next revision starts with your earlier instructions and the last available change. Sending while an agent is working supersedes that attempt. Use **Edit request** to rewrite the whole instruction. The [protocol](protocol/FOLLOWUP.md) explains the combined size limit and how older hosts behave.
 
 Open **Activity** and choose **Earlier requests** to see what you asked for before a correction. The [private history](protocol/HISTORY.md) keeps up to 32 revisions of each task, including the current request. Reopen the same workspace on either client to read them. Older tasks can have gaps. Opening a revision leaves your draft alone.
 
@@ -81,6 +89,8 @@ bun src/main.ts serve
 |---|---|
 | `status` | Shows whether the host runs and its last log lines |
 | `stop` | Ends the host and keeps all work |
+| `voice-status` | Shows the current grant and the one-time setup command |
+| `voice-close` | Ends access from ChatGPT immediately |
 | `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |
 
 To let an agent such as Claude Code hand work to Studio, list it under `agents` and restart the host.

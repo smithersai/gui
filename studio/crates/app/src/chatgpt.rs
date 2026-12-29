@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -19,15 +20,40 @@ const MAX_BYTES: u64 = 32 * 1024;
 impl Access for Host {
     fn request(&self, request: Request) -> Reply {
         let host = self.clone();
-        let (send, receive) = async_channel::bounded(1);
-        // A failed spawn or a dropped sender resolves to unknown access.
-        let _ = thread::Builder::new()
-            .name("studio-voice-access".into())
-            .spawn(move || {
-                let _ = send.try_send(run(&host, &request, LIMIT));
-            });
-        Box::pin(async move { receive.recv().await.ok().flatten() })
+        background(move || run(&host, &request, LIMIT))
     }
+
+    #[cfg(target_os = "macos")]
+    fn desktop(&self) -> Option<&dyn studio_ui::chatgpt::Desktop> {
+        Some(self)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl studio_ui::chatgpt::Desktop for Host {
+    fn open(&self) -> Pin<Box<dyn Future<Output = bool>>> {
+        background(|| execute(desktop_command(), LIMIT).is_some())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn desktop_command() -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.args(["-b", "com.openai.codex"]);
+    command
+}
+
+fn background<T: Default + Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Pin<Box<dyn Future<Output = T>>> {
+    let (send, receive) = async_channel::bounded(1);
+    // Failed thread creation or a dropped sender means unknown access or a failed launch.
+    let _ = thread::Builder::new()
+        .name("studio-voice-access".into())
+        .spawn(move || {
+            let _ = send.try_send(work());
+        });
+    Box::pin(async move { receive.recv().await.unwrap_or_default() })
 }
 
 fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
@@ -48,11 +74,15 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
             .arg(&target.base),
         Request::Close => command.arg("voice-close"),
     };
+    command.arg("--home").arg(&host.home);
+    let reply = execute(command, limit)?;
+    decode(host, request, &reply, SystemTime::now())
+}
+
+fn execute(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
     let end = Instant::now() + limit;
     let mut child = command
-        .arg("--home")
-        .arg(&host.home)
-        // Neither Bun nor the CLI should inherit a project directory or read its .env.
+        // Never forward the project directory or Studio’s environment to another app.
         .current_dir("/")
         .env_clear()
         .stdin(Stdio::null())
@@ -65,7 +95,7 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
         let _ = child.wait();
         return None;
     };
-    decode(host, request, &reply, SystemTime::now())
+    Some(reply)
 }
 
 /// Bound both output and exit. A process can close stdout and keep running.

@@ -208,8 +208,11 @@ const installFixture = `(async () => {
     },
     limited() {
       publish({ ...view, tasks: [{ ...task, rev: 2, phase: "review", runs: [], blocked: null,
-        evidence: { checks: 1, passed: 0, consistent: 1, failures: 2 },
-        proofs: [{ kind: "check", id: "compile", verdict: "consistent", failures: 2, log: "log" }]
+        workersUpdated: true, note: "I haven't run the tests.",
+        plan: { ...task.plan, requirements: [...task.plan.requirements, { kind: "check", id: "tests", spec: "b" }] },
+        evidence: { checks: 2, passed: 1, consistent: 1, failures: 2 },
+        proofs: [{ kind: "check", id: "compile", verdict: "passed", failures: 0, log: "compiled" },
+          { kind: "check", id: "tests", verdict: "consistent", failures: 2, log: "log" }]
       }] })
     },
     unknown() {
@@ -256,7 +259,21 @@ test("unavailable apps take no space, late replies are dropped, and a view canno
     await tab.shows("did not receive every changed file");
     await tab.click("Back to app");
     await tab.click("Back to request");
+    // The host's latest results outrank the worker note and earlier failures.
+    const summary = 'document.querySelector(".status .proof-summary")';
+    await tab.shows("I haven't run the tests.");
+    expect(await tab.read(`${summary}.innerText`)).toBe("2 checks passed · 1 with limited coverage");
+    expect(await tab.read('document.querySelector(".status").dataset.result')).toBe("limited");
+    expect(await tab.read('document.querySelector(".next .primary").getAttribute("aria-describedby")'))
+      .toContain("branch-proof-summary");
+    await tab.click("2 checks passed");
+    expect(await tab.read('document.querySelector("article").dataset.focus')).toBe("evidence");
+    await tab.shows("2 of 2 required checks passed");
+    await tab.shows("The check definition changed or the check did not receive every changed file.");
+    await key(tab, "Escape", 27);
+    expect(await tab.read(`document.activeElement === ${summary}`)).toBe(true);
     await tab.read("fixture.unknown()");
+    expect(await tab.read(`${summary}.hidden`)).toBe(true);
     await tab.shows("Studio cannot confirm that a check on Cloudflare has ended.");
     await tab.shows("Look for the job in cfbox.");
     expect(await tab.text()).not.toContain("Studio is checking what happened");

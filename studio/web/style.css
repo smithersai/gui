@@ -429,6 +429,12 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .status strong { font-weight: 610 }
 .status[data-phase="applied"] .icon, .status[data-phase="review"] .icon { color: var(--good) }
 .status[data-phase="failed"] .icon, .status[data-phase="unknown"] .icon { color: var(--error) }
+.status .proof-summary { gap: 2px; text-align: start; padding-inline: 5px }
+.status .proof-summary .icon { width: 14px; height: 14px; color: currentColor }
+.status[data-result="limited"] :is(.icon, .proof-summary) { color: var(--string) }
+.status[data-result="failed"] :is(.icon, .proof-summary) { color: var(--error) }
+.status[data-result="missing"] :is(.icon, .proof-summary),
+.status[data-result="unchecked"] :is(.icon, .proof-summary) { color: var(--muted) }
 .assigned { margin-inline-start: auto }
 .stale { border-inline-start: 2px dashed var(--rule); padding-inline-start: 12px; color: var(--muted) }
 summary { padding: 5px 0; font-weight: 520; width: fit-content; max-width: 100% }

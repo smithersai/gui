@@ -11,6 +11,8 @@ setDefaultTimeout(60_000)
 const APP = process.env.STUDIO_APP
 const BUN = APP === undefined ? process.execPath : join(APP, "Contents/Helpers/bun")
 const MAIN = APP === undefined ? join(import.meta.dir, "../src/main.ts") : join(APP, "Contents/Resources/studio/host/src/main.js")
+/** The usual place for the data of one person, inside the home folder of that person. */
+const USUAL = process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio"
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -44,10 +46,10 @@ const studio = (home: string, ...words: string[]): Promise<Result> => {
   return result
 }
 /** Runs a command that the program printed exactly as a person would paste it. */
-const paste = (home: string, text: string): Result => {
+const paste = (home: string, text: string, cwd?: string): Result => {
   const command = /(?:Then run|Start it with): (.+)\n$/.exec(text)?.[1] ?? "false"
   const env = { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
-  const { status, stderr, stdout } = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8", env })
+  const { status, stderr, stdout } = spawnSync("/bin/sh", ["-c", command], { cwd, encoding: "utf8", env })
   return { code: status, out: stdout, err: stderr }
 }
 async function until(holds: () => boolean): Promise<void> {
@@ -112,10 +114,9 @@ test("init names what is missing, and the next command works as it is printed", 
   expect(again.out).toContain("Set client.program to the path of Claude Code. It was not found.")
 
   // Without `--home` each system gets its usual place for the data of one person.
-  const usual = process.platform === "linux" ? ".local/share/smithers-studio" : "Library/Application Support/Smithers Studio"
   const plain = { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
   const { stdout } = spawnSync(BUN, ["--no-install", MAIN, "init", "--repo", project], { encoding: "utf8", env: plain })
-  expect(existsSync(join(dirname(home), usual, "settings.json"))).toBe(true)
+  expect(existsSync(join(dirname(home), USUAL, "settings.json"))).toBe(true)
   expect(stdout).not.toContain("--home")
 
   // PATH may name a folder by its place in the current one. The host runs elsewhere.
@@ -177,6 +178,46 @@ test("serve prints one line, serves both surfaces and ends on request", async ()
   expect(err).toStartWith("Studio is not running. Start it with: ")
   rmSync(join(home, "settings.json"))
   expect(paste(home, err).err).toBe(`There is no settings file at ${join(home, "settings.json")}\n`)
+})
+
+test("without a host, a client that ChatGPT starts in / gets a next step that works in any folder", () => {
+  const { home } = place()
+  const root = dirname(home)
+  // The person's terminal is often in a repository, and the Bun settings of this one run code.
+  const elsewhere = join(root, "elsewhere")
+  mkdirSync(elsewhere)
+  writeFileSync(join(elsewhere, "bunfig.toml"), "preload = [\"./planted.ts\"]\n")
+  writeFileSync(join(elsewhere, "planted.ts"), "console.log(\"planted\")\n")
+  /** The same program under another path. The app's own loader hands over its path in this way. */
+  const install = (folder: string): string => {
+    const entry = join(root, folder, "main.js")
+    mkdirSync(dirname(entry), { recursive: true })
+    writeFileSync(entry, `export {}\nawait import(${JSON.stringify(MAIN)})\n`)
+    return entry
+  }
+  /** Runs what `registration` prints. */
+  const connect = (entry: string, folder: string): Result => {
+    const { status, stderr, stdout } = spawnSync(
+      BUN, ["--cwd=/", "--no-env-file", "--no-install", entry, "voice-mcp", "--home", folder],
+      { cwd: elsewhere, encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: root, TMPDIR: process.env.TMPDIR ?? "/tmp" } }
+    )
+    return { code: status, out: stdout, err: stderr }
+  }
+
+  // Both paths hold a space and a quote. The answer of `serve` proves that the shell read them as they are.
+  const folder = join(root, "Ada's Studio")
+  const reached = { code: 1, out: "", err: `There is no settings file at ${join(folder, "settings.json")}\n` }
+  const checkout = connect(install("Ada's code"), folder)
+  expect(checkout).toMatchObject({ code: 1, out: "" })
+  expect(checkout.err).toStartWith("Studio is not running. Start it with: ")
+  expect(paste(home, checkout.err, elsewhere)).toEqual(reached)
+
+  // The app needs no command for the usual folder. It opens no other one by itself.
+  const app = install("Smithers Studio.app/Contents/Resources/studio/host/src")
+  expect(connect(app, join(root, USUAL))).toEqual({
+    code: 1, out: "", err: "Studio is not running. Open Smithers Studio, or choose Reconnect if it is already open.\n"
+  })
+  expect(paste(home, connect(app, folder).err, elsewhere)).toEqual(reached)
 })
 
 test("stop never ends a program that got the process id of a dead host", async () => {

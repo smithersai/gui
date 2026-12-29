@@ -43,6 +43,15 @@ pub type Reply = Pin<Box<dyn Future<Output = Option<Status>>>>;
 
 pub trait Access {
     fn request(&self, request: Request) -> Reply;
+
+    fn desktop(&self) -> Option<&dyn Desktop> {
+        None
+    }
+}
+
+/// Open the app alone, without passing a prompt, task or workspace.
+pub trait Desktop {
+    fn open(&self) -> Pin<Box<dyn Future<Output = bool>>>;
 }
 
 #[derive(Default)]
@@ -66,6 +75,8 @@ pub(super) struct Panel {
     epoch: Option<String>,
     choice: Option<Choice>,
     copied: bool,
+    opening: Option<gpui::Task<()>>,
+    open_failed: bool,
     timer: Option<gpui::Task<()>>,
 }
 
@@ -101,7 +112,17 @@ impl Panel {
             self.state = State::Unknown;
             self.copied = false;
             self.timer = None;
+            self.reset_open();
         }
+    }
+
+    fn reset_open(&mut self) {
+        self.opening = None;
+        self.open_failed = false;
+    }
+
+    fn active(&self) -> bool {
+        self.grant().is_some_and(|g| g.expires > SystemTime::now())
     }
 
     fn grant(&self) -> Option<&Grant> {
@@ -198,6 +219,7 @@ impl<P: Port> WorkingPage<P> {
         self.chatgpt.state = State::Pending(label);
         self.chatgpt.timer = None;
         self.chatgpt.copied = false;
+        self.chatgpt.reset_open();
         let changing = !matches!(request, Request::Status);
         let reply = access.request(request);
         cx.notify();
@@ -245,13 +267,7 @@ impl<P: Port> WorkingPage<P> {
             _ if !enabled => (DIM, "Finish dictating or editing first."),
             State::Pending(label) => (DIM, *label),
             State::Unknown => (GOLD, "Check ChatGPT access or disconnect."),
-            _ if self
-                .chatgpt
-                .grant()
-                .is_some_and(|g| g.expires > SystemTime::now()) =>
-            {
-                (GREEN, "Access active. Check time left or disconnect.")
-            }
+            _ if self.chatgpt.active() => (GREEN, "Access active. Check time left or disconnect."),
             _ => (INK, "Set up voice chat in the ChatGPT desktop app."),
         };
         Some(
@@ -281,9 +297,38 @@ impl<P: Port> WorkingPage<P> {
         )
     }
 
+    fn open_chatgpt(&mut self, w: &Window, cx: &mut Cx<P>) {
+        let live = self.port.borrow();
+        self.chatgpt.check_host(live.model());
+        if !matches!(self.sheet, Some(Sheet::ChatGpt))
+            || !w.is_window_active()
+            || !w.is_visible()
+            || epoch(live.model()).is_none()
+            || !self.chatgpt.active()
+            || self.chatgpt.opening.is_some()
+        {
+            return;
+        }
+        let Some(desktop) = live.chatgpt_voice().and_then(Access::desktop) else {
+            return;
+        };
+        let opened = desktop.open();
+        self.chatgpt.open_failed = false;
+        // Independent of the grant. Disconnect remains available throughout.
+        self.chatgpt.opening = Some(cx.spawn(async move |page, cx| {
+            let success = opened.await;
+            let _ = page.update(cx, |page, cx| {
+                page.chatgpt.opening = None;
+                page.chatgpt.open_failed = !success;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn registration(&self, cx: &Cx<P>) -> Div {
         let enabled = matches!(self.chatgpt.state, State::Known(_));
-        section("One-time setup")
+        section("One-time setup", None)
             .child(note(
                 "In Terminal, check “codex mcp list” for smithers-studio. If it’s missing, review and run the copied command once. It can overwrite an existing entry.",
             ))
@@ -412,7 +457,34 @@ impl<P: Port> WorkingPage<P> {
                 );
             }
         }
-        let next = section("Talk in ChatGPT")
+        let available = self.chatgpt.active()
+            && epoch(model).is_some()
+            && self
+                .port
+                .borrow()
+                .chatgpt_voice()
+                .and_then(Access::desktop)
+                .is_some();
+        let open = available.then(|| {
+            let ready = self.chatgpt.opening.is_none();
+            button(
+                "open-chatgpt",
+                if ready { "Open ChatGPT" } else { "Opening…" },
+                ready,
+                cx.listener(|page, _, w, cx| page.open_chatgpt(w, cx)),
+            )
+            .debug_selector(|| "open-chatgpt".into())
+            .border_color(rgb(EDGE))
+            .aria_description("Opens the desktop app. Start a voice chat there.")
+        });
+        let next = section("Talk in ChatGPT", open)
+            .when(available && self.chatgpt.open_failed, |s| {
+                s.child(status_line(
+                    "chatgpt-open-error",
+                    "Couldn’t open ChatGPT. Open it from Applications.",
+                    RED,
+                ))
+            })
             .child(words(
                 "Open a new local Codex task in the ChatGPT desktop app and start a voice chat. ChatGPT handles the microphone and audio. F8 is for dictation in Studio.",
             ))
@@ -427,17 +499,23 @@ impl<P: Port> WorkingPage<P> {
     }
 }
 
-fn section(title: &'static str) -> Div {
+fn section(title: &'static str, action: Option<Stateful<Div>>) -> Div {
     column()
         .flex_none()
         .border_t_1()
         .border_color(rgb(RULE))
         .pt(px(14.))
         .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(16.))
-                .child(words(title)),
+            row()
+                .flex_wrap()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(16.))
+                        .child(words(title)),
+                )
+                .children(action),
         )
 }
 

@@ -201,6 +201,31 @@ function blocker(task) {
 }
 
 const limited = "The check definition changed or the check did not receive every changed file. See the check log."
+const counted = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`
+
+// Only current verdicts describe this change. The failure counter also
+// includes earlier attempts, and a limited pass does not say which limit.
+function reviewResult(task) {
+  const { checks, passed = 0, consistent = 0, reviews } = task.evidence
+  const failed = task.proofs.filter(p => p.verdict === "failed")
+  if (failed.length) {
+    const count = failed.filter(p => p.kind === "check").length
+    const text = [count && counted(count, "check"), failed.length > count && counted(failed.length - count, "review")]
+    return { tone: "failed", text: text.filter(Boolean).join(" and ") + " failed" }
+  }
+  if (passed + consistent < checks || task.proofs.some(p => p.verdict === null))
+    return { tone: "missing", text: "Missing results" }
+
+  const markers = checks === 1 && task.proofs.some(p => p.kind === "check" && p.id === "merge-markers")
+  const parts = [!checks ? "No required checks" : markers && !consistent ?
+    "No new merge markers" : counted(checks, "check") + " passed"]
+  if (consistent && checks === 1) parts[0] += " with limited coverage"
+  else if (consistent) parts.push(`${consistent} with limited coverage`)
+  if (reviews) parts.push(reviews === 1 ? "Review passed" : counted(reviews, "review") + " passed")
+  else if (markers && !consistent) parts.push("No project tests run")
+  return { tone: consistent ? "limited" : checks ? "passed" : "unchecked", text: parts.join(" · ") }
+}
+
 function verdictOf(proof) {
   return proof.verdict === "consistent" ? "Passed · Limited coverage" :
     proof.verdict === "passed" ? "Passed" : proof.verdict === "failed" ? "Failed" : "No verdict"
@@ -217,8 +242,8 @@ function evidenceText(task) {
   const e = task.evidence
   const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
   return [
-    e.checks ? `${e.passed} of ${e.checks} required checks passed without reported limits` : "Unchecked · No required checks",
-    e.consistent ? `${e.consistent} passed with limited coverage. ${limited}` : "",
+    e.checks ? `${e.passed + (e.consistent || 0)} of ${counted(e.checks, "required check")} passed` : "Unchecked · No required checks",
+    e.consistent ? `${e.consistent} with limited coverage. ${limited}` : "",
     requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
       "No independent review required",
     e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
@@ -1131,6 +1156,9 @@ export function createReview(article, port, actions) {
   let shownText = ""
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
+  const outcome = button("", () => focusPanel("evidence"), "quiet small proof-summary")
+  outcome.firstChild.id = "branch-proof-summary"
+  outcome.append(icon("forward"))
   // The attempt may combine a host routing notice with the model's own note.
   const noteText = node("p", "prose")
   const progress = node("div", "attempt-note", node("strong", "meta", "Before checks · "), noteText)
@@ -1143,7 +1171,7 @@ export function createReview(article, port, actions) {
   const assignment = node("div", "stack")
   activity.append(assignment)
   const assigned = node("span", "meta assigned")
-  const state = node("div", "status", icon("activity"), phase, acknowledgement, assigned)
+  const state = node("div", "status", icon("activity"), phase, acknowledgement, outcome, assigned)
   const status = node("section", "section stack live-run", stale, state, progress, problem, blocked, runList, activity)
   status.tabIndex = -1
   const exit = button("Back to request", () => focusPanel(""), "quiet small", "back")
@@ -1172,6 +1200,8 @@ export function createReview(article, port, actions) {
   inspect.title = "Focus evidence (Command or Control + Shift + E)"
   const proofSection = node("section", "section stack evidence", node("div", "row",
     node("h2", "grow", "Evidence"), recheck, inspect), evidence, proofs)
+  proofSection.id = "review-evidence"
+  outcome.setAttribute("aria-controls", proofSection.id)
   proofSection.tabIndex = -1
   const result = node("div", "stack")
   const destination = node("details", "branch-info")
@@ -1183,7 +1213,6 @@ export function createReview(article, port, actions) {
   const actionReason = node("p", "meta")
   actionReason.id = "branch-action-reason"
   actionReason.setAttribute("role", "status")
-  create.setAttribute("aria-describedby", actionReason.id)
   const branch = node("section", "section stack", result, destination)
   // The next step stays in view however long the change is.
   const next = node("div", "next row", actionReason, deny, create)
@@ -1543,15 +1572,24 @@ export function createReview(article, port, actions) {
       task.workersUpdated ? `Workers updated · r${task.revision}` :
       task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :
       `Worker acknowledgement pending · r${task.revision}`
-    message(acknowledgement, ack)
+    const summary = task.candidate && !flags.stale && ["review", "deciding"].includes(task.phase) ?
+      reviewResult(task) : null
+    state.dataset.result = summary?.tone || ""
+    outcome.hidden = !summary
+    put(outcome.firstChild, summary?.text)
+    outcome.title = summary?.tone === "limited" ? limited : "Inspect evidence"
+    outcome.setAttribute("aria-label", summary ? `${summary.text}. Inspect evidence` : "")
+    create.setAttribute("aria-describedby", summary ? `${outcome.firstChild.id} ${actionReason.id}` : actionReason.id)
+    message(acknowledgement, summary && task.workersUpdated ? "" : ack)
     renderNote()
     message(problem, problemText(task))
     message(blocked, blocker(task))
     stale.hidden = !flags.stale
-    const stampKey = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
+    const stampKey = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}/${summary?.text}`
     if (lastStatus !== stampKey && !flags.stale) {
       lastStatus = stampKey
-      actions.announce([phaseName(task) + ".", ack && ack + ".", problemText(task), blocker(task)].filter(Boolean).join(" "))
+      actions.announce([phaseName(task) + ".", summary ? summary.text + "." : ack && ack + ".",
+        problemText(task), blocker(task)].filter(Boolean).join(" "))
     }
     renderActivity()
     change.hidden = proofSection.hidden = !task.candidate

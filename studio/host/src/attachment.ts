@@ -131,7 +131,9 @@ const RPC = {
 } as const;
 
 const REPEAT = "Choose a new key for each new action. After a lost reply or an unknown outcome, " +
-  "send the same arguments with the same key.";
+  "send the same arguments, also the old task name, with the same key. A recorded call then gives its first answer " +
+  "and never runs twice. A used key with other arguments is refused. Keys last until access ends, also after a " +
+  "reconnect. Under new access, read the status before you repeat anything.";
 const INSTRUCTIONS = [
   "Studio runs coding tasks on one repository, base and route. A person sees every task, and only a person " +
   "can confirm a branch.",
@@ -149,7 +151,8 @@ const TOOLS: readonly Tool[] = [
     title: "Read task status",
     description: "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of " +
       "next as after to read the next page. A task whose branch exists is only shown when you name it. " +
-      "definitionsChanged counts checks that passed after the change edited their own definition.",
+      "definitionsChanged counts checks that passed but prove less, because the change edits their definition or they " +
+      "did not get every changed file. passed does not include them.",
     required: [],
     optional: ["task", "after"],
   },
@@ -181,9 +184,13 @@ const TOOLS: readonly Tool[] = [
   {
     name: "followup",
     title: "Follow up on a task",
-    description: "Adds text to the request of a task and starts its work again on the same route, also while the model " +
-      "is still working. Send only the new message, because Studio keeps everything that was asked before. It is " +
-      "refused after a stop, while the person decides about a branch and after the person approved one.",
+    description: "Continues the same task with one more message. Use it for every correction or addition, and start " +
+      "another task only for separate work. Send only the new message, because Studio keeps everything that was asked " +
+      "before. While the model, a check or a review is running, this replaces that work. Its result is never used and " +
+      "unfinished edits are lost. The new attempt gets the whole request on the same route, builds on the last " +
+      "finished change if there is one, and is checked again. The answer names the new revision, so pass that name " +
+      "next. A stale_subject refusal means that the task changed and nothing was added, so read the status first. It " +
+      "is also refused after a stop, while the person decides about a branch and after the person approved one.",
     required: ["key", "task", "text"],
   },
   {
@@ -295,8 +302,13 @@ const nameOf = (task: string, revision: number): string => `${task}@${revision}`
 /** Phases that end without the harness. */
 const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
 
+/** Holds for both reasons of a weaker pass. The check log in Studio names the one that applies. */
+const INSPECT = " At least one required check passed but proves less, because the change edits its definition or it did " +
+  "not get every changed file. Tell the person to inspect every changed test or check definition and the check log in " +
+  "Studio before they approve a branch.";
+
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
-function nextStep({ applied, blocked, phase, problem }: TaskRow, may: readonly Permission[]): string {
+function nextStep({ applied, blocked, evidence, phase, problem }: TaskRow, may: readonly Permission[]): string {
   const revise = may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.";
   // Named only where the host accepts one, so never after a stop, an open decision or an approval.
   const canFollowUp = may.includes("followup") && applied === null;
@@ -312,12 +324,17 @@ function nextStep({ applied, blocked, phase, problem }: TaskRow, may: readonly P
       return "Studio is creating the branch. Call task__wait.";
     case "stopping":
       return "The work is stopping. Call task__wait.";
-    case "review":
+    case "review": {
       if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
-      if (problem !== null) return "The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.";
-      return (may.includes("propose")
-        ? "The change is ready and nothing is running. To ask the person for its branch, call task__propose with this candidate."
-        : "The change is ready and nothing is running. The person can create its branch in Studio.") + add;
+      const inspect = evidence.consistent > 0 ? INSPECT : "";
+      if (problem !== null) {
+        return `The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.${inspect}`;
+      }
+      const branch = may.includes("propose")
+        ? "To ask the person for its branch, call task__propose with this candidate."
+        : "The person can create its branch in Studio.";
+      return `The change is ready and nothing is running.${inspect} ${branch}${add}`;
+    }
     case "deciding":
       return "The person decides about the branch in Studio. You cannot. Call task__wait only if you need the decision.";
     case "applied":

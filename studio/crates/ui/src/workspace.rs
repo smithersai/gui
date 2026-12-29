@@ -587,7 +587,7 @@ impl<P: Port> WorkingPage<P> {
                     .py(px(7.))
                     .flex_none()
                     .child(
-                        self.review_actions(task, model, cx)
+                        self.review_actions(task, model, wide, cx)
                             .w_full()
                             .max_w(px(1200.)),
                     ),
@@ -742,6 +742,7 @@ impl<P: Port> WorkingPage<P> {
             let pair = review::default_pair_passed(task);
             let markers = review::markers_only(task);
             let named = pair || markers;
+            let show_result = failed > 0 || !review::pinned_coverage(task);
             let (status, tint) = if task.phase == Phase::Unknown {
                 ("Outcome unknown".to_owned(), RED)
             } else if total == 0 {
@@ -788,7 +789,7 @@ impl<P: Port> WorkingPage<P> {
                         )))
                     })
                     .child(div().flex_1())
-                    .when(wide || !named, |s| {
+                    .when(show_result && (wide || !named), |s| {
                         s.child(note(&status).text_color(rgb(tint)))
                     })
                     .child(
@@ -796,7 +797,7 @@ impl<P: Port> WorkingPage<P> {
                             .aria_keyshortcuts("Meta+Shift+E"),
                     ),
             );
-            if named && !wide {
+            if show_result && named && !wide {
                 work = work.child(note(status).text_color(rgb(tint)));
             }
             work = work.child(if let Some(diff) = shown {

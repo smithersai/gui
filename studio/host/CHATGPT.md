@@ -49,6 +49,8 @@ bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app re
 
 Open access before you start the conversation, because the server ends at once when access is closed. `--home PATH` selects another private folder.
 
+If the host is not running, `voice-mcp` ends with the next step on standard error. The app's copy tells you to open Smithers Studio, or to choose **Reconnect** if it is already open. A checkout, or a host with another private folder, prints a start command that works from any folder. Then open access, because a new host starts without it.
+
 `voice-status`, `voice-open` and `voice-close` print exactly one line of JSON with these fields.
 
 | Field | Value |
@@ -58,7 +60,7 @@ Open access before you start the conversation, because the server ends at once w
 | `expiresAt` | When it ends, in UTC milliseconds since 1970, or `null` |
 | `connect` | The command that registers Studio. It is always present |
 
-A problem prints one sentence to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
+A problem prints one line to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
 
 ## What ChatGPT can do
 
@@ -67,9 +69,12 @@ A problem prints one sentence to standard error and nothing to standard output. 
 | `task__status` | Read the state of the tasks |
 | `task__wait` | Wait up to 25 seconds until a task needs somebody |
 | `task__start` | Start a task from a complete description |
-| `task__followup` | Continue a task on the same model |
+| `task__followup` | Add a message to the same task on the same model |
 | `task__stop` | Stop a task |
 
+- A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
+- After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
+- A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`, and ChatGPT is told to send you to the changed tests, check definitions and check log before you approve a branch.
 - It sees every task on that repository, commit and model, including those you started, and it can follow up or stop them.
 - It has no tool that reads the text of a request, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
 - What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. Once a branch exists, it also holds the branch name, which contains words of the request.

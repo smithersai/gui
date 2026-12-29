@@ -206,3 +206,17 @@ fn the_registration_may_resolve_bun_and_home_links_but_cannot_switch_installatio
     assert!(registration(&install, &command).is_some());
     assert!(registration(&install, &command.replace("bun-1.3", "bun-2")).is_none());
 }
+
+#[test]
+fn opening_chatgpt_only_targets_the_desktop_bundle() {
+    // Inspect the invocation without starting Launch Services or opening a real app.
+    let command = desktop_command();
+    assert_eq!(command.get_program().to_str(), Some("/usr/bin/open"));
+    assert_eq!(
+        command
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["-b", "com.openai.codex"]
+    );
+}
