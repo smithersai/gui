@@ -487,20 +487,29 @@ describe("refusals before admission", () => {
     expect((await refusal(open.worker.inspect(quiet()))).code).toBe("profile_unsafe");
   });
 
-  test("stops on a client that is writable by others, linked or missing", async () => {
+  test("tells a client that is missing from one that is writable by others, linked or no program", async () => {
     const shared = await rig();
-    await chmod(shared.executable, 0o720);
-    expect((await refusal(shared.worker.inspect(quiet()))).code).toBe("client_unavailable");
+    for (const mode of [0o720, 0o702, 0o600]) {
+      await chmod(shared.executable, mode);
+      expect((await refusal(shared.worker.inspect(quiet()))).code).toBe("client_unsafe");
+    }
+    expect(shared.steps()).toEqual([]);
 
     const linked = await rig();
     const link = join(linked.root, "link");
     await symlink(linked.executable, link);
-    const { profile } = linked;
-    for (const executable of [link, join(linked.root, "absent")]) {
+    const { profile, root } = linked;
+    // Only a missing client may be replaced by an approved alternate, so the two must never share a code.
+    const places: readonly (readonly [string, CodexFailureCode])[] = [
+      [link, "client_unsafe"],
+      [root, "client_unsafe"],
+      [join(root, "absent"), "client_unavailable"],
+    ];
+    for (const [executable, code] of places) {
       const worker = createCodexWorker({
         route: ROUTE, executable, profile, attestation: ATTESTED,
       });
-      expect((await refusal(worker.inspect(quiet()))).code).toBe("client_unavailable");
+      expect((await refusal(worker.inspect(quiet()))).code).toBe(code);
     }
     expect(linked.steps()).toEqual([]);
   });
@@ -549,6 +558,13 @@ describe("admission", () => {
       worker.answer(PROMPT, quiet(), () => appendFile(executable, "\n// replaced\n")),
     );
     expect([error.code, error.uncertain]).toEqual(["client_changed", false]);
+    expect(steps()).not.toContain("exec");
+  });
+
+  test("sends nothing when the client disappears during admission", async () => {
+    const { worker, executable, steps } = await rig();
+    const error = await refusal(worker.answer(PROMPT, quiet(), () => rm(executable)));
+    expect([error.code, error.uncertain]).toEqual(["client_unavailable", false]);
     expect(steps()).not.toContain("exec");
   });
 

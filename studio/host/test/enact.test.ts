@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { taskBranch } from "../src/branch.ts"
 import { AUTO_BRANCH } from "../src/catalog.ts"
-import { CodexFailure } from "../src/codex.ts"
+import { CodexFailure, type CodexFailureCode } from "../src/codex.ts"
 import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
 import {
   type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, reviewSpec
@@ -673,6 +673,137 @@ test("a record of an alternate names the requested route and why it did not do t
   const last = attemptOf(f)
   expect(await lost.run(last)).toMatchObject({ outcome: "unknown", code: "service_failed" })
   expect(seen).toEqual([requestOf(last, { outcome: "lost", code: "service_failed" })])
+})
+
+/** A Codex client that fails either before it asks for permission to send or after it. */
+const codexDown = (route: WorkerRoute, code: CodexFailureCode, admits = false, uncertain = false): Fake => ({
+  ...fake(route, build),
+  answer: async (_prompt, _signal, admitted) => {
+    if (admits) await admitted()
+    throw new CodexFailure(code, uncertain)
+  }
+})
+const SUPPORTED = ["client_unavailable", "effort_unsupported"] as const
+
+test("a Codex model that is missing or lacks its effort hands over before a prompt, and the records say so", async () => {
+  const f = await fixture()
+  const grant = withAlternates(f)
+  const seen: ModelRequest[] = []
+  const onRequest = (request: ModelRequest): void => void seen.push(request)
+  const said = {
+    client_unavailable: "The model program could not be started.",
+    effort_unsupported: "This model does not support the chosen effort setting."
+  }
+  for (const code of SUPPORTED) {
+    const backup = fake(BACKUP, build)
+    const { notes, run } = await direct(f, { grant, onRequest, workers: [codexDown(BUILDER, code), backup, f.reviewer] })
+    const launch = attemptOf(f)
+    candidateOf(await run(launch))
+    expect(backup.prompts, code).toHaveLength(1)
+    expect(notes).toEqual([`${BUILDER.model} was not available. ${said[code]} ` +
+      `The approved alternate ${BACKUP.model} did this work. Done as asked.`])
+    expect(seen.splice(0), code).toEqual([
+      requestOf(launch, { outcome: "not_sent", code }),
+      requestOf(launch, { role: "alternate", selectedRoute: "backup", reason: code, model: BACKUP.model, ...servedBy(BACKUP) })
+    ])
+
+    // Without an approved alternate nobody else is asked, and the person reads the real reason.
+    const alone = await direct(f, { grant, onRequest, workers: [codexDown(BUILDER, code), f.reviewer] })
+    const last = attemptOf(f)
+    expect(await alone.run(last), code).toMatchObject({ outcome: "ended", code })
+    expect(seen.splice(0), code).toEqual([requestOf(last, { outcome: "not_sent", code })])
+  }
+
+  // An alternate can be missing too. The reason stays the one of the model that the person chose.
+  const backup = fake(BACKUP, build)
+  const chain = await direct(f, {
+    grant, onRequest, workers: [codexDown(BUILDER, "effort_unsupported"), codexDown(THIRD, "client_unavailable"), backup, f.reviewer]
+  })
+  const launch = attemptOf(f)
+  candidateOf(await chain.run(launch))
+  const reason = "effort_unsupported"
+  expect(seen).toEqual([
+    requestOf(launch, { outcome: "not_sent", code: "effort_unsupported" }),
+    requestOf(launch, {
+      role: "alternate", selectedRoute: "third", reason, model: THIRD.model, outcome: "not_sent", code: "client_unavailable"
+    }),
+    requestOf(launch, { role: "alternate", selectedRoute: "backup", reason, model: BACKUP.model, ...servedBy(BACKUP) })
+  ])
+})
+
+test("no alternate follows a Codex prompt that may have left, an unsafe client or a mismatch", async () => {
+  const f = await fixture()
+  const grant = withAlternates(f)
+  const seen: ModelRequest[] = []
+  const onRequest = (request: ModelRequest): void => void seen.push(request)
+  const backup = fake(BACKUP, build)
+  const third = fake(THIRD, build)
+  /** Runs one attempt on a broken builder and returns how it ended together with its only record. */
+  const stopped = async (broken: Fake): Promise<unknown[]> => {
+    const { notes, run } = await direct(f, { grant, onRequest, workers: [broken, third, backup, f.reviewer] })
+    const launch = attemptOf(f)
+    const report = await run(launch)
+    if (report.t !== "settled") throw new Error(`expected no result and got ${report.t}`)
+    const [request, ...more] = seen.splice(0)
+    if (request === undefined) throw new Error("expected a record")
+    expect(request).toEqual(requestOf(launch, { outcome: request.outcome, code: request.code }))
+    expect([more, notes]).toEqual([[], []])
+    return [report.outcome, report.code, request.outcome, request.code]
+  }
+
+  for (const code of SUPPORTED) {
+    // The same two codes close the run once it was admitted, whether or not the client had the prompt.
+    expect(await stopped(codexDown(BUILDER, code, true))).toEqual(["unknown", code, "not_sent", code])
+    expect(await stopped(codexDown(BUILDER, code, true, true))).toEqual(["unknown", code, "lost", code])
+    // A client that skipped the permission and says that it had the prompt is believed.
+    expect(await stopped(codexDown(BUILDER, code, false, true))).toEqual(["unknown", code, "lost", code])
+  }
+  const eager: Fake = { ...fake(BUILDER, build), answer: async () => { throw new WorkerError("service_failed", "sent") } }
+  expect(await stopped(eager)).toEqual(["unknown", "service_failed", "lost", "service_failed"])
+
+  const closed: readonly CodexFailureCode[] = [
+    "client_unsafe", "client_unsupported", "client_changed", "profile_unsafe", "account_unavailable", "catalog_mismatch",
+    "catalog_stale", "model_missing", "model_superseded", "version_ambiguous", "timed_out", "process_failed",
+    "startup_mismatch", "service_mismatch", "cancelled", "internal"
+  ]
+  for (const code of closed) {
+    expect(await stopped(codexDown(BUILDER, code))).toEqual(["ended", "worker_failed", "not_sent", code])
+  }
+  // An error that only borrows the name of a code proves nothing about its prompt.
+  const borrowed: Fake = {
+    ...fake(BUILDER, build),
+    answer: async () => { throw Object.assign(new Error("private words"), { code: "client_unavailable" }) }
+  }
+  expect(await stopped(borrowed)).toEqual(["ended", "worker_failed", "not_sent", "worker_failed"])
+  expect([third.prompts, backup.prompts]).toEqual([[], []])
+
+  // An alternate obeys the same rules. After its own prompt or its wrong answer, the next one is not asked.
+  const wrong = (served: Partial<ServiceAnswer>): Fake => ({
+    ...fake(THIRD, build),
+    answer: async (prompt, _signal, admitted) => {
+      await admitted()
+      return { model: THIRD.model, effort: THIRD.effort, text: build(prompt), ...served }
+    }
+  })
+  const seconds: Array<[second: Fake, outcome: "ended" | "unknown", code: string, request: RequestOutcome]> = [
+    [codexDown(THIRD, "client_unavailable", true, true), "unknown", "client_unavailable", "lost"],
+    [wrong({ model: BUILDER.model }), "ended", "model_mismatch", "rejected"],
+    [wrong({ effort: "high" }), "ended", "effort_mismatch", "rejected"]
+  ]
+  for (const [second, outcome, code, request] of seconds) {
+    const reason = "client_unavailable"
+    const { notes, run } = await direct(f, {
+      grant, onRequest, workers: [codexDown(BUILDER, reason), second, backup, f.reviewer]
+    })
+    const launch = attemptOf(f)
+    expect(await run(launch), code).toMatchObject({ t: "settled", outcome, code })
+    expect(seen.splice(0), code).toEqual([
+      requestOf(launch, { outcome: "not_sent", code: reason }),
+      requestOf(launch, { role: "alternate", selectedRoute: "third", reason, model: THIRD.model, outcome: request, code })
+    ])
+    expect(notes).toEqual([])
+  }
+  expect(backup.prompts).toEqual([])
 })
 
 test("a log that fails or meddles changes no answer, no alternate and no ending", async () => {

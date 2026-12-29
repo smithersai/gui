@@ -36,7 +36,9 @@ import { isAbsolute, join } from "node:path"
 import { openAttachment, scopedTasks } from "./attachment.ts"
 import type { FrameCredential } from "./catalog.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
-import { envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE } from "./enact.ts"
+import {
+  clientCode, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE
+} from "./enact.ts"
 import { type Apply, EvidenceStore } from "./evidence.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
@@ -45,7 +47,7 @@ import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
 import { openSource } from "./source.ts"
 import { StateStore } from "./store.ts"
 import type { Row } from "./wire.ts"
-import { createClaudeMaxWorker, type TextWorker, WorkerError } from "./worker.ts"
+import { createClaudeMaxWorker, type TextWorker } from "./worker.ts"
 import { openWorkspace, type Workspace } from "./workspace.ts"
 
 /** Apple's launcher. It finds the real program again on every call, which more than doubles the time. */
@@ -183,6 +185,7 @@ const MODEL_REASONS: Readonly<Record<string, string>> = {
   unsafe_program: "Another user can change the client program.",
   unsafe_profile: "The client profile folder is missing or another user can change it.",
   client_unavailable: "The client program is missing or could not start.",
+  client_unsafe: "The client program is not a regular program file, or another user can change it.",
   client_failed: "The client program stopped with an error.",
   client_unsupported: "This client version is not supported.",
   login_unverified: "The client is signed out. Sign in, then check again.",
@@ -513,9 +516,10 @@ async function assemble(
         Object.assign(seat, { reason: null, code: null })
       } catch (error) {
         if (stopping.signal.aborted) return
-        const code = error instanceof WorkerError ? error.code : codeOf(error)
+        const code = codeOf(error)
         monitor.fault(`model/${seat.model.route.id}`, code)
-        Object.assign(seat, { reason: MODEL_REASONS[code] ?? "This account could not be checked.", code })
+        // The person reads the client's own reason. Only the code that a run would act on can promise an alternate.
+        Object.assign(seat, { reason: MODEL_REASONS[code] ?? "This account could not be checked.", code: clientCode(error) })
       }
       if (!closed) workspace.configure(rows())
     }))

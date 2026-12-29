@@ -219,6 +219,19 @@ export const UNAVAILABLE: ReadonlySet<string> = new Set<EnactErrorCode>([
   "catalog_unverified", "model_not_newest", "effort_unsupported"
 ])
 
+/**
+ * The code that a launch takes from a failed client. The page asks here too, so it cannot promise an
+ * alternate for a failure that would end the run. Two Codex codes mean exactly what the worker's codes of
+ * the same name mean. Every other Codex failure and every undeclared error stays closed.
+ */
+export function clientCode(error: unknown): EnactErrorCode {
+  if (error instanceof WorkerError) return error.code
+  if (error instanceof CodexFailure && (error.code === "client_unavailable" || error.code === "effort_unsupported")) {
+    return error.code
+  }
+  return "worker_failed"
+}
+
 const MERGE_MARKERS_RULE = {
   name: "merge-markers",
   /** Raise this when the same pattern starts to judge a diff differently. */
@@ -326,8 +339,8 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
 
   /**
    * Asks the chosen model, or the next approved alternate when a model is unavailable. Once the run was
-   * admitted, a prompt may have been sent, so from then on nobody else is asked. `standIn` tells the
-   * person that an alternate answered and why.
+   * admitted or a client says that it had the prompt, one may have been sent, so from then on nobody else
+   * is asked. `standIn` tells the person that an alternate answered and why.
    */
   async function askAny(launch: Attempt, prompt: string, signal: AbortSignal, ready: () => Promise<void>) {
     const id = launch.route
@@ -345,7 +358,8 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
           : `${first.route.model} was not available. ${problems[why].what} The approved alternate ${seat.route.model} did this work.`
         return { reply, standIn }
       } catch (error) {
-        if (admitted || !(error instanceof EnactError) || !UNAVAILABLE.has(error.code)) throw error
+        if (admitted || !(error instanceof EnactError)) throw error
+        if (error.outcome === "unknown" || !UNAVAILABLE.has(error.code)) throw error
         why ??= error.code
       }
     }
@@ -634,10 +648,12 @@ async function ask(
     answer = await worker.answer(prompt, signal, admitted)
   } catch (error) {
     tell(...failureOf(error, gate))
-    // A worker error knows whether the prompt left. Any other error is judged by its admission.
-    const known = error instanceof WorkerError
-    const code = known ? error.code : "worker_failed"
-    if (known ? error.phase === "sent" : gate.passed) throw new EnactError(code, "unknown")
+    const code = clientCode(error)
+    // A worker error knows whether the prompt left. Any other error is judged by its admission, and a
+    // Codex failure can only add doubt to that.
+    const mayHaveLeft = error instanceof WorkerError ? error.phase === "sent"
+      : gate.passed || (error instanceof CodexFailure && error.uncertain)
+    if (mayHaveLeft) throw new EnactError(code, "unknown")
     throw gate.refusal ?? new EnactError(code)
   }
   try {

@@ -39,7 +39,8 @@ const FAILURE_TEXT = {
   cancelled: "The work was cancelled.",
   timed_out: "The Codex client took too long.",
   output_limit: "The Codex client produced too much output.",
-  client_unavailable: "The Codex client is missing, unsafe or could not start.",
+  client_unavailable: "The Codex client is missing or could not start.",
+  client_unsafe: "The Codex client is not a regular program file or can be changed by others.",
   client_unsupported: "This Codex client version is not supported.",
   client_changed: "The Codex client changed after it was checked.",
   profile_unsafe: "The Codex profile is missing, writable by others or holds local settings.",
@@ -351,14 +352,16 @@ async function exists(path: string): Promise<boolean> {
 /** Checks the binary and the profile, and returns an identity for the exact binary seen. */
 async function confirmInstallation({ executable, profile }: Settings): Promise<string> {
   const uid = process.getuid?.();
-  const binary = await lstat(executable).catch(() => null);
+  // A client that is gone is only unavailable. One that others can change is a danger, so nothing stands in for it.
+  const binary = await lstat(executable).catch((error: unknown) => {
+    throw new CodexFailure(isMissing(error) ? "client_unavailable" : "client_unsafe");
+  });
   if (
-    binary === null ||
     !binary.isFile() ||
     (binary.mode & 0o111) === 0 ||
     (binary.mode & WRITABLE_BY_OTHERS) !== 0 ||
     (binary.uid !== uid && binary.uid !== 0)
-  ) throw new CodexFailure("client_unavailable");
+  ) throw new CodexFailure("client_unsafe");
 
   const home = await lstat(profile).catch(() => null);
   if (

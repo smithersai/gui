@@ -1,11 +1,13 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { openStudio, startProblem, type Studio, type StudioOptions } from "../src/app.ts"
+import { CODEX_VERSION, CodexFailure } from "../src/codex.ts"
 import { GitError } from "../src/git.ts"
-import type { Settings } from "../src/settings.ts"
+import { CONFIRMATIONS, type Settings } from "../src/settings.ts"
 import { StoreError } from "../src/store.ts"
+import { WorkerError } from "../src/worker.ts"
 import {
   build, fingerprint, git, judge, makeProject, makeSettings, Peer, PRIVATE, type Scripted, scripted
 } from "./support/scripted.ts"
@@ -232,18 +234,224 @@ test("the page promises an alternate only when a run would ask it", async () => 
   }))
   const studio = await f.open()
   const page = await Peer.web(studio.url, studio.tokens.web)
-  const cases: Array<[string, boolean]> = [
-    ["client_unavailable", true], ["unsafe_program", false], ["timeout", true], ["login_mismatch", false]
+  const builder = f.model("builder")
+  const backup = f.model("backup")
+  backup.reply = build
+  const shows = (ready: boolean, name: string): Promise<void> => page.until(() =>
+    page.row("route", "builder")?.ready === ready && page.row("route", "builder")?.name === name)
+  // Null means that the alternate does the work. Otherwise the run ends with this code.
+  const cases: Array<[error: Error, problem: string | null]> = [
+    [new WorkerError("client_unavailable"), null], [new WorkerError("unsafe_program"), "unsafe_program"],
+    [new WorkerError("timeout"), null], [new WorkerError("login_mismatch"), "login_mismatch"],
+    [new CodexFailure("client_unavailable"), null], [new CodexFailure("effort_unsupported"), null],
+    [new CodexFailure("client_unsafe"), "worker_failed"], [new CodexFailure("account_unavailable"), "worker_failed"],
+    [new CodexFailure("model_superseded"), "worker_failed"], [new CodexFailure("timed_out"), "worker_failed"],
+    // Only an error of a client counts, and not any error that carries the same word.
+    [Object.assign(new Error("private words"), { code: "client_unavailable" }), "worker_failed"]
   ]
-  for (const [code, served] of cases) {
-    f.model("builder").inspect = async () => {
-      throw Object.assign(new Error("private words"), { code })
-    }
+  for (const [error, problem] of cases) {
+    const served = problem === null
+    builder.inspect = async () => { throw error }
     await studio.refresh()
-    const name = served ? "builder (now Backup)" : "builder"
-    await page.until(() => page.row("route", "builder")?.ready === served && page.row("route", "builder")?.name === name)
+    await shows(served, served ? "builder (now Backup)" : "builder")
     expect(page.row("route", "builder")?.reason === null).toBe(served)
+
+    // The same error reaches a run when the model fails after its last check. The run does what the page said.
+    builder.inspect = async () => {}
+    builder.answer = async () => { throw error }
+    await studio.refresh()
+    await shows(true, "builder")
+    const before = backup.prompts.length
+    const id = await page.start(REQUEST, f.base)
+    await page.until(() => page.task(id).phase === "review" || page.task(id).problem !== null)
+    await studio.idle()
+    expect(page.task(id).problem).toBe(problem)
+    expect(backup.prompts.length - before).toBe(served ? 1 : 0)
   }
+  expect(builder.prompts).toEqual([])
+})
+
+// The real Codex adapter on a private stand-in for its client
+
+const ASTRA = "gpt-6.3-astra"
+const LUNA = "gpt-6-luna"
+const listed = (slug: string, ...efforts: string[]) => ({ slug, supported_reasoning_levels: efforts.map((effort) => ({ effort })) })
+
+/** What the stand-in does on its next calls. */
+interface Plan {
+  readonly login: string
+  readonly models: ReadonlyArray<ReturnType<typeof listed>>
+  /** Deletes the program once the catalog was read, which is after the last check before admission. */
+  readonly vanishes: boolean
+  /** The model that the service trace names, or null for the one that was asked. */
+  readonly served: string | null
+  readonly exit: number
+}
+const HEALTHY: Plan = {
+  login: "Logged in using ChatGPT", models: [listed(ASTRA, "high", "xhigh"), listed(LUNA, "high")],
+  vanishes: false, served: null, exit: 0
+}
+
+/** Lists each call beside itself, answers every prompt with one new file and never opens a connection. */
+const CLIENT = `#!${process.execPath}
+import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+const here = import.meta.dir
+const args = process.argv.slice(2)
+const plan = JSON.parse(readFileSync(join(here, "plan.json"), "utf8"))
+const input = await Bun.stdin.text()
+appendFileSync(join(here, "calls"), args[0] + "\\n")
+if (args[0] === "--version") process.stdout.write("codex-cli ${CODEX_VERSION}\\n")
+if (args[0] === "login") process.stderr.write(plan.login + "\\n")
+if (args[0] === "debug") {
+  const cache = join(process.env.CODEX_HOME, "models_cache.json")
+  const file = { fetched_at: new Date().toISOString(), client_version: "${CODEX_VERSION}", models: plan.models }
+  writeFileSync(cache + ".new", JSON.stringify(file))
+  renameSync(cache + ".new", cache)
+  process.stdout.write(JSON.stringify({ models: plan.models }))
+  if (plan.vanishes) rmSync(import.meta.path)
+}
+if (args[0] === "exec") {
+  const { replyTo } = await import(${JSON.stringify(join(import.meta.dir, "support/reply.ts"))})
+  const model = args[args.indexOf("-m") + 1]
+  const effort = JSON.parse(args[args.indexOf("-c") + 1].split("=")[1])
+  const part = { path: "src/added.ts", kind: "create", content: "export const added = true\\n" }
+  const answer = replyTo(input, [part], "I added one file.")
+  writeFileSync(args[args.indexOf("-o") + 1], answer)
+  process.stderr.write([
+    "model: " + model, "reasoning effort: " + effort, "user", input,
+    new Date().toISOString() + " TRACE codex_api::responses_websocket_timing: responses websocket timing model=" +
+      JSON.stringify(plan.served ?? model),
+    "codex", answer, ""
+  ].join("\\n"))
+  process.exitCode = plan.exit
+}
+`
+
+/** A desk whose builder and its approved alternate are Codex routes that the product connects by itself. */
+async function codexDesk() {
+  const model = (root: string, id: string, family: string, slug: string, effort: string, more: object = {}) => ({
+    id, name: id, role: "build", family, model: slug, effort, account: "Fixture",
+    client: { kind: "codex-chatgpt", program: join(root, id, "codex.mjs"), profile: join(root, id, "profile") },
+    confirmed: [...CONFIRMATIONS["codex-chatgpt"]], ...more
+  })
+  const f = await desk(({ repositories: [orchard] }) => {
+    if (orchard === undefined) throw new Error("expected a repository")
+    const root = join(dirname(orchard.path), "clients")
+    return makeSettings(orchard.path, {
+      models: [
+        model(root, "builder", "astra", ASTRA, "xhigh", { alternates: ["backup"] }), model(root, "backup", "luna", LUNA, "high")
+      ],
+      reviewer: null
+    })
+  }, { connect: undefined })
+
+  const at = (id: string, name: string): string => join(f.root, "clients", id, name)
+  /** Puts a working client in place, changes what is asked for and forgets its earlier calls. */
+  const install = (id: string, plan: Partial<Plan> = {}): void => {
+    mkdirSync(at(id, "profile"), { recursive: true, mode: 0o700 })
+    writeFileSync(at(id, "codex.mjs"), CLIENT)
+    chmodSync(at(id, "codex.mjs"), 0o700)
+    writeFileSync(at(id, "plan.json"), JSON.stringify({ ...HEALTHY, ...plan }))
+    writeFileSync(at(id, "calls"), "")
+  }
+  const steps = (id: string): string[] => readFileSync(at(id, "calls"), "utf8").split("\n").filter((step) => step !== "")
+  /** Every line of the host log that belongs to this task. */
+  const logged = (task: string): Array<Record<string, unknown>> => readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
+    .trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line)).filter((line) => line.task === task)
+  install("builder")
+  install("backup")
+  return { ...f, program: (id: string): string => at(id, "codex.mjs"), install, steps, logged }
+}
+
+/** The exact line of one request to the builder. `more` holds its outcome and whatever differs. */
+const requestLine = (task: string, more: Record<string, unknown>): Record<string, unknown> => ({
+  at: expect.any(Number), event: "model.request", task, run: expect.any(String), revision: 1, role: "builder",
+  requestedRoute: "builder", selectedRoute: "builder", model: ASTRA, effort: "xhigh", ms: expect.any(Number), ...more
+})
+
+test("a real Codex route hands over before its prompt exactly when the page promised it", async () => {
+  const f = await codexDesk()
+  const studio = await f.open()
+  const page = await Peer.web(studio.url, studio.tokens.web)
+  const named = (name: string): Promise<void> => page.until(() => page.row("route", "builder")?.name === name)
+  const breaks: Array<[code: string, what: string, fail: () => void]> = [
+    ["client_unavailable", "The model program could not be started.", () => rmSync(f.program("builder"))],
+    ["effort_unsupported", "This model does not support the chosen effort setting.",
+      () => f.install("builder", { models: [listed(ASTRA, "high"), listed(LUNA, "high")] })]
+  ]
+  for (const [code, what, fail] of breaks) {
+    f.install("builder")
+    await studio.refresh()
+    await named("builder")
+    expect(page.row("route", "builder")).toMatchObject({ ready: true, reason: null, model: ASTRA, effort: "xhigh" })
+
+    fail()
+    await studio.refresh()
+    await named("builder (now backup)")
+    expect(page.row("route", "builder")).toMatchObject({ ready: true, reason: null })
+
+    f.install("backup")
+    const id = await page.start(REQUEST, f.base)
+    await page.until(() => page.task(id).phase === "review" || page.task(id).problem !== null)
+    await studio.idle()
+    expect(page.task(id)).toMatchObject({ phase: "review", problem: null })
+    expect(page.task(id).note).toStartWith(
+      `${ASTRA} was not available. ${what} The approved alternate ${LUNA} did this work.`)
+    expect(f.steps("builder")).not.toContain("exec")
+    expect(f.steps("backup")).toEqual(["--version", "login", "debug", "exec"])
+
+    const lines = f.logged(id)
+    expect(lines.filter(({ event }) => event === "model.request")).toEqual([
+      requestLine(id, { outcome: "not_sent", code }),
+      requestLine(id, {
+        role: "alternate", selectedRoute: "backup", reason: code, model: LUNA, effort: "high",
+        servedModel: LUNA, servedEffort: "high", outcome: "answered"
+      })
+    ])
+    expect(lines.find(({ event, flow }) => event === "launch.ended" && flow === "attempt"))
+      .toMatchObject({ outcome: "finished", code: "candidate" })
+  }
+  expect(branches(f.project)).toEqual(["main"])
+})
+
+test("a real Codex route that was admitted, sent or refused is never handed to its alternate", async () => {
+  const f = await codexDesk()
+  const studio = await f.open()
+  const page = await Peer.web(studio.url, studio.tokens.web)
+  expect(page.row("route", "builder")).toMatchObject({ ready: true, name: "builder" })
+  type Ended = readonly [outcome: "ended" | "unknown", code: string]
+  const cases: Array<[name: string, fail: () => void, request: readonly [string, string], launch: Ended, prompts: number]> = [
+    // The code that hands over before admission closes the run after it.
+    ["gone after admission", () => f.install("builder", { vanishes: true }),
+      ["not_sent", "client_unavailable"], ["unknown", "client_unavailable"], 0],
+    ["failed with the prompt", () => f.install("builder", { exit: 3 }), ["lost", "process_failed"], ["unknown", "worker_failed"], 1],
+    ["served by another model", () => f.install("builder", { served: LUNA }),
+      ["lost", "service_mismatch"], ["unknown", "worker_failed"], 1],
+    ["open to other users", () => {
+      f.install("builder")
+      chmodSync(f.program("builder"), 0o720)
+    }, ["not_sent", "client_unsafe"], ["ended", "worker_failed"], 0],
+    ["signed in another way", () => f.install("builder", { login: "Logged in using an API key" }),
+      ["not_sent", "account_unavailable"], ["ended", "worker_failed"], 0]
+  ]
+  f.install("backup")
+  for (const [name, fail, [request, code], [outcome, problem], prompts] of cases) {
+    // The page still shows the last good check, so the failure is first seen inside the run.
+    fail()
+    const id = await page.start(REQUEST, f.base)
+    await page.until(() => page.task(id).problem !== null || page.task(id).candidate !== null)
+    await studio.idle()
+    expect(page.task(id), name).toMatchObject({ candidate: null, problem })
+    const lines = f.logged(id)
+    expect(lines.filter(({ event }) => event === "model.request"), name).toEqual([requestLine(id, { outcome: request, code })])
+    expect(lines.filter(({ event }) => event === "launch.ended").map((line) => [line.outcome, line.code]), name)
+      .toEqual([[outcome, problem]])
+    expect(f.steps("builder").filter((step) => step === "exec"), name).toHaveLength(prompts)
+  }
+  // The alternate was healthy and approved the whole time, and nobody even started its client.
+  expect(f.steps("backup")).toEqual([])
+  expect(branches(f.project)).toEqual(["main"])
 })
 
 test("stop during a prompt ends in a stopped task that a new requirement continues", async () => {
