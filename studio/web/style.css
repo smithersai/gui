@@ -422,6 +422,7 @@ article .facts { margin: 8px 0 12px; font-size: 12.5px }
 article .facts dd { font-size: inherit }
 .assignment, .prior { color: var(--muted) }
 .assignment[open], .prior[open] { color: var(--ink) }
+.live-run .attempt-note p { display: inline }
 .live-run p code { padding-inline: 3px; background: var(--wash); border-radius: 3px }
 .runs { border-inline-start: 1px solid var(--line); margin-inline-start: 7px; padding-inline-start: 14px }
 .run > summary { width: 100%; padding: 7px 4px; font-family: var(--mono) }

@@ -610,6 +610,10 @@ impl Welcome {
             .child(note(
                 "recommendation",
                 "We recommend Claude Opus for implementation and Astra for UI work.",
+            ))
+            .child(note(
+                "model-scope",
+                "The model proposes changes without running commands. Studio runs checks separately.",
             ));
         if let Some(binary) = &plan.claude {
             body = body

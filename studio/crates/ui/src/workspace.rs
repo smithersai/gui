@@ -666,7 +666,11 @@ impl<P: Port> WorkingPage<P> {
         let status = row()
             .mt(px(6.))
             .flex_wrap()
-            .child(label("Smithers"))
+            .child(label(if task.note.is_some() {
+                "Before checks"
+            } else {
+                "Smithers"
+            }))
             .child(note(acknowledged).text_color(rgb(color)));
         work = work.child(status);
         if let Some(note) = &task.note {

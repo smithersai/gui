@@ -1078,7 +1078,9 @@ export function createReview(article, port, actions) {
   const scope = node("section", "section annotated", stamp, node("div", "stack", request, unfold, prior.details))
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
-  const progress = node("p", "prose")
+  // The attempt may combine a host routing notice with the model's own note.
+  const noteText = node("p", "prose")
+  const progress = node("div", "attempt-note", node("strong", "meta", "Before checks · "), noteText)
   progress.setAttribute("aria-live", "off")
   const problem = node("p", "error")
   const blocked = node("p", "meta")
@@ -1269,7 +1271,7 @@ export function createReview(article, port, actions) {
     progress.hidden = !note
     if (note === lastNote) return
     lastNote = note
-    progress.replaceChildren(...splitNames(note).map(part => part.code ? node("code", "", part.text) : part.text))
+    noteText.replaceChildren(...splitNames(note).map(part => part.code ? node("code", "", part.text) : part.text))
   }
 
   function renderActivity() {
