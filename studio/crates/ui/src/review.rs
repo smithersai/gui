@@ -40,18 +40,50 @@ fn bracket() -> Div {
         .border_color(rgb(INK))
 }
 
+/// These are the two built-in results, not a project test run. Name only the
+/// known pair. Never insert an arbitrary proof id into the spoken summary.
+pub(super) fn default_pair_passed(task: &Task) -> bool {
+    let e = task.evidence;
+    (e.checks, e.passed, e.consistent, e.reviews) == (1, 1, 0, 1)
+        && task.proofs.len() == 2
+        && task
+            .proofs
+            .iter()
+            .all(|p| p.verdict == Some(Verdict::Passed))
+        && task
+            .proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::Check && p.id == "merge-markers")
+        && task
+            .proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::Review && p.id == "model-review")
+}
+
 pub(super) fn summary(task: &Task) -> String {
     let e = task.evidence;
     let checks = if e.checks == 0 {
         "No required checks".into()
     } else {
+        let check = if e.checks == 1 { "check" } else { "checks" };
+        let definition = if e.consistent == 1 {
+            "definition"
+        } else {
+            "definitions"
+        };
         format!(
-            "{} of {} checks passed unchanged · {} passed with changed definitions",
+            "{} of {} {check} passed unchanged · {} passed with changed {definition}",
             e.passed, e.checks, e.consistent
         )
     };
+    let review = if e.reviews == 1 { "review" } else { "reviews" };
+    let failure = if e.failures == 1 {
+        "failure"
+    } else {
+        "failures"
+    };
     format!(
-        "{checks} · {} reviews passed · {} independent · {} earlier failures",
+        "{checks} · {} {review} passed · {} independent · {} earlier {failure}",
         e.reviews, e.independent, e.failures
     )
 }

@@ -23,7 +23,7 @@ pub(super) struct Reader {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum View {
+pub(super) enum View {
     #[default]
     Thread,
     Activity,
@@ -231,7 +231,7 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
-    fn inspect(&mut self, view: View, w: &mut Window, cx: &mut Cx<P>) {
+    pub(super) fn inspect(&mut self, view: View, w: &mut Window, cx: &mut Cx<P>) {
         if self.editor.marked(cx) || self.sheet.is_some() || self.recording.is_some() {
             return;
         }
@@ -372,6 +372,7 @@ impl<P: Port> WorkingPage<P> {
                 p.inspect(view, w, cx);
             }),
         )
+        .debug_selector(|| id.to_owned())
         .child(icon(Glyph::ChevronRight).size(px(13.)))
     }
 
@@ -448,12 +449,9 @@ impl<P: Port> WorkingPage<P> {
                 &self.workspace.details
             };
             page = page.child(
-                column()
-                    .id("surface")
+                scrolling(column().id("surface"), scroll)
                     .role(Aria::Group)
                     .aria_label("Current work")
-                    .track_scroll(scroll)
-                    .overflow_y_scroll()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -610,12 +608,15 @@ impl<P: Port> WorkingPage<P> {
                 .filter(|v| *v == Some(Verdict::Passed))
                 .count();
             let total = task.proofs.len();
+            let named = review::default_pair_passed(task);
             let (status, tint) = if total == 0 {
                 ("No checks required".to_owned(), DIM)
             } else if failed > 0 {
                 (format!("{failed} failed"), RED)
             } else if task.evidence.consistent > 0 {
                 ("Definition changed".to_owned(), DIM)
+            } else if named {
+                ("No new merge markers · Model review passed".to_owned(), DIM)
             } else if passed == total && wide {
                 let checks = task.evidence.passed;
                 let reviews = task.evidence.reviews;
@@ -643,14 +644,19 @@ impl<P: Port> WorkingPage<P> {
                         )))
                     })
                     .child(div().flex_1())
-                    .child(note(status).text_color(rgb(tint)))
+                    .when(wide || !named, |s| {
+                        s.child(note(&status).text_color(rgb(tint)))
+                    })
                     .child(
                         self.inspect_button("evidence", "Evidence", View::Evidence, cx)
                             .aria_keyshortcuts("Meta+Shift+E"),
                     ),
             );
+            if named && !wide {
+                work = work.child(note(status).text_color(rgb(tint)));
+            }
             work = work.child(if let Some(diff) = shown {
-                self.change(diff, wide, false, cx)
+                focus_target(self.change(diff, wide, false, cx))
             } else if self.blob.is_some() {
                 note("Loading change…")
             } else {

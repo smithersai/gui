@@ -39,6 +39,7 @@ pub mod checklist;
 mod lookup;
 mod problems;
 mod rows;
+pub mod spoken;
 
 use std::collections::HashMap;
 use std::fmt;

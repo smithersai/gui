@@ -13,7 +13,7 @@ export interface Host {
 }
 
 /** `delay` is how long the scripted model thinks. The caller ends the host with `kill`. */
-export async function launch(home: string, project: string, delay: number): Promise<Host> {
+export async function launch(home: string, project: string, delay: number | "held"): Promise<Host> {
   const child = spawn(process.execPath, ["--no-install", join(import.meta.dir, "host-process.ts"), home, project, String(delay)], {
     stdio: ["ignore", "pipe", "inherit"], env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
   })

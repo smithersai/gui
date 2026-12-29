@@ -26,6 +26,8 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 You can start with **Open a draft** before choosing a project or signing in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
+While dictating, try “Smithers, what needs me?” or “Smithers, show me the changes.” Studio recognizes [six local requests](protocol/SPOKEN.md) for status and navigation. **Insert as text** puts a recognized request back into your draft. Everything else stays editable, including instructions to start work or create a branch.
+
 Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** stops playback and leaves running tasks alone. Studio speaks a short status and counts using the Mac’s speech service. The browser needs an English voice it identifies as local. Requests, file names, source text and model replies stay out of the spoken summary.
 
 Long source references shorten while you read. Editing and copying use the full commit and line reference. Choose **Show source IDs** to inspect the original instruction.

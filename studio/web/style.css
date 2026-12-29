@@ -481,6 +481,8 @@ article .facts dd { font-size: inherit }
 .file-link:focus-visible { outline-offset: -2px }
 .patch .artifact-tools { padding-inline: 4px }
 .patch .artifact-tools .meta { font-size: 12px }
+.patch-scroll { display: flex; align-items: center }
+.patch-scroll button { padding-inline: 7px }
 .code-view {
   max-height: min(49dvh, 580px);
   overflow: auto;
@@ -497,14 +499,14 @@ article .facts dd { font-size: inherit }
 .patch .code-view { border-radius: 0 0 6px 6px; padding: 0 }
 .code-view pre { padding: 0 12px; white-space: pre; font-size: inherit; line-height: inherit }
 .lines { width: max-content; min-width: 100% }
-.line { display: flex; position: relative; min-height: 22px; align-items: baseline }
+.line { display: flex; position: relative; min-height: 22px; align-items: baseline; background: var(--surface) }
 .line.add { background: var(--add); color: var(--good) }
 .line.remove { background: var(--remove); color: var(--error) }
 .line.file { background: var(--wash) }
 .line.hunk, .line.heading { color: var(--muted) }
 .line.hunk { background: color-mix(in srgb, var(--wash) 60%, var(--surface)); font-size: 12px }
 .line.selected { background: var(--selected); color: var(--ink) }
-.line.selected::before {
+.line.selected .gutter::before {
   content: "";
   position: absolute;
   inset: 1px auto 1px 4px;
@@ -520,6 +522,10 @@ article .facts dd { font-size: inherit }
 .syntax-keyword { color: var(--keyword) }
 .syntax-call { color: var(--call) }
 button.gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
   font: inherit;
   font-size: 12px;
   padding: 0 8px;
@@ -527,7 +533,7 @@ button.gutter {
   min-height: 22px;
   width: 92px;
   justify-content: flex-end;
-  background: transparent;
+  background: inherit;
   border: 0;
   border-right: 1px solid var(--line);
   border-radius: 0;
@@ -535,6 +541,7 @@ button.gutter {
   color: var(--muted);
 }
 .gutter span { width: 50%; text-align: right }
+.gutter span:only-child { width: auto }
 button.gutter:focus-visible { outline-offset: -2px }
 .quote { max-width: 100%; margin-block: 8px }
 .quote code { max-height: 5em; overflow: auto; white-space: pre-wrap; unicode-bidi: isolate }
@@ -574,7 +581,7 @@ article[data-focus="changes"] .patch[open] > summary { display: none }
 .source-inspector .code-view { min-height: 110px; max-height: none; flex: 1; padding-block: 0 }
 .source-inspector .gutter { width: 70px }
 .source-tools input { width: 8ch; padding-inline: 6px; font: 13px var(--mono) }
-.source-options { max-height: min(48dvh, 420px); overflow: auto; overscroll-behavior: contain }
+.source-options { overflow: auto; overscroll-behavior: contain }
 .source-option {
   cursor: pointer;
   display: flex;
@@ -645,6 +652,16 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-head { border-bottom: 1px solid var(--line) }
 .sheet-head h2 { flex: 1 }
 .sheet-body { padding: 20px 24px; display: grid; gap: 16px }
+/* Keep the search field and Cancel under the pointer while results arrive
+   or a narrowed query replaces the list. Only the results need to scroll. */
+.file-picker .sheet-body {
+  display: flex;
+  flex-direction: column;
+  height: clamp(236px, 52dvh, 464px);
+  overflow: auto;
+}
+.file-picker .sheet-body > * { flex: none }
+.file-picker .source-options { flex: 1 0 88px }
 .sheet-actions { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line) }
 .sheet-body input { width: 100% }
 .sheet-body .prose { max-height: 28dvh; overflow: auto; padding: 12px; background: var(--wash); border-radius: 6px }
@@ -679,7 +696,7 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   button.gutter, .source-option { min-height: 44px }
   .source-tools input { font-size: 16px }
   .line code { line-height: 44px }
-  .patch-bar button { min-width: 44px }
+  .patch-bar button, .patch-scroll button { min-width: 44px }
 }
 @media (max-width: 600px) {
   :root { --inset: 16px }
@@ -714,12 +731,13 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .patch-path { flex: 1 1 45% }
   .code-view { font-size: 13px }
   button.gutter { width: 78px; padding-inline: 5px }
+  .patch .short-numbers .gutter { width: 62px }
+  .patch .line code { padding-inline: 7px }
   .next { position: static }
   .page:not(.fresh):focus-within .context .extra { display: none }
   .source-head { justify-content: space-between }
   .source-title { order: 1; flex-basis: 100% }
   .source-tools .meta { flex-basis: 100% }
-  .source-options { max-height: 36dvh }
   .source-pin { font-size: 12px }
   .patch-bar > button:last-child { margin-inline-start: auto }
   .patch-bar:has(button:first-child:not([hidden])) .patch-path { flex-basis: 68%; order: 1 }
@@ -737,6 +755,6 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .source-option[aria-selected="true"], .task-link[aria-current="page"], button[aria-pressed="true"], .line.selected { outline: 2px solid Highlight; outline-offset: -2px }
   .editor:focus-within { outline: 2px solid Highlight }
   .line.add, .line.remove { color: CanvasText }
-  .line.selected::before, .bracket::before { border-color: Highlight }
+  .line.selected .gutter::before, .bracket::before { border-color: Highlight }
   button:disabled { color: GrayText }
 }

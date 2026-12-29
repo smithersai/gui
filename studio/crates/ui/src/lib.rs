@@ -13,6 +13,7 @@ mod files;
 mod patch;
 mod review;
 mod spoken;
+mod voice;
 mod workspace;
 pub use review::{code, evidence, runs, summary_of_model};
 pub mod window;
@@ -159,6 +160,7 @@ struct Place {
     /// The instruction that the page filled in by itself.
     given: Draft,
     surface: ScrollHandle,
+    dock: ScrollHandle,
     reader: Reader,
     details_open: bool,
     checklist_added: Option<editor::Token>,
@@ -166,6 +168,7 @@ struct Place {
     diff_cursor: usize,
     message: Option<String>,
     transcript: Option<String>,
+    heard: Option<voice::Heard>,
     storage: Option<(u64, Storage)>,
 }
 
@@ -299,6 +302,7 @@ struct Recording {
     target: Option<(String, String)>,
     line: Option<Reference>,
     token: editor::Token,
+    voice_scope: Option<voice::Scope>,
     held: bool,
     listening: bool,
     stopping: bool,
@@ -360,6 +364,7 @@ pub struct WorkingPage<P: Port> {
     rail_focus: FocusHandle,
     diff_focus: FocusHandle,
     sheet: Option<Sheet>,
+    dialog: ScrollHandle,
     key: Key,
     here: Place,
     history: HashMap<Key, Place>,
@@ -431,6 +436,7 @@ impl<P: Port> WorkingPage<P> {
             rail_focus: cx.focus_handle().tab_stop(true),
             diff_focus: cx.focus_handle().tab_stop(true),
             sheet: None,
+            dialog: ScrollHandle::new(),
             key: None,
             history: HashMap::new(),
             back: Vec::new(),
@@ -612,6 +618,7 @@ impl<P: Port> WorkingPage<P> {
         if matches!(sheet, Some(Sheet::Repos)) {
             self.files = None;
         }
+        self.dialog = ScrollHandle::new();
         self.sheet = sheet;
         match self.sheet {
             Some(Sheet::Work) => self.search.focus(window, cx),
@@ -730,6 +737,12 @@ impl<P: Port> WorkingPage<P> {
             Some(Sheet::Confirm(open)) => !open.matches(model, task),
             _ => false,
         };
+        // A disconnected or replaced workspace cannot revive a pending voice shortcut.
+        if let Some(r) = &mut self.recording
+            && r.voice_scope != voice::Scope::current(model, &self.here.draft)
+        {
+            r.voice_scope = None;
+        }
         let stop = self.recording.as_ref().is_some_and(|r| {
             live.microphone() != Microphone::Ready
                 || !r.still_bound(&self.key, &self.here.draft, task)
@@ -1013,6 +1026,8 @@ impl<P: Port> WorkingPage<P> {
             || self.here.transcript.is_some()
             || self.editor.marked(cx)
             || self.here.draft.oversized()
+            || self.files_marked(cx)
+            || !window.is_visible()
             || !window.is_window_active()
         {
             return;
@@ -1037,6 +1052,7 @@ impl<P: Port> WorkingPage<P> {
             revision: task.map(|t| t.revision),
             decision: question(task).map(str::to_owned),
             token: self.editor.token(cx),
+            voice_scope: voice::Scope::current(live.model(), &self.here.draft),
             candidate: task
                 .and_then(|t| t.candidate.as_ref())
                 .map(|c| c.digest.clone()),
@@ -1051,7 +1067,10 @@ impl<P: Port> WorkingPage<P> {
         drop(live);
         self.silence();
         match port.borrow_mut().start_listening(id) {
-            Ok(()) => self.recording = Some(recording),
+            Ok(()) => {
+                self.here.heard = None;
+                self.recording = Some(recording);
+            }
             Err(message) => self.here.message = Some(message),
         }
         cx.notify();
@@ -1085,9 +1104,12 @@ impl<P: Port> WorkingPage<P> {
                 let Some(mut r) = self.recording.take() else {
                     return;
                 };
-                let (words, error) = match terminal {
-                    Speech::Final(words) => (words, None),
-                    Speech::Failed(error) => (std::mem::take(&mut r.partial), Some(error)),
+                let (words, intent, error) = match terminal {
+                    Speech::Final(words) => {
+                        let intent = studio_model::spoken::parse(&words);
+                        (words, intent, None)
+                    }
+                    Speech::Failed(error) => (std::mem::take(&mut r.partial), None, Some(error)),
                     _ => return,
                 };
                 let valid = {
@@ -1095,10 +1117,26 @@ impl<P: Port> WorkingPage<P> {
                     let task = self.current(port.model());
                     r.still_bound(&self.key, &self.here.draft, task)
                         && window.is_window_active()
+                        && window.is_visible()
                         && port.microphone() == Microphone::Ready
                         && error.is_none()
+                        && r.token == self.editor.token(cx)
+                        && !self.editor.marked(cx)
+                        && !self.files_marked(cx)
+                        && self.sheet.is_none()
+                        && self.setup_view().is_none()
+                        && (intent.is_none()
+                            || (r.listening
+                                && r.voice_scope.is_some()
+                                && r.voice_scope
+                                    == voice::Scope::current(port.model(), &self.here.draft)))
                 };
-                if valid && !words.is_empty() && self.editor.insert(r.token, &words, window, cx) {
+                if valid && let Some(intent) = intent {
+                    self.voice_intent(intent, words, r.token, window, cx);
+                } else if valid
+                    && !words.is_empty()
+                    && self.editor.insert(r.token, &words, window, cx)
+                {
                     self.changed(cx);
                 } else if let Some(place) = self.place_mut(&r.key) {
                     if !words.is_empty() {

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::Location;
 
@@ -15,6 +16,7 @@ pub(super) use glyphs::{Glyph, icon};
 const RAIL: u32 = 0xf1f0eb;
 const HOVER: u32 = 0xe8e7e0;
 const SELECTED: u32 = 0xe3e2d9;
+const SELECTED_HOVER: u32 = 0xdad9cf;
 const SHEET: u32 = 0xfffefa;
 const GOLD: u32 = 0x8b5604;
 const RAIL_WIDTH: f32 = 236.;
@@ -75,6 +77,63 @@ pub(super) fn heading(text: &str) -> Stateful<Div> {
         .child(text.to_owned())
 }
 
+// Tab moves focus even to clipped GPUI elements. Ask only the new focus
+// target for its rendered bounds and let its nearest panel reveal it. Doing
+// this on navigation, not on every frame, leaves wheel scrolling alone.
+#[derive(Clone, Default, PartialEq, gpui::Action)]
+#[action(namespace = studio, no_json, no_register)]
+struct RevealFocus(Cell<Option<(gpui::Pixels, gpui::Pixels)>>);
+
+fn reveal_focus(w: &mut Window, cx: &mut App) {
+    if let Some(focus) = w.focused(cx) {
+        focus.dispatch_action(&RevealFocus::default(), w, cx);
+    }
+}
+
+pub(super) fn focus_target(base: Div) -> Div {
+    let extent = Rc::new(Cell::new(None));
+    let measured = extent.clone();
+    base.on_children_prepainted(move |children, _, _| {
+        let top = children.iter().map(|b| b.top()).min();
+        let bottom = children.iter().map(|b| b.bottom()).max();
+        measured.set(top.zip(bottom));
+    })
+    .on_action(move |request: &RevealFocus, _, cx| {
+        // The inline reader also contains buttons. Prefer the innermost one.
+        if request.0.get().is_none() {
+            request.0.set(extent.get());
+        }
+        cx.propagate();
+    })
+}
+
+pub(super) fn scrolling(panel: Stateful<Div>, scroll: &ScrollHandle) -> Stateful<Div> {
+    let handle = scroll.clone();
+    panel
+        .track_scroll(scroll)
+        .overflow_y_scroll()
+        .on_action(move |request: &RevealFocus, w, _| {
+            let Some((top, bottom)) = request.0.get() else {
+                return;
+            };
+            let viewport = handle.bounds();
+            // The measured text and icons sit inside the focus ring.
+            let above = viewport.top() + px(13.) - top;
+            let below = viewport.bottom() - px(13.) - bottom;
+            let delta = if above > px(0.) || above > below {
+                above
+            } else {
+                below.min(px(0.))
+            };
+            if delta != px(0.) {
+                let mut offset = handle.offset();
+                offset.y += delta;
+                handle.set_offset(offset);
+                w.refresh();
+            }
+        })
+}
+
 /// The shape and behavior of every button. GPUI allows one hover style for each element, so
 /// [`button`] and [`primary`] each add their own.
 fn hit(
@@ -85,6 +144,7 @@ fn hit(
 ) -> Stateful<Div> {
     let label = label.into();
     let base = row()
+        .when(enabled, focus_target)
         .id(id)
         .role(Aria::Button)
         .aria_label(label)
@@ -438,9 +498,7 @@ impl<P: Port> Render for WorkingPage<P> {
         });
         if let Some(work) = active {
             pane = pane.child(work).child(
-                column()
-                    .id("dock")
-                    .overflow_y_scroll()
+                scrolling(column().id("dock"), &self.here.dock)
                     .flex_none()
                     .max_h(viewport.height * 0.46)
                     .border_t_1()
@@ -460,9 +518,7 @@ impl<P: Port> Render for WorkingPage<P> {
                 (f32::from(viewport.height) * 0.39 - 124.).max(18.)
             };
             pane = pane.child(
-                column()
-                    .id("opening")
-                    .overflow_y_scroll()
+                scrolling(column().id("opening"), &self.here.dock)
                     .min_h_0()
                     .flex_1()
                     .items_center()
@@ -543,7 +599,24 @@ impl<P: Port> WorkingPage<P> {
                     cx.listener(|p, _, w, cx| p.show(Some(Sheet::Work), w, cx)),
                 )
                 .aria_keyshortcuts("Meta+K")
-                .tooltip(tip("Search work   ⌘K")),
+                .aria_description(format!("Needs you · {}", self.waiting))
+                .tooltip(tip(format!(
+                    "Search work   ⌘K · Needs you · {}",
+                    self.waiting
+                )))
+                .when(self.waiting > 0, |s| {
+                    s.relative().child(
+                        div()
+                            .absolute()
+                            .right(px(1.))
+                            .top(px(2.))
+                            .size(px(8.))
+                            .rounded(px(4.))
+                            .bg(rgb(YELLOW))
+                            .border_1()
+                            .border_color(rgb(INK)),
+                    )
+                }),
             );
             if self.can_show_files(model) {
                 line = line.child(
@@ -771,6 +844,7 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 w.focus_next(cx);
             }
+            reveal_focus(w, cx);
         } else if key == "escape" && self.recording.is_some() {
             self.stop_recording();
         } else if key == "escape" && self.sheet.is_some() {
@@ -785,6 +859,7 @@ impl<P: Port> WorkingPage<P> {
                     Microphone::Ready => self.start_recording(hold, w, cx),
                     Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
                         self.here.details_open = true;
+                        self.here.dock.scroll_to_bottom();
                         if reason.trim().is_empty() {
                             self.here.message = Some("Dictation is unavailable.".into());
                         }
@@ -804,7 +879,10 @@ impl<P: Port> WorkingPage<P> {
                         self.show_files(w, cx);
                     }
                 }
-                "l" if !self.here.draft.oversized() => self.editor.focus(w, cx),
+                "l" if !self.here.draft.oversized() => {
+                    self.editor.focus(w, cx);
+                    reveal_focus(w, cx);
+                }
                 "n" => self.go(None, w, cx),
                 "b" if w.viewport_size().width >= px(RAIL_MIN) => self.toggle_rail(w, cx),
                 "[" | "]" => self.travel(key == "[", w, cx),
@@ -819,9 +897,13 @@ impl<P: Port> WorkingPage<P> {
                 return;
             }
             match key {
-                "up" => self.rail_cursor = self.rail_cursor.saturating_sub(1),
-                "down" => self.rail_cursor = (self.rail_cursor + 1).min(count - 1),
                 "enter" if !e.is_held && self.rail_focus.is_focused(w) => self.open_result(w, cx),
+                _ if self.rail_focus.is_focused(w) || matches!(key, "up" | "down") => {
+                    let Some(next) = workspace::move_cursor(key, self.rail_cursor, count) else {
+                        return;
+                    };
+                    self.rail_cursor = next;
+                }
                 _ => return,
             }
             self.rail
@@ -917,6 +999,8 @@ impl<P: Port> WorkingPage<P> {
                     )
             })
             .when(sheet, |s| s.child(self.search.element()));
+        let active_new = !sheet && self.key.is_none() && self.files.is_none();
+        let active_files = self.files.is_some();
         let mut nav = column().gap(px(2.)).p(px(8.)).flex_none().child(
             hit(
                 "new",
@@ -928,10 +1012,8 @@ impl<P: Port> WorkingPage<P> {
             .justify_start()
             .h(px(34.))
             .gap(px(10.))
-            .when(!sheet && self.key.is_none() && self.files.is_none(), |s| {
-                s.bg(rgb(SELECTED))
-            })
-            .hover(|s| s.bg(rgb(HOVER)))
+            .when(active_new, |s| s.bg(rgb(SELECTED)))
+            .hover(move |s| s.bg(rgb(if active_new { SELECTED_HOVER } else { HOVER })))
             .child(icon(Glyph::New))
             .child("New work")
             .child(div().flex_1())
@@ -968,8 +1050,8 @@ impl<P: Port> WorkingPage<P> {
                 .justify_start()
                 .h(px(34.))
                 .gap(px(10.))
-                .when(self.files.is_some(), |s| s.bg(rgb(SELECTED)))
-                .hover(|s| s.bg(rgb(HOVER)))
+                .when(active_files, |s| s.bg(rgb(SELECTED)))
+                .hover(move |s| s.bg(rgb(if active_files { SELECTED_HOVER } else { HOVER })))
                 .child(icon(Glyph::File))
                 .child("Open files")
                 .child(div().flex_1())
@@ -998,7 +1080,7 @@ impl<P: Port> WorkingPage<P> {
             .h(px(34.))
             .gap(px(10.))
             .when(filtering, |s| s.bg(rgb(SELECTED)))
-            .hover(|s| s.bg(rgb(HOVER)))
+            .hover(move |s| s.bg(rgb(if filtering { SELECTED_HOVER } else { HOVER })))
             .child(icon(Glyph::Inbox))
             .child(prompt)
             .child(div().flex_1())
@@ -1068,6 +1150,9 @@ impl<P: Port> WorkingPage<P> {
                                 let model = live.model();
                                 let searching = sheet && page.search.focused(w, cx);
                                 let choosing = page.rail_focus.is_focused(w) || searching;
+                                // Uniform list rows lay out as independent roots. Give the
+                                // row its actual viewport width before the text is measured.
+                                let width = page.rail.0.borrow().last_item_size.map(|s| s.item.width);
                                 range
                                     .filter_map(|ix| {
                                         let task = page.rail_task(model, ix)?;
@@ -1090,6 +1175,8 @@ impl<P: Port> WorkingPage<P> {
                                         Some(
                                             row()
                                                 .id(format!("task-{id}"))
+                                                .debug_selector(|| format!("task-{id}"))
+                                                .when_some(width, |s, width| s.w(width))
                                                 .h(px(54.))
                                                 .gap(px(8.))
                                                 .role(Aria::ListItem)
@@ -1112,7 +1199,7 @@ impl<P: Port> WorkingPage<P> {
                                                 })
                                                 .cursor_pointer()
                                                 .tooltip(tip(title.to_owned()))
-                                                .hover(|s| s.bg(rgb(HOVER)))
+                                                .hover(move |s| s.bg(rgb(if active { SELECTED_HOVER } else { HOVER })))
                                                 .child(phase_icon(task))
                                                 .child(
                                                     column()
@@ -1120,7 +1207,9 @@ impl<P: Port> WorkingPage<P> {
                                                         .gap(px(1.))
                                                         .child(
                                                             div()
+                                                                .w_full()
                                                                 .truncate()
+                                                                .text_ellipsis_middle()
                                                                 .text_size(px(13.))
                                                                 .line_height(px(18.))
                                                                 .font_weight(FontWeight::MEDIUM)
@@ -1128,7 +1217,9 @@ impl<P: Port> WorkingPage<P> {
                                                         )
                                                         .child(
                                                             small()
+                                                                .w_full()
                                                                 .truncate()
+                                                                .text_ellipsis_middle()
                                                                 .text_size(px(12.))
                                                                 .line_height(px(17.))
                                                                 .child(detail),
@@ -1355,8 +1446,9 @@ impl<P: Port> WorkingPage<P> {
                 let ready = mic == Microphone::NeedsPermission;
                 body = body
                     .child(div().text_size(px(16.)).line_height(px(25.)).child(words(
-                        "Audio stays on this device. Your words appear in the draft for editing.",
+                        "Audio stays on this device. Dictation edits your draft. Voice shortcuts only show information.",
                     )))
+                    .child(note(voice::HELP))
                     .child(note(format!(
                         "After allowing access, hold F8 to speak or press {} to start and stop dictation.",
                         dictation_toggle(cx)
@@ -1379,15 +1471,13 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Work => {}
         }
         frame.child(
-            column()
-                .id("sheet")
+            scrolling(column().id("sheet"), &self.dialog)
                 .role(Aria::Dialog)
                 .aria_label(title)
                 .w_full()
                 .flex_1()
                 .min_h_0()
                 .items_center()
-                .overflow_y_scroll()
                 .px(px(18.))
                 .py(px(24.))
                 .child(body.flex_none()),
@@ -1516,7 +1606,7 @@ impl<P: Port> WorkingPage<P> {
                 Microphone::Ready => (
                     "Dictate",
                     true,
-                    "Click to dictate or hold F8. Review the draft before sending.",
+                    "Click to dictate or hold F8. Try “Smithers, what needs me?”",
                 ),
                 Microphone::Requesting => {
                     ("Requesting…", false, "Waiting for microphone permission.")
@@ -1647,6 +1737,7 @@ impl<P: Port> WorkingPage<P> {
                 "Dictate on this device · Hold F8 or toggle with {} · Esc finishes",
                 dictation_toggle(cx)
             ));
+            details.push(voice::HELP.into());
         }
         let open = self.here.details_open;
         let mut line = row().gap(px(4.)).justify_between();
@@ -1659,9 +1750,15 @@ impl<P: Port> WorkingPage<P> {
                 true,
                 cx.listener(|p, _, _, cx| {
                     p.here.details_open = !p.here.details_open;
+                    if p.here.details_open {
+                        p.here.dock.scroll_to_bottom();
+                    } else {
+                        p.here.dock.set_offset(Default::default());
+                    }
                     cx.notify();
                 }),
             )
+            .debug_selector(|| "request-details".into())
             .aria_expanded(open)
             .aria_description(full.clone())
             .tooltip(tip(full))
@@ -1714,7 +1811,10 @@ impl<P: Port> WorkingPage<P> {
                             "edit-request",
                             format!("r{revision} · Full instruction"),
                             true,
-                            cx.listener(|p, _, w, cx| p.editor.focus(w, cx)),
+                            cx.listener(|p, _, w, cx| {
+                                p.editor.focus(w, cx);
+                                reveal_focus(w, cx);
+                            }),
                         )
                         .h(px(25.))
                         .px(px(4.))
@@ -1748,6 +1848,8 @@ impl<P: Port> WorkingPage<P> {
         if open && !details.is_empty() {
             panel = panel.child(
                 column()
+                    .debug_selector(|| "request-hints".into())
+                    .flex_none()
                     .gap(px(3.))
                     .px(px(10.))
                     .py(px(7.))
@@ -1812,6 +1914,9 @@ impl<P: Port> WorkingPage<P> {
             if let Some(reference) = &draft.line {
                 body = body.child(self.reference(reference, task, cx));
             }
+        }
+        if let Some(receipt) = self.voice_receipt(model, narrow, cx) {
+            body = body.child(receipt);
         }
         if let Some(transcript) = &self.here.transcript {
             body = body.child(
@@ -1952,7 +2057,7 @@ impl<P: Port> WorkingPage<P> {
             .bg(rgb(SHEET))
             .border_1()
             .border_color(rgb(if self.recording.is_some() { RED } else { EDGE }))
-            .child(self.editor.element());
+            .child(focus_target(div()).child(self.editor.element()));
         if self
             .here
             .checklist_added

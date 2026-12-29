@@ -145,6 +145,13 @@ export function phaseName(task) {
   return phases[task.phase] || "Status unavailable"
 }
 
+// A withdrawn worker can still be running. Earlier cancellation codes do
+// not establish the outcome of the outstanding stop request.
+export function taskProblem(task) {
+  if (task.phase === "stopping" && ["aborted", "cancelled"].includes(task.problem)) return null
+  return task.problem ? problemOf(task.problem) : null
+}
+
 /** The sentence for a host code. A newer host may send a code that this page does not know. */
 export function problemOf(code) {
   return Object.hasOwn(problems, code) ? problems[code] :
@@ -153,17 +160,22 @@ export function problemOf(code) {
 
 /** The task row names one problem. Only work without a change needs the advice about sending it again. */
 function problemText(task) {
-  if (!task.problem) return ""
-  const { what, next } = problemOf(task.problem)
+  const problem = taskProblem(task)
+  if (!problem) return ""
+  const { what, next } = problem
   return task.blocked === null || task.blocked === "no_candidate" ? `${what} ${next}` : what
 }
 
 function blocker(task) {
+  // The host blocks branch creation as soon as a stop is requested. Only
+  // its phase tells us when the outstanding workers have finished.
+  if (task.phase === "stopping") return task.runs.length === 1 ?
+    "Waiting for the worker to stop." : "Waiting for workers to stop."
   const explanations = {
     outcome_unknown: "Studio is checking what happened. New work can start when the check ends.",
     busy: task.runs.some(run => run.withdrawn) ?
       "Earlier workers have not confirmed they stopped. Branch creation is on hold." : "",
-    stopped: "Work was stopped. Edit the request to start a new revision.",
+    stopped: task.phase === "stopped" ? "Work was stopped. Edit the request to start a new revision." : "",
     no_candidate: task.phase === "failed" && !task.problem ? "The work ended without a change. Send the request again." : "",
     proof_failed: "Required evidence failed. Inspect the results and recheck or revise the request.",
     proof_missing: "Required evidence is incomplete. Recheck the missing results.",
@@ -203,6 +215,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   viewport.tabIndex = 0
   viewport.setAttribute("role", "region")
   viewport.setAttribute("aria-label", label)
+  const pan = isDiff ? patchScroll(viewport, tools) : null
   const excerpt = node("code")
   const include = button("Include line in request", () => {
     if (!disposed && allowQuote && selected) onQuote(selected.number, selected.text)
@@ -367,6 +380,9 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
       const path = files[file].path
       const compact = lines.filter(item => !redundantHeader(item, path))
       const visible = saved.exact || !compact.length ? lines : compact
+      block.classList.toggle("short-numbers", visible.every(item =>
+        saved.exact || (!item.before && !item.after) ? item.number < 1_000_000 :
+          item.before.length <= 3 && item.after.length <= 3))
       exact.hidden = !path
       exact.setAttribute("aria-pressed", String(saved.exact))
       const hasSelection = visible.some(item => item.number === selected?.number)
@@ -421,6 +437,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     const left = restore ? saved.left : 0
     viewport.scrollTop = top
     viewport.scrollLeft = left
+    pan?.watch(block)
     if (isDiff) choose(selected)
   }
 
@@ -547,9 +564,49 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     dispose() {
       remember()
       disposed = true
+      pan?.dispose()
       generation++
       content = null
       details.ontoggle = null
+    }
+  }
+}
+
+// Keep the scroll direction discoverable even with overlay scrollbars. On
+// multi-file patches the left and right keys already switch files.
+function patchScroll(viewport, tools) {
+  const step = direction => {
+    const gutter = viewport.querySelector(".gutter")?.offsetWidth ?? 0
+    viewport.scrollLeft += direction * Math.max(44, viewport.clientWidth - gutter - 32)
+    update()
+  }
+  const left = button("Scroll left", () => step(-1), "quiet small", "back")
+  const right = button("Scroll right", () => step(1), "quiet small", "forward")
+  for (const control of [left, right]) {
+    control.title = control.lastChild.textContent
+    control.lastChild.className = "sr"
+  }
+  const controls = node("div", "patch-scroll", left, node("span", "meta", "Scroll"), right)
+  tools.append(controls)
+  controls.hidden = true
+  function update() {
+    const end = viewport.scrollWidth - viewport.clientWidth
+    controls.hidden = end <= 1
+    left.disabled = viewport.scrollLeft <= 1
+    right.disabled = viewport.scrollLeft >= end - 1
+  }
+  const sizes = new ResizeObserver(update)
+  viewport.onscroll = update
+  return {
+    watch(block) {
+      sizes.disconnect()
+      sizes.observe(viewport)
+      sizes.observe(block)
+      update()
+    },
+    dispose() {
+      sizes.disconnect()
+      viewport.onscroll = null
     }
   }
 }
@@ -1079,10 +1136,11 @@ export function createReview(article, port, actions) {
     put(phase, phaseName(task))
     put(assigned, `Assigned · ${task.plan.route.id}`)
     state.dataset.phase = task.phase
-    const ack = task.workersUpdated ? `Workers updated · r${task.revision}` :
+    const ack = ["stopping", "stopped"].includes(task.phase) ? "" :
+      task.workersUpdated ? `Workers updated · r${task.revision}` :
       task.stopRequested || task.phase === "failed" ? `No worker acknowledgement for r${task.revision}` :
       `Worker acknowledgement pending · r${task.revision}`
-    put(acknowledgement, ack)
+    message(acknowledgement, ack)
     renderNote()
     message(problem, problemText(task))
     message(blocked, blocker(task))
@@ -1090,7 +1148,7 @@ export function createReview(article, port, actions) {
     const stampKey = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}`
     if (lastStatus !== stampKey && !flags.stale) {
       lastStatus = stampKey
-      actions.announce(`${phaseName(task)}. ${ack}. ${problemText(task)} ${blocker(task)}`)
+      actions.announce([phaseName(task) + ".", ack && ack + ".", problemText(task), blocker(task)].filter(Boolean).join(" "))
     }
     renderActivity()
     change.hidden = proofSection.hidden = !task.candidate
@@ -1124,6 +1182,8 @@ export function createReview(article, port, actions) {
   return {
     update,
     handleKey,
+    focusPanel,
+    get focused() { return Boolean(focus) },
     remember,
     dispose() {
       decision?.close()

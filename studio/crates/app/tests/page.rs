@@ -279,7 +279,8 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
         "Local branch created · r1",
         &applied.branch,
         &applied.commit,
-        "Passed",
+        "No new merge markers",
+        "Model review passed",
     ] {
         assert!(page.contains(words), "no {words:?} in:\n{page}");
     }
@@ -1074,5 +1075,119 @@ fn a_committed_checklist_only_appends_reviewed_steps_to_the_current_draft(cx: &m
     assert!(!app.page().contains("Checklist added to draft"));
     assert_eq!(place.prompts(), 0);
     assert!(app.live.borrow().model().tasks().is_empty());
+    assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn spoken_navigation_keeps_the_correction_and_never_submits_it(cx: &mut TestAppContext) {
+    use studio_ui::Microphone;
+
+    fn wait(app: &mut App, ready: impl Fn(&mut App) -> bool) {
+        let until = Instant::now() + Duration::from_secs(12);
+        while !ready(app) {
+            assert!(Instant::now() < until, "voice navigation:\n{}", app.page());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let place = Place::new("voice-views");
+    let before = place.untouched();
+    let helper = place.root.join("StudioDictation");
+    let script = r#"#!/bin/sh
+case $1 in
+  probe) echo '{"type":"ready"}' ;;
+  listen)
+    echo '{"type":"listening"}'
+    echo '{"type":"partial","text":"Smithers, open files."}'
+    dd bs=1 count=1 2>/dev/null >/dev/null
+    echo '{"type":"ending"}'
+    cat "$0.final" ;;
+esac
+"#;
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut app = App::with_voice(place.host(0), Some(helper), cx);
+    app.ready();
+    app.until("scripted microphone", |live| {
+        live.microphone() == Microphone::Ready
+    });
+    app.start(REQUEST);
+    app.arrive(Phase::Review);
+    app.reach("Focus changes");
+    let (toggle, focus) = if app.cx.update(|_, cx| cx.platform_info().is_mac()) {
+        ("cmd-shift-m", "cmd-l")
+    } else {
+        ("ctrl-shift-m", "ctrl-l")
+    };
+    let begin = |app: &mut App, text: &str| {
+        let line = serde_json::json!({"type":"final", "text":text});
+        fs::write(
+            place.root.join("StudioDictation.final"),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        app.press(toggle);
+        wait(app, |a| a.page().contains("Smithers, open files."));
+        assert!(!app.page().contains("Matching files"));
+    };
+    let ask = |app: &mut App, text: &str| {
+        begin(app, text);
+        app.press(toggle);
+        wait(app, |a| {
+            a.controls()
+                .iter()
+                .any(|c| c.role == "Status" && c.label.contains(text))
+        });
+        assert_eq!(app.text(), REQUEST);
+    };
+
+    // The same selected character is still the target after three voice actions.
+    app.press(focus);
+    app.press("cmd-a");
+    app.press("right");
+    app.press("shift-left");
+    ask(&mut app, "Smithers, show changes.");
+    assert!(app.page().contains("Back to previous view"));
+    assert!(app.page().contains("Exact patch"));
+    ask(&mut app, "Smithers, show evidence.");
+    assert!(app.page().contains("View log for merge-markers"));
+    ask(&mut app, "Smithers, go back.");
+    assert!(app.page().contains("Focus changes"));
+    app.choose("Insert as text");
+    assert_eq!(
+        app.text(),
+        format!("{}Smithers, go back.", &REQUEST[..REQUEST.len() - 1])
+    );
+    app.press("cmd-z");
+    assert_eq!(app.text(), REQUEST);
+
+    // A final following an edit stays a suggestion. Even the literal shortcut
+    // can be inserted for review without opening a file or updating the task.
+    begin(&mut app, "Smithers, open files.");
+    app.cx.simulate_input("8");
+    let correction = app.text();
+    assert_ne!(correction, REQUEST);
+    app.press(toggle);
+    wait(&mut app, |a| a.page().contains("Insert transcript"));
+    assert!(!app.page().contains("Matching files"));
+    assert_eq!(app.text(), correction);
+    app.choose("Insert transcript");
+    assert!(app.text().contains("Smithers, open files."));
+    app.press("cmd-z");
+    assert_eq!(app.text(), correction);
+
+    // This phrase deliberately has no voice action.
+    begin(&mut app, "Smithers, create a branch.");
+    app.press(toggle);
+    wait(&mut app, |a| {
+        a.text().contains("Smithers, create a branch.")
+    });
+    let task = app.task().unwrap();
+    assert_eq!(
+        (task.revision, task.phase, task.text.as_str()),
+        (1, Phase::Review, REQUEST)
+    );
+    assert_eq!(place.prompts(), 2);
+    assert_eq!(place.branches(), "main");
     assert_eq!(place.untouched(), before);
 }

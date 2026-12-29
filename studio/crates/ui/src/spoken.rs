@@ -32,6 +32,7 @@ enum Summary {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Checks {
+    default_pair: bool,
     total: usize,
     passed: usize,
     changed: usize,
@@ -40,7 +41,10 @@ struct Checks {
 
 impl Checks {
     fn for_task(task: &Task) -> Self {
-        let mut counts = Self::default();
+        let mut counts = Self {
+            default_pair: review::default_pair_passed(task),
+            ..Self::default()
+        };
         for proof in &task.proofs {
             if proof.kind != ProofKind::Check {
                 continue;
@@ -57,6 +61,9 @@ impl Checks {
     }
 
     fn sentence(self) -> String {
+        if self.default_pair {
+            return " No new merge markers. Model review passed.".into();
+        }
         if self.failed > 0 {
             return if self.failed == 1 {
                 " One required check failed.".into()
@@ -179,7 +186,12 @@ impl<P: Port> WorkingPage<P> {
         Summary::read(model, task)
     }
 
-    /// Called only from an activation of the speaker or its keyboard shortcut.
+    /// The same local answer remains visible with the speaker disabled.
+    pub(super) fn status_words(&self, model: &Model) -> String {
+        self.spoken_summary(model).words()
+    }
+
+    /// Called only by a speaker activation, keyboard shortcut or explicit voice request.
     pub(super) fn toggle_status(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.reading.is_some() {
             self.silence();
@@ -187,6 +199,7 @@ impl<P: Port> WorkingPage<P> {
             return;
         }
         if !w.is_window_active()
+            || !w.is_visible()
             || self.recording.is_some()
             || !matches!(self.sheet, None | Some(Sheet::Work))
             || self.editor.marked(cx)

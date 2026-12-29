@@ -413,3 +413,198 @@ fn closing_the_page_stops_playback(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(f.port.borrow().actions.last(), Some(&Action::Silence));
 }
+
+const REQUEST: &str = "Turn spaces into hyphens in title slugs. Trim both ends and replace runs of whitespace with a single hyphen.";
+
+fn built_in_pair(id: &str) -> Row {
+    let mut row = task(id, "review");
+    row.row.insert("text".into(), REQUEST.into());
+    row.row.insert("decision".into(), Default::default());
+    row.row.insert(
+        "branch".into(),
+        "smithers/turn-spaces-into-hyphens-in-title-slugs-r1".into(),
+    );
+    let plan = row.row.get_mut("plan").unwrap();
+    let route = plan["route"].clone();
+    let required = plan["requirements"].as_array_mut().unwrap();
+    required[0]["id"] = "merge-markers".into();
+    let mut review = required[0].clone();
+    review["kind"] = "review".into();
+    review["id"] = "model-review".into();
+    review["route"] = route;
+    required.push(review);
+    let proofs = row.row.get_mut("proofs").unwrap().as_array_mut().unwrap();
+    proofs[0]["id"] = "merge-markers".into();
+    let mut review = proofs[0].clone();
+    review["kind"] = "review".into();
+    review["id"] = "model-review".into();
+    proofs.push(review);
+    row.row.get_mut("evidence").unwrap()["reviews"] = 1.into();
+    row
+}
+
+#[gpui::test]
+fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, live(vec![built_in_pair("a")]));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    for width in [1280., 390.] {
+        cx.simulate_resize(gpui::size(px(width), px(544.)));
+        let tree = accessible(cx);
+        assert!(tree.contains("No new merge markers · Model review passed"));
+        assert!(!tree.contains("Passed · 1 check") && !tree.contains("Passed 2/2"));
+    }
+    press(cx, "shift-f8");
+    let id = f.playing(cx).unwrap();
+    assert_eq!(
+        f.port.borrow().actions,
+        [Action::Read(
+            id,
+            "This task needs review. No new merge markers. Model review passed.".into()
+        )]
+    );
+    let port = f.port.borrow();
+    let task = port.model.task("a").unwrap();
+    let detail = review::summary(task);
+    assert!(detail.contains("1 of 1 check passed unchanged"));
+    assert!(detail.contains("1 review passed"));
+    for verdict in [None, Some(Verdict::Failed), Some(Verdict::Consistent)] {
+        let mut other = task.clone();
+        other.proofs[1].verdict = verdict;
+        assert!(!review::default_pair_passed(&other));
+        assert!(
+            !Checks::for_task(&other)
+                .sentence()
+                .contains("Model review passed")
+        );
+    }
+    let mut other = task.clone();
+    other.proofs[0].id = "private-check".into();
+    assert!(!review::default_pair_passed(&other));
+    assert_eq!(
+        Checks::for_task(&other).sentence(),
+        " One required check passed."
+    );
+}
+
+#[gpui::test]
+fn rail_preserves_full_titles_and_keyboard_endpoints(cx: &mut TestAppContext) {
+    let mut second = built_in_pair("b");
+    let other = REQUEST.replace("single hyphen.", "single underscore.");
+    second.row.insert("text".into(), other.clone().into());
+    let (f, cx) = Fixture::mount(cx, live(vec![built_in_pair("a"), second]));
+    cx.simulate_resize(gpui::size(px(1280.), px(810.)));
+    f.page.update_in(cx, |p, w, cx| w.focus(&p.rail_focus, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains(REQUEST) && tree.contains(&other));
+    for (key, index) in [("end", 1), ("home", 0), ("pagedown", 1), ("pageup", 0)] {
+        press(cx, key);
+        assert_eq!(f.page.update(cx, |p, _| p.rail_cursor), index);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let row = cx.debug_bounds("task-a").unwrap();
+        let width = f.page.update(cx, |p, _| {
+            p.rail.0.borrow().last_item_size.unwrap().item.width
+        });
+        assert!(row.size.width <= width && row.right() < px(236.));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn reverse_tab_reveals_clipped_controls_and_hints_in_small_window(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, live(vec![built_in_pair("a")]));
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    f.event(cx, Event::Text {
+        ticket: 1,
+        result: Ok("diff --git a/slug.ts b/slug.ts\n--- a/slug.ts\n+++ b/slug.ts\n@@ -1 +1 @@\n-old\n+new\n".into()),
+    });
+    assert!(accessible(cx).contains("Focus changes"));
+    let surface = f.page.update(cx, |p, _| p.here.surface.clone());
+    let before = cx.debug_bounds("focus-change").unwrap();
+    assert!(before.bottom() > surface.bounds().bottom());
+    for _ in 0..4 {
+        press(cx, "shift-tab");
+        cx.run_until_parked();
+    }
+    let after = cx.debug_bounds("focus-change").unwrap();
+    assert!(after.top() >= surface.bounds().top() && after.bottom() <= surface.bounds().bottom());
+    assert!(surface.offset().y < px(0.));
+    // The details disclosure lives in a different scroll panel from the diff.
+    let button = cx.debug_bounds("request-details").unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    let hints = cx.debug_bounds("request-hints").unwrap();
+    let dock = f.page.update(cx, |p, _| p.here.dock.bounds());
+    assert!(hints.top() >= dock.top() && hints.bottom() <= dock.bottom());
+}
+
+#[gpui::test]
+fn local_voice_answers_keep_task_labels_out_of_audio_and_stop_when_hidden(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, live(vec![task("t1", "working"), task("t2", "review")]));
+    f.event(cx, Event::Updated);
+    let begin = |cx: &mut VisualTestContext| {
+        press(cx, "f8");
+        let id = f
+            .page
+            .update(cx, |page, _| page.recording.as_ref().unwrap().id);
+        f.event(
+            cx,
+            Event::Speech {
+                id,
+                event: Speech::Listening,
+            },
+        );
+        id
+    };
+    let ask = |cx: &mut VisualTestContext, id, text: &str| {
+        f.event(
+            cx,
+            Event::Speech {
+                id,
+                event: Speech::Final(text.into()),
+            },
+        );
+    };
+
+    let id = begin(cx);
+    ask(cx, id, "Smithers, what needs me?");
+    assert!(accessible(cx).contains("smithers/private-branch"));
+    assert!(
+        f.page
+            .update(cx, |page, _| page.key.is_none() && !page.needs_you)
+    );
+    assert!(f.playing(cx).is_none());
+
+    let id = begin(cx);
+    ask(cx, id, "Smithers, what's the status?");
+    let answer = "One task needs your attention. One task is in progress.";
+    assert!(accessible(cx).contains(answer));
+    assert_eq!(
+        f.port.borrow().actions.last(),
+        Some(&Action::Read(f.playing(cx).unwrap(), answer.into()))
+    );
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    assert!(f.playing(cx).is_none());
+    assert_eq!(f.port.borrow().actions.last(), Some(&Action::Silence));
+
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.update(|w, _| w.activate_window());
+    let id = begin(cx);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    ask(cx, id, "Smithers, what's the status?");
+    assert!(f.page.update(cx, |page, _| page.here.transcript.is_some()));
+    assert_eq!(
+        f.port
+            .borrow()
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::Read(..)))
+            .count(),
+        1
+    );
+}
