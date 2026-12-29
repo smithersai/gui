@@ -22,6 +22,14 @@ Studio is a voice-first coding workspace in development beside the existing Smit
 
 Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
 
+## Voice and local drafts
+
+You can start with **Open a draft** before choosing a project or signing in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
+
+Press **⇧F8** or choose **Read status** to hear what needs attention. **Esc** stops playback and leaves running tasks alone. Studio speaks a short status and counts using the Mac’s speech service. The browser needs an English voice it identifies as local. Requests, file names, source text and model replies stay out of the spoken summary.
+
+On the Mac, long source references shorten while you read. Editing and copying use the full commit and line reference.
+
 ## Run the host
 
 You need macOS 27 or Linux, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. On Linux, Git must be at `/usr/bin/git` and `/bin/ps` must be the one from procps. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.

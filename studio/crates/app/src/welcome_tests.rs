@@ -41,7 +41,7 @@ fn a_malformed_login_never_means_use_a_default_account() {
 
 fn setup_window(
     cx: &mut TestAppContext,
-) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<()>) {
+) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<Entry>) {
     let (send, receive) = async_channel::bounded(1);
     let (view, cx) = cx.add_window_view(|w, cx| Welcome::new(PathBuf::new(), send, w, cx));
     (view, cx, receive)
@@ -126,8 +126,10 @@ fn skipping_setup_preserves_the_window_and_creates_no_settings(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1);
     let id = cx.windows()[0].window_id();
-    let setup = WindowHandle::<Welcome>::new(id);
-    setup.update(cx, |page, _, _| page.enter()).unwrap();
+    let mut visual = VisualTestContext::from_window(cx.windows()[0], cx);
+    visual.simulate_accessibility_activation();
+    visual.update(|w, _| w.activate_window());
+    activate(&mut visual, "Open a draft");
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1);
     let page = WindowHandle::<WorkingPage<Live>>::new(id);
@@ -193,4 +195,128 @@ fn named_claude_profile_is_explicit_and_bound_to_the_review(cx: &mut TestAppCont
         assert!(page.login.is_none() && page.claude_profile.is_none());
     });
     assert!(receive.is_empty());
+}
+
+fn controls(cx: &mut VisualTestContext) -> serde_json::Value {
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let json = cx.update(|w, _| w.debug_a11y_tree_json()).unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
+fn activate(cx: &mut VisualTestContext, label: &str) {
+    let count = controls(cx)["nodes"].as_object().unwrap().len();
+    for _ in 0..=count {
+        let tree = controls(cx);
+        if let Some(focus) = tree["gpui_focus"].as_str() {
+            let item = &tree["nodes"][focus]["aria"];
+            if item["role"] == "Button" && item["label"] == label {
+                press(cx, "enter");
+                return;
+            }
+        }
+        press(cx, "tab");
+    }
+    panic!("Could not reach {label} by keyboard");
+}
+
+fn check_local_draft(cx: &mut VisualTestContext, value: &str) {
+    let tree = controls(cx);
+    let content = tree.to_string();
+    let nodes = tree["nodes"].as_object().unwrap();
+    let field = nodes
+        .values()
+        .find(|node| node["aria"]["role"] == "MultilineTextInput")
+        .unwrap();
+    assert_eq!(field["aria"]["value"], value);
+    assert!(nodes.values().any(|n| n["aria"]["label"] == "Set up"));
+    for hidden in [
+        "Reconnect",
+        "Offline",
+        "init --repo",
+        "Copy command",
+        "No repositories listed",
+        "Welcome to Smithers",
+    ] {
+        assert!(!content.contains(hidden), "Local draft displayed {hidden}");
+    }
+}
+
+#[gpui::test]
+fn skip_type_return_to_setup_and_cancel_preserves_the_draft(cx: &mut TestAppContext) {
+    use studio_app::{Host, Limits, Program};
+
+    cx.executor().allow_parking();
+    let home = std::env::temp_dir().join(format!("studio-return-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    let host = Host {
+        home: home.clone(),
+        program: Some(Program {
+            bun: home.join("unused-bun"),
+            entry: home.join("unused-host"),
+        }),
+    };
+    let (live, inbox) = Live::open(host, home.join("app"), None, Limits::HELPER).unwrap();
+    let port = Rc::new(RefCell::new(live));
+    let running = cx.update(|cx| open(cx, home.clone(), port.clone(), inbox));
+    cx.run_until_parked();
+    let window = cx.windows()[0];
+    let setup = WindowHandle::<Welcome>::new(window.window_id());
+    // Skip from the account page. No client or repository inspection is run.
+    setup
+        .update(cx, |page, w, cx| {
+            page.plan = Some(Plan {
+                repository: "/example".into(),
+                folders: vec!["src/".into()],
+                author_name: "Example".into(),
+                author_email: "test@example.com".into(),
+                claude: None,
+                codex: None,
+            });
+            page.reset_focus(w, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_accessibility_activation();
+    visual.update(|w, _| w.activate_window());
+    let visual = &mut visual;
+    activate(visual, "Skip setup");
+    let page = WindowHandle::<WorkingPage<Live>>::new(window.window_id());
+    let original = page.root(cx).unwrap();
+    visual.simulate_input("DraftX");
+    press(visual, "left");
+    check_local_draft(visual, "DraftX");
+
+    let open = if visual.update(|_, cx| cx.platform_info().is_mac()) {
+        "cmd-o"
+    } else {
+        "ctrl-o"
+    };
+    press(visual, open);
+    let setup = controls(visual).to_string();
+    assert!(setup.contains("Welcome to Smithers"));
+    assert!(!setup.contains("MultilineTextInput"));
+    press(visual, "enter");
+    assert!(visual.did_prompt_for_paths());
+    visual.simulate_path_prompt_response(|_| None);
+    visual.run_until_parked();
+    press(visual, "escape");
+    check_local_draft(visual, "DraftX");
+    // Proves the caret and the native input handler returned to the same editor.
+    visual.simulate_input("!");
+    check_local_draft(visual, "Draft!X");
+    for button in ["Choose repository", "Set up models", "Set up"] {
+        activate(visual, button);
+        assert!(controls(visual).to_string().contains("Welcome to Smithers"));
+        activate(visual, "Back to draft");
+        check_local_draft(visual, "Draft!X");
+    }
+    assert_eq!(page.root(cx).unwrap().entity_id(), original.entity_id());
+    assert_eq!(cx.windows().len(), 1);
+    assert!(!home.join("settings.json").exists());
+    assert!(!home.join("run").exists());
+    port.borrow_mut().close();
+    page.update(cx, |_, w, _| w.remove_window()).unwrap();
+    drop(running);
+    std::fs::remove_dir_all(home).unwrap();
 }

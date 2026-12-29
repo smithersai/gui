@@ -150,7 +150,7 @@ pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
 }
 
 /// The next step is a person's.
-fn waits(task: &Task) -> bool {
+pub(super) fn waits(task: &Task) -> bool {
     use Phase::{Deciding, Failed, Review, Unknown};
     matches!(task.phase, Deciding | Failed | Unknown | Review)
 }
@@ -302,6 +302,10 @@ fn phase_icon(task: &Task) -> gpui::Svg {
 
 impl<P: Port> Render for WorkingPage<P> {
     fn render(&mut self, window: &mut Window, cx: &mut Cx<P>) -> impl IntoElement {
+        if let Some(setup) = self.setup_view() {
+            // No hidden editor shortcuts, focus targets or accessibility nodes.
+            return div().id("draft-setup").size_full().child(setup.clone());
+        }
         let live = self.port.borrow();
         let model = live.model();
         let viewport = window.viewport_size();
@@ -323,6 +327,9 @@ impl<P: Port> Render for WorkingPage<P> {
             .line_height(px(20.))
             .bg(rgb(PAPER))
             .text_color(rgb(INK))
+            .when(live.can_speak() || self.reading.is_some(), |s| {
+                s.capture_key_down(cx.listener(Self::status_keys))
+            })
             .on_key_down(cx.listener(Self::keys))
             .on_key_up(cx.listener(|page, ev: &KeyUpEvent, _, cx| {
                 if ev.keystroke.key == "f8" && page.recording.as_ref().is_some_and(|r| r.held) {
@@ -342,7 +349,7 @@ impl<P: Port> Render for WorkingPage<P> {
             .h_full()
             .gap_0()
             .child(self.header(model, available, rail, cx));
-        if !model.is_live() {
+        if self.local_draft.is_none() && !model.is_live() {
             let status = match model.status() {
                 Status::Syncing => "Syncing · Read only",
                 Status::Stale(_) => "Out of date · Read only",
@@ -419,6 +426,7 @@ impl<P: Port> Render for WorkingPage<P> {
             (_, Some(_)) => "Starting microphone",
             (Microphone::Ready, _) if self.here.transcript.is_none() => "Hold F8 to speak",
             (Microphone::NeedsPermission, _) => "Speak or type a request",
+            _ if self.local_draft.is_some() => "Local draft",
             _ => "New work",
         };
         let show_voice = matches!(mic, Microphone::Ready | Microphone::NeedsPermission);
@@ -672,7 +680,11 @@ impl<P: Port> WorkingPage<P> {
             },
             |r| r.name.as_str(),
         );
-        let model_label = format!("Models · {name}");
+        let model_label = if self.local_draft.is_some() {
+            "Set up models".to_owned()
+        } else {
+            format!("Models · {name}")
+        };
         let models = hit(
             "models",
             model_label.clone(),
@@ -784,6 +796,7 @@ impl<P: Port> WorkingPage<P> {
             // Consumed by the focused surface. Suppress the platform default below.
         } else if self.sheet.is_none() && m.secondary(cx) && !e.is_held && !m.alt && !m.shift {
             match key {
+                "o" if self.local_draft.is_some() => self.open_setup(w, cx),
                 "k" => self.show(Some(Sheet::Work), w, cx),
                 "p" => {
                     let supported = self.can_show_files(self.port.borrow().model());
@@ -1027,7 +1040,7 @@ impl<P: Port> WorkingPage<P> {
                 "No matching work"
             } else if filtering {
                 "Nothing needs your attention"
-            } else if model.is_live() {
+            } else if self.local_draft.is_some() || model.is_live() {
                 "No work yet"
             } else {
                 "No work loaded"
@@ -1111,7 +1124,7 @@ impl<P: Port> WorkingPage<P> {
                                                                 .text_size(px(13.))
                                                                 .line_height(px(18.))
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .child(title.to_owned()),
+                                                                .child(crate::files::compact_references(title).unwrap_or_else(|| title.to_owned())),
                                                         )
                                                         .child(
                                                             small()
@@ -1135,7 +1148,18 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
-        if !sheet {
+        if !sheet && self.local_draft.is_some() {
+            rail = rail.child(
+                row()
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(16.))
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .child(icon(Glyph::Device).text_color(rgb(DIM)))
+                    .child(note("Local draft").text_size(px(12.))),
+            );
+        } else if !sheet {
             let host = match model.status() {
                 Status::Syncing => "Connecting",
                 Status::Stale(_) => "Out of date",
@@ -1198,6 +1222,9 @@ impl<P: Port> WorkingPage<P> {
                 .justify_between()
                 .flex_wrap()
                 .child(heading(title).track_focus(&self.heading))
+                .when(matches!(sheet, Sheet::Work), |s| {
+                    s.child(div().flex_1()).children(self.speaker(cx))
+                })
                 .child(
                     button(
                         "close",
@@ -1364,6 +1391,66 @@ impl<P: Port> WorkingPage<P> {
                 .px(px(18.))
                 .py(px(24.))
                 .child(body.flex_none()),
+        )
+    }
+
+    /// One adjacent action for playback. Its accessible name, identity and
+    /// pointer action all switch together so a delayed stop cannot start audio.
+    fn speaker(&self, cx: &Cx<P>) -> Option<Stateful<Div>> {
+        let speaking = self.reading.is_some();
+        if !speaking && !self.port.borrow().can_speak() {
+            return None;
+        }
+        let enabled = self.recording.is_none();
+        let (id, label, glyph, hint) = if speaking {
+            (
+                "stop-speaking",
+                "Stop speaking",
+                Glyph::Stop,
+                "Stop speaking   Esc or Shift+F8",
+            )
+        } else {
+            let hint = if !enabled {
+                "Finish dictation to hear status."
+            } else if self.local_draft.is_some() {
+                "Read the local draft status on this device.   Shift+F8"
+            } else if self.key.is_none() || matches!(self.sheet, Some(Sheet::Work)) {
+                "Read status on this device. Hear how many tasks need you.   Shift+F8"
+            } else {
+                "Read status on this device. Hear the current task phase and checks.   Shift+F8"
+            };
+            ("read-status", "Read status", Glyph::Speaker, hint)
+        };
+        Some(
+            tool(
+                id,
+                label,
+                glyph,
+                enabled,
+                cx.listener(move |page, _, w, cx| {
+                    if page.reading.is_some() == speaking {
+                        page.toggle_status(w, cx);
+                    }
+                }),
+            )
+            .aria_description(hint)
+            .tooltip(tip(hint))
+            .when(enabled, |s| {
+                s.track_focus(&self.speaker_focus)
+                    .aria_keyshortcuts(if speaking {
+                        "Escape Shift+F8"
+                    } else {
+                        "Shift+F8"
+                    })
+            })
+            .when(speaking, |s| {
+                s.bg(rgb(0xffefae))
+                    .border_color(rgb(0xead17c))
+                    .on_mouse_down_out(cx.listener(|page, _, _, cx| {
+                        page.silence();
+                        cx.notify();
+                    }))
+            }),
         )
     }
 
@@ -1683,7 +1770,11 @@ impl<P: Port> WorkingPage<P> {
         let mut body = column().gap(px(5.)).w_full().flex_none();
         if draft.oversized() {
             return body
-                .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
+                .child(
+                    row()
+                        .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
+                        .children(self.speaker(cx)),
+                )
                 .child(words(&draft.text));
         }
         if let Some(task) = task {
@@ -1765,45 +1856,73 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
-        let label = match task {
-            Some(t)
-                if t.text == draft.text && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
+        let submit = if self.local_draft.is_some() {
+            let mac = cx.platform_info().is_mac();
+            let setup = control(
+                "setup",
+                "Set up",
+                true,
+                cx.listener(|p, _, w, cx| p.open_setup(w, cx)),
+            )
+            .aria_keyshortcuts(if mac { "Meta+O" } else { "Control+O" })
+            .aria_description("Choose a repository and model. Your draft stays here.")
+            .tooltip(tip("Set up a repository and model"))
+            .when(!narrow, |s| {
+                s.child(keycap(if mac { "⌘O" } else { "Ctrl+O" }))
+            });
+            if draft.text.is_empty()
+                && matches!(mic, Microphone::Ready | Microphone::NeedsPermission)
             {
-                "Retry work"
+                setup
+                    .border_color(rgb(EDGE))
+                    .hover(|s| s.bg(rgb(WASH)))
+                    .flex_none()
+            } else {
+                primary(setup, true)
             }
-            Some(_) => "Update scope",
-            None => "Start",
-        };
-        let enabled = blocked.is_none();
-        let submit = control(
-            "submit",
-            label,
-            enabled,
-            cx.listener(|p, _, _, cx| p.submit(cx)),
-        )
-        .aria_keyshortcuts("Meta+Enter")
-        .when(!narrow, |s| s.child(keycap("⌘↵")))
-        .when(narrow && task.is_none(), |s| {
-            s.child(icon(Glyph::ArrowUp).text_color(rgb(if enabled { INK } else { DIM })))
-        });
-        let submit = if let Some(reason) = blocked {
-            submit
-                .aria_description(reason.to_owned())
-                .tooltip(tip(reason.to_owned()))
         } else {
-            submit.tooltip(tip(format!("{label}   ⌘↵")))
-        };
-        let submit = if enabled {
-            primary(submit, true)
-        } else {
-            submit.text_color(rgb(DIM)).bg(rgb(WASH)).flex_none()
+            let label = match task {
+                Some(t)
+                    if t.text == draft.text
+                        && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
+                {
+                    "Retry work"
+                }
+                Some(_) => "Update scope",
+                None => "Start",
+            };
+            let enabled = blocked.is_none();
+            let submit = control(
+                "submit",
+                label,
+                enabled,
+                cx.listener(|p, _, _, cx| p.submit(cx)),
+            )
+            .aria_keyshortcuts("Meta+Enter")
+            .when(!narrow, |s| s.child(keycap("⌘↵")))
+            .when(narrow && task.is_none(), |s| {
+                s.child(icon(Glyph::ArrowUp).text_color(rgb(if enabled { INK } else { DIM })))
+            });
+            let submit = if let Some(reason) = blocked {
+                submit
+                    .aria_description(reason.to_owned())
+                    .tooltip(tip(reason.to_owned()))
+            } else {
+                submit.tooltip(tip(format!("{label}   ⌘↵")))
+            };
+            if enabled {
+                primary(submit, true)
+            } else {
+                submit.text_color(rgb(DIM)).bg(rgb(WASH)).flex_none()
+            }
         };
         let mut bar = row()
             .w_full()
             .flex_wrap()
             .gap(px(4.))
             .px(px(if narrow { 6. } else { 9. }))
-            .child(self.microphone_button(model, &mic, narrow, cx));
+            .child(self.microphone_button(model, &mic, narrow, cx))
+            .children(self.speaker(cx));
         if !narrow
             && task.is_none()
             && let Microphone::Denied(reason) | Microphone::Unavailable(reason) = &mic

@@ -12,6 +12,7 @@ mod editor;
 mod files;
 mod patch;
 mod review;
+mod spoken;
 mod workspace;
 pub use review::{code, evidence, runs, summary_of_model};
 pub mod window;
@@ -57,6 +58,20 @@ pub trait Port: 'static {
     fn start_listening(&mut self, id: u64) -> Result<(), String>;
     /// Idempotent, including while starting. Shut down even on loss of the view.
     fn stop_listening(&mut self, id: u64);
+
+    /// A local, nonblocking speech service. No network or microphone access.
+    fn can_speak(&self) -> bool {
+        false
+    }
+
+    /// Say one brief status summary chosen by the person. Complete an accepted
+    /// request with Event::Spoken, including after an interruption.
+    fn speak(&mut self, _id: u64, _text: &str) -> Result<(), String> {
+        Err("Reading status aloud is unavailable.".into())
+    }
+
+    /// Interrupt local speech, including startup. Repeated calls are harmless.
+    fn silence(&mut self) {}
 }
 
 /// Restorable full instruction. Offsets are ordered UTF-16 code unit offsets.
@@ -126,6 +141,10 @@ pub enum Event<T> {
     Speech {
         id: u64,
         event: Speech,
+    },
+    Spoken {
+        id: u64,
+        result: Result<(), String>,
     },
     /// One sentence for the person. The words after `Run: ` are a command, which the page can copy.
     Notice(String),
@@ -319,10 +338,20 @@ struct Pending<T> {
     accepted: Option<String>,
 }
 
+// Only first-run drafts have an entry point to the platform's setup view.
+// A fresh view on each visit cannot retain account or source approvals.
+type OpenSetup<P> = dyn Fn(&mut Window, &mut Context<WorkingPage<P>>) -> gpui::AnyView;
+
+struct LocalDraft<P: Port> {
+    open: Box<OpenSetup<P>>,
+    setup: Option<gpui::AnyView>,
+}
+
 /// A durable host projection plus transient, per-task view state.
 /// No work is launched from a render or a speech callback.
 pub struct WorkingPage<P: Port> {
     port: Rc<RefCell<P>>,
+    local_draft: Option<LocalDraft<P>>,
     editor: Editor,
     search: Editor,
     root: FocusHandle,
@@ -348,6 +377,8 @@ pub struct WorkingPage<P: Port> {
     failed_blob: Option<String>,
     diff: Option<Diff>,
     recording: Option<Recording>,
+    reading: Option<spoken::Playback>,
+    speaker_focus: FocusHandle,
     sequence: u64,
     notice: Option<String>,
     /// The person opened the folded request of this task.
@@ -375,6 +406,9 @@ impl<P: Port> WorkingPage<P> {
         .detach();
         // A control can disappear once it is used. The keyboard then continues from the page.
         cx.on_focus_lost(window, |page, window, cx| {
+            if page.setup_view().is_some() {
+                return;
+            }
             if page.recording.as_ref().is_some_and(|r| r.stopping) {
                 // The person pressed Stop, so they still wait for their words in this draft.
                 page.editor.focus(window, cx);
@@ -384,9 +418,10 @@ impl<P: Port> WorkingPage<P> {
             }
         })
         .detach();
-        cx.on_release(|page, _| page.stop_recording()).detach();
+        cx.on_release(|page, _| page.interrupt()).detach();
         Self {
             port,
+            local_draft: None,
             here,
             editor,
             search,
@@ -412,10 +447,69 @@ impl<P: Port> WorkingPage<P> {
             failed_blob: None,
             diff: None,
             recording: None,
+            reading: None,
+            speaker_focus: cx.focus_handle().tab_stop(true),
             sequence: 0,
             notice: None,
             whole: false,
         }
+    }
+
+    /// Opt in only when the person opened a draft before configuring a host.
+    /// This is independent of connection status, including real disconnects.
+    pub fn with_local_setup(
+        mut self,
+        open: impl Fn(&mut Window, &mut Context<Self>) -> gpui::AnyView + 'static,
+    ) -> Self {
+        self.local_draft = Some(LocalDraft {
+            open: Box::new(open),
+            setup: None,
+        });
+        self
+    }
+
+    fn setup_view(&self) -> Option<&gpui::AnyView> {
+        self.local_draft.as_ref()?.setup.as_ref()
+    }
+
+    fn open_setup(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.local_draft.is_none()
+            || self.setup_view().is_some()
+            || self.editor.marked(cx)
+            || self.search.marked(cx)
+            || self.files_marked(cx)
+        {
+            return;
+        }
+        // The editor, undo history, save acknowledgements and voice session stay
+        // attached to this window. Only the displayed view changes.
+        self.interrupt();
+        self.changed(cx);
+        self.sheet = None;
+        if let Some(draft) = self.local_draft.as_mut() {
+            draft.setup = Some((draft.open)(w, cx));
+        }
+        cx.notify();
+    }
+
+    /// Return to the same draft. Only a completed settings write connects it.
+    pub fn finish_setup(&mut self, saved: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(local) = &mut self.local_draft else {
+            return;
+        };
+        if local.setup.take().is_none() {
+            return;
+        }
+        if saved {
+            self.local_draft = None;
+            self.notice = self.port.borrow_mut().reconnect().err();
+        }
+        if self.here.draft.oversized() {
+            w.focus(&self.root, cx);
+        } else {
+            self.editor.focus(w, cx);
+        }
+        cx.notify();
     }
 
     /// Call on the main thread, after releasing any borrow of the port.
@@ -425,6 +519,7 @@ impl<P: Port> WorkingPage<P> {
                 self.filter(cx);
                 self.reconcile(window, cx);
                 self.check_context(window, cx);
+                self.check_playback();
             }
             Event::Accepted { ticket, task } => {
                 if let Some(pending) = self.requests.iter_mut().find(|p| p.ticket == ticket) {
@@ -457,6 +552,7 @@ impl<P: Port> WorkingPage<P> {
                 }
             }
             Event::Speech { id, event } => self.speech(id, event, window, cx),
+            Event::Spoken { id, result } => self.spoken(id, result),
             Event::Notice(message) => self.notice = Some(message),
         }
         cx.notify();
@@ -504,6 +600,10 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn show(&mut self, sheet: Option<Sheet>, window: &mut Window, cx: &mut Cx<P>) {
+        if self.local_draft.is_some() && matches!(sheet, Some(Sheet::Repos | Sheet::Models)) {
+            self.open_setup(window, cx);
+            return;
+        }
         if self.files_marked(cx) || self.editor.marked(cx) || self.search.marked(cx) {
             return;
         }
@@ -708,6 +808,9 @@ impl<P: Port> WorkingPage<P> {
         if draft.text.len() > MAX_TEXT_BYTES {
             return Some("Shorten this request to 16 KiB.");
         }
+        if self.local_draft.is_some() {
+            return Some("Set up a repository and model to start work.");
+        }
         if !model.is_live() {
             return Some("Reconnect to send your request.");
         }
@@ -802,6 +905,7 @@ impl<P: Port> WorkingPage<P> {
             }
             self.current(model).map(|t| t.rev)
         };
+        self.silence();
         match self.port.borrow_mut().send(command) {
             Ok(ticket) => {
                 self.requests.push(Pending {
@@ -944,6 +1048,7 @@ impl<P: Port> WorkingPage<P> {
             moved: false,
         };
         drop(live);
+        self.silence();
         match port.borrow_mut().start_listening(id) {
             Ok(()) => self.recording = Some(recording),
             Err(message) => self.here.message = Some(message),
@@ -961,6 +1066,7 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn interrupt(&mut self) {
+        self.silence();
         if let Some(r) = &mut self.recording {
             r.moved = true;
         }

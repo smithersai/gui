@@ -33,6 +33,7 @@ impl Target {
 pub(super) struct Surface {
     pub bounds: Option<Bounds<Pixels>>,
     layout: Option<Layout>,
+    preview: Option<Layout>,
     scroll: Pixels,
     pub reveal: bool,
     pub upstream: bool,
@@ -299,6 +300,7 @@ impl Layout {
 impl Surface {
     pub fn invalidate(&mut self) {
         self.layout = None;
+        self.preview = None;
         self.reveal = true;
         self.goal_x = None;
         self.upstream = false;
@@ -478,6 +480,7 @@ impl Composer {
             .as_ref()
             .is_none_or(|layout| layout.width != width || layout.height != self.mode.line_height())
         {
+            self.surface.preview = None;
             self.surface.layout = Layout::measure(self.text(), width, self.mode, window);
             self.surface.reveal = true;
         }
@@ -514,12 +517,34 @@ impl Composer {
         }
     }
 
-    pub(super) fn paint(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.previewing = false;
+        let focused = self.focus.is_focused(window);
+        let selection = self.buffer.byte_range();
+        let idle = !focused && selection.is_empty() && !self.dragging && !self.is_composing();
+        if idle
+            && self.surface.preview.is_none()
+            && self.surface.max_scroll() == px(0.)
+            && let Some((layout, _)) = self.surface.geometry()
+            && let Some(text) = self.preview.and_then(|preview| preview(self.text()))
+        {
+            self.surface.preview = Layout::measure(&text, layout.width, self.mode, window);
+        }
         let Some((layout, bounds)) = self.surface.geometry() else {
             return;
         };
-        let focused = self.focus.is_focused(window);
-        let selection = self.buffer.byte_range();
+        // Keep one exact layout for editing, hit tests and native UTF-16 geometry.
+        // Preview only when both versions fit, without moving the scroll position.
+        let layout = match &self.surface.preview {
+            Some(short)
+                if idle
+                    && layout.pixel_height().max(short.pixel_height()) <= bounds.size.height =>
+            {
+                self.previewing = true;
+                short
+            }
+            _ => layout,
+        };
 
         if !selection.is_empty() {
             let color = if focused {

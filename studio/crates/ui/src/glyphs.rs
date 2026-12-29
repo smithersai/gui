@@ -15,6 +15,7 @@ pub(crate) enum Glyph {
     ChevronDown,
     Mic,
     MicOff,
+    Speaker,
     Stop,
     Branch,
     File,
@@ -57,6 +58,9 @@ pub(crate) fn icon(glyph: Glyph) -> Svg {
         ),
         Glyph::MicOff => outline!(
             r#"<path d="m3 3 18 18M5 10v1a7 7 0 0 0 12 5M19 12v-2M12 18v4M9 22h6M8.5 8.5v2a3.5 3.5 0 0 0 5.5 3M15.5 10V5.5a3.5 3.5 0 0 0-7-1"/>"#
+        ),
+        Glyph::Speaker => outline!(
+            r#"<path d="M3 9h4l5-4v14l-5-4H3ZM15.5 8.5a5 5 0 0 1 0 7M18 5.5a9 9 0 0 1 0 13"/>"#
         ),
         Glyph::Stop => {
             outline!(r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="black"/>"#)

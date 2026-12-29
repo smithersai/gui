@@ -2,6 +2,8 @@ import { indexDiff, diffPage, redundantHeader, requestSize, splitNames, visibleS
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
+  speaker: "M3 9h4l6-5v16l-6-5H3ZM16 9a4.5 4.5 0 0 1 0 6M19 6a8.5 8.5 0 0 1 0 12",
+  silence: "M3 9h4l6-5v16l-6-5H3ZM17 10l4 4m0-4-4 4",
   keyboard: "M2 5h20v14H2zM6 9h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M6 12h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M8 15h8",
   file: "M6 3h8l5 5v13H6zM14 3v6h5M9 13h7m-7 4h5",
   files: "M8 3h8l4 4v10H8zM15 3v5h5M4 7v14h12",

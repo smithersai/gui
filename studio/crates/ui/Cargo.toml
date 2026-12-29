@@ -11,3 +11,6 @@ gpui.workspace = true
 studio-composer = { path = "../composer" }
 studio-model = { path = "../model" }
 studio-wire = { path = "../wire" }
+
+[target.'cfg(unix)'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

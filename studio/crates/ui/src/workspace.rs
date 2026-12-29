@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::controls::*;
+use crate::files::compact_references;
 use crate::review::{FOLDED_LINES, request_size, summary};
 use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
 use std::collections::VecDeque;
@@ -386,6 +387,7 @@ impl<P: Port> WorkingPage<P> {
                 View::Output => "Output",
                 View::Thread => unreachable!(),
             };
+            let first = task.text.lines().next().unwrap_or_default();
             let heading = row()
                 .flex_none()
                 .h(px(42.))
@@ -416,7 +418,11 @@ impl<P: Port> WorkingPage<P> {
                 )
                 .child(note(format!("r{}", task.revision)))
                 .child(
-                    note(task.text.lines().next().unwrap_or_default())
+                    small()
+                        .id("reader-request")
+                        .role(Aria::Label)
+                        .aria_value(first.to_owned())
+                        .child(compact_references(first).unwrap_or_else(|| first.to_owned()))
                         .truncate()
                         .min_w_0()
                         .flex_1(),
@@ -481,6 +487,11 @@ impl<P: Port> WorkingPage<P> {
 
     fn conversation(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
         let (long, folds) = request_size(&task.text);
+        let preview = compact_references(&task.text);
+        let has_preview = preview.is_some();
+        let shown = preview
+            .filter(|_| !self.whole)
+            .unwrap_or_else(|| task.text.clone());
         let (size, line) = if long { (15., 22.) } else { (18., 25.) };
         let request = div()
             .id("scope")
@@ -495,7 +506,7 @@ impl<P: Port> WorkingPage<P> {
                 s.line_clamp(FOLDED_LINES)
                     .max_h(px(line * FOLDED_LINES as f32))
             })
-            .child(task.text.clone());
+            .child(shown);
         let mut work = column()
             .gap(px(7.))
             .child(
@@ -504,6 +515,25 @@ impl<P: Port> WorkingPage<P> {
                     .child(label("You"))
                     .child(note(format!("r{}", task.revision)))
                     .child(div().flex_1())
+                    .when(has_preview && !folds, |bar| {
+                        bar.child(
+                            button(
+                                "source-ids",
+                                if self.whole {
+                                    "Hide source IDs"
+                                } else {
+                                    "Show source IDs"
+                                },
+                                true,
+                                cx.listener(|p, _, _, cx| {
+                                    p.whole = !p.whole;
+                                    cx.notify();
+                                }),
+                            )
+                            .aria_expanded(self.whole)
+                            .text_color(rgb(DIM)),
+                        )
+                    })
                     .child(self.inspect_button("activity", "Activity", View::Activity, cx)),
             )
             .child(request)

@@ -4,6 +4,7 @@
 // @ts-expect-error
 import { mount } from "./surface.mjs";
 import { browserDictation, type Later } from "./dictation.ts";
+import { browserStatusReader } from "./read-aloud.ts";
 import { Session } from "./session.ts";
 
 const later: Later = (work, ms) => {
@@ -32,7 +33,7 @@ const session = new Session({
   later,
   report: (error) => reportError(error),
 });
-const unmount: unknown = mount(root, session.port);
+const unmount: unknown = mount(root, session.port, browserStatusReader(later));
 void voice.prepare();
 
 document.addEventListener("visibilitychange", () => {

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender, unbounded};
 use studio_link::{Local, Lost, Observation, Reason, SendError, Session, Ticket};
 use studio_model::{Command, Found, Lookup, Model, Status};
-use studio_ui::{Draft, Event, Microphone, Port};
+use studio_ui::{Draft, Event, Microphone, Port, Speech};
 use studio_wire::Token;
 
 use crate::drafts::Drafts;
 use crate::host::Host;
+use crate::read_aloud::{self, ReadAloud};
 use crate::voice::{Limits, Report, Voice};
 
 const BUILD: &str = concat!("native-", env!("CARGO_PKG_VERSION"));
@@ -38,6 +39,11 @@ pub enum Message {
         result: Result<(), String>,
     },
     Voice(Report),
+    /// A reading ended, and so did its process.
+    Spoken {
+        id: u64,
+        result: Result<(), String>,
+    },
 }
 
 pub struct Live {
@@ -45,6 +51,9 @@ pub struct Live {
     host: Host,
     drafts: Drafts,
     voice: Voice,
+    /// From an accepted start to the final words or the failure.
+    dictating: bool,
+    aloud: ReadAloud,
     inbox: Sender<Message>,
     client: String,
     search: u64,
@@ -88,11 +97,21 @@ impl Live {
                 let _ = heard.try_send(Message::Voice(report));
             }),
         );
+        let spoken = inbox.clone();
+        let aloud = ReadAloud::new(
+            read_aloud::system(),
+            read_aloud::LIMIT,
+            Arc::new(move |id, result| {
+                let _ = spoken.try_send(Message::Spoken { id, result });
+            }),
+        );
         let live = Self {
             session: Session::default(),
             host,
             drafts,
             voice,
+            dictating: false,
+            aloud,
             inbox,
             client: random()?,
             search: 0,
@@ -109,8 +128,19 @@ impl Live {
         self.look(Duration::ZERO);
     }
 
-    /// Leaves the host, ends a recording and writes every waiting draft.
+    /// Asks only what dictation can do. The host stays alone until [`Port::reconnect`].
+    pub fn begin_draft(&self) {
+        self.voice.probe();
+    }
+
+    /// Replaces the program that reads aloud, or removes it, so that no test makes a sound.
+    pub fn set_reader(&mut self, program: Option<PathBuf>) {
+        self.aloud.set_program(program);
+    }
+
+    /// Stops reading aloud, leaves the host, ends a recording and writes every waiting draft.
     pub fn close(&mut self) {
+        self.aloud.set_program(None);
         self.search += 1;
         let _ = self.session.disconnect();
         self.voice.close();
@@ -154,9 +184,18 @@ impl Live {
                 let events = match self.voice.accept(report) {
                     None => Vec::new(),
                     Some(None) => vec![Event::Updated],
-                    Some(Some((id, event))) => vec![Event::Speech { id, event }],
+                    Some(Some((id, event))) => {
+                        if matches!(event, Speech::Final(_) | Speech::Failed(_)) {
+                            self.dictating = false;
+                        }
+                        vec![Event::Speech { id, event }]
+                    }
                 };
                 (events, None)
+            }
+            Message::Spoken { id, result } => {
+                self.aloud.accept(id);
+                (vec![Event::Spoken { id, result }], None)
             }
         }
     }
@@ -321,24 +360,109 @@ impl Port for Live {
     }
 
     fn start_listening(&mut self, id: u64) -> Result<(), String> {
-        self.voice.listen(id)
+        // The microphone must never hear this app.
+        self.aloud.silence();
+        self.voice.listen(id)?;
+        self.dictating = true;
+        Ok(())
     }
 
     fn stop_listening(&mut self, id: u64) {
         self.voice.stop(id);
     }
+
+    fn can_speak(&self) -> bool {
+        self.aloud.available()
+    }
+
+    fn speak(&mut self, id: u64, text: &str) -> Result<(), String> {
+        if self.dictating {
+            return Err("Finish dictating before you listen.".into());
+        }
+        self.aloud.speak(id, text)
+    }
+
+    fn silence(&mut self) {
+        self.aloud.silence();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
     use std::pin::pin;
+    use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
+    use gpui::TestAppContext;
     use serde_json::json;
     use studio_link::Transport;
     use studio_wire::{canonical, decode_host};
 
     use super::*;
+    use crate::host::Program;
+    use crate::testing::{Folder, until};
+
+    #[gpui::test]
+    fn a_draft_window_starts_the_host_only_after_a_person_reconnects(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = Folder::new();
+        let socket = folder.0.join("studio.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        for (name, words) in [
+            ("session.json", json!({ "socket": socket })),
+            ("identity.json", json!({ "native": "example-token-01" })),
+        ] {
+            fs::write(folder.0.join(name), words.to_string()).unwrap();
+        }
+        // The listener answers for a host that can be found only after this program has run.
+        let start = r#"cd "$5" && mkdir run && mv session.json identity.json run && echo ready"#;
+        let program = Program {
+            bun: folder.program("bun", start),
+            entry: "/entry.ts".into(),
+        };
+        let host = Host {
+            home: folder.0.clone(),
+            program: Some(program),
+        };
+        let probe = r#"[ "$*" = probe ] && echo '{"type":"available"}'"#;
+        let helper = folder.program("StudioDictation", probe);
+        let own = folder.0.join("app");
+        let (live, inbox) = Live::open(host, own, Some(helper), Limits::HELPER).unwrap();
+        let port = Rc::new(RefCell::new(live));
+        cx.update(|cx| {
+            let opening = studio_ui::window::open(cx, port.clone());
+            crate::run_draft_window(cx, port.clone(), inbox, opening)
+        })
+        .detach();
+
+        until("the probe answers", || {
+            cx.run_until_parked();
+            port.borrow().microphone() == Microphone::NeedsPermission
+        });
+        // No search began, so no sentence about a missing host can come later either.
+        assert_eq!(port.borrow().search, 0);
+        assert!(!folder.0.join("run").exists());
+
+        fs::write(folder.0.join("settings.json"), "{}").unwrap();
+        port.borrow_mut().reconnect().unwrap();
+        // A second press while the first one is being answered starts nothing.
+        port.borrow_mut().reconnect().unwrap();
+        // One connection proves that the host listens, and the next one is the session.
+        let mut connections = Vec::new();
+        until("the app joins the host that it started", || {
+            cx.run_until_parked();
+            while let Ok((connection, _)) = listener.accept() {
+                connections.push(connection);
+            }
+            connections.len() == 2
+        });
+        assert_eq!(port.borrow().search, 1);
+        port.borrow_mut().close();
+    }
 
     #[test]
     fn a_lost_connection_answers_every_read_once() {

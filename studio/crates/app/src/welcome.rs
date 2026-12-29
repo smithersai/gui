@@ -9,7 +9,7 @@ use gpui::{
     WindowHandle, div, img, prelude::*, px, rgb,
 };
 use studio_app::{
-    Live, Message, run_window,
+    Live, Message, run_draft_window, run_window,
     setup::{self, Choices, Plan},
 };
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
@@ -38,16 +38,56 @@ pub(super) fn open(
     cx.spawn(async move |cx| {
         let first = first.await?;
         // Closing the window before choosing a repository drops the sender.
-        if entered.recv().await.is_err() {
+        let Ok(entry) = entered.recv().await else {
             return Ok(());
-        }
-        first.update(cx, |_, w, cx| {
-            w.replace_root(cx, |w, cx| WorkingPage::new(port.clone(), w, cx));
+        };
+        first.update(cx, |welcome, w, cx| {
+            w.replace_root(cx, |w, cx| {
+                let page = WorkingPage::new(port.clone(), w, cx);
+                if entry == Entry::Draft {
+                    let home = welcome.home.clone();
+                    page.with_local_setup(move |w, cx| reopen(home.clone(), w, cx))
+                } else {
+                    page
+                }
+            });
         })?;
         let page = WindowHandle::new(first.window_id());
-        cx.update(|cx| run_window(cx, port, inbox, Task::ready(Ok(page))))
-            .await
+        cx.update(|cx| {
+            let window = Task::ready(Ok(page));
+            match entry {
+                Entry::Draft => run_draft_window(cx, port, inbox, window),
+                Entry::Configured => run_window(cx, port, inbox, window),
+            }
+        })
+        .await
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Draft,
+    Configured,
+}
+
+// The draft page remains the window root and delivery target. This child
+// only owns the current setup session and returns one result to its parent.
+fn reopen(home: PathBuf, w: &mut Window, cx: &mut Context<WorkingPage<Live>>) -> gpui::AnyView {
+    let (send, receive) = async_channel::bounded(1);
+    cx.spawn_in(w, async move |editor, cx| {
+        if let Ok(entry) = receive.recv().await {
+            let _ = editor.update_in(cx, |page, w, cx| {
+                page.finish_setup(entry == Entry::Configured, w, cx);
+            });
+        }
+    })
+    .detach();
+    cx.new(|cx| {
+        let mut welcome = Welcome::new(home, send, w, cx);
+        welcome.from_draft = true;
+        welcome
+    })
+    .into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +194,8 @@ impl Target {
 
 struct Welcome {
     home: PathBuf,
-    enter: Sender<()>,
+    enter: Sender<Entry>,
+    from_draft: bool,
     root: FocusHandle,
     scroll: ScrollHandle,
     change: Target,
@@ -173,7 +214,7 @@ struct Welcome {
 }
 
 impl Welcome {
-    fn new(home: PathBuf, enter: Sender<()>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(home: PathBuf, enter: Sender<Entry>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = cx.focus_handle();
         w.focus(&root, cx);
         cx.on_focus_lost(w, |page, w, cx| w.focus(&page.root, cx))
@@ -182,6 +223,7 @@ impl Welcome {
         Self {
             home,
             enter,
+            from_draft: false,
             root,
             change: Target::new(&scroll, w, cx),
             claude: Target::new(&scroll, w, cx),
@@ -377,7 +419,7 @@ impl Welcome {
             let result = work.await;
             let _ = this.update_in(cx, |page, w, cx| {
                 match result {
-                    Ok(()) => page.enter(),
+                    Ok(()) => page.enter(Entry::Configured),
                     Err(message) => {
                         // A stale plan must be inspected and confirmed again.
                         page.pending = None;
@@ -392,9 +434,9 @@ impl Welcome {
         .detach();
     }
 
-    fn enter(&mut self) {
+    fn enter(&mut self, entry: Entry) {
         self.pending = Some(Pending::Enter);
-        let _ = self.enter.try_send(());
+        let _ = self.enter.try_send(entry);
     }
 
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -404,6 +446,10 @@ impl Welcome {
         match self.pending {
             Some(Pending::Inspect(_)) => self.pending = None,
             Some(_) => return,
+            None if self.from_draft && self.plan.is_none() => {
+                self.enter(Entry::Draft);
+                return;
+            }
             None if self.review.take().is_some() => {}
             None => {
                 self.plan = None;
@@ -877,18 +923,27 @@ impl Welcome {
             );
             let draft = action(
                 "skip",
-                "Open a draft",
+                if self.from_draft {
+                    "Back to draft"
+                } else {
+                    "Open a draft"
+                },
                 idle,
                 false,
                 cx.listener(|p, _, _, cx| {
                     if p.pending.is_none() {
-                        p.enter();
+                        p.enter(Entry::Draft);
                     }
                     cx.notify();
                 }),
             )
             .h(px(39.))
-            .aria_description("Skip setup and draft without a model.");
+            .aria_description(if self.from_draft {
+                "Return to your draft without saving settings."
+            } else {
+                "Skip setup and draft without a model."
+            })
+            .when(self.from_draft, |s| s.aria_keyshortcuts("Escape"));
             body = body
                 .max_w(px(568.))
                 .items_center()
@@ -1043,12 +1098,16 @@ impl Render for Welcome {
             } else if self.login.is_none() && self.codex_profile.is_none() {
                 nav = nav.child(action(
                     "skip",
-                    "Skip setup",
+                    if self.from_draft {
+                        "Back to draft"
+                    } else {
+                        "Skip setup"
+                    },
                     ready,
                     false,
                     cx.listener(|p, _, _, cx| {
                         if p.pending.is_none() {
-                            p.enter();
+                            p.enter(Entry::Draft);
                         }
                         cx.notify();
                     }),

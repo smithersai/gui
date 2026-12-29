@@ -12,6 +12,7 @@
 mod drafts;
 mod host;
 mod live;
+mod read_aloud;
 pub mod setup;
 mod voice;
 
@@ -48,6 +49,29 @@ pub fn run_window(
     opening: Task<Result<WindowHandle<WorkingPage<Live>>>>,
 ) -> Task<Result<()>> {
     port.borrow_mut().begin();
+    carry(cx, port, inbox, opening)
+}
+
+/// Like [`run_window`], for a person who drafts before there are settings. It neither looks for the
+/// host nor starts it. After the settings are saved, [`studio_ui::Port::reconnect`] does both, and
+/// its answers reach this same window.
+pub fn run_draft_window(
+    cx: &mut App,
+    port: Rc<RefCell<Live>>,
+    inbox: Receiver<Message>,
+    opening: Task<Result<WindowHandle<WorkingPage<Live>>>>,
+) -> Task<Result<()>> {
+    port.borrow().begin_draft();
+    carry(cx, port, inbox, opening)
+}
+
+/// Carries every answer to the page until the window is gone.
+fn carry(
+    cx: &mut App,
+    port: Rc<RefCell<Live>>,
+    inbox: Receiver<Message>,
+    opening: Task<Result<Page>>,
+) -> Task<Result<()>> {
     cx.spawn(async move |cx| {
         let page = opening.await?;
         while let Ok(message) = inbox.recv().await {

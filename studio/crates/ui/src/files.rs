@@ -78,6 +78,44 @@ fn safe_path(path: &str) -> bool {
             .any(|part| part.starts_with('.') || part.trim() != part)
 }
 
+/// Only abbreviate complete source tokens. An incomplete edit leaves the entire
+/// request literal. The host still owns validation and permissions.
+pub(super) fn compact_references(text: &str) -> Option<String> {
+    const OPEN: &str = "[Source ";
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some((before, token)) = rest.split_once(OPEN) {
+        let (path, tail) = token.split_once(':')?;
+        let (line, tail) = tail.split_once(" · ")?;
+        let (repo, tail) = tail.split_once('@')?;
+        let (base, after) = tail.split_once(']')?;
+        if path.contains(OPEN)
+            || !safe_path(path)
+            || line.starts_with('0')
+            || !line.bytes().all(|b| b.is_ascii_digit())
+            || line.parse::<u64>().ok()? > 9_007_199_254_740_991
+            || !repo.as_bytes().first()?.is_ascii_alphanumeric()
+            || !repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            || !matches!(base.len(), 40 | 64)
+            || !base
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        out.push_str(before);
+        out.push_str(&format!("[{path}:{line} · {repo}@{}…]", &base[..8]));
+        rest = after;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 fn valid_filter(text: &str) -> bool {
     text.len() <= MAX_FILTER_BYTES && !text.chars().any(char::is_control)
 }
@@ -1016,6 +1054,42 @@ impl<P: Port> WorkingPage<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_preview_keeps_prose_scope_and_unicode_paths() {
+        for length in [40, 64] {
+            let base = format!("abcd1234{}", "f".repeat(length - 8));
+            let token = format!("[Source src/[id]/你好 world.ts:12 · orch:ard-1@{base}]");
+            let request = format!("🌳 {token} and {token}\nKeep @{base}.");
+            let short = "[src/[id]/你好 world.ts:12 · orch:ard-1@abcd1234…]";
+            assert_eq!(
+                compact_references(&request),
+                Some(format!("🌳 {short} and {short}\nKeep @{base}."))
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_references_stay_literal() {
+        let base = "f".repeat(40);
+        let good = format!("[Source src/slug.ts:1 · orchard@{base}]");
+        assert!(compact_references(&format!("Discuss orchard@{base}")).is_none());
+        for broken in [
+            good.replace("src/", "../"),
+            good.replace("src/", "src/\u{202e}"),
+            good.replace("src/", "[Source src/"),
+            good.replace(":1", ":0"),
+            good.replace(":1", ":01"),
+            good.replace(":1", ":9007199254740992"),
+            good.replace("orchard", "orch ard"),
+            good.replace(&base, &base.to_uppercase()),
+            good.replace(&base, &base[..39]),
+            good.replace(&base, &format!("{base}f")),
+            good.replace(']', ""),
+        ] {
+            assert!(compact_references(&format!("{good} {broken}")).is_none());
+        }
+    }
 
     #[test]
     fn only_complete_results_can_answer_a_narrower_query_locally() {

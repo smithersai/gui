@@ -35,7 +35,9 @@ impl App {
     pub fn with_voice(host: Host, helper: Option<PathBuf>, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         let folder = host.home.join("app");
-        let (live, inbox) = Live::open(host, folder, helper, Limits::HELPER).unwrap();
+        let (mut live, inbox) = Live::open(host, folder, helper, Limits::HELPER).unwrap();
+        // No test may speak through the speakers of the computer that runs it.
+        live.set_reader(None);
         let live = Rc::new(RefCell::new(live));
         let mut shown = Box::pin(cx.update(|cx| show(cx, live.clone(), inbox)));
         cx.executor().run_until_parked();

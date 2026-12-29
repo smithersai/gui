@@ -17,7 +17,14 @@ impl Editor {
         } else {
             (Mode::Request, "What should change?")
         };
-        let field = cx.new(|cx| Composer::new(Buffer::default(), mode, hint, cx));
+        let field = cx.new(|cx| {
+            let field = Composer::new(Buffer::default(), mode, hint, cx);
+            if search {
+                field
+            } else {
+                field.with_preview(crate::files::compact_references)
+            }
+        });
         cx.subscribe_in(
             &field,
             window,
@@ -46,6 +53,8 @@ impl Editor {
                             if matches!(page.sheet, Some(Sheet::Work)) {
                                 page.open_result(w, cx);
                             }
+                        } else if page.local_draft.is_some() {
+                            page.open_setup(w, cx);
                         } else {
                             page.submit(cx);
                         }

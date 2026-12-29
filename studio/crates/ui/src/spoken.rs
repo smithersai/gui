@@ -1,0 +1,278 @@
+//! Read a short status only on an explicit local action. The summary contains
+//! enums and counts, never text from a person, a repository or a worker.
+
+use super::*;
+use gpui::KeyDownEvent;
+use studio_model::{ProofKind, Status, Verdict};
+
+pub(super) struct Playback {
+    id: u64,
+    summary: Summary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Summary {
+    LocalDraft,
+    Offline,
+    Syncing,
+    Stale,
+    Unlisted,
+    Empty,
+    Overview {
+        waiting: usize,
+        active: usize,
+    },
+    Current {
+        phase: Phase,
+        // Cancels playback if the scope changes, even in the same phase.
+        revision: u64,
+        checks: Checks,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Checks {
+    total: usize,
+    passed: usize,
+    changed: usize,
+    failed: usize,
+}
+
+impl Checks {
+    fn for_task(task: &Task) -> Self {
+        let mut counts = Self::default();
+        for proof in &task.proofs {
+            if proof.kind != ProofKind::Check {
+                continue;
+            }
+            counts.total += 1;
+            match proof.verdict {
+                Some(Verdict::Passed) => counts.passed += 1,
+                Some(Verdict::Consistent) => counts.changed += 1,
+                Some(Verdict::Failed) => counts.failed += 1,
+                None => {}
+            }
+        }
+        counts
+    }
+
+    fn sentence(self) -> String {
+        if self.failed > 0 {
+            return if self.failed == 1 {
+                " One required check failed.".into()
+            } else {
+                format!(" {} required checks failed.", self.failed)
+            };
+        }
+        if self.changed > 0 {
+            return " A check definition changed.".into();
+        }
+        match (self.passed, self.total) {
+            (_, 0) => String::new(),
+            (1, 1) => " One required check passed.".into(),
+            (0, 1) => " One required check is pending.".into(),
+            (passed, total) => format!(" {passed} of {total} required checks passed."),
+        }
+    }
+}
+
+impl Summary {
+    fn read(model: &Model, task: Option<&str>) -> Self {
+        // A disconnected model retains old rows. Never read them as live.
+        match model.status() {
+            Status::Offline => return Self::Offline,
+            Status::Syncing => return Self::Syncing,
+            Status::Stale(_) => return Self::Stale,
+            Status::Live => {}
+        }
+        if let Some(id) = task {
+            let Some(task) = model.task(id) else {
+                return Self::Unlisted;
+            };
+            return Self::Current {
+                phase: task.phase,
+                revision: task.revision,
+                checks: Checks::for_task(task),
+            };
+        }
+        if model.tasks().is_empty() {
+            return Self::Empty;
+        }
+        let (mut waiting, mut active) = (0, 0);
+        for task in model.tasks() {
+            if controls::waits(task) {
+                waiting += 1;
+            } else if matches!(
+                task.phase,
+                Phase::Starting
+                    | Phase::Working
+                    | Phase::Checking
+                    | Phase::Applying
+                    | Phase::Stopping
+            ) {
+                active += 1;
+            }
+        }
+        Self::Overview { waiting, active }
+    }
+
+    fn words(self) -> String {
+        match self {
+            Self::LocalDraft => "Local draft. Set up a workspace to start work.".into(),
+            Self::Offline => "Offline. Current status is unavailable.".into(),
+            Self::Syncing => "Syncing. Current status is unavailable.".into(),
+            Self::Stale => "Status is out of date. Reconnect for an update.".into(),
+            Self::Unlisted => "This task is no longer listed.".into(),
+            Self::Empty => "No tasks yet.".into(),
+            Self::Overview { waiting, active } => {
+                let mut status = match waiting {
+                    0 => "No tasks need your attention.".to_owned(),
+                    1 => "One task needs your attention.".to_owned(),
+                    n => format!("{n} tasks need your attention."),
+                };
+                match active {
+                    0 => {}
+                    1 => status.push_str(" One task is in progress."),
+                    n => status.push_str(&format!(" {n} tasks are in progress.")),
+                }
+                status
+            }
+            Self::Current { phase, checks, .. } => {
+                let state = match phase {
+                    Phase::Starting => "This task is starting.",
+                    Phase::Working => "This task is in progress.",
+                    Phase::Checking => "Checking the changes.",
+                    Phase::Review => "This task needs review.",
+                    Phase::Deciding => "This task needs your decision.",
+                    Phase::Applying => "Creating a local branch.",
+                    Phase::Applied => "A local branch was created.",
+                    Phase::Stopping => "This task is stopping.",
+                    Phase::Stopped => "This task has stopped.",
+                    Phase::Failed => "This task failed.",
+                    Phase::Unknown => "The outcome of this task is unknown.",
+                };
+                if matches!(phase, Phase::Checking | Phase::Review | Phase::Deciding) {
+                    format!("{state}{}", checks.sentence())
+                } else {
+                    state.into()
+                }
+            }
+        }
+    }
+}
+
+fn shortcut(e: &KeyDownEvent) -> bool {
+    let m = e.keystroke.modifiers;
+    e.keystroke.key == "f8" && m.shift && !m.alt && !m.platform && !m.control
+}
+
+impl<P: Port> WorkingPage<P> {
+    fn spoken_summary(&self, model: &Model) -> Summary {
+        if self.local_draft.is_some() {
+            return Summary::LocalDraft;
+        }
+        let task = if matches!(self.sheet, Some(Sheet::Work)) {
+            None
+        } else {
+            self.key.as_deref()
+        };
+        Summary::read(model, task)
+    }
+
+    /// Called only from an activation of the speaker or its keyboard shortcut.
+    pub(super) fn toggle_status(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.reading.is_some() {
+            self.silence();
+            cx.notify();
+            return;
+        }
+        if !w.is_window_active()
+            || self.recording.is_some()
+            || !matches!(self.sheet, None | Some(Sheet::Work))
+            || self.editor.marked(cx)
+            || self.search.marked(cx)
+            || self.files_marked(cx)
+        {
+            return;
+        }
+        let summary = {
+            let live = self.port.borrow();
+            if !live.can_speak() {
+                return;
+            }
+            self.spoken_summary(live.model())
+        };
+        self.sequence += 1;
+        let id = self.sequence;
+        let result = self.port.borrow_mut().speak(id, &summary.words());
+        if result.is_ok() {
+            self.reading = Some(Playback { id, summary });
+        } else {
+            self.speech_problem();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn silence(&mut self) {
+        if self.reading.take().is_some() {
+            self.port.borrow_mut().silence();
+        }
+    }
+
+    pub(super) fn spoken(&mut self, id: u64, result: Result<(), String>) {
+        if self.reading.take_if(|active| active.id == id).is_some() && result.is_err() {
+            self.speech_problem();
+        }
+    }
+
+    fn speech_problem(&mut self) {
+        // Do not surface a local process error or replace a host warning.
+        self.notice
+            .get_or_insert_with(|| "Could not read status aloud. Try again.".into());
+    }
+
+    /// A host update may end an obsolete summary. It never starts another.
+    pub(super) fn check_playback(&mut self) {
+        let Some(active) = &self.reading else { return };
+        let obsolete = {
+            let live = self.port.borrow();
+            !live.can_speak() || active.summary != self.spoken_summary(live.model())
+        };
+        if obsolete {
+            self.silence();
+        }
+    }
+
+    /// Typing interrupts playback without consuming the edit. Leave Tab and
+    /// keyboard activation of the stop control available to assistive users.
+    pub(super) fn status_keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) {
+        if shortcut(e) && matches!(self.sheet, None | Some(Sheet::Work)) {
+            if !e.is_held {
+                self.toggle_status(w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.reading.is_none() {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        if key == "tab" || (matches!(key, "enter" | "space") && self.speaker_focus.is_focused(w)) {
+            return;
+        }
+        if key == "escape" {
+            w.prevent_default();
+            cx.stop_propagation();
+            if e.is_held {
+                return;
+            }
+        }
+        self.silence();
+        cx.notify();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "spoken_tests.rs"]
+mod tests;

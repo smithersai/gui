@@ -131,6 +131,8 @@ pub struct Composer {
     mode: Mode,
     placeholder: SharedString,
     surface: Surface,
+    preview: Option<fn(&str) -> Option<String>>,
+    previewing: bool,
     dragging: bool,
     guard_return: bool,
 }
@@ -158,8 +160,17 @@ impl Composer {
             mode,
             placeholder: placeholder.into(),
             surface: Surface::default(),
+            preview: None,
+            previewing: false,
             dragging: false,
         }
+    }
+
+    /// Supply a paint-only preview for an idle draft. The editor, native input
+    /// services, clipboard and accessibility always read the original buffer.
+    pub fn with_preview(mut self, preview: fn(&str) -> Option<String>) -> Self {
+        self.preview = Some(preview);
+        self
     }
 
     /// Current text, including any provisional native marked text.
@@ -299,6 +310,13 @@ impl Composer {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         window.request_virtual_keyboard();
+        if self.previewing {
+            // The first click reveals the full text at the saved caret. Never
+            // interpret coordinates in the preview as offsets in the buffer.
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.is_composing() {
             return;
         }

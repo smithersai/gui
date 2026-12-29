@@ -929,3 +929,43 @@ esac
     assert!(app.live.borrow().model().tasks().is_empty());
     assert_eq!(place.prompts(), 0);
 }
+
+#[gpui::test]
+fn source_ids_are_exact_for_editing_copy_and_approval(cx: &mut TestAppContext) {
+    let place = Place::new("source-preview");
+    let request = format!("{REQUEST}\n[Source src/slug.ts:1 · orchard@{}]", place.base);
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.start(&request);
+    assert_eq!(app.arrive(Phase::Review).text, request);
+
+    // The shortened heading still speaks the complete request. Toggling it
+    // while the composer is idle neither edits the draft nor sends anything.
+    app.reach("Show source IDs");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Heading" && c.label == request)
+    );
+    assert_eq!(app.text(), request);
+    app.choose("Show source IDs");
+    app.choose("Hide source IDs");
+    app.press("cmd-l");
+    app.press("cmd-a");
+    app.press("cmd-c");
+    assert_eq!(
+        app.cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(request.clone())
+    );
+    assert_eq!(app.task().unwrap().revision, 1);
+
+    app.choose("Create branch");
+    app.arrive(Phase::Deciding);
+    app.choose("Review decision");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Label" && c.value == request)
+    );
+    assert_eq!(place.branches(), "main");
+}

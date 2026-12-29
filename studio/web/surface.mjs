@@ -76,7 +76,7 @@ function searchText(task, repo) {
   ].join(" ").toLocaleLowerCase()
 }
 
-export function mount(root, port) {
+export function mount(root, port, speaker = null) {
   const lifetime = new AbortController()
   const { signal } = lifetime
   const on = (target, name, fn, options = {}) =>
@@ -202,6 +202,10 @@ export function mount(root, port) {
   const unavailable = node("details", "mic-unavailable meta",
     node("summary", "", icon("mic"), "Mic unavailable", icon("forward")), micReason)
   const micRow = node("div", "row mic-row", mic, hold, micStatus, unavailable)
+  const readStatus = button("Read status", toggleReader, "quiet square read-status", "speaker")
+  readStatus.lastChild.className = "sr"
+  readStatus.hidden = true
+  readStatus.setAttribute("aria-keyshortcuts", "Shift+F8")
   const repoSelect = picker("Repository")
   const routeSelect = picker("Model for this request")
   const start = button("Start", submitDraft, "primary end", "arrow")
@@ -240,6 +244,10 @@ export function mount(root, port) {
   }, "quiet", "mic")
   const correctionHint = node("span", "meta grow")
   const closed = node("div", "row correction", correctionHint, dictateEdit, edit)
+  if (speaker) speaker.onChange = failed => {
+    paintReader()
+    if (failed) announce("Could not read the status on this device.")
+  }
   const composeInner = node("div", "compose-inner", heading, closed, controls, quoteHint,
     editor, scopeHint, statusRow, context, problem, reconcile, recover, suggestions)
   const composer = node("section", "composer", composeInner)
@@ -494,6 +502,7 @@ export function mount(root, port) {
       else reading.focus()
       return
     }
+    speaker?.stop()
     if (capture) finishVoice(true)
     savePlace()
     if (record && current) {
@@ -579,7 +588,7 @@ export function mount(root, port) {
     let matching = 0
     for (const task of ordered) {
       const state = sessions.get(keyFor(task.id))
-      const needs = needsAttention(task) || state?.editing || state?.suggestions.length
+      const needs = requiresAttention(task, state)
       if (needs) count++
       if (filter && !needs) continue
       if (query && !searchText(task, repos.get(task.plan.repo)).includes(query)) continue
@@ -934,6 +943,7 @@ export function mount(root, port) {
       ["Select a diff line", "Enter"],
       ["Finish dictation, leave focus or cancel edit", "Esc"]
     ]
+    if (!readStatus.hidden) rows.splice(2, 0, ["Read status or stop speaking", "Shift + F8"])
     if (view.voice.state === "ready") rows.splice(2, 0, ["Hold to talk in the editor", "Alt + Space"])
     if (!openFile.hidden) rows.splice(1, 0, ["Open file", commandName + "P"], ["Go to line in source", commandName + "G"])
     dialog.body.append(facts(rows))
@@ -1184,6 +1194,7 @@ export function mount(root, port) {
     const state = current
     if (signal.aborted || view.status !== "online" || (task && tasks.get(state.id) !== task)) return
     if (pending(state, tag) || (tag !== "task.stop" && pending(state))) return
+    speaker?.stop()
     const op = {
       tag, state, task, version: state.version, navigation: navGeneration,
       receipt: null, text: state.draft.text
@@ -1255,6 +1266,52 @@ export function mount(root, port) {
     }
   }
 
+  function requiresAttention(task, state) {
+    return needsAttention(task) || state?.editing || state?.suggestions.length
+  }
+
+  function spokenSummary() {
+    if (view.status !== "online") return { kind: view.status }
+    if (pending(current)) return { kind: "pending" }
+    if (current.id != null) {
+      const task = tasks.get(current.id)
+      return task ? { kind: "task", phase: task.phase, blocked: task.blocked } : { kind: "missing" }
+    }
+    let attention = 0
+    let running = 0
+    for (const task of view.tasks) {
+      if (requiresAttention(task, sessions.get(keyFor(task.id)))) attention++
+      if (task.runs.length) running++
+    }
+    return { kind: "overview", total: view.tasks.length, attention, running }
+  }
+
+  function micBusy() {
+    return Boolean(capture || permissionPending || ["requesting", "listening", "ending"].includes(view.voice.state))
+  }
+
+  function paintReader() {
+    readStatus.hidden = !speaker?.available
+    if (readStatus.hidden || !current) return
+    const row = current.editing ? micRow : closed
+    if (readStatus.parentNode !== row) row.insertBefore(readStatus, current.editing ? hold : dictateEdit)
+    readStatus.disabled = micBusy()
+    const active = speaker.active
+    const label = active ? "Stop speaking" : "Read status"
+    if (readStatus.lastChild.textContent !== label) {
+      readStatus.firstChild.replaceWith(icon(active ? "silence" : "speaker"))
+      put(readStatus.lastChild, label)
+    }
+    readStatus.title = active ? "Stop speaking (Esc)" : "Read status on this device (Shift + F8)"
+  }
+
+  function toggleReader(event) {
+    if (!speaker || !event.isTrusted || signal.aborted || composing || document.hidden ||
+        root.querySelector("dialog[open]")) return
+    if (speaker.active) speaker.stop()
+    else if (speaker.available && !micBusy()) speaker.start(spokenSummary())
+  }
+
   function voiceSubject(state) {
     const task = tasks.get(state.id)
     return JSON.stringify([
@@ -1266,6 +1323,7 @@ export function mount(root, port) {
   }
 
   function showMicPermission() {
+    speaker?.stop()
     const dialog = openSheet("Dictation on this device")
     dialog.body.append(node("p", "", "Audio stays on this device. Your words appear in the request for editing. Allowing the microphone does not start a recording."))
     const allow = button("Allow microphone", async () => {
@@ -1300,6 +1358,7 @@ export function mount(root, port) {
   function beginVoice(mode, pointerId = null) {
     if (capture || composing || !current.editing || view.voice.state !== "ready" ||
         document.hidden || root.querySelector("dialog[open]")) return
+    speaker?.stop()
     saveSelection()
     const state = current
     const task = tasks.get(state.id)
@@ -1542,6 +1601,7 @@ export function mount(root, port) {
     stateLine.classList.toggle("stale", stale || missing)
     message(problem, state.error)
     drawVoice()
+    paintReader()
     if (restored) {
       loadEditor()
       announce("Draft restored from this browser.")
@@ -1555,11 +1615,15 @@ export function mount(root, port) {
   function receive(nextView) {
     if (signal.aborted) return
     const previous = view
+    const previousTask = tasks.get(current?.id)
     view = nextView
     if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
     if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)
+    if (speaker?.active && (micBusy() || previous?.status !== view.status ||
+        (current.id == null ? previous?.tasks !== view.tasks : previousTask?.rev !== tasks.get(current.id)?.rev)))
+      speaker.stop()
     if (view.status === "online" && previous?.status !== "online") {
       // The visible editor waits for composition or dictation to finish in draw().
       for (const state of sessions.values()) if (state !== current) restoreDraft(state)
@@ -1653,6 +1717,12 @@ export function mount(root, port) {
     const command = (event.metaKey || event.ctrlKey) && !event.altKey
     const findWork = command && event.key.toLowerCase() === "k"
     if (root.querySelector("dialog[open]") && !(findWork && drawer?.dialog.open)) return
+    if (!readStatus.hidden && ((event.key === "Escape" && speaker.active) ||
+        (event.key === "F8" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey))) {
+      event.preventDefault()
+      if (!event.repeat) toggleReader(event)
+      return
+    }
     if (command && !event.shiftKey && event.key.toLowerCase() === "p" && !openFile.hidden && !drawer) {
       event.preventDefault()
       if (!event.repeat && !openFile.disabled) pickSource()
@@ -1699,17 +1769,25 @@ export function mount(root, port) {
     if (capture?.mode === "key" && (event.key === " " || event.key === "Enter")) finishVoice(false)
   }, { capture: true })
   on(document, "focusin", event => {
+    if (speaker?.active && event.target.closest("dialog[open]")) speaker.stop()
     if (capture && ![field, mic, hold].includes(event.target) && event.target !== previouslyFocused)
       finishVoice(true)
     previouslyFocused = event.target
   })
-  on(window, "blur", () => finishVoice(true))
+  on(window, "blur", () => {
+    speaker?.stop()
+    finishVoice(true)
+  })
   on(window, "pagehide", () => {
+    speaker?.stop()
     finishVoice(true)
     savePlace()
   })
   on(document, "visibilitychange", () => {
-    if (document.hidden) finishVoice(true)
+    if (document.hidden) {
+      speaker?.stop()
+      finishVoice(true)
+    }
   })
   on(narrow, "change", () => {
     if (!narrow.matches && drawer) {
@@ -1730,6 +1808,7 @@ export function mount(root, port) {
     if (signal.aborted) return
     savePlace()
     lifetime.abort()
+    speaker?.dispose()
     unsubscribe()
     if (listFrame) cancelAnimationFrame(listFrame)
     if (capture) {

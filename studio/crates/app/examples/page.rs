@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run -p studio-app --example page -- --home PATH [--film PATH] [--size WIDTHxHEIGHT]
+//!     [--probe-dictation ABSOLUTE_PATH]
 //! cargo run --locked --release -p studio-app --example page -- --measure [ROUNDS]
 //! ```
 //!
@@ -13,7 +14,23 @@
 //!
 //! One command per line goes in and one line of JSON comes out: `type TEXT`, `rewrite TEXT`, `press KEY`,
 //! `choose LABEL`, `wait TEXT`, `pause MS`, `page`, `picture PATH` or `quit`. `--film` writes one raw
-//! RGBA frame every 100 ms while the page waits.
+//! RGBA frame every 100 ms while the page waits. Its path can be a named pipe, so an encoder can read while the
+//! page is filmed. The driver then waits for the reader before it opens the page. Without `--size` that is:
+//!
+//! ```text
+//! mkfifo PIPE
+//! ffmpeg -f rawvideo -pixel_format rgba -video_size 2560x1620 -framerate 10 -i PIPE -pix_fmt yuv420p FILM.mp4
+//! ```
+//!
+//! # Dictation
+//!
+//! Without `--probe-dictation` the page has no dictation helper and says so. The option names a real one, such
+//! as `Contents/Helpers/StudioDictation` in an app that `mac/bundle.sh` made, and the page shows what it answers
+//! about this Mac. Nothing here can ask for permission or record: a gate in front of the helper passes on only
+//! `probe`, and a command that would do more gets an error. Every other key and command works as before.
+//!
+//! The answer takes a moment, so `wait` for `Turn on microphone` or `Dictate` before a picture. macOS may answer
+//! for the program that started this one, such as a terminal, so the app itself can have other permissions.
 //!
 //! # Measurements
 //!
@@ -39,8 +56,8 @@
 //! | `type_long`, `delete_long` | One letter at the end of an instruction of about 8 KB. |
 //! | `type_short`, `delete_short` | One letter at the end of a new request, which grows to one letter for each round. |
 //!
-//! `cargo test --locked -p studio-app --example page` tests the options, the arithmetic and the requests. It
-//! draws nothing.
+//! `cargo test --locked -p studio-app --example page` tests the options, the gate, the arithmetic and the
+//! requests. It draws nothing and uses no real helper.
 //!
 //! After every timed input the last drawn frame must show its result, or the run fails. That look is not timed,
 //! except in `switch_change`. The page also builds its accessibility tree in every frame, which a person
@@ -62,23 +79,27 @@ fn main() {
 
 #[cfg(unix)]
 mod drive {
-    use std::fs::File;
+    use std::fs::{self, DirBuilder, File, OpenOptions};
     use std::io::{BufRead, Write, stdin, stdout};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use gpui::{
-        HeadlessAppContext, Pixels, Size, TestAppContext, TestDispatcher, VisualContext, px, size,
+        HeadlessAppContext, Keystroke, Pixels, Size, TestAppContext, TestDispatcher, VisualContext,
+        px, size,
     };
     use serde_json::json;
     use studio_app::{Host, Program};
-    use studio_ui::window::Assets;
+    use studio_ui::{Microphone, Port, window::Assets};
 
     use crate::driver::App;
 
     const USAGE: &str = "usage: page --home PATH [--film PATH] [--size WIDTHxHEIGHT]
+            [--probe-dictation ABSOLUTE_PATH]
        page --measure [20 to 1000]";
+    const REFUSED: &str = "--probe-dictation never asks for permission and never records";
     const FRAME: Duration = Duration::from_millis(100);
     const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -87,17 +108,21 @@ mod drive {
         home: PathBuf,
         film: Option<PathBuf>,
         size: Option<Size<Pixels>>,
+        probe: Option<PathBuf>,
     }
 
     /// `None` for an unknown option, one without a value or one with a value that means nothing.
     fn options(words: &[String]) -> Option<Options> {
-        let (mut home, mut film, mut size) = (None, None, None);
+        let (mut home, mut film, mut size, mut probe) = (None, None, None, None);
         for pair in words.chunks(2) {
             let [name, value] = pair else { return None };
             match name.as_str() {
                 "--home" => home = Some(PathBuf::from(value)),
                 "--film" => film = Some(PathBuf::from(value)),
                 "--size" => size = Some(window_size(value)?),
+                "--probe-dictation" if Path::new(value).is_absolute() => {
+                    probe = Some(PathBuf::from(value));
+                }
                 _ => return None,
             }
         }
@@ -105,6 +130,7 @@ mod drive {
             home: home?,
             film,
             size,
+            probe,
         })
     }
 
@@ -119,19 +145,92 @@ mod drive {
         Some(size(side(width)?, side(height)?))
     }
 
+    /// A named pipe stays one, and this waits until something reads it.
+    fn create_film(path: &Path) -> File {
+        File::create(path).expect("the film")
+    }
+
+    /// A private folder of this process, which goes at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("{name}{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            // This fails when the folder exists, so the end never removes what is not its own.
+            let made = DirBuilder::new().mode(0o700).create(&path);
+            made.expect("a new folder");
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Stands in front of the real dictation helper and passes on only `probe`, which never prompts and never
+    /// touches the microphone. Whatever the page or this driver does wrong ends here, not at the helper.
+    struct Gate {
+        program: PathBuf,
+        _folder: Folder,
+    }
+
+    impl Gate {
+        fn new(helper: &Path) -> Self {
+            let found = fs::metadata(helper).expect("the dictation helper");
+            let runs = found.is_file() && found.permissions().mode() & 0o111 != 0;
+            assert!(runs, "the dictation helper is not a program");
+            let helper = helper.to_str().expect("a UTF-8 path");
+            let helper = helper.replace('\'', r"'\''");
+            let probe = format!(r#"[ "$*" = probe ] && exec '{helper}' probe"#);
+            let text = format!("#!/bin/sh\n{probe}\nexit 77\n");
+
+            let folder = Folder::new("studio-probe");
+            let program = folder.0.join("StudioDictation");
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o700);
+            let mut file = options.open(&program).expect("a new program");
+            file.write_all(text.as_bytes()).expect("the gate");
+            Self {
+                program,
+                _folder: folder,
+            }
+        }
+    }
+
+    /// Whether this key asks for permission or starts a recording. `ready` says that macOS already allows one,
+    /// and `focus` is the label of the control that the keyboard is on.
+    fn opens_microphone(key: &'static str, ready: bool, focus: &str) -> bool {
+        let Ok(stroke) = Keystroke::parse(key) else {
+            return false;
+        };
+        let held = stroke.modifiers;
+        match stroke.key.as_str() {
+            "enter" | "space" => matches!(focus, "Allow microphone" | "Dictate"),
+            // Without permission these two only explain dictation.
+            "f8" => ready,
+            "m" => ready && held.shift && (held.platform || held.control),
+            _ => false,
+        }
+    }
+
     struct Stage {
         app: App,
         /// Opens the next window of the same app.
         cx: TestAppContext,
         screen: HeadlessAppContext,
         film: Option<File>,
+        /// Only with `--probe-dictation`. It has to outlive the app.
+        gate: Option<Gate>,
         next: Instant,
         clock: Instant,
     }
 
     impl Stage {
         /// Also says how long the window took.
-        fn open(host: Host, film: Option<File>) -> (Self, Duration) {
+        fn open(host: Host, film: Option<File>, gate: Option<Gate>) -> (Self, Duration) {
             let platform = gpui_platform::current_platform(true);
             let text = platform.text_system();
             let screen = HeadlessAppContext::with_platform(
@@ -144,7 +243,7 @@ mod drive {
             cx.app = screen.app.clone();
             cx.background_executor = screen.background_executor.clone();
             cx.foreground_executor = screen.foreground_executor.clone();
-            Self::show(host, cx, screen, film)
+            Self::show(host, cx, screen, film, gate)
         }
 
         /// A person quits and opens the app again. Only the opening is timed.
@@ -154,10 +253,11 @@ mod drive {
                 cx,
                 screen,
                 film,
+                gate,
                 ..
             } = self;
             app.quit();
-            Self::show(host, cx, screen, film)
+            Self::show(host, cx, screen, film, gate)
         }
 
         fn show(
@@ -165,9 +265,13 @@ mod drive {
             mut cx: TestAppContext,
             screen: HeadlessAppContext,
             film: Option<File>,
+            gate: Option<Gate>,
         ) -> (Self, Duration) {
             let began = Instant::now();
-            let app = App::open(host, &mut cx);
+            let app = match &gate {
+                Some(gate) => App::with_voice(host, Some(gate.program.clone()), &mut cx),
+                None => App::open(host, &mut cx),
+            };
             let time = began.elapsed();
             cx.simulate_window_scale_factor_change(cx.windows()[0], 2.);
             // The frame for the new scale must not count as part of the first input.
@@ -178,6 +282,7 @@ mod drive {
                 cx,
                 screen,
                 film,
+                gate,
                 next: now,
                 clock: now,
             };
@@ -241,6 +346,18 @@ mod drive {
             }
         }
 
+        /// The gate would stop this key as well, but the page would then report a broken helper.
+        fn refuses(&mut self, key: &'static str) -> bool {
+            if self.gate.is_none() {
+                return false;
+            }
+            let controls = self.app.controls();
+            let focus = controls.iter().find(|control| control.focused);
+            let focus = focus.map_or("", |control| control.label.as_str());
+            let ready = self.app.live.borrow().microphone() == Microphone::Ready;
+            opens_microphone(key, ready, focus)
+        }
+
         fn obey(&mut self, line: &str) -> serde_json::Value {
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
             let began = Instant::now();
@@ -254,8 +371,14 @@ mod drive {
                 }
                 "type" => self.app.cx.simulate_input(rest),
                 "rewrite" => self.app.rewrite(rest),
-                // GPUI keeps the name of a key for the whole run.
-                "press" => self.app.press(rest.to_owned().leak()),
+                "press" => {
+                    // GPUI keeps the name of a key for the whole run.
+                    let key: &'static str = rest.to_owned().leak();
+                    if self.refuses(key) {
+                        return json!({ "error": REFUSED });
+                    }
+                    self.app.press(key);
+                }
                 "choose" => {
                     self.app.reach(rest);
                     self.pause(Duration::from_millis(if self.film.is_some() {
@@ -263,6 +386,9 @@ mod drive {
                     } else {
                         0
                     }));
+                    if self.refuses("enter") {
+                        return json!({ "error": REFUSED });
+                    }
                     self.app.press("enter");
                 }
                 "wait" => self.wait(rest),
@@ -310,13 +436,13 @@ mod drive {
             return measure::run(rounds.expect(USAGE));
         }
         let options = options(&words).expect(USAGE);
-        let film = options.film;
-        let film = film.map(|path| File::create(path).expect("the film"));
+        let gate = options.probe.as_deref().map(Gate::new);
+        let film = options.film.as_deref().map(create_film);
         let host = Host {
             home: options.home,
             program: Some(program()),
         };
-        let (mut stage, _) = Stage::open(host, film);
+        let (mut stage, _) = Stage::open(host, film, gate);
         if let Some(size) = options.size {
             stage.resize(size);
         }
@@ -844,7 +970,7 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
             let host = place.host();
 
             // The first window of the process also loads the fonts, while the host starts beside it.
-            let (mut stage, cold_open) = Stage::open(host.clone(), None);
+            let (mut stage, cold_open) = Stage::open(host.clone(), None, None);
             let cold_input = stage.first_input();
             stage.fill(&requests);
             let line = json!({
@@ -954,7 +1080,123 @@ console.log(JSON.stringify({ url: studio.url, socket: studio.socket }))
 
     #[cfg(test)]
     mod tests {
+        use std::process::Command;
+        use std::sync::mpsc::channel;
+
+        use studio_app::{Limits, Voice};
+        use studio_ui::Speech;
+
         use super::*;
+
+        #[test]
+        fn a_probed_helper_hears_nothing_but_the_probe() {
+            let folder = Folder::new("studio-page-test");
+            // The path of an app can have a space and a quote.
+            let helper = folder.0.join("it's $HOME");
+            let calls = folder.0.join("it's $HOME.calls");
+            let script = r#"#!/bin/sh
+echo "$*" >> "$0.calls"
+echo '{"type":"ready"}'
+"#;
+            fs::write(&helper, script).expect("a helper");
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("a program");
+            let gate = Gate::new(&helper);
+            for words in ["allow", "listen", "probe listen", ""] {
+                let mut command = Command::new(&gate.program);
+                let output = command.args(words.split_whitespace()).output();
+                let output = output.expect("the gate");
+                assert_eq!(output.status.code(), Some(77), "{words:?}");
+                assert!(output.stdout.is_empty(), "{words:?}");
+            }
+            assert!(!calls.exists());
+
+            // The app gets the real answer. Even an app that then records does not reach the helper.
+            let (sender, reports) = channel();
+            let mut voice = Voice::new(
+                Some(gate.program.clone()),
+                Limits::HELPER,
+                Arc::new(move |report| drop(sender.send(report))),
+            );
+            voice.probe();
+            voice.accept(reports.recv().expect("an answer"));
+            assert!(voice.microphone() == Microphone::Ready);
+            voice.listen(1).expect("a start");
+            let heard = voice.accept(reports.recv().expect("an end"));
+            assert!(matches!(heard, Some(Some((1, Speech::Failed(_))))));
+            assert_eq!(fs::read_to_string(&calls).expect("the calls"), "probe\n");
+
+            let program = gate.program.clone();
+            drop(gate);
+            assert!(!program.exists() && helper.exists());
+        }
+
+        #[test]
+        fn only_a_key_that_asks_or_records_is_refused() {
+            for (key, ready, focus) in [
+                ("enter", false, "Allow microphone"),
+                ("space", false, "Allow microphone"),
+                ("enter", true, "Dictate"),
+                ("space", true, "Dictate"),
+                ("f8", true, ""),
+                ("cmd-shift-m", true, ""),
+                ("ctrl-shift-m", true, ""),
+            ] {
+                assert!(opens_microphone(key, ready, focus), "{key} on {focus:?}");
+            }
+            for (key, ready, focus) in [
+                ("enter", false, "Turn on microphone"),
+                ("enter", true, "Start"),
+                ("tab", true, "Dictate"),
+                ("escape", false, "Allow microphone"),
+                ("f8", false, ""),
+                ("cmd-shift-m", false, ""),
+                ("m", true, ""),
+                ("shift-m", true, ""),
+                ("cmd-k", true, ""),
+            ] {
+                assert!(!opens_microphone(key, ready, focus), "{key} on {focus:?}");
+            }
+        }
+
+        #[test]
+        fn a_helper_is_used_only_when_its_absolute_path_is_given() {
+            let read = |words: &[&str]| {
+                let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+                options(&words)
+            };
+            let probed = read(&["--home", "/h", "--probe-dictation", "/My App/d"]);
+            let probed = probed.expect("options").probe;
+            assert_eq!(probed.as_deref(), Some(Path::new("/My App/d")));
+            let usual = read(&["--home", "/h", "--film", "/f"]).expect("options");
+            assert!(usual.probe.is_none());
+            for words in [
+                &["--probe-dictation", "/d"][..],
+                &["--home", "/h", "--probe-dictation"],
+                &["--home", "/h", "--probe-dictation", ""],
+                &["--home", "/h", "--probe-dictation", "StudioDictation"],
+                &["--home", "/h", "--probe-dictation", "./StudioDictation"],
+                &["--home", "/h", "--dictation", "/d"],
+            ] {
+                assert!(read(words).is_none(), "{words:?}");
+            }
+        }
+
+        #[test]
+        fn a_film_can_go_through_a_named_pipe() {
+            let folder = Folder::new("studio-film-test");
+            let pipe = folder.0.join("film");
+            let made = Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.expect("mkfifo").success());
+            let source = pipe.clone();
+            let reader = std::thread::spawn(move || fs::read(source));
+            // Like every frame, this is more than a pipe holds.
+            let frame = vec![7_u8; 300_000];
+            let mut film = create_film(&pipe);
+            film.write_all(&frame).expect("a frame");
+            drop(film);
+            let seen = reader.join().expect("a reader").expect("a film");
+            assert!(seen == frame);
+        }
 
         #[test]
         fn a_window_size_has_two_sides_that_a_screen_can_have() {
