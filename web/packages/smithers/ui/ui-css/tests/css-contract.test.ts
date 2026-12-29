@@ -42,9 +42,10 @@ describe("css contract", () => {
   });
 
   test("link buttons override the filled active state", () => {
-    const active = buttonCss.indexOf(".sui-button:active:not(:disabled)");
+    const press = ":active:not(:disabled):where(:not([aria-disabled='true']))";
+    const active = buttonCss.indexOf(`.sui-button${press}`);
     expect(active).toBeGreaterThanOrEqual(0);
-    expect(buttonCss.indexOf(".sui-button-link:active:not(:disabled) { background:transparent;")).toBeGreaterThan(active);
+    expect(buttonCss.indexOf(`.sui-button-link${press} { background:transparent;`)).toBeGreaterThan(active);
   });
 
   test("a button count pill overrides the zero-padding avatar reset", () => {

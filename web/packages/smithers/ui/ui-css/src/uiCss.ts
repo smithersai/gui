@@ -69,7 +69,8 @@ import { commandPaletteCss, kbdCss, segmentedControlCss } from "./commandCss.ts"
 
 const shadowCard = t.shadow2;
 const shadowOverlay = t.shadow3;
-const focusRing = `outline:none; border-color:${t.ringBorder}; box-shadow:0 0 0 3px ${t.ring};`;
+const focusBorderAndShadow = `border-color:${t.ringBorder}; box-shadow:0 0 0 3px ${t.ring};`;
+const focusRing = `outline:none; ${focusBorderAndShadow}`;
 const insetFocusRing = `outline:none; box-shadow:inset 0 0 0 1px ${t.ringBorder}, inset 0 0 0 3px ${t.ring};`;
 /** The one house interaction speed for background/border/color feedback. */
 const interaction = "transition:background-color .12s ease, border-color .12s ease, color .12s ease;";
@@ -91,41 +92,49 @@ export const sharedCss = `
 /* Button                                                                     */
 /* -------------------------------------------------------------------------- */
 
+// Keep the enabled selectors' specificity so focus and variant overrides still win.
+// Slotted links use aria-disabled because :disabled only matches native controls.
+const buttonHover = ":hover:where(:not(:disabled, [aria-disabled='true']))";
+const buttonPress = ":active:not(:disabled):where(:not([aria-disabled='true']))";
+
 // Brand text is only audited on the 10% tint (SOFT_TINT_AMOUNT); a stronger
 // fill drops it below 4.5:1 in most palettes, so the default variant's hover
 // and press keep the fill and show state through the border and an inset
 // shadow, as the styleguide's primary button does.
 export const buttonCss = `
 .sui-button { min-height:${t.controlHeight}; display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0 12px; border:1px solid ${t.input}; border-radius:${t.radiusControl}; background:${t.card}; color:${t.foreground}; font:inherit; font-size:13px; text-decoration:none; cursor:pointer; white-space:nowrap; user-select:none; ${interaction} }
-.sui-button:hover { background:${t.secondary}; }
-.sui-button:active:not(:disabled) { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
-.sui-button:focus-visible { ${focusRing} }
+.sui-button${buttonHover} { background:${t.secondary}; }
+.sui-button${buttonPress} { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
+.sui-button:focus-visible { outline:2px solid ${t.ringBorder}; outline-offset:2px; ${focusBorderAndShadow} }
+@media (forced-colors: active) {
+  .sui-button:focus-visible { outline-color:Highlight; }
+}
 .sui-button:disabled, .sui-button[aria-disabled='true'] { cursor:not-allowed; opacity:.45; }
 /* A loading button holds its label; its LoadingBar runs along the top edge (loadingCss). */
 .sui-button[aria-busy='true'] { position:relative; overflow:hidden; }
 .sui-button svg { flex:none; }
 .sui-button-default { border-color:color-mix(in srgb, ${t.primary} 40%, transparent); background:color-mix(in srgb, ${t.primary} 10%, ${t.card}); color:${t.primary}; font-weight:650; }
-.sui-button-default:hover { background:color-mix(in srgb, ${t.primary} 10%, ${t.card}); border-color:color-mix(in srgb, ${t.primary} 65%, transparent); }
-.sui-button-default:active:not(:disabled) { background:color-mix(in srgb, ${t.primary} 10%, ${t.card}); border-color:color-mix(in srgb, ${t.primary} 65%, transparent); box-shadow:inset 0 1px 2px color-mix(in srgb, ${t.foreground} 20%, transparent); }
-.sui-button-default:active:not(:disabled):focus-visible { box-shadow:0 0 0 3px ${t.ring}, inset 0 1px 2px color-mix(in srgb, ${t.foreground} 20%, transparent); }
+.sui-button-default${buttonHover} { background:color-mix(in srgb, ${t.primary} 10%, ${t.card}); border-color:color-mix(in srgb, ${t.primary} 65%, transparent); }
+.sui-button-default${buttonPress} { background:color-mix(in srgb, ${t.primary} 10%, ${t.card}); border-color:color-mix(in srgb, ${t.primary} 65%, transparent); box-shadow:inset 0 1px 2px color-mix(in srgb, ${t.foreground} 20%, transparent); }
+.sui-button-default${buttonPress}:focus-visible { box-shadow:0 0 0 3px ${t.ring}, inset 0 1px 2px color-mix(in srgb, ${t.foreground} 20%, transparent); }
 .sui-button-solid { border-color:${t.primary}; background:${t.primary}; color:${t.primaryForeground}; font-weight:650; }
-.sui-button-solid:hover { background:color-mix(in srgb, ${t.primary} 88%, ${t.foreground}); }
-.sui-button-solid:active:not(:disabled) { background:color-mix(in srgb, ${t.primary} 80%, ${t.foreground}); }
+.sui-button-solid${buttonHover} { background:color-mix(in srgb, ${t.primary} 88%, ${t.foreground}); }
+.sui-button-solid${buttonPress} { background:color-mix(in srgb, ${t.primary} 80%, ${t.foreground}); }
 .sui-button-secondary { border-color:transparent; background:${t.secondary}; color:${t.foreground}; }
-.sui-button-secondary:hover { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
-.sui-button-secondary:active:not(:disabled) { background:color-mix(in srgb, ${t.foreground} 10%, ${t.secondary}); }
+.sui-button-secondary${buttonHover} { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
+.sui-button-secondary${buttonPress} { background:color-mix(in srgb, ${t.foreground} 10%, ${t.secondary}); }
 /* Intentionally empty: the base .sui-button IS the outline look; the
    variant class exists so consumers can target it. Do not clean up. */
 .sui-button-outline { }
 .sui-button-ghost { border-color:transparent; background:transparent; }
-.sui-button-ghost:hover { background:${t.secondary}; }
-.sui-button-ghost:active:not(:disabled) { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
+.sui-button-ghost${buttonHover} { background:${t.secondary}; }
+.sui-button-ghost${buttonPress} { background:color-mix(in srgb, ${t.foreground} 6%, ${t.secondary}); }
 .sui-button-destructive { border-color:color-mix(in srgb, ${t.destructive} 38%, transparent); background:${t.card}; color:${t.destructive}; }
-.sui-button-destructive:hover { background:color-mix(in srgb, ${t.destructive} 8%, ${t.card}); }
-.sui-button-destructive:active:not(:disabled) { background:color-mix(in srgb, ${t.destructive} 14%, ${t.card}); }
+.sui-button-destructive${buttonHover} { background:color-mix(in srgb, ${t.destructive} 8%, ${t.card}); }
+.sui-button-destructive${buttonPress} { background:color-mix(in srgb, ${t.destructive} 14%, ${t.card}); }
 .sui-button-link { min-height:auto; border:none; padding:0; background:transparent; color:${t.primary}; text-decoration:underline; text-underline-offset:3px; }
-.sui-button-link:hover { background:transparent; text-decoration-thickness:2px; }
-.sui-button-link:active:not(:disabled) { background:transparent; }
+.sui-button-link${buttonHover} { background:transparent; text-decoration-thickness:2px; }
+.sui-button-link${buttonPress} { background:transparent; }
 .sui-button-sm { min-height:26px; padding:0 8px; font-size:12px; }
 .sui-button-lg { min-height:38px; padding:0 16px; }
 .sui-button-icon-size { min-height:${t.controlHeight}; width:32px; padding:0; }
