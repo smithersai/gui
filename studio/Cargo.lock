@@ -4740,6 +4740,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "studio-composer",
  "studio-link",
  "studio-model",
  "studio-ui",

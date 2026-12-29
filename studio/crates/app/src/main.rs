@@ -11,6 +11,9 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
+mod welcome;
+
+#[cfg(unix)]
 mod app {
     use std::cell::RefCell;
     use std::env;
@@ -44,6 +47,10 @@ mod app {
                 return ExitCode::FAILURE;
             }
         };
+        // Only a genuinely absent file opens setup. With existing settings
+        // (including a link or an unreadable file) the host owns validation.
+        let first_run = std::fs::symlink_metadata(home.join("settings.json"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         gpui_platform::application()
             .with_assets(Assets)
             .run(move |cx| {
@@ -56,7 +63,11 @@ mod app {
                 })
                 .detach();
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
-                let shown = show(cx, port, inbox);
+                let shown = if first_run {
+                    super::welcome::open(cx, home, port, inbox)
+                } else {
+                    show(cx, port, inbox)
+                };
                 cx.spawn(async move |cx| {
                     if let Err(error) = shown.await {
                         eprintln!("The Studio window could not be shown: {error}");

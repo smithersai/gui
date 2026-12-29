@@ -57,27 +57,47 @@ pub enum Mode {
     Correction,
     /// Return chooses a result. Unmodified Up and Down navigate in the parent.
     Search,
+    /// Search the files in the current repository.
+    FileSearch,
+    /// Jump within a file using a one-based line number.
+    LineNumber,
+    /// Local client login. Return requests a review and never grants access.
+    Email,
 }
 
 impl Mode {
+    fn search(self) -> bool {
+        matches!(self, Self::Search | Self::FileSearch | Self::LineNumber)
+    }
+
+    fn field(self) -> bool {
+        self.search() || self == Self::Email
+    }
+
     fn font_size(self) -> Pixels {
         match self {
             Self::Request => px(17.),
-            Self::Correction | Self::Search => px(14.),
+            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
+                px(14.)
+            }
         }
     }
 
     fn line_height(self) -> Pixels {
         match self {
             Self::Request => px(25.),
-            Self::Correction | Self::Search => px(21.),
+            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
+                px(21.)
+            }
         }
     }
 
     fn minimum_rows(self) -> usize {
         match self {
             Self::Request => 3,
-            Self::Correction | Self::Search => 1,
+            Self::Correction | Self::Search | Self::FileSearch | Self::LineNumber | Self::Email => {
+                1
+            }
         }
     }
 
@@ -86,6 +106,9 @@ impl Mode {
             Self::Request => "Work request",
             Self::Correction => "Correction to running work",
             Self::Search => "Search work",
+            Self::FileSearch => "Search files",
+            Self::LineNumber => "Go to line",
+            Self::Email => "Claude Max email",
         }
     }
 }
@@ -356,14 +379,13 @@ impl Composer {
             return;
         }
 
-        if self.mode == Mode::Search && self.is_composing() {
+        if self.mode.field() && self.is_composing() {
             return;
         }
-        if self.mode == Mode::Search && !m.modified() && matches!(key, "up" | "down") {
+        if self.mode.search() && !m.modified() && matches!(key, "up" | "down") {
             return;
         }
-        if key == "enter"
-            && (self.mode == Mode::Search || (m.platform && !m.control && !m.alt && !m.shift))
+        if key == "enter" && (self.mode.field() || (m.platform && !m.control && !m.alt && !m.shift))
         {
             if !event.is_held
                 && !self.guard_return
@@ -371,7 +393,7 @@ impl Composer {
                 && !m.control
                 && !m.alt
                 && !m.shift
-                && (self.mode == Mode::Search || !self.text().trim().is_empty())
+                && (self.mode.search() || !self.text().trim().is_empty())
             {
                 cx.emit(ComposerEvent::SubmitRequested(self.edit_token()));
             }
@@ -647,15 +669,20 @@ impl Render for Composer {
             .key_context("StudioComposer")
             .track_focus(&self.focus)
             .tab_stop(true)
-            .role(if self.mode == Mode::Search {
-                Role::SearchInput
-            } else {
-                Role::MultilineTextInput
+            .role(match self.mode {
+                Mode::Search | Mode::FileSearch => Role::SearchInput,
+                Mode::Email => Role::EmailInput,
+                Mode::LineNumber => Role::TextInput,
+                Mode::Request | Mode::Correction => Role::MultilineTextInput,
             })
             .aria_label(self.mode.label())
             .aria_placeholder(self.placeholder.clone())
-            .when(self.mode == Mode::Search, |field| {
-                field.aria_description("Use Up and Down to choose a result. Return opens it.")
+            .when(self.mode.search(), |field| {
+                field.aria_description(if self.mode == Mode::LineNumber {
+                    "Return jumps to this line."
+                } else {
+                    "Use Up and Down to choose a result. Return opens it."
+                })
             })
             .aria_value(SharedString::new(self.text()))
             .on_a11y_action(AccessibleAction::Focus, move |_, window, cx| {
@@ -664,14 +691,14 @@ impl Render for Composer {
             .w_full()
             .flex_none()
             .bg(rgb(0xfffefa))
-            .when(self.mode == Mode::Search, |s| {
+            .when(self.mode.field(), |s| {
                 s.rounded(px(6.))
                     .p(px(10.))
                     .border_1()
                     .border_color(rgb(0x85877e))
                     .focus(|s| s.border_color(rgb(0x20211e)))
             })
-            .when(self.mode != Mode::Search, |s| {
+            .when(!self.mode.field(), |s| {
                 // The surrounding frame owns the tools and outline. The
                 // insertion column stays still when keyboard focus changes.
                 s.px(px(if self.mode == Mode::Request { 14. } else { 10. }))

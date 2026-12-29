@@ -39,6 +39,7 @@
 
 #[cfg(unix)]
 mod local;
+mod lookup;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -47,7 +48,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_channel::{Receiver, Sender, bounded};
 use sha2::{Digest, Sha256};
-use studio_model::{Command, Fault, Model, Rejection, Status};
+use studio_model::{Command, Fault, Found, Lookup, Model, Rejection, Status};
 use studio_wire::{
     ClientFrame, Door, ErrorCode, HELLO_REQUEST, HostFrame, MAX_BLOB_BYTES, WireError,
     encode_client,
@@ -62,6 +63,8 @@ pub const MAX_COMMANDS: usize = 32;
 pub const MAX_TEXTS: usize = 4;
 /// The largest text in bytes. The host stores nothing larger.
 pub const MAX_TEXT_SIZE: usize = 16 * 1024 * 1024;
+/// Lookups that may wait for an answer at once. Each answer is a single frame.
+pub const MAX_LOOKUPS: usize = 4;
 
 // The host leaves at most 16 states unacknowledged, so every request and acknowledgement fits.
 const MAX_OUTGOING: usize = 64;
@@ -96,6 +99,15 @@ pub enum Observation {
         ticket: Ticket,
         error: TextError,
     },
+    /// The complete answer. The repository was still at the commit that the lookup named.
+    Found {
+        ticket: Ticket,
+        found: Found,
+    },
+    LookupFailed {
+        ticket: Ticket,
+        error: LookupError,
+    },
     /// The connection is over. The rows stay readable.
     Ended {
         reason: Reason,
@@ -111,6 +123,8 @@ pub struct Lost {
     pub commands: Vec<Ticket>,
     /// Texts that can simply be read again.
     pub texts: Vec<Ticket>,
+    /// Lookups that can simply be asked again.
+    pub lookups: Vec<Ticket>,
 }
 
 /// Why a connection ended.
@@ -211,6 +225,29 @@ impl fmt::Display for TextError {
 }
 
 impl std::error::Error for TextError {}
+
+/// Why a lookup has no answer. No part of a dropped answer is ever returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LookupError {
+    /// The host declined. An older host does so with the code `unknown_tag`.
+    Refused { code: String, detail: String },
+    /// The answer does not fit the question or its own identities.
+    Damaged,
+    /// The repository moved to another commit or became unavailable while the host was reading.
+    Outdated(Rejection),
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { detail, .. } => f.write_str(detail),
+            Self::Damaged => f.write_str("The host's answer could not be verified."),
+            Self::Outdated(rejection) => rejection.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
 
 /// The identity of one connection. Its address tells events of different connections apart.
 struct Line {
@@ -370,6 +407,7 @@ impl Session {
             greeted: false,
             commands: BTreeSet::new(),
             texts: BTreeMap::new(),
+            lookups: BTreeMap::new(),
         });
         let events = Events {
             line: transport.line,
@@ -389,6 +427,7 @@ impl Session {
         Lost {
             commands: std::mem::take(&mut link.commands).into_iter().collect(),
             texts: std::mem::take(&mut link.texts).into_keys().collect(),
+            lookups: std::mem::take(&mut link.lookups).into_keys().collect(),
         }
     }
 
@@ -443,6 +482,23 @@ impl Session {
         link.texts.insert(ticket, blob);
         Ok(ticket)
     }
+
+    /// Asks for committed files of a repository at the commit in its current row.
+    ///
+    /// Each ticket gets exactly one of [`Observation::Found`], [`Observation::LookupFailed`] or a
+    /// place in [`Lost`]. A lookup changes nothing on the host, so it can always be asked again.
+    pub fn lookup(&mut self, query: Lookup) -> Result<Ticket, SendError> {
+        let link = self.link.as_mut().ok_or(SendError::Offline)?;
+        if link.lookups.len() >= MAX_LOOKUPS {
+            return Err(SendError::Busy);
+        }
+        let ticket = Ticket(self.issued + 1);
+        let frame = self.model.lookup(link.request(ticket), &query);
+        link.queue(&frame.map_err(SendError::Rejected)?)?;
+        self.issued = ticket.0;
+        link.lookups.insert(ticket, query);
+        Ok(ticket)
+    }
 }
 
 /// The session's side of one connection.
@@ -452,6 +508,7 @@ struct Link {
     greeted: bool,
     commands: BTreeSet<Ticket>,
     texts: BTreeMap<Ticket, Blob>,
+    lookups: BTreeMap<Ticket, Lookup>,
 }
 
 impl Drop for Link {
@@ -498,9 +555,13 @@ impl Link {
                         detail,
                     }));
                 }
-                self.texts.remove(&ticket).ok_or(Reason::Unexpected)?;
-                let error = TextError::Refused { code, detail };
-                Ok(Some(Observation::TextFailed { ticket, error }))
+                if self.texts.remove(&ticket).is_some() {
+                    let error = TextError::Refused { code, detail };
+                    return Ok(Some(Observation::TextFailed { ticket, error }));
+                }
+                self.lookups.remove(&ticket).ok_or(Reason::Unexpected)?;
+                let error = LookupError::Refused { code, detail };
+                Ok(Some(Observation::LookupFailed { ticket, error }))
             }
             HostFrame::BlobPart {
                 req,
@@ -511,7 +572,19 @@ impl Link {
                 let ticket = self.ticket(&req)?;
                 self.extend(ticket, offset, &bytes, last)
             }
-            HostFrame::Welcome { .. } | HostFrame::Rows { .. } => Err(Reason::Unexpected),
+            HostFrame::Rows { req, rows, next } => {
+                let ticket = self.ticket(&req)?;
+                let asked = self.lookups.remove(&ticket).ok_or(Reason::Unexpected)?;
+                let error = match model.check_lookup(&asked) {
+                    Err(rejection) => LookupError::Outdated(rejection),
+                    Ok(()) => match lookup::read(&asked, rows, next.as_deref()) {
+                        Some(found) => return Ok(Some(Observation::Found { ticket, found })),
+                        None => LookupError::Damaged,
+                    },
+                };
+                Ok(Some(Observation::LookupFailed { ticket, error }))
+            }
+            HostFrame::Welcome { .. } => Err(Reason::Unexpected),
         }
     }
 
@@ -614,14 +687,19 @@ impl Blob {
     }
 
     fn finish(self) -> Result<String, TextError> {
-        let mut found = String::with_capacity(64);
-        for byte in self.hash.finalize().iter() {
-            // Writing to a String cannot fail.
-            let _ = write!(found, "{byte:02x}");
-        }
-        if found != self.digest {
+        if hex(self.hash.finalize().iter()) != self.digest {
             return Err(TextError::Damaged);
         }
         String::from_utf8(self.bytes).map_err(|_| TextError::NotText)
     }
+}
+
+/// Spells a digest as the protocol does.
+fn hex<'a>(bytes: impl Iterator<Item = &'a u8>) -> String {
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }

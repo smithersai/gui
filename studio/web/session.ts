@@ -13,7 +13,7 @@
 import { applySubject, isTask, readCommand, taskRow, type Command, type TaskRow } from "../host/src/domain.ts";
 import {
   canonical, decodeHost, encodeClient, HELLO_REQUEST, MAX_BLOB_BYTES,
-  type Change, type ClientFrame, type HostFrame, type Json, type JsonObject, type Subject,
+  type Change, type ClientFrame, type HostFrame, type Json, type JsonObject, type Row, type Subject,
 } from "../host/src/wire.ts";
 import type { Later, VoiceView } from "./dictation.ts";
 
@@ -22,6 +22,12 @@ export const LIMITS = {
   snapshotChars: 32 * 1024 * 1024,
   blobBytes: 8 * 1024 * 1024,
   pending: 64,
+  /** Lookups that may wait at once. The four sizes below are those of the native client. */
+  lookups: 4,
+  filterBytes: 160,
+  paths: 100,
+  pathBytes: 512,
+  sourceBytes: 128 * 1024,
   connectMs: 15_000,
   replyMs: 30_000,
   stableMs: 10_000,
@@ -60,6 +66,14 @@ export interface Port {
   submit(tag: string, payload: Json, expect?: Subject): Promise<Accepted>;
   press(decision: string, subject: string): Promise<Accepted>;
   blob(digest: string): Promise<string>;
+  /**
+   * Lists committed files whose path contains the filter in any case. Take repo and base from the row
+   * on screen. With more set, only a narrower filter shows the rest. A host that cannot answer rejects
+   * with the code unknown_tag, and a repository that moved meanwhile with stale_subject.
+   */
+  files?(repo: string, base: string, filter: string): Promise<{ paths: string[]; more: boolean }>;
+  /** Reads one whole committed file. Show paths and text as literal text. */
+  source?(repo: string, base: string, path: string): Promise<string>;
   draft(key: string): Draft | null;
   save(key: string, draft: Draft | null): void;
   allowMic(): Promise<void>;
@@ -117,6 +131,8 @@ const changed = () =>
 const invalid = () => new StudioError("invalid_payload", "This request is not valid, so it was not sent.");
 const damaged = () =>
   new StudioError("protocol", "The host sent data this page could not verify. Reload the page, then reconnect.");
+const unreadable = () => new StudioError("unverified", "The host's answer could not be verified, so it is not shown.");
+const busy = () => new StudioError("over_limit", "Too many requests are waiting. Try again shortly.");
 const tooLarge = () => new StudioError("protocol", "The host sent more than this page can hold.");
 const gap = () => new StudioError("gap", "This page fell out of step with the host and needs a fresh copy.");
 const unknownOutcome = () => new StudioError(
@@ -132,6 +148,23 @@ const encoder = new TextEncoder();
 async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const within = (text: string, limit: number) => text.length <= limit && encoder.encode(text).length <= limit;
+
+// Controls, invisible characters, characters that reorder text and the separators of other systems.
+const UNSAFE_PATH = /[\p{Cc}\\:\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u;
+/** The rule of the native client. The host decides which of these files a person may read. */
+const isPath = (path: Json | undefined): path is string =>
+  typeof path === "string" && within(path, LIMITS.pathBytes) && !UNSAFE_PATH.test(path) &&
+  path.split("/").every((name) => name !== "" && name !== "." && name !== "..");
+
+/** The path of a row in this table with this many fields. The row must be named after its path. */
+async function pathOf({ table, id, rev, row }: Row, expected: "file" | "source", size: number): Promise<string> {
+  const { path } = row;
+  if (table !== expected || rev !== 1 || Object.keys(row).length !== size || !isPath(path)) throw unreadable();
+  if (await sha256(encoder.encode(path)) !== id) throw unreadable();
+  return path;
 }
 
 /** Only this page's own host, over TLS or IPv4 loopback. */
@@ -401,6 +434,7 @@ export class Session {
   #cancelRetry: () => void = () => {};
   #link: Link | null = null;
   #waiters: Waiter[] = [];
+  #lookups = 0;
 
   constructor(deps: SessionDeps) {
     this.#deps = deps;
@@ -422,6 +456,8 @@ export class Session {
       submit: (tag, payload, expect) => this.#submit(tag, payload, expect),
       press: (decision, subject) => this.#press(decision, subject),
       blob: (digest) => this.#blob(digest),
+      files: (repo, base, filter) => this.#files(repo, base, filter),
+      source: (repo, base, path) => this.#source(repo, base, path),
       draft: (key) => this.#drafts.get(key),
       save: (key, draft) => this.#drafts.save(key, draft),
       allowMic: () => deps.voice.allowMic(),
@@ -667,9 +703,7 @@ export class Session {
   #request(frame: Request): Promise<Reply> {
     const link = this.#link;
     if (link === null || link.epoch === null) return Promise.reject(offline());
-    if (link.pending.size >= LIMITS.pending) {
-      return Promise.reject(new StudioError("over_limit", "Too many requests are waiting. Try again shortly."));
-    }
+    if (link.pending.size >= LIMITS.pending) return Promise.reject(busy());
     let body: string;
     try {
       body = encodeClient(frame);
@@ -764,6 +798,58 @@ export class Session {
     const task = this.#tables.task.rows.find((row) => row.decision?.id === decision);
     if (task === undefined || task.decision?.subject !== subject || task.blocked !== null) throw changed();
     return task;
+  }
+
+  async #files(repo: string, base: string, filter: string): Promise<{ paths: string[]; more: boolean }> {
+    if (!within(filter, LIMITS.filterBytes)) {
+      throw new StudioError("over_limit", "This filter is too long. Use fewer letters.");
+    }
+    return this.#lookup("repo.files", { repo, base, filter }, LIMITS.paths, async (rows, next) => {
+      if (rows.length > LIMITS.paths || (next !== undefined && next !== "more")) throw unreadable();
+      return { paths: await Promise.all(rows.map((row) => pathOf(row, "file", 1))), more: next === "more" };
+    });
+  }
+
+  async #source(repo: string, base: string, path: string): Promise<string> {
+    if (!isPath(path)) throw new StudioError("invalid_payload", "This is not a file in the repository.");
+    return this.#lookup("repo.text", { repo, base, path }, 1, async (rows, next) => {
+      const [row] = rows;
+      if (row === undefined || rows.length > 1 || next !== undefined) throw unreadable();
+      if (await pathOf(row, "source", 2) !== path) throw unreadable();
+      const { text } = row.row;
+      if (typeof text !== "string" || text.includes("\0") || !within(text, LIMITS.sourceBytes)) throw unreadable();
+      return text;
+    });
+  }
+
+  /** Asks once about one commit. An answer counts only while the repository is still at that commit. */
+  async #lookup<T>(
+    query: "repo.files" | "repo.text", args: JsonObject & { repo: string; base: string }, limit: number,
+    read: (rows: readonly Row[], next: string | undefined) => Promise<T>,
+  ): Promise<T> {
+    const link = this.#link;
+    if (link === null || this.#status !== "online") throw offline();
+    if (link.door !== "person") {
+      throw new StudioError("forbidden", "This connection cannot read files. Pair as a person first.");
+    }
+    this.#requireBase(args.repo, args.base);
+    if (this.#lookups >= LIMITS.lookups) throw busy();
+    this.#lookups++;
+    try {
+      const reply = await this.#request({ t: "read", req: crypto.randomUUID(), query, args, limit });
+      if (reply.t !== "rows") throw unreadable();
+      const found = await read(reply.rows, reply.next);
+      this.#requireBase(args.repo, args.base);
+      return found;
+    } finally {
+      this.#lookups--;
+    }
+  }
+
+  #requireBase(id: string, base: string): void {
+    const repo = this.#tables.repo.rows.find((row) => row.id === id);
+    if (repo === undefined || !repo.ready) throw new StudioError("unavailable", "This repository is not ready.");
+    if (repo.base !== base) throw changed();
   }
 
   async #blob(digest: string): Promise<string> {

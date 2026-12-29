@@ -310,6 +310,9 @@ impl<P: Port> WorkingPage<P> {
         w: &mut Window,
         cx: &mut Cx<P>,
     ) -> bool {
+        if self.files.is_some() {
+            return self.files_key(e, w, cx);
+        }
         if self.sheet.is_some()
             || self.key.is_none()
             || self.editor.marked(cx)
@@ -794,7 +797,7 @@ impl<P: Port> WorkingPage<P> {
     }
 }
 
-fn move_cursor(key: &str, cursor: usize, len: usize) -> Option<usize> {
+pub(crate) fn move_cursor(key: &str, cursor: usize, len: usize) -> Option<usize> {
     let last = len.checked_sub(1)?;
     let cursor = cursor.min(last);
     Some(match key {

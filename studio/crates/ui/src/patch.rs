@@ -121,6 +121,17 @@ impl Diff {
         Self::index(digest, text, true)
     }
 
+    /// The host permits a reference to line one of an empty source file. Keep the
+    /// original zero bytes. A final newline in a nonempty file never adds another row.
+    pub fn source(text: String) -> Self {
+        let mut source = Self::output(String::new(), text);
+        if source.starts.is_empty() {
+            source.starts.push(0);
+            source.kinds.push(Kind::Same);
+        }
+        source
+    }
+
     fn index(digest: String, text: String, plain: bool) -> Self {
         let mut starts = Vec::new();
         let mut kinds = Vec::new();
@@ -225,13 +236,15 @@ impl Diff {
         Some(line_at(&self.text, &self.starts, row, self.text.len()))
     }
 
+    pub fn row_of(&self, logical: usize) -> Option<usize> {
+        let before = self
+            .wraps
+            .partition_point(|&(_, line)| (line as usize) < logical);
+        logical.checked_add(before).filter(|&row| row < self.len())
+    }
+
     pub fn line(&self, logical: usize) -> Option<&str> {
-        self.piece(
-            logical.checked_add(
-                self.wraps
-                    .partition_point(|&(_, line)| (line as usize) < logical),
-            )?,
-        )
+        self.piece(self.row_of(logical)?)
     }
 
     pub fn logical(&self, row: usize) -> (usize, bool) {

@@ -1,4 +1,4 @@
-import { indexDiff, diffPage, redundantHeader, requestSize, splitNames } from "./diff.mjs"
+import { indexDiff, diffPage, redundantHeader, requestSize, splitNames, visibleSource, sourceParts } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 const paths = {
@@ -49,6 +49,13 @@ export function node(tag, className = "", ...children) {
   if (className) element.className = className
   element.append(...children)
   return element
+}
+
+export function codeLine(text, highlight = true) {
+  const shown = visibleSource(text)
+  if (!highlight) return node("code", "", shown)
+  return node("code", "", ...sourceParts(shown).map(part =>
+    part.tone ? node("span", `syntax-${part.tone}`, part.text) : part.text))
 }
 
 export function button(label, action, className = "", symbol) {
@@ -182,7 +189,7 @@ function time(at) {
 
 function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   const details = node("details", isDiff ? "artifact patch" : "artifact")
-  const summary = node("summary", "", label)
+  const summary = node("summary", "", isDiff ? node("h2", "", "Sealed change") : label)
   const status = node("div", "meta")
   status.setAttribute("role", "status")
   const retry = button("Try again", load, "small")
@@ -204,6 +211,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   const saved = memory.get(key) || { open: isDiff, file: 0, page: 0, top: 0, left: 0, selected: null, exact: false }
   let content = null
   let generation = 0
+  let seek = 0
   let loadState = "unread"
   let disposed = false
   let page = 0
@@ -243,7 +251,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     renderPage(true)
   }, "quiet small")
   const toolbar = node("div", "patch-bar", showList, previousFile, nextFile,
-    icon("file"), fileTitle, added, removed, exact)
+    node("div", "patch-path", icon("file"), fileTitle), added, removed, exact)
   const source = node("div", "source", viewport, tools, quote)
   if (isDiff) {
     const layout = node("div", "patch-layout", filesPanel, source)
@@ -280,7 +288,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     }
     quote.hidden = !item
     include.disabled = !allowQuote
-    if (item) put(excerpt, `Diff line ${item.number}${item.path ? " · " + item.path : ""}\n${item.text}`)
+    if (item) put(excerpt, visibleSource(`Diff line ${item.number}${item.path ? " · " + item.path : ""}\n${item.text}`))
     remember()
   }
 
@@ -294,7 +302,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     if (offset) items.push(button("Earlier files", () => renderFiles(offset - limit), "quiet small", "back"))
     for (const i of matching.slice(offset, offset + limit)) {
       const item = files[i]
-      const row = button(item.path || `Patch ${i + 1}`, () => showFile(i), "file-link quiet small", "file")
+      const row = button(visibleSource(item.path) || `Patch ${i + 1}`, () => showFile(i), "file-link quiet small", "file")
       row.title = `${row.lastChild.textContent} · +${item.added} −${item.removed}`
       if (i === file) row.setAttribute("aria-current", "true")
       items.push(row)
@@ -331,7 +339,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
       previousFile.hidden = nextFile.hidden = showList.hidden = files.length < 2
       put(showList.lastChild, `Files (${files.length})`)
       showList.setAttribute("aria-expanded", String(!filesPanel.hidden))
-      put(fileTitle, entry.path || (entry.raw ? "Exact patch" : `Patch ${file + 1}`))
+      put(fileTitle, entry.path ? visibleSource(entry.path) : (entry.raw ? "Exact patch" : `Patch ${file + 1}`))
       fileTitle.title = fileTitle.textContent
       message(added, entry.raw ? "" : "+" + entry.added)
       message(removed, entry.raw ? "" : "−" + entry.removed)
@@ -349,6 +357,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   }
 
   function renderPage(restore = false) {
+    seek++
     const lines = readPage(page)
     const block = node("div", "lines")
     activeLine = null
@@ -380,20 +389,9 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
         }
         gutter.setAttribute("aria-pressed", "false")
         gutter.tabIndex = (hasSelection ? selected.number === item.number : item === visible[0]) ? 0 : -1
-        const code = node("code", "", line)
+        const code = codeLine(line, !saved.exact && Boolean(location.length))
         const row = node("div", `line ${item.kind}`, gutter, code)
         row.dataset.line = String(item.number)
-        gutter.onkeydown = event => {
-          const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0
-          if (!direction) return
-          event.preventDefault()
-          const adjacent = direction > 0 ? row.nextElementSibling : row.previousElementSibling
-          if (adjacent) {
-            gutter.tabIndex = -1
-            adjacent.firstChild.tabIndex = 0
-            adjacent.firstChild.focus()
-          }
-        }
         gutter.onfocus = () => {
           const other = block.querySelector(".gutter[tabindex='0']")
           if (other && other !== gutter) other.tabIndex = -1
@@ -404,7 +402,7 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     } else {
       const start = pages[page].offset
       const end = pages[page + 1]?.offset ?? files[file].end
-      block.append(node("pre", "", content.slice(start, end)))
+      block.append(node("pre", "", visibleSource(content.slice(start, end))))
     }
     viewport.replaceChildren(block)
     viewport.hidden = !lines.length
@@ -429,6 +427,60 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
       page += delta
       renderPage()
       viewport.focus({ preventScroll: true })
+    }
+  }
+
+  // Seek without mounting intermediate pages. A long single hunk can span
+  // many pages, so yield to edits and cancel on navigation or focus loss.
+  async function seekHunk(direction, owner) {
+    const request = ++seek
+    const cursor = Number(owner.parentElement.dataset.line || 0)
+    let index = page
+    let checkpoint = performance.now()
+    while (pages[index]) {
+      const lines = readPage(index)
+      const item = direction > 0 ?
+        lines.find(item => item.kind === "hunk" && item.number > cursor) :
+        lines.findLast(item => item.kind === "hunk" && item.number < cursor)
+      if (item) {
+        if (index !== page) {
+          page = index
+          renderPage()
+        }
+        viewport.querySelector(`[data-line="${item.number}"] .gutter`)?.focus()
+        return
+      }
+      index += direction
+      if (performance.now() - checkpoint > 8) {
+        await new Promise(done => setTimeout(done, 0))
+        if (disposed || seek !== request || owner !== document.activeElement) return
+        checkpoint = performance.now()
+      }
+    }
+  }
+
+  if (isDiff) viewport.onkeydown = event => {
+    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !content) return
+    const key = event.key
+    if (key === "p" || key === "n") {
+      event.preventDefault()
+      if (!event.repeat) seekHunk(key === "n" ? 1 : -1, event.target)
+    } else if (files.length > 1 && (key === "ArrowLeft" || key === "ArrowRight")) {
+      event.preventDefault()
+      showFile(file + (key === "ArrowRight" ? 1 : -1))
+    } else if (key === "ArrowUp" || key === "ArrowDown") {
+      event.preventDefault()
+      const down = key === "ArrowDown"
+      const row = event.target === viewport ? null : event.target.parentElement
+      const adjacent = down ? row?.nextElementSibling : row?.previousElementSibling
+      if (adjacent) adjacent.firstChild.focus()
+      else if (!row) viewport.querySelector(".gutter[tabindex='0']")?.focus()
+      else if (pages[page + (down ? 1 : -1)]) {
+        move(down ? 1 : -1)
+        const block = viewport.firstElementChild
+        const target = down ? block.firstElementChild : block.lastElementChild
+        target.firstChild.focus()
+      }
     }
   }
 
@@ -481,7 +533,6 @@ function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
     focus() {
       details.open = true
       if (!viewport.hidden) viewport.focus({ preventScroll: true })
-      else summary.focus({ preventScroll: true })
     },
     get state() {
       return details.open || loadState === "ready" ? loadState : "closed"
@@ -699,8 +750,7 @@ export function createReview(article, port, actions) {
   const expand = button("Focus changes", () => focusPanel("changes"), "quiet small", "expand")
   expand.setAttribute("aria-keyshortcuts", "Control+Shift+D Meta+Shift+D")
   expand.title = "Focus changes (Command or Control + Shift + D)"
-  const change = node("section", "section stack changes",
-    node("div", "row", node("h2", "grow", "Sealed change"), expand), snapshot, flow)
+  const change = node("section", "section stack changes", node("div", "row", expand), snapshot, flow)
   const evidence = node("p")
   const proofs = node("div")
   const recheck = button("Recheck", () => {
@@ -740,7 +790,10 @@ export function createReview(article, port, actions) {
     if (focus) {
       put(focusTitle, `${name === "changes" ? "Sealed change" : "Evidence"} · r${task.revision} · ${task.plan.repo}`)
       reading.scrollTop = 0
-      if (name === "changes") diff.focus()
+      if (name === "changes") {
+        exit.focus({ preventScroll: true })
+        diff.focus()
+      }
       else proofSection.focus({ preventScroll: true })
     } else {
       if (returnToRequest && restore) {
@@ -961,8 +1014,8 @@ export function createReview(article, port, actions) {
     next.hidden = create.hidden && deny.hidden
     put(create.lastChild, task.decision ? "Review decision…" : "Create branch…")
     const diffReason = diff?.state === "ready" ? "" :
-      diff?.state === "closed" ? `Open Diff under Sealed change to review r${task.revision}.` :
-      diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Diff.` :
+      diff?.state === "closed" ? `Open Sealed change to review r${task.revision}.` :
+      diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Sealed change.` :
       `Loading the diff for r${task.revision} before branch review.`
     const otherReason = flags.dirty ?
       "Send or discard the unsent correction before creating a branch." :
@@ -1047,10 +1100,10 @@ export function createReview(article, port, actions) {
           })
         diff = currentDiff
         files = artifact(port, "Changed files", task.candidate.files, flags.memory, false)
-        snapshot.replaceChildren(diff.element, files.element,
-          node("details", "", node("summary", "", "Snapshot identifiers"),
+        snapshot.replaceChildren(diff.element,
+          node("details", "snapshot-details", node("summary", "", "Snapshot details"),
             facts([["Base", task.plan.base], ["Tree", task.candidate.tree],
-              ["Candidate", task.candidate.digest], ["Diff", task.candidate.diff], ["Files", task.candidate.files]])))
+              ["Candidate", task.candidate.digest], ["Diff", task.candidate.diff], ["Files", task.candidate.files]]), files.element))
       }
       diff.enable(!flags.capture && !flags.busy && !flags.stale)
       put(evidence, evidenceText(task))

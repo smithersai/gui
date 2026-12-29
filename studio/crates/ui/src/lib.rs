@@ -9,6 +9,7 @@
 
 mod controls;
 mod editor;
+mod files;
 mod patch;
 mod review;
 mod workspace;
@@ -39,6 +40,10 @@ pub trait Port: 'static {
     /// Validate with the live Model::command and queue once on the person session.
     fn send(&mut self, command: Command<'_>) -> Result<Self::Ticket, String>;
     fn read_text(&mut self, digest: &str) -> Result<Self::Ticket, String>;
+    /// Reads committed files through the person session. Resolve every ticket with Event::Found.
+    fn lookup(&mut self, _query: studio_model::Lookup) -> Result<Self::Ticket, String> {
+        Err("File browsing is unavailable on this host.".into())
+    }
     fn reconnect(&mut self) -> Result<(), String>;
 
     /// Use the local cache. None as a key means the unsent new task.
@@ -108,6 +113,10 @@ pub enum Event<T> {
     Text {
         ticket: T,
         result: Result<String, String>,
+    },
+    Found {
+        ticket: T,
+        result: Result<studio_model::Found, String>,
     },
     Saved {
         task: Option<String>,
@@ -331,6 +340,7 @@ pub struct WorkingPage<P: Port> {
     rail_hidden: bool,
     waiting: usize,
     workspace: Workspace<P::Ticket>,
+    files: Option<files::Browser<P::Ticket>>,
     needs_you: bool,
     filtered: Option<Vec<usize>>,
     requests: Vec<Pending<P::Ticket>>,
@@ -394,6 +404,7 @@ impl<P: Port> WorkingPage<P> {
             rail_hidden: false,
             waiting: 0,
             workspace: Workspace::new(cx),
+            files: None,
             needs_you: false,
             filtered: None,
             requests: Vec::new(),
@@ -431,6 +442,7 @@ impl<P: Port> WorkingPage<P> {
                 self.failed(ticket, detail.into());
                 self.follow(window, cx);
             }
+            Event::Found { ticket, result } => self.found(ticket, result, window, cx),
             Event::Text { ticket, result } => self.received_text(ticket, result, cx),
             Event::Saved {
                 task,
@@ -492,10 +504,13 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn show(&mut self, sheet: Option<Sheet>, window: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) || self.search.marked(cx) {
+        if self.files_marked(cx) || self.editor.marked(cx) || self.search.marked(cx) {
             return;
         }
         self.interrupt();
+        if matches!(sheet, Some(Sheet::Repos)) {
+            self.files = None;
+        }
         self.sheet = sheet;
         match self.sheet {
             Some(Sheet::Work) => self.search.focus(window, cx),
@@ -515,9 +530,10 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn go(&mut self, key: Key, window: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) || self.search.marked(cx) {
+        if self.files_marked(cx) || self.editor.marked(cx) || self.search.marked(cx) {
             return;
         }
+        self.files = None;
         if key != self.key {
             self.back.push(self.key.clone());
             self.forward.clear();
@@ -528,10 +544,14 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn travel(&mut self, back: bool, window: &mut Window, cx: &mut Cx<P>) {
-        if self.editor.marked(cx) || self.search.marked(cx) || self.sheet.is_some() {
+        if self.files_marked(cx)
+            || self.editor.marked(cx)
+            || self.search.marked(cx)
+            || self.sheet.is_some()
+        {
             return;
         }
-        if back && self.leave_reader(window, cx) {
+        if back && (self.leave_files(window, cx) || self.leave_reader(window, cx)) {
             return;
         }
         let (from, to) = if back {
@@ -556,6 +576,7 @@ impl<P: Port> WorkingPage<P> {
             std::mem::replace(&mut self.key, key),
             std::mem::replace(&mut self.here, place),
         );
+        self.files = None;
         self.workspace.close();
         self.whole = false;
         self.editor.load(&self.here.draft, window, cx);
@@ -599,6 +620,7 @@ impl<P: Port> WorkingPage<P> {
         let live = port.borrow();
         let model = live.model();
         let task = self.current(model);
+        self.check_files(model, window, cx);
         self.workspace.follow(task, model, &mut self.here);
         let digest = task
             .and_then(|t| t.candidate.as_ref())

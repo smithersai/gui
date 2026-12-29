@@ -204,6 +204,14 @@ fn terms(route: &Route) -> String {
     )
 }
 
+fn dictation_toggle(cx: &App) -> &'static str {
+    if cx.platform_info().is_mac() {
+        "⌘⇧M"
+    } else {
+        "Ctrl+Shift+M"
+    }
+}
+
 fn brand() -> Div {
     row()
         .flex_none()
@@ -416,8 +424,12 @@ impl<P: Port> Render for WorkingPage<P> {
         let show_voice = matches!(mic, Microphone::Ready | Microphone::NeedsPermission);
         let dock = self.composer(model, mic, narrow, cx);
         let inset = px(if margin { 24. } else { 14. });
-        if let Some(task) = self.current(model) {
-            pane = pane.child(self.review(task, model, margin, cx)).child(
+        let active = self.files_surface(model, margin, cx).or_else(|| {
+            self.current(model)
+                .map(|t| self.review(t, model, margin, cx))
+        });
+        if let Some(work) = active {
+            pane = pane.child(work).child(
                 column()
                     .id("dock")
                     .overflow_y_scroll()
@@ -525,7 +537,21 @@ impl<P: Port> WorkingPage<P> {
                 .aria_keyshortcuts("Meta+K")
                 .tooltip(tip("Search work   ⌘K")),
             );
-            if width >= px(365.) {
+            if self.can_show_files(model) {
+                line = line.child(
+                    tool(
+                        "files",
+                        "Open files",
+                        Glyph::File,
+                        true,
+                        cx.listener(|p, _, w, cx| p.show_files(w, cx)),
+                    )
+                    .aria_keyshortcuts("Meta+P")
+                    .when(self.files.is_some(), |s| s.bg(rgb(SELECTED)))
+                    .tooltip(tip("Open files   ⌘P")),
+                );
+            }
+            if width >= px(390.) {
                 line = line.child(
                     tool(
                         "new",
@@ -720,9 +746,13 @@ impl<P: Port> WorkingPage<P> {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
-        if self.editor.marked(cx) || self.search.marked(cx) {
+        if self.editor.marked(cx) || self.search.marked(cx) || self.files_marked(cx) {
             return;
         }
+        // Both shortcuts are local to the foreground Studio window. A media-key
+        // release may finish a hold, never a toggle or a button-initiated capture.
+        let hold = key == "f8" && !m.alt && !m.platform && !m.control && !m.shift;
+        let toggle = key == "m" && m.shift && m.secondary(cx) && m.number_of_modifiers() == 2;
         if key == "tab" && !m.alt && !m.platform && !m.control {
             if m.shift {
                 w.focus_prev(cx);
@@ -733,31 +763,34 @@ impl<P: Port> WorkingPage<P> {
             self.stop_recording();
         } else if key == "escape" && self.sheet.is_some() {
             self.show(None, w, cx);
-        } else if self.sheet.is_none()
-            && key == "f8"
-            && !e.is_held
-            && !m.alt
-            && !m.platform
-            && !m.control
-            && !m.shift
-        {
-            let mic = self.port.borrow().microphone();
-            match mic {
-                Microphone::NeedsPermission => self.show(Some(Sheet::Permission), w, cx),
-                Microphone::Ready => self.start_recording(true, w, cx),
-                Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
-                    self.here.details_open = true;
-                    if reason.trim().is_empty() {
-                        self.here.message = Some("Dictation is unavailable.".into());
+        } else if self.sheet.is_none() && (hold || toggle) && w.is_window_active() {
+            if !e.is_held && toggle && self.recording.is_some() {
+                self.stop_recording();
+            } else if !e.is_held && self.recording.is_none() {
+                let mic = self.port.borrow().microphone();
+                match mic {
+                    Microphone::NeedsPermission => self.show(Some(Sheet::Permission), w, cx),
+                    Microphone::Ready => self.start_recording(hold, w, cx),
+                    Microphone::Unavailable(reason) | Microphone::Denied(reason) => {
+                        self.here.details_open = true;
+                        if reason.trim().is_empty() {
+                            self.here.message = Some("Dictation is unavailable.".into());
+                        }
                     }
+                    Microphone::Requesting => {}
                 }
-                Microphone::Requesting => {}
             }
         } else if self.sheet.is_none() && self.workspace_key(e, w, cx) {
             // Consumed by the focused surface. Suppress the platform default below.
         } else if self.sheet.is_none() && m.secondary(cx) && !e.is_held && !m.alt && !m.shift {
             match key {
                 "k" => self.show(Some(Sheet::Work), w, cx),
+                "p" => {
+                    let supported = self.can_show_files(self.port.borrow().model());
+                    if supported {
+                        self.show_files(w, cx);
+                    }
+                }
                 "l" if !self.here.draft.oversized() => self.editor.focus(w, cx),
                 "n" => self.go(None, w, cx),
                 "b" if w.viewport_size().width >= px(RAIL_MIN) => self.toggle_rail(w, cx),
@@ -882,7 +915,9 @@ impl<P: Port> WorkingPage<P> {
             .justify_start()
             .h(px(34.))
             .gap(px(10.))
-            .when(!sheet && self.key.is_none(), |s| s.bg(rgb(SELECTED)))
+            .when(!sheet && self.key.is_none() && self.files.is_none(), |s| {
+                s.bg(rgb(SELECTED))
+            })
             .hover(|s| s.bg(rgb(HOVER)))
             .child(icon(Glyph::New))
             .child("New work")
@@ -906,6 +941,26 @@ impl<P: Port> WorkingPage<P> {
                 .child("Search")
                 .child(div().flex_1())
                 .child(small().text_size(px(12.)).child("⌘K")),
+            );
+        }
+        if !sheet && self.can_show_files(model) {
+            nav = nav.child(
+                hit(
+                    "files",
+                    "Open files",
+                    true,
+                    cx.listener(|p, _, w, cx| p.show_files(w, cx)),
+                )
+                .aria_keyshortcuts("Meta+P")
+                .justify_start()
+                .h(px(34.))
+                .gap(px(10.))
+                .when(self.files.is_some(), |s| s.bg(rgb(SELECTED)))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(icon(Glyph::File))
+                .child("Open files")
+                .child(div().flex_1())
+                .child(small().text_size(px(12.)).child("⌘P")),
             );
         }
         let filtering = self.needs_you;
@@ -1275,9 +1330,10 @@ impl<P: Port> WorkingPage<P> {
                     .child(div().text_size(px(16.)).line_height(px(25.)).child(words(
                         "Audio stays on this device. Your words appear in the draft for editing.",
                     )))
-                    .child(note(
-                        "Allow access, then press Dictate or hold F8 to speak.",
-                    ))
+                    .child(note(format!(
+                        "After allowing access, hold F8 to speak or press {} to start and stop dictation.",
+                        dictation_toggle(cx)
+                    )))
                     .child(row().child(primary(
                         control(
                             "allow",
@@ -1320,7 +1376,7 @@ impl<P: Port> WorkingPage<P> {
         narrow: bool,
         cx: &Cx<P>,
     ) -> Stateful<Div> {
-        let marked = self.editor.marked(cx);
+        let marked = self.editor.marked(cx) || self.files_marked(cx);
         let draft = &self.here.draft;
         let task = self.current(model);
         let listening = self.recording.is_some();
@@ -1390,6 +1446,20 @@ impl<P: Port> WorkingPage<P> {
                 }
             }
         };
+        let toggle = dictation_toggle(cx);
+        let hint = if enabled && listening {
+            format!("{hint} Press {toggle} or Escape to finish.")
+        } else if enabled && !permission {
+            format!("{hint} Press {toggle} to start and stop without holding a key.")
+        } else {
+            hint.to_owned()
+        };
+        let shortcuts = match (cx.platform_info().is_mac(), listening) {
+            (true, false) => "F8 Meta+Shift+M",
+            (true, true) => "Escape Meta+Shift+M",
+            (false, false) => "F8 Control+Shift+M",
+            (false, true) => "Escape Control+Shift+M",
+        };
         let glyph = if listening {
             Glyph::Stop
         } else if off {
@@ -1426,11 +1496,11 @@ impl<P: Port> WorkingPage<P> {
         )
         .flex_none()
         .px(px(if narrow { 7. } else { 10. }))
-        .aria_description(hint.to_owned())
-        .tooltip(tip(hint.to_owned()))
+        .aria_description(hint.clone())
+        .tooltip(tip(hint))
         .child(icon(glyph).size(px(18.)).text_color(rgb(color)))
         .child(text)
-        .when(!listening && enabled, |s| s.aria_keyshortcuts("F8"))
+        .when(enabled, |s| s.aria_keyshortcuts(shortcuts))
         .when(!listening && enabled && !permission, |s| {
             s.child(keycap(if narrow { "F8" } else { "Hold F8" }))
         });
@@ -1484,6 +1554,12 @@ impl<P: Port> WorkingPage<P> {
             && !reason.trim().is_empty()
         {
             details.push(reason.clone());
+        }
+        if matches!(mic, Microphone::Ready | Microphone::NeedsPermission) {
+            details.push(format!(
+                "Dictate on this device · Hold F8 or toggle with {} · Esc finishes",
+                dictation_toggle(cx)
+            ));
         }
         let open = self.here.details_open;
         let mut line = row().gap(px(4.)).justify_between();
@@ -1764,16 +1840,21 @@ impl<P: Port> WorkingPage<P> {
             } else if r.listening && r.held {
                 "Listening · Release F8 to finish"
             } else if r.listening {
-                "Listening on this device"
+                "Listening · Esc to finish"
             } else {
                 "Starting microphone"
             };
             let mut status = column().gap(px(3.)).px(px(12.)).child(
+                // Expose the stable capture state separately from speculative words.
                 row()
+                    .id("dictation-status")
+                    .role(Aria::Status)
+                    .aria_label(state)
                     .gap(px(6.))
                     .child(div().flex_none().size(px(7.)).rounded(px(4.)).bg(rgb(RED)))
                     .child(
-                        note(state)
+                        small()
+                            .child(state)
                             .text_color(rgb(RED))
                             .font_weight(FontWeight::MEDIUM),
                     ),
@@ -1794,6 +1875,11 @@ impl<P: Port> WorkingPage<P> {
             .child(frame.child(bar))
             .child(self.request_details(model, &mic, narrow, cx));
         let mut notices = Vec::new();
+        if draft.text.contains("[Source ") {
+            notices.push(note(
+                "Source references limit edits to the named files. Keep each reference complete.",
+            ));
+        }
         if let Some((_, Storage::Failed(message))) = &self.here.storage {
             notices.push(note(format!("Draft not saved · {message}")).text_color(rgb(RED)));
         }

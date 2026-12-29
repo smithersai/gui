@@ -14,7 +14,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library \
   mac/Dictation.swift -o StudioDictation
 ```
 
-[`bundle.sh`](bundle.sh) builds the helper with its embedded `Info.plist` and puts it at `Contents/Helpers/StudioDictation` in the app bundle.
+[`bundle.sh`](bundle.sh) builds the helper with its embedded `Info.plist` and puts it at `Contents/Helpers/StudioDictation` in the app bundle. The same script can build an [app for macOS 26](#build-the-app-for-macos-26).
 
 ## Test
 
@@ -112,3 +112,62 @@ The automated tests do not cover these. They need a signed app and a person at a
 * The error code for no speech. Apple does not document it. If it changes, silence is reported as `recognition`.
 
 The recognition language follows the user's default language in macOS. A language without local support reports `unsupported`.
+
+## Build the app for macOS 26
+
+The host refuses SQLite before 3.51.3, because earlier versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html). macOS 26 has an earlier one, so the usual app needs macOS 27. To support macOS 26, name a newer library and the app carries a copy. Run this from `studio` with Bun 1.4.1 on your `PATH`.
+
+```sh
+mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.dylib
+```
+
+- The path must be absolute, and only you or root may be able to change the file. The script never downloads or looks for a library.
+- The build stops if the library is older than `MINIMUM_SQLITE` in [`store.ts`](../host/src/store.ts). It also stops if the library, the app, Bun or the dictation helper needs a newer system than macOS 26.0, or a library that is not part of macOS.
+- The copy is signed with the same identity as the app, at `Contents/Frameworks/libstudio-sqlite3.dylib`. `LSMinimumSystemVersion` becomes 26.0 in this app only.
+- `main.js` in the app is then [`portable.js`](portable.js). It loads the library through [`sqlite.js`](sqlite.js) and only then the host. No setting or environment variable names another library.
+- If the library does not load, the host ends with an error. It never uses the system's SQLite instead, and the version check in the host stays in place.
+- Without `--sqlite` nothing changes. That app needs macOS 27 and uses the system's SQLite.
+
+### Disk space and failed builds
+
+These rules apply with and without `--sqlite`.
+
+- The app is built and signed in a private `.studio-build` folder inside the output folder. The last step renames it, so the finished app is never copied. The disk of the output folder needs room for one app and for a second Bun while it is signed.
+- Cargo's output goes to `studio/target`. Set `CARGO_TARGET_DIR` to put it on another disk.
+- The build never replaces an app. It stops at the start if the name is taken, and again at the end if something took the name in the meantime.
+- A failed or interrupted build removes its folder and ends its compilers. After a power failure or `kill -9` a `.studio-build` folder can remain. Delete it once no build is running.
+
+### Verify it
+
+1. On the Mac that builds, install the [host dependencies](../README.md#run-the-checks) and run the tests from `studio`. They run `bundle.sh` with stand-ins for Cargo, Swift and `codesign`. They also start the finished app's host in a temporary folder and ask macOS which library it loaded. Without `STUDIO_APP`, only the tests that need no finished app run.
+
+   ```sh
+   export STUDIO_APP="$HOME/Applications/Smithers Studio.app"
+   bun test --no-install ./mac/portable.test.ts
+   (cd host && bun test --no-install ./test/main.test.ts)
+   ```
+
+2. Copy the app to the Mac with macOS 26 and check the copy there. The second command must print the version of the library that you named, and the third one prints what macOS itself has.
+
+   ```sh
+   app="$HOME/Applications/Smithers Studio.app/Contents"
+   codesign --verify --deep --strict "$HOME/Applications/Smithers Studio.app"
+   "$app/Helpers/bun" --no-install "$app/Resources/studio/host/src/sqlite.js"
+   /usr/bin/sqlite3 --version
+   ```
+
+3. Open the app there. Read the process id with `status` and put it in place of `PID`. The last command must print one path, inside the app.
+
+   ```sh
+   "$app/Helpers/bun" --no-install "$app/Resources/studio/host/src/main.js" status
+   /usr/sbin/lsof -a -p PID -d txt -Fn | grep 'sqlite.*dylib'
+   ```
+
+With a checkout, its host dependencies and Bun 1.4.1 on the second Mac, the tests from step 1 run there too.
+
+### Limits
+
+- An ad hoc signature is meant for the Mac that built the app. macOS may refuse a copy that arrives through a browser or a message. Use `--sign` with a Developer ID to give the app to others.
+- `--sign` turns on the hardened runtime, which loads the library only if both signatures name the same team. A self-signed certificate names none, so the build stops with that error.
+- Security fixes for this SQLite arrive only when you build the app again.
+- SQLite built from the public source leaves `checkpoint_fullfsync` off, and Apple's build is expected to turn it on. The host does not set it, so this app may protect recent work less well when the power fails. Compare `PRAGMA checkpoint_fullfsync` in both before you rely on it.

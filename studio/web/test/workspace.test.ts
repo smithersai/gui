@@ -1,7 +1,21 @@
 /** The same local Chrome, scripted workers and real host as the host's browser suite. */
 import { expect, test } from "bun:test";
-import { Chrome } from "../../host/test/support/chrome.ts";
+import { Chrome, type Tab } from "../../host/test/support/chrome.ts";
 import { branches, launch, makePlace } from "../../host/test/support/hosts.ts";
+import { git } from "../../host/test/support/scripted.ts";
+
+async function pair(tab: Tab, token: string) {
+  await tab.click("Connect host");
+  await tab.type("#pairing-token", token);
+  await tab.click("Connect");
+  // While the pairing modal owns focus, #request is visible but inert.
+  await tab.until("pairing is complete and Orchard is selected", `
+    !document.querySelector("dialog[open]") &&
+    document.querySelector(".online")?.checkVisibility() &&
+    document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
+    document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
+  `);
+}
 
 test("focus a second file, inspect the exact patch and carry its line back to a correction", async () => {
   const place = makePlace();
@@ -12,16 +26,7 @@ test("focus a second file, inspect the exact patch and carry its line back to a 
     const chrome = await Chrome.open();
     cleanup.push(chrome.close);
     const tab = await chrome.visit(host.url);
-    await tab.click("Connect host");
-    await tab.type("#pairing-token", host.tokens.web);
-    await tab.click("Connect");
-    // While the pairing modal owns focus, #request is visible but inert.
-    await tab.until("pairing is complete and Orchard is selected", `
-      !document.querySelector("dialog[open]") &&
-      document.querySelector(".online")?.checkVisibility() &&
-      document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
-      document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
-    `);
+    await pair(tab, host.tokens.web);
     const request = "append src/other.ts export const three = 3\nappend src/slug.ts export const four = 4";
     await tab.type("#request", request);
     expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(request);
@@ -81,6 +86,72 @@ test("focus a second file, inspect the exact patch and carry its line back to a 
     await tab.until("mobile navigation", `document.querySelector(".rail").hidden`);
     expect(await tab.read<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
     expect(await tab.read<boolean>(`document.querySelector(".line.add .gutter").getBoundingClientRect().height >= 44`)).toBe(true);
+    expect(branches(place.project)).toEqual(["main"]);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
+test("open only committed source, reference one line, and close the view when the base changes", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url);
+    await pair(tab, host.tokens.web);
+    const request = "append src/slug.ts export const limit = 40\n";
+    await tab.type("#request", request);
+    await tab.until("the repository reader is ready", `
+      document.querySelector(".open-file")?.checkVisibility() && !document.querySelector(".open-file").disabled
+    `);
+    for (const type of ["keyDown", "keyUp"]) {
+      await tab.call("Input.dispatchKeyEvent", { type, key: "p", code: "KeyP", modifiers: 2, windowsVirtualKeyCode: 80 });
+    }
+    await tab.shows("src/slug.ts");
+    expect(await tab.text()).not.toContain("notes.txt");
+    expect(await tab.text()).not.toContain("scratch.txt");
+    await tab.type(".file-picker input", "SLUG");
+    await tab.until("one matching file", `document.querySelectorAll(".source-option").length === 1`);
+    await tab.click("Open");
+    await tab.shows("text.toLowerCase()");
+    expect(await tab.text()).not.toContain("half finished");
+    expect(await tab.text()).toContain(place.base);
+    await tab.type(".source-tools input", "2");
+    await tab.click("Go");
+    await tab.shows("Choose a line from 1 to 1.");
+    await tab.type(".source-tools input", "1");
+    await tab.click("Go");
+    await tab.click("Insert reference");
+    await tab.shows("Only referenced files are in scope. The worker cannot create new files.");
+    const reference = `[Source src/slug.ts:1 · orchard@${place.base}]`;
+    expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(request + reference);
+    expect(place.prompts()).toEqual([]);
+    await tab.click("Start");
+    await tab.shows("+export const limit = 40");
+    await tab.click("Open file");
+    await tab.type(".file-picker input", "other");
+    await tab.until("one matching file in this task", `document.querySelectorAll(".source-option").length === 1`);
+    await tab.click("Open");
+    await tab.shows("export const other = 1");
+    expect(await tab.text()).not.toContain("export const other = 2");
+    await tab.click("Insert reference");
+    await tab.shows("Earlier changes carry over. No new files.");
+    const correction = await tab.read<string>(`document.querySelector("#request").value`);
+    expect(correction).toContain(`[Source src/other.ts:1 · orchard@${place.base}]`);
+    expect(correction).not.toContain("export const other");
+    await tab.click("Open file");
+    await tab.type(".file-picker input", "other");
+    await tab.until("source visible in the picker", `document.querySelectorAll(".source-option").length === 1`);
+    await tab.click("Open");
+    await tab.shows("export const other = 1");
+    git(place.project, "commit", "-q", "--allow-empty", "-m", "New base");
+    await tab.shows("The source is no longer current.");
+    expect(await tab.read<boolean>(`document.querySelector(".source-inspector").hidden`)).toBe(true);
+    expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(correction);
     expect(branches(place.project)).toEqual(["main"]);
     expect(tab.problems).toEqual([]);
   } finally {

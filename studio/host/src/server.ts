@@ -19,9 +19,10 @@ export const MAX_PEERS = 16;
 export const HELLO_MS = 5_000;
 export const PRESS_GUARD_MS = 400;
 export const STOP_GRACE_MS = 2_000;
-/** Commands and blob reads that one peer may have waiting. */
+/** Commands, blob reads and queries that one peer may have waiting. */
 export const MAX_COMMANDS = 32;
 export const MAX_BLOB_READS = 8;
+export const MAX_READS = 8;
 /** A peer this many publications behind gets only the newest state once it acknowledges. */
 export const MAX_UNACKED = 16;
 export const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
@@ -66,10 +67,24 @@ export interface StudioService {
   blob(digest: Digest, signal: AbortSignal): Uint8Array | null | Promise<Uint8Array | null>;
 }
 
-export type Fault = "view" | "command" | "blob" | "transport";
+export type ReadRequest = { query: string; args: Json; limit: number };
+/** `next` is absent when nothing was left out. */
+export type Page = { rows: Row[]; next?: string };
+
+/** Answers `read` frames of the one authenticated person. It changes nothing. */
+export interface StudioReader {
+  /** Announced as proven in `welcome`. */
+  readonly capability: string;
+  /** Validates `args` itself. Returns null for a query it does not know and may throw StudioRefusal. */
+  read(request: ReadRequest, signal: AbortSignal): Promise<Page | null>;
+}
+
+export type Fault = "view" | "command" | "read" | "blob" | "transport";
 
 export type StudioServerOptions = {
   service: StudioService;
+  /** Without one, every query is refused as unknown. */
+  reader?: StudioReader;
   /** Two different random values of at least 32 characters. */
   tokens: Record<Transport, string>;
   /** Absolute path in a directory that only this user can open. */
@@ -248,6 +263,7 @@ class Peer {
   readonly via: Transport;
   readonly commands = new Lane(MAX_COMMANDS);
   readonly blobs = new Lane(MAX_BLOB_READS);
+  readonly reads = new Lane(MAX_READS);
   /** Set once the peer is authenticated. */
   client: ClientId | undefined;
   closed = false;
@@ -281,10 +297,10 @@ class Peer {
     this.show(publication);
   }
 
-  /** Replies are ASCII, so their length is their size. A peer that stops reading them is dropped. */
+  /** A peer that stops reading its replies is dropped. Source text makes some of them more than ASCII. */
   reply(text: string): void {
     if (this.closed) return;
-    this.#queued += text.length;
+    this.#queued += Buffer.byteLength(text);
     if (this.#queued > MAX_QUEUED_BYTES) return this.kill();
     this.#replies.push(text);
     this.#pump();
@@ -340,7 +356,7 @@ class Peer {
   #pump(): void {
     while (!this.closed && !this.#blocked) {
       const reply = this.#replies.shift();
-      if (reply !== undefined) this.#queued -= reply.length;
+      if (reply !== undefined) this.#queued -= Buffer.byteLength(reply);
       const text = reply ?? this.#nextPart();
       if (text === undefined) return;
       this.#blocked = !this.#link.send(text);
@@ -425,6 +441,7 @@ async function within(work: Promise<unknown>, ms: number): Promise<void> {
 /** Call `publish` after any change made outside a command. Commands publish their own commits. */
 export class StudioServer {
   readonly #service: StudioService;
+  readonly #reader: StudioReader | undefined;
   readonly #tokens: Record<Transport, Buffer>;
   readonly #assets: Map<string, Asset>;
   readonly #capabilities: Capability[];
@@ -448,7 +465,9 @@ export class StudioServer {
     if (Math.min(web.length, native.length) < MIN_SECRET_LENGTH || web === native) {
       throw new Error("Each transport needs its own long random token");
     }
-    this.#capabilities = options.capabilities ?? [];
+    const { capabilities = [], reader } = options;
+    this.#reader = reader;
+    this.#capabilities = reader === undefined ? capabilities : [...capabilities, { id: reader.capability, state: "proven" }];
     if (this.#capabilities.some(({ id, state }) => id === AUDIO_CAPABILITY && state === "proven")) {
       throw new Error("This server does not carry audio");
     }
@@ -486,7 +505,7 @@ export class StudioServer {
     for (const peer of this.#peers) if (peer.client !== undefined) peer.show(current);
   }
 
-  /** Disconnects everyone, cancels blob reads and waits briefly for commands that already started. */
+  /** Disconnects everyone, cancels blob reads and queries and waits briefly for commands that already started. */
   stop(): Promise<void> {
     this.#stopping ??= this.#shutdown();
     return this.#stopping;
@@ -692,8 +711,13 @@ export class StudioServer {
         return peer.end();
       case "ack":
         return peer.acknowledge(frame.cursor, this.#now());
-      case "read":
-        return peer.reply(refusal(frame.req, "unknown_tag"));
+      case "read": {
+        const reader = this.#reader;
+        if (reader === undefined) return peer.reply(refusal(frame.req, "unknown_tag"));
+        const job = () => this.#answer(peer, frame.req, "read", () => this.#page(peer, reader, frame));
+        if (!peer.reads.run(job)) peer.reply(refusal(frame.req, "over_limit"));
+        return;
+      }
       case "blob": {
         const job = () => this.#answer(peer, frame.req, "blob", () => this.#blobPart(peer, frame));
         if (!peer.blobs.run(job)) peer.reply(refusal(frame.req, "over_limit"));
@@ -760,11 +784,25 @@ export class StudioServer {
       text = await build();
     } catch (error) {
       const code = knownCode(error);
-      const cancelled = where === "blob" && peer.closed;
+      const cancelled = where !== "command" && peer.closed;
       if (code === undefined && !cancelled) this.#onFault(where, error);
       text = refusal(req, code ?? "unavailable");
     }
     peer.reply(text);
+  }
+
+  async #page(peer: Peer, reader: StudioReader, frame: Extract<ClientFrame, { t: "read" }>): Promise<string> {
+    const { req, query, args, limit } = frame;
+    peer.signal.throwIfAborted();
+    const page = await reader.read({ query, args, limit }, peer.signal);
+    if (page === null) throw new StudioRefusal("unknown_tag");
+    try {
+      return encodeHost({ t: "rows", req, ...page });
+    } catch (error) {
+      // A page is never cut short, so one that does not fit in a frame is refused as a whole.
+      if (error instanceof WireError && error.code === "size") throw new StudioRefusal("over_limit");
+      throw error;
+    }
   }
 
   async #blobPart(peer: Peer, frame: Extract<ClientFrame, { t: "blob" }>): Promise<string> {

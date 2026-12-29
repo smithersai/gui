@@ -153,3 +153,64 @@ export function redundantHeader(item, path) {
   return /^index [0-9a-f]{40,64}\.\.[0-9a-f]{40,64}(?: \d{6})?$/.test(text) ||
     text === "--- a/" + path || text === "+++ b/" + path
 }
+
+/** Keep control characters from disguising paths, instructions or code.
+ * The raw line still supplies the patch quote and its exact digest.
+ * @param {string} text
+ */
+export function visibleSource(text) {
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    char => char === "\r" ? "␍" : "\\u{" + char.codePointAt(0).toString(16) + "}")
+}
+
+const words = new Set(("async await class const def else enum export false fn for from function if impl import " +
+  "in interface let match mod mut new null pub return self static struct true type use var while yield").split(" "))
+
+/**
+ * A few color hints, per line. Never run a language plugin or interpret HTML.
+ * A minified line stays readable without creating thousands of spans.
+ * @param {string} line
+ */
+export function sourceParts(line) {
+  const parts = []
+  let cursor = 0
+  if (line.length <= 4096) {
+    const pattern = /\/\/.*|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`(?:\\.|[^`\\])*`?|[a-z_]\w*|\d[0-9a-fx_.]*/gi
+    for (const match of line.matchAll(pattern)) {
+      const text = match[0]
+      const tone = text.startsWith("//") ? "comment" : "'\"`".includes(text[0]) ? "string" :
+        /^\d/.test(text) ? "number" : words.has(text) ? "keyword" :
+        line[match.index + text.length] === "(" ? "call" : ""
+      if (!tone) continue
+      if (cursor < match.index) parts.push({ text: line.slice(cursor, match.index), tone: "" })
+      parts.push({ text, tone })
+      cursor = match.index + text.length
+      if (parts.length >= 64) break
+    }
+  }
+  if (cursor < line.length) parts.push({ text: line.slice(cursor), tone: "" })
+  return parts
+}
+
+/**
+ * Reuse a complete response when the new query narrows its search.
+ * A truncated response is valid only for the exact filter that produced it.
+ * @param {{filter: string, paths: string[], more: boolean}} listing
+ * @param {string} query
+ */
+export function matchingFiles(listing, query) {
+  // Use the host's normalization for comparisons only. The exact path
+  // remains untouched for lookup and for the user's reference.
+  const fold = text => text.normalize("NFC").toLowerCase()
+  const filter = fold(query)
+  const prior = fold(listing.filter)
+  if (filter !== prior && (listing.more || !filter.includes(prior))) return null
+  const paths = listing.paths.filter(path => fold(path).includes(filter))
+  if (!filter) return paths
+  const rank = path => {
+    const lower = fold(path)
+    const name = lower.slice(lower.lastIndexOf("/") + 1)
+    return lower === filter ? 0 : name === filter ? 1 : name.startsWith(filter) ? 2 : 3
+  }
+  return paths.sort((a, b) => rank(a) - rank(b))
+}

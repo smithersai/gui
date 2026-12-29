@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { diffPage, indexDiff, readDiffLine, redundantHeader } from "../diff.mjs";
+import {
+  diffPage, indexDiff, matchingFiles, readDiffLine, redundantHeader, sourceParts, visibleSource,
+} from "../diff.mjs";
 
 const PATCH = `diff --git a/q.sql b/q.sql
 index 1..2 100644
@@ -111,4 +113,32 @@ test("oversized navigation falls back to the full patch and a superseded load ca
   expect(files[0]).toMatchObject({ raw: true, end: many.length, offset: 0, number: 1 });
   expect(await indexDiff(" x\n".repeat(100000), () => true)).toEqual([]);
   expect(await indexDiff("")).toEqual([]);
+});
+
+test("source colors preserve every character and never interpret markup", () => {
+  const text = 'export const emoji = "🍋"; alert(23) // <svg onload="run()">';
+  const parts = sourceParts(text);
+  expect(parts.map(({ text }) => text).join("")).toBe(text);
+  expect(parts.filter(({ tone }) => tone !== "").map(({ tone }) => tone)).toEqual([
+    "keyword", "keyword", "string", "call", "number", "comment",
+  ]);
+  for (const line of ["'\\'quote'", "let ".repeat(300), "var ".repeat(4000), "é\tℤ", ""]) {
+    const spans = sourceParts(line);
+    expect(spans.map(({ text }) => text).join("")).toBe(line);
+    expect(spans.length).toBeLessThanOrEqual(66);
+  }
+  expect(visibleSource("a\r\x1b[2K\u202eb\u2069")).toBe("a␍\\u{1b}[2K\\u{202e}b\\u{2069}");
+});
+
+test("the file picker prefers exact paths and only narrows complete results", () => {
+  const listing = {
+    paths: ["test/foo.ts.test", "lib/FOO.ts", "foo.ts", "src/other.ts"], filter: "", more: false,
+  };
+  expect(matchingFiles(listing, "foo.ts")).toEqual(["foo.ts", "lib/FOO.ts", "test/foo.ts.test"]);
+  expect(matchingFiles(listing, "missing")).toEqual([]);
+  expect(matchingFiles({ ...listing, more: true }, "foo")).toBeNull();
+  expect(matchingFiles({ ...listing, filter: "foo" }, "other")).toBeNull();
+  expect(matchingFiles({ ...listing, more: true }, "")).toEqual(listing.paths);
+  const path = "src/Cafe\u0301.ts";
+  expect(matchingFiles({ ...listing, paths: [path] }, "café")).toEqual([path]);
 });

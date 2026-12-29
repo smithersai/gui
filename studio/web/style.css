@@ -26,6 +26,10 @@
   --add: #e7f4e9;
   --remove: #fcebe6;
   --selected: #fff3bf;
+  --keyword: #6a4488;
+  --number: #8f3b1b;
+  --string: #87530a;
+  --call: #175990;
   --sans: Geist, system-ui, sans-serif;
   --mono: GeistMono, ui-monospace, monospace;
   --inset: clamp(20px, 3vw, 44px);
@@ -49,6 +53,10 @@
     --add: #20382a;
     --remove: #402822;
     --selected: #493f20;
+    --keyword: #d8afff;
+    --number: #ffa988;
+    --string: #e7c58d;
+    --call: #a0cef6;
   }
 }
 * { box-sizing: border-box }
@@ -174,7 +182,10 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
   letter-spacing: -.035em;
 }
 .brand img { width: 23px; height: 23px }
-.top .models { margin-inline-start: auto }
+.top .models { white-space: nowrap }
+.top .open-file { margin-inline-start: auto }
+.top .open-file[hidden] + .models { margin-inline-start: auto }
+.top .open-file kbd { font-size: 11px; margin-left: 3px }
 .top .danger { margin-inline-start: 10px; border-color: var(--line); background: transparent }
 .crumb, .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0 }
 .crumb { display: flex; align-items: center; gap: 7px; color: var(--muted); flex: 1; padding-inline: 8px }
@@ -270,10 +281,10 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
   min-width: 0;
 }
 .reading > article { padding-block: 24px 14px }
-.page.fresh { display: flex; flex-direction: column; overflow: auto }
-.fresh .reading { display: none }
-.fresh .composer { margin-block: auto; padding-block: 36px max(10dvh, 36px); border: 0; max-height: none; overflow: visible }
-.fresh .compose-inner { max-width: calc(720px + var(--inset) * 2) }
+.page.fresh:not(.inspecting) { display: flex; flex-direction: column; overflow: auto }
+.fresh:not(.inspecting) .reading { display: none }
+.fresh:not(.inspecting) .composer { margin-block: auto; padding-block: 36px max(10dvh, 36px); border: 0; max-height: none; overflow: visible }
+.fresh:not(.inspecting) .compose-inner { max-width: calc(720px + var(--inset) * 2) }
 .composer {
   min-width: 0;
   max-height: 47dvh;
@@ -293,7 +304,7 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
   background: var(--surface);
 }
 .editor:focus-within { border-color: var(--rule) }
-.editor:has(textarea:focus-visible) { outline: 2px solid var(--ink); outline-offset: 1px }
+.editor:has(textarea:focus-visible) { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink) }
 textarea {
   display: block;
   width: 100%;
@@ -307,8 +318,8 @@ textarea {
   caret-color: var(--ink);
   max-height: 9em;
 }
-.fresh textarea { min-height: 4.5em; font-size: 19px }
-.fresh .editor { padding: 18px 18px 12px }
+.fresh:not(.inspecting) textarea { min-height: 4.5em; font-size: 19px }
+.fresh:not(.inspecting) .editor { padding: 18px 18px 12px }
 textarea::placeholder { color: var(--muted); opacity: 1 }
 .editor-footer { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
 .editor-footer .primary.end { flex: none; margin-inline-start: auto }
@@ -319,6 +330,7 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .mic-row .meta { margin-inline-start: 0 }
 .send-hint { font-size: 12px }
 .mic-unavailable summary {
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -412,7 +424,12 @@ article .facts dd { font-size: inherit }
 .artifact-tools { padding: 6px 0 2px }
 .patch { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 }
 .changes > .stack { gap: 2px }
-.patch summary { font-weight: 600 }
+.patch summary { font-weight: 600; margin-inline-end: 142px; max-width: calc(100% - 142px) }
+.patch summary h2 { display: inline }
+.changes { position: relative }
+.changes > .row { position: absolute; top: 12px; right: 0 }
+.snapshot-details { color: var(--muted) }
+.snapshot-details[open] { color: var(--ink) }
 .patch[open] > summary { margin-bottom: 3px }
 .patch-bar {
   display: flex;
@@ -428,7 +445,8 @@ article .facts dd { font-size: inherit }
 .patch-bar .icon { color: var(--muted); width: 15px; height: 15px }
 .patch-bar button { padding-inline: 6px }
 .patch-bar button:hover { border-color: var(--line) }
-.patch-bar .path { font: 500 13px/1.5 var(--mono); unicode-bidi: isolate; flex: 1 1 100px }
+.patch-path { display: flex; gap: 7px; align-items: center; min-width: 0; flex: 1 1 100px }
+.patch-bar .path { font: 500 13px/1.5 var(--mono); unicode-bidi: isolate }
 .patch-bar .mono { font-weight: 550; font-size: 12px }
 .patch-layout { display: flex; align-items: flex-start; min-width: 0 }
 .patch-layout .source { flex: 1 }
@@ -486,6 +504,11 @@ article .facts dd { font-size: inherit }
   border-radius: 2px 0 0 2px;
 }
 .line code { font: inherit; white-space: pre; unicode-bidi: isolate; padding: 0 20px 0 10px }
+.syntax-string { color: var(--string) }
+.syntax-comment { color: var(--muted) }
+.syntax-number { color: var(--number) }
+.syntax-keyword { color: var(--keyword) }
+.syntax-call { color: var(--call) }
 button.gutter {
   font: inherit;
   font-size: 12px;
@@ -516,6 +539,44 @@ article[data-focus="evidence"] .evidence > .row > :is(h2, button:last-child) { d
 .focus-bar strong { margin-left: 8px }
 article[data-focus="changes"] .patch .code-view, article[data-focus="evidence"] .code-view { max-height: 65dvh }
 article[data-focus="changes"] .file-list { max-height: 58dvh }
+article[data-focus="changes"] .patch[open] > summary { display: none }
+.source-inspector {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px var(--inset);
+  overflow: auto;
+}
+.source-head { gap: 8px }
+.source-head button:first-child { margin-inline-start: -8px }
+.source-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 150px;
+}
+.source-title span { font-size: 14px; letter-spacing: 0; unicode-bidi: isolate }
+.source-pin { display: flex; align-items: center; gap: 7px; color: var(--muted) }
+.source-pin .mono { font-size: 12px }
+.source-inspector .code-view { min-height: 110px; max-height: none; flex: 1; padding-block: 0 }
+.source-inspector .gutter { width: 70px }
+.source-tools input { width: 8ch; padding-inline: 6px; font: 13px var(--mono) }
+.source-options { max-height: min(48dvh, 420px); overflow: auto; overscroll-behavior: contain }
+.source-option {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 4px;
+}
+.source-option span { unicode-bidi: isolate }
+.source-option:hover { background: var(--wash) }
+.source-option[aria-selected="true"] { background: var(--selected) }
 dialog {
   width: min(580px, calc(100% - 32px));
   max-height: calc(100dvh - 40px);
@@ -570,7 +631,8 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 @media (pointer: coarse), (max-width: 600px) {
   button, button.small, input, select, summary { min-height: 44px }
   input, select, .destination select { font-size: 16px }
-  button.gutter { min-height: 44px }
+  button.gutter, .source-option { min-height: 44px }
+  .source-tools input { font-size: 16px }
   .line code { line-height: 44px }
   .patch-bar button { min-width: 44px }
 }
@@ -580,42 +642,54 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .top.opening { padding-inline: var(--inset) 12px }
   .top .history { display: none }
   .top button { font-size: 13px; gap: 5px }
-  .top .models { max-width: 38vw }
-  .top.opening .models { max-width: 100% }
-  .fresh .composer { padding-block: 24px }
+  .top .models { max-width: none }
+  .top .models .icon { display: none }
+  .top .open-file kbd { display: none }
+  .top .open-file span { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden }
+  .top button.open-file { min-width: 44px }
+  .top .danger { margin-left: 0 }
+  .fresh:not(.inspecting) .composer { padding-block: 24px }
   .composer { padding-top: 8px; padding-bottom: max(10px, env(safe-area-inset-bottom)); max-height: 50dvh }
   .compose-inner { gap: 6px }
-  .fresh .destination .picker { flex-basis: 100% }
-  .fresh .editor, .editor { padding: 12px 12px 6px }
+  .fresh:not(.inspecting) .destination .picker { flex-basis: 100% }
+  .fresh:not(.inspecting) .editor, .editor { padding: 12px 12px 6px }
   textarea { max-height: 7.5em }
   .mic-row button { font-size: 13px; padding-inline: 8px }
   .mic-row .meta { font-size: 12px }
   .editor-footer { gap: 4px }
   .send-hint { display: none }
   .correction { gap: 4px }
-  .correction .meta { flex-basis: 100% }
+  .correction .meta { flex-basis: 10em }
   .section { padding-block: 10px }
   .scope { font-size: 18px }
   .annotated { gap: 8px }
   .sheet-head, .sheet-actions, .sheet-body { padding: 16px }
   .sheet-actions button { flex: 1 1 auto }
   .patch-bar { padding: 3px 6px; gap: 3px 5px }
-  .patch-bar .path { flex-basis: 50% }
+  .patch-path { flex: 1 1 45% }
   .code-view { font-size: 13px }
   button.gutter { width: 78px; padding-inline: 5px }
   .next { position: static }
   .page:not(.fresh):focus-within .context .extra { display: none }
+  .source-head { justify-content: space-between }
+  .source-title { order: 1; flex-basis: 100% }
+  .source-tools .meta { flex-basis: 100% }
+  .source-options { max-height: 36dvh }
+  .source-pin { font-size: 12px }
+  .patch-bar > button:last-child { margin-inline-start: auto }
+  .patch-bar:has(button:first-child:not([hidden])) .patch-path { flex-basis: 68%; order: 1 }
+  .patch-bar:has(button:first-child:not([hidden])) .mono { order: 2 }
 }
 @media (max-height: 580px) {
   .composer { max-height: 46dvh }
   .page:not(.fresh) textarea { max-height: 4.5em }
-  .fresh .composer { padding-top: 20px }
+  .fresh:not(.inspecting) .composer { padding-top: 20px }
   .reading > article { padding-top: 12px }
   .editor { padding-top: 8px }
   .next { position: static }
 }
 @media (forced-colors: active) {
-  .task-link[aria-current="page"], button[aria-pressed="true"], .line.selected { outline: 2px solid Highlight; outline-offset: -2px }
+  .source-option[aria-selected="true"], .task-link[aria-current="page"], button[aria-pressed="true"], .line.selected { outline: 2px solid Highlight; outline-offset: -2px }
   .editor:focus-within { outline: 2px solid Highlight }
   .line.add, .line.remove { color: CanvasText }
   .line.selected::before, .bracket::before { border-color: Highlight }

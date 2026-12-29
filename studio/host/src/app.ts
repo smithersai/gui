@@ -42,6 +42,7 @@ import { GitError, GitWorkspaces } from "./git.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
 import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
+import { openSource } from "./source.ts"
 import { StateStore } from "./store.ts"
 import type { Row } from "./wire.ts"
 import { createClaudeMaxWorker, type TextWorker, WorkerError } from "./worker.ts"
@@ -310,7 +311,8 @@ async function assemble(
   const store = StateStore.open({ directory, outside: projects, workspace: workspaceId, owner: OWNER })
   undo.push(() => store.close())
   const evidence = new EvidenceStore(store.db)
-  const git = await GitWorkspaces.open({ git: await findGit(), stateDir })
+  const program = await findGit()
+  const git = await GitWorkspaces.open({ git: program, stateDir })
 
   // Models. One that is not confirmed gets no client at all, so nothing can start it by mistake.
   const connect = options.connect ?? connectClient
@@ -553,6 +555,10 @@ async function assemble(
   }
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
+    reader: openSource({
+      git: program, home: stateDir, repositories: settings.repositories, signal: stopping.signal,
+      baseOf: (repo) => places.find(({ reason, settings: { id } }) => id === repo && reason === null)?.head ?? null
+    }),
     service: {
       ...service,
       submit: (command) => timed(`command.${command.tag}`, () => service.submit(command)),

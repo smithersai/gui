@@ -1,9 +1,13 @@
 import {
-  node, button, icon, put, message, sheet, facts, phaseName, problemOf, createReview
+  node, button, icon, put, message, sheet, facts, phaseName, problemOf, createReview, codeLine
 } from "./review.mjs"
+import { matchingFiles, visibleSource } from "./diff.mjs"
 
 const encoder = new TextEncoder()
 const limit = 16384
+const sourceScope = correction => correction ?
+  "Only referenced files are in scope. Earlier changes carry over. No new files." :
+  "Only referenced files are in scope. The worker cannot create new files."
 const roles = {
   lead: "Lead",
   build: "Implementation",
@@ -106,6 +110,8 @@ export function mount(root, port) {
   let connectionPending = false
   let localError = ""
   let previouslyFocused = null
+  let source = null
+  let lookup = null
 
   const brand = node("div", "brand")
   const commandName = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl "
@@ -132,6 +138,9 @@ export function mount(root, port) {
   const branchName = node("span", "clip")
   const crumb = node("div", "crumb", icon("folder"), workspaceName, icon("branch"), branchName)
   const models = button("Models", openModels, "quiet models", "model")
+  const openFile = button("Open file", pickSource, "quiet open-file", "file")
+  openFile.setAttribute("aria-keyshortcuts", "Meta+P Control+P")
+  openFile.append(node("kbd", "", commandName + "P"))
   const connection = button("Connect host", connect, "quiet")
   const online = node("span", "connection online", "Online")
   const shortcuts = button("Keyboard shortcuts", openShortcuts, "quiet square small", "keyboard")
@@ -140,7 +149,7 @@ export function mount(root, port) {
   const device = node("span", "clip grow")
   const hostInfo = node("div", "rail-footer", device, shortcuts)
   const stop = button("Stop work", stopWork, "danger", "stop")
-  const top = node("header", "top", brand, workButton, back, next, crumb, models, online, connection, stop)
+  const top = node("header", "top", brand, workButton, back, next, crumb, openFile, models, online, connection, stop)
   const banner = node("div", "banner")
   banner.setAttribute("role", "status")
   const live = node("div", "sr")
@@ -179,7 +188,7 @@ export function mount(root, port) {
   field.id = "request"
   field.rows = 3
   field.placeholder = "What should change?"
-  field.setAttribute("aria-describedby", "request-context request-state")
+  field.setAttribute("aria-describedby", "source-scope request-context request-state")
   field.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter Alt+Space")
   field.spellcheck = true
   const partial = node("div", "partial")
@@ -221,6 +230,8 @@ export function mount(root, port) {
     if (current.accepted) navigate(current.accepted)
   }, "quiet small")
   const quoteHint = node("div", "bracket meta")
+  const scopeHint = node("div", "bracket meta")
+  scopeHint.id = "source-scope"
   const suggestions = node("div", "suggestions stack")
   const dictateEdit = button("Dictate correction", () => {
     if (composing || capture || pending(current) || !tasks.has(current.id)) return
@@ -230,10 +241,13 @@ export function mount(root, port) {
   const correctionHint = node("span", "meta grow")
   const closed = node("div", "row correction", correctionHint, dictateEdit, edit)
   const composeInner = node("div", "compose-inner", heading, closed, controls, quoteHint,
-    editor, statusRow, context, problem, reconcile, recover, suggestions)
+    editor, scopeHint, statusRow, context, problem, reconcile, recover, suggestions)
   const composer = node("section", "composer", composeInner)
   composer.setAttribute("aria-label", "Request editor")
-  const page = node("main", "page", reading, composer)
+  const inspector = node("section", "source-inspector")
+  inspector.setAttribute("aria-label", "Committed source")
+  inspector.hidden = true
+  const page = node("main", "page", reading, inspector, composer)
   const workspace = node("div", "workspace", rail, page)
   root.replaceChildren(top, banner, workspace, live)
 
@@ -324,7 +338,7 @@ export function mount(root, port) {
   function sizeEditor() {
     if (field.hidden || !current.editing || composing) return
     const top = field.scrollTop
-    const min = current.id == null ? 3 : 1
+    const min = current.id == null && !source ? 3 : 1
     field.rows = min
     const height = parseFloat(getComputedStyle(field).lineHeight) || 30
     field.rows = Math.min(6, Math.max(min, Math.ceil(field.scrollHeight / height)))
@@ -465,7 +479,7 @@ export function mount(root, port) {
   function savePlace() {
     if (!current) return
     saveSelection()
-    current.scroll = reading.scrollTop
+    current.scroll = source?.scroll ?? reading.scrollTop
     current.editorScroll = field.scrollTop
     current.focus = document.activeElement === field ? "request" : "reading"
     review.remember()
@@ -474,6 +488,7 @@ export function mount(root, port) {
   function navigate(id, record = true) {
     if (composing) return
     closeDrawer()
+    closeSource(false)
     if (current?.id === id) {
       if (current.editing) field.focus()
       else reading.focus()
@@ -644,14 +659,263 @@ export function mount(root, port) {
     }
   }
 
-  function openSheet(title) {
+  function openSheet(title, onClose) {
     if (capture) finishVoice(true)
     modal?.close()
     const dialog = sheet(root, title, () => {
+      onClose?.()
       if (modal === dialog) modal = null
     })
     modal = dialog
     return dialog
+  }
+
+  // Resolve the committed tree from current host rows at both ends of each
+  // request. A newer checkout cannot silently replace an older task's base.
+  function sourceTarget() {
+    if (view.status !== "online" || signal.aborted) return null
+    const repo = repos.get(current.repo)
+    const task = tasks.get(current.id)
+    if (!repo?.ready || !hasCommit(repo) || (current.id != null &&
+        (!task || task.plan.repo !== repo.id || task.plan.base !== repo.base ||
+          (current.editing && current.draft.revision !== task.revision)))) return null
+    return { key: current.key, repo: repo.id, base: repo.base, revision: task?.revision }
+  }
+
+  function sameSource(target) {
+    const now = sourceTarget()
+    return now && now.key === target.key && now.repo === target.repo &&
+      now.base === target.base && now.revision === target.revision
+  }
+
+  function canReference(target) {
+    return !composing && !capture && !pending(current) && sameSource(target) &&
+      (current.id == null || !current.editing || current.draft.revision === target.revision)
+  }
+
+  function syncReader() {
+    const target = sourceTarget()
+    openFile.hidden = typeof port.files !== "function" || typeof port.source !== "function" || !view.repos.length
+    openFile.disabled = !target || Boolean(capture)
+    openFile.title = capture ? "Finish dictation before opening a file." :
+      !target ? (current.id == null ? "Choose a ready repository to open a file." :
+        "The current repository must match this request’s base commit.") :
+      `Open file at ${target.base} (${commandName}P)`
+    if ((lookup && !sameSource(lookup.target)) || (source && !sameSource(source.target))) {
+      lookup?.dialog.close()
+      closeSource()
+      current.error = "The source is no longer current. Reconnect or check the repository and revision."
+    }
+    if (source) source.enable(canReference(source.target))
+  }
+
+  function closeSource(focus = true) {
+    if (!source) return
+    const { previous, scroll } = source
+    source = null
+    inspector.replaceChildren()
+    inspector.hidden = true
+    reading.hidden = false
+    page.classList.remove("inspecting")
+    reading.scrollTop = scroll
+    if (!signal.aborted) sizeEditor()
+    if (!focus || composing) return
+    const fallback = current.editing ? field : reading
+    const target = previous?.isConnected && !previous.disabled && previous !== document.body ? previous : fallback
+    target.focus({ preventScroll: true })
+  }
+
+  function referenceLine(target, path, number) {
+    if (!source || source.target !== target || !canReference(target)) return
+    const token = `[Source ${path}:${number} · ${target.repo}@${target.base}]`
+    closeSource(false)
+    if (!current.editing) beginEdit(false)
+    const at = selection(field).head
+    const before = field.value.slice(0, at)
+    const after = field.value.slice(at)
+    const insertion = (/\S$/.test(before) ? " " : "") + token + (/^\S/.test(after) ? " " : "")
+    if (encoder.encode(before + insertion + after).length > limit) {
+      current.error = "The reference would exceed 16 KiB. Shorten the request first."
+      draw()
+    } else {
+      field.setRangeText(insertion, at, at, "end")
+      commitInput()
+      announce(`Source line ${number} referenced in the draft.`)
+    }
+    field.focus()
+  }
+
+  function pickSource() {
+    const target = sourceTarget()
+    if (!target || composing || capture || lookup || modal || drawer || openFile.hidden) return
+    const previous = source?.previous ?? document.activeElement
+    const scroll = source?.scroll ?? reading.scrollTop
+    let timer
+    let generation = 0
+    let busy = false
+    let queued = false
+    let selected = -1
+    let paths = []
+    let listing = null
+    const dialog = openSheet("Open file", () => {
+      clearTimeout(timer)
+      generation++
+      lookup = null
+    })
+    lookup = { target, dialog }
+    dialog.dialog.classList.add("file-picker")
+    const input = node("input")
+    input.type = "text"
+    input.autocomplete = "off"
+    input.maxLength = 161
+    input.spellcheck = false
+    input.placeholder = "Find a file by path"
+    input.setAttribute("role", "combobox")
+    input.setAttribute("aria-label", "Find a file by path")
+    input.setAttribute("aria-autocomplete", "list")
+    const list = node("div", "source-options")
+    list.setAttribute("role", "listbox")
+    list.setAttribute("aria-label", "Matching files")
+    list.id = "source-options"
+    input.setAttribute("aria-controls", list.id)
+    const status = node("p", "meta")
+    status.setAttribute("role", "status")
+    const retry = button("Try again", searchNow, "small")
+    const open = button("Open", () => read(selected), "primary", "arrow")
+    dialog.body.append(node("div", "meta source-pin", icon("branch"), node("span", "", target.repo),
+      node("span", "mono", target.base)), input, list, status)
+    dialog.actions.append(retry, button("Cancel", dialog.close), open)
+    const valid = request => request === generation && dialog.dialog.open && sameSource(target)
+    function select(index) {
+      list.children[selected]?.setAttribute("aria-selected", "false")
+      selected = index
+      open.disabled = index < 0 || input.readOnly
+      if (index < 0) {
+        input.removeAttribute("aria-activedescendant")
+        return
+      }
+      const row = list.children[index]
+      row.setAttribute("aria-selected", "true")
+      row.scrollIntoView({ block: "nearest" })
+      input.setAttribute("aria-activedescendant", row.id)
+    }
+    function reset() {
+      paths = []
+      retry.hidden = true
+      select(-1)
+      list.replaceChildren()
+      list.hidden = true
+      input.setAttribute("aria-expanded", "false")
+      put(status, "Finding files…")
+    }
+    async function read(index) {
+      const path = paths[index]
+      if (!path || !valid(generation) || input.readOnly) return
+      const request = ++generation
+      input.readOnly = open.disabled = true
+      put(status, "Opening file…")
+      let text
+      try {
+        text = await port.source(target.repo, target.base, path)
+        if (typeof text !== "string" || text.length > 131072 || encoder.encode(text).length > 131072 || text.includes("\0"))
+          throw new Error("Invalid source response.")
+      } catch (error) {
+        if (!valid(request)) return
+        put(status, `Could not open the file. ${reason(error)}`)
+        input.readOnly = open.disabled = false
+        input.focus()
+        return
+      }
+      if (!valid(request)) return
+      dialog.close()
+      page.classList.add("inspecting")
+      reading.hidden = true
+      inspector.hidden = false
+      inspector.scrollTop = 0
+      source = { target, previous, scroll, ...showSource(inspector, target, path, text,
+        () => closeSource(), number => referenceLine(target, path, number)) }
+      source.enable(canReference(target))
+      sizeEditor()
+    }
+    // Keep at most one list request in flight. Only the most recent input
+    // may repopulate the picker, even if a previous answer arrives late.
+    async function searchNow() {
+      if (!valid(generation) || input.readOnly) return
+      if (busy) {
+        queued = true
+        return
+      }
+      const filter = input.value
+      const request = ++generation
+      reset()
+      if (encoder.encode(filter).length > 160) {
+        put(status, "Shorten the filter to 160 bytes.")
+        return
+      }
+      busy = true
+      try {
+        let matches = listing && matchingFiles(listing, filter)
+        if (!matches) {
+          const found = await port.files(target.repo, target.base, filter)
+          if (!valid(request)) return
+          if (!Array.isArray(found.paths) || found.paths.length > 100 || typeof found.more !== "boolean" ||
+              found.paths.some(path => !path || typeof path !== "string" || encoder.encode(path).length > 512 ||
+                /[\t\n\\]/.test(path) || visibleSource(path) !== path ||
+                path.split("/").some(part => !part || part === ".." || part === "." || part.toLowerCase() === ".git")))
+            throw new Error("Invalid file listing.")
+          listing = { paths: found.paths, more: found.more, filter }
+          matches = matchingFiles(listing, filter)
+        }
+        if (!valid(request)) return
+        paths = matches
+        const rows = paths.map((path, index) => {
+          const row = node("div", "source-option", icon("file"), node("span", "mono", path))
+          row.id = `source-file-${index}`
+          row.setAttribute("role", "option")
+          row.setAttribute("aria-selected", "false")
+          row.onmousedown = event => event.preventDefault()
+          row.onclick = () => read(index)
+          return row
+        })
+        list.replaceChildren(...rows)
+        list.hidden = !paths.length
+        input.setAttribute("aria-expanded", String(Boolean(paths.length)))
+        select(paths.length ? 0 : -1)
+        put(status, listing.more ? "Showing the first 100 files. Refine the path to see more." :
+          paths.length ? "Committed files in scope · ↑ ↓ to choose · Enter to open" : "No matching files in scope.")
+      } catch (error) {
+        if (valid(request)) {
+          put(status, `Could not list files. ${reason(error)}`)
+          retry.hidden = false
+        }
+      } finally {
+        busy = false
+        if (queued && dialog.dialog.open) {
+          queued = false
+          searchNow()
+        }
+      }
+    }
+    input.oninput = () => {
+      generation++
+      clearTimeout(timer)
+      queued = false
+      reset()
+      if (listing && !listing.more && input.value.toLowerCase().includes(listing.filter.toLowerCase())) searchNow()
+      else timer = setTimeout(searchNow, 90)
+    }
+    input.onkeydown = event => {
+      if (event.isComposing || input.readOnly || !paths.length) return
+      if (event.key === "Enter") {
+        event.preventDefault()
+        if (!event.repeat) read(selected)
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault()
+        select((selected + (event.key === "ArrowDown" ? 1 : -1) + paths.length) % paths.length)
+      }
+    }
+    input.focus()
+    searchNow()
   }
 
   function openShortcuts() {
@@ -665,10 +929,13 @@ export function mount(root, port) {
       ["Focus changes", commandName + "Shift + D"],
       ["Focus evidence", commandName + "Shift + E"],
       ["Move between diff lines", "↑ / ↓"],
+      ["Previous or next changed file", "← / →"],
+      ["Previous or next hunk", "P / N"],
       ["Select a diff line", "Enter"],
       ["Finish dictation, leave focus or cancel edit", "Esc"]
     ]
     if (view.voice.state === "ready") rows.splice(2, 0, ["Hold to talk in the editor", "Alt + Space"])
+    if (!openFile.hidden) rows.splice(1, 0, ["Open file", commandName + "P"], ["Go to line in source", commandName + "G"])
     dialog.body.append(facts(rows))
     dialog.actions.append(button("Done", dialog.close))
   }
@@ -1190,6 +1457,7 @@ export function mount(root, port) {
     const missing = !fresh && !task
     const known = task || state.last
     const busyStop = pending(state, "task.stop")
+    syncReader()
     const ready = view.routes.filter(r => r.ready).length
     const title = fresh ? "New work" : short(known?.text || state.id)
     if (title !== lastTitle) {
@@ -1256,6 +1524,7 @@ export function mount(root, port) {
     reconcile.hidden = !stale || Boolean(op)
     reconcile.disabled = Boolean(capture)
     message(quoteHint, state.quote ? state.quote.split("\n", 1)[0] : "")
+    message(scopeHint, state.editing && state.draft.text.includes("[Source ") ? sourceScope(!fresh) : "")
     message(repoInfo, repo ? `${fresh ? "" : repoLabel(repo) + " · "}Isolated copy${repo.excluded ?
       ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
     message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")
@@ -1299,6 +1568,7 @@ export function mount(root, port) {
       if (view.voice.partial) capture.partial = view.voice.partial
       if (voiceSubject(capture.state) !== capture.subject || view.voice.state === "unavailable") finishVoice(true)
     }
+    if (composing && (source || lookup)) syncReader()
     if (previous?.voice.state !== view.voice.state) {
       if (view.voice.state === "listening") announce("Listening on this device. Finish dictation to review your words.")
       if (view.voice.state === "ending") announce("Ending dictation.")
@@ -1383,7 +1653,23 @@ export function mount(root, port) {
     const command = (event.metaKey || event.ctrlKey) && !event.altKey
     const findWork = command && event.key.toLowerCase() === "k"
     if (root.querySelector("dialog[open]") && !(findWork && drawer?.dialog.open)) return
-    if (!capture && !(event.key === "Escape" && event.target === field)) review.handleKey(event)
+    if (command && !event.shiftKey && event.key.toLowerCase() === "p" && !openFile.hidden && !drawer) {
+      event.preventDefault()
+      if (!event.repeat && !openFile.disabled) pickSource()
+      else if (openFile.disabled) announce(openFile.title)
+      return
+    }
+    if (!capture && source && event.key === "Escape") {
+      event.preventDefault()
+      closeSource()
+      return
+    }
+    if (source && !capture && command && !event.shiftKey && event.key.toLowerCase() === "g") {
+      event.preventDefault()
+      source.find()
+      return
+    }
+    if (!capture && !source) review.handleKey(event)
     if (event.defaultPrevented) return
     if (findWork) {
       event.preventDefault()
@@ -1451,10 +1737,131 @@ export function mount(root, port) {
       try { port.stopDictation() } catch {}
     }
     modal?.close()
+    closeSource(false)
     closeDrawer()
     review.dispose()
     root.replaceChildren()
     sessions.clear()
     operations.clear()
+  }
+}
+
+// A source view has no write capability. The caller rechecks the owner and
+// constructs a reference on explicit activation. Only the visible page
+// allocates rows, including for a file made of thousands of short lines.
+function showSource(parent, target, path, text, back, reference) {
+  const lines = text === "" ? [] : text.split("\n")
+  if (lines.at(-1) === "") lines.pop()
+  const pageSize = 160
+  let selected = 0
+  let first = -1
+  const exit = button("Back to request", back, "quiet small", "back")
+  const title = node("h2", "source-title", icon("file"), node("span", "mono", path))
+  const pin = node("div", "meta source-pin", icon("branch"), node("span", "", target.repo),
+    node("span", "mono", target.base))
+  const insert = button("Insert reference", () => {
+    if (selected) reference(selected)
+  }, "small", "quote")
+  const range = node("span", "meta grow")
+  const previous = button("Previous lines", () => move(first - pageSize, true), "quiet small", "back")
+  const next = button("Next lines", () => move(first + pageSize, true), "quiet small", "forward")
+  previous.hidden = next.hidden = lines.length <= pageSize
+  const find = node("input")
+  find.type = "text"
+  find.inputMode = "numeric"
+  find.setAttribute("aria-label", "Go to line")
+  find.setAttribute("aria-keyshortcuts", "Meta+G Control+G")
+  find.maxLength = 8
+  const go = button("Go", jump, "small")
+  const label = node("label", "row meta", "Line", find)
+  const error = node("p", "error")
+  error.setAttribute("role", "alert")
+  error.hidden = true
+  const view = node("div", "code-view")
+  view.setAttribute("role", "region")
+  view.setAttribute("aria-label", "Source lines")
+  view.tabIndex = 0
+  const block = node("div", "lines")
+  view.append(block)
+  const tools = node("div", "row source-tools", range, previous, next, label, go)
+  if (!lines.length) {
+    view.hidden = true
+    find.disabled = go.disabled = true
+    put(range, "Empty file.")
+  }
+  const hint = node("p", "meta", "Inserting references limits the worker to those files and prevents file creation.")
+  hint.id = "insert-scope"
+  insert.setAttribute("aria-describedby", hint.id)
+  parent.replaceChildren(node("div", "row source-head", exit, title, insert), pin, view, error, tools, hint)
+  function move(number, focus) {
+    if (number < 1 || number > lines.length) return
+    const start = 1 + Math.floor((number - 1) / pageSize) * pageSize
+    const end = Math.min(start + pageSize - 1, lines.length)
+    if (first !== start) {
+      first = start
+      const rows = []
+      for (let i = start; i <= end; i++) {
+        const gutter = button(String(i), () => move(i, true), "gutter")
+        gutter.setAttribute("aria-label", "Select source line " + i)
+        gutter.setAttribute("aria-pressed", "false")
+        gutter.tabIndex = -1
+        gutter.onkeydown = event => {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+          const step = {
+            ArrowUp: i - 1, ArrowDown: i + 1, PageUp: Math.max(1, i - pageSize),
+            PageDown: Math.min(lines.length, i + pageSize), Home: 1, End: lines.length
+          }[event.key]
+          if (typeof step !== "number") return
+          event.preventDefault()
+          move(step, true)
+        }
+        rows.push(node("div", "line", gutter, codeLine(lines[i - 1])))
+      }
+      block.replaceChildren(...rows)
+      view.scrollTop = 0
+      previous.disabled = first === 1
+      next.disabled = end === lines.length
+      put(range, `Lines ${start}–${end} of ${lines.length} · Read only`)
+    }
+    const prior = block.querySelector(".selected")
+    if (prior) {
+      prior.classList.remove("selected")
+      prior.firstChild.tabIndex = -1
+      prior.firstChild.setAttribute("aria-pressed", "false")
+    }
+    selected = number
+    find.value = String(number)
+    insert.title = `Insert a reference to line ${number} in the draft`
+    message(error, "")
+    const row = block.children[number - first]
+    row.classList.add("selected")
+    row.firstChild.tabIndex = 0
+    row.firstChild.setAttribute("aria-pressed", "true")
+    if (focus) row.firstChild.focus()
+  }
+  function jump() {
+    if (!/^\d+$/.test(find.value) || Number(find.value) < 1 || Number(find.value) > lines.length) {
+      message(error, `Choose a line from 1 to ${lines.length}.`)
+      find.focus()
+      find.select()
+      return
+    }
+    move(Number(find.value), true)
+  }
+  find.onkeydown = event => {
+    if (event.key !== "Enter" || event.isComposing) return
+    event.preventDefault()
+    jump()
+  }
+  move(1, false)
+  if (lines.length) block.firstChild.firstChild.focus({ preventScroll: true })
+  else exit.focus({ preventScroll: true })
+  return {
+    enable(value) { insert.disabled = !value || !lines.length },
+    find() {
+      if (find.disabled) return
+      find.focus()
+      find.select()
+    }
   }
 }

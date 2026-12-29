@@ -58,7 +58,7 @@ pub(crate) fn visible(text: &str) -> String {
 
 // A small lexer for single-row source hints. A token can only affect foreground color, never
 // spelling, byte offsets or the next line. The retained exact patch is the source of citations.
-fn tokens(text: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+pub(crate) fn tokens(text: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     let bytes = text.as_bytes();
     let mut highlights = Vec::new();
     let mut i = 0;
@@ -141,7 +141,8 @@ impl<P: Port> WorkingPage<P> {
         if many {
             tools = tools.child(
                 button(
-                    "files",
+                    // Focused changes share the root with the shell's Open files action.
+                    "changed-files-toggle",
                     format!("Files ({})", diff.files.len()),
                     true,
                     cx.listener(move |p, _, w, cx| {

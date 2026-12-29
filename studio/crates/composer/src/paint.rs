@@ -313,7 +313,8 @@ impl Surface {
                 match mode {
                     // Keep the correction and its actions together on small windows.
                     Mode::Correction => 3,
-                    Mode::Request | Mode::Search => MAX_ROWS,
+                    Mode::Request | Mode::Search | Mode::FileSearch => MAX_ROWS,
+                    Mode::Email | Mode::LineNumber => 2,
                 },
             )
     }

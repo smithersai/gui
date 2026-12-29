@@ -6,20 +6,26 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use studio_link::{
-    Events, Lost, MAX_COMMANDS, MAX_TEXT_SIZE, MAX_TEXTS, Observation, Port, Reason, SendError,
-    Session, TextError, Transport,
+    Events, LookupError, Lost, MAX_COMMANDS, MAX_LOOKUPS, MAX_TEXT_SIZE, MAX_TEXTS, Observation,
+    Port, Reason, SendError, Session, TextError, Transport,
 };
-use studio_model::{Command, Fault, Rejection, Status};
+use studio_model::{
+    Command, Fault, Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES,
+    MAX_SOURCE_BYTES, Rejection, Status,
+};
 use studio_wire::{
-    ClientFrame, Door, HELLO_REQUEST, HostFrame, MAX_BLOB_BYTES, Proto, Row, Subject, decode_client,
+    Change, ClientFrame, Door, HELLO_REQUEST, HostFrame, MAX_BLOB_BYTES, Proto, Row, Subject,
+    canonical, decode_client, decode_host,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
 const FIRST: &str = "firstconnection1";
 const OTHER: &str = "otherconnection2";
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+const MOVED: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
 struct Unpark(Thread);
 
@@ -59,7 +65,23 @@ fn welcome(door: Door) -> HostFrame {
     }
 }
 
-/// A complete state holding the task documented in `protocol/TASKS.md`.
+fn repo(base: &str) -> Row {
+    let fields = json!({
+        "id": "orchard", "name": "Orchard", "base": base, "branch": null, "excluded": 0,
+        "where": "This Mac", "ready": true, "reason": null
+    });
+    let Value::Object(row) = fields else {
+        panic!("a row is an object");
+    };
+    Row {
+        table: "repo".into(),
+        id: "orchard".into(),
+        rev: 1,
+        row,
+    }
+}
+
+/// A complete state holding a repository and the task documented in `protocol/TASKS.md`.
 fn snapshot(cursor: &str) -> HostFrame {
     let document = include_str!("../../../protocol/TASKS.md");
     let (_, rest) = document.split_once("```row\n").expect("a row example");
@@ -78,7 +100,7 @@ fn snapshot(cursor: &str) -> HostFrame {
         cursor: cursor.into(),
         part: 0,
         parts: 1,
-        rows: vec![row],
+        rows: vec![row, repo(BASE)],
     }
 }
 
@@ -118,9 +140,47 @@ fn stop(task: &str) -> Command<'static> {
 
 fn request(frame: ClientFrame) -> String {
     match frame {
-        ClientFrame::Submit { req, .. } | ClientFrame::Blob { req, .. } => req,
+        ClientFrame::Submit { req, .. }
+        | ClientFrame::Blob { req, .. }
+        | ClientFrame::Read { req, .. } => req,
         other => panic!("not a request but {other:?}"),
     }
+}
+
+fn files(filter: &str) -> Lookup {
+    Lookup::Files {
+        repo: "orchard".into(),
+        base: BASE.into(),
+        filter: filter.into(),
+    }
+}
+
+fn source(path: &str) -> Lookup {
+    Lookup::Text {
+        repo: "orchard".into(),
+        base: BASE.into(),
+        path: path.into(),
+    }
+}
+
+fn file_row(path: &str) -> Value {
+    let id = digest(path.as_bytes());
+    json!({ "table": "file", "id": id, "rev": 1, "row": { "path": path } })
+}
+
+fn source_row(path: &str, text: &str) -> Value {
+    let id = digest(path.as_bytes());
+    json!({ "table": "source", "id": id, "rev": 1, "row": { "path": path, "text": text } })
+}
+
+/// An answer to a lookup, read from the bytes that a host sends.
+fn rows(req: &str, rows: &[Value], next: Option<&str>) -> HostFrame {
+    let mut reply = json!({ "t": "rows", "req": req, "rows": rows });
+    if let Some(next) = next {
+        reply["next"] = next.into();
+    }
+    let text = canonical(&reply).expect("canonical JSON");
+    decode_host(text).expect("a valid frame")
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -268,6 +328,7 @@ fn a_replaced_connection_reports_open_work_and_falls_silent() {
     let mut desk = Desk::live();
     let command = desk.session.send(stop("t1")).expect("queued");
     let text = desk.session.read_text(&digest(b"")).expect("queued");
+    let lookup = desk.session.lookup(files("")).expect("queued");
     let answer = accepted(&request(desk.sent()));
     desk.port.events.try_send(answer).expect("room");
     let late = wait(desk.events.recv()).expect("an event");
@@ -277,6 +338,7 @@ fn a_replaced_connection_reports_open_work_and_falls_silent() {
     let expected = Lost {
         commands: vec![command],
         texts: vec![text],
+        lookups: vec![lookup],
     };
     assert_eq!(lost, expected);
     assert!(desk.port.frames.is_closed());
@@ -294,7 +356,7 @@ fn a_replaced_connection_reports_open_work_and_falls_silent() {
     let seen = next(&mut desk.session, &mut desk.events);
     let lost = Lost {
         commands: vec![again],
-        texts: vec![],
+        ..Lost::default()
     };
     let reason = Reason::TimedOut;
     assert_eq!(seen, Some(Observation::Ended { reason, lost }));
@@ -336,6 +398,279 @@ fn a_text_is_returned_only_when_it_is_intact() {
     let error = failure(desk.give(answer));
     assert!(matches!(error, TextError::Refused { code, .. } if code == "busy"));
     assert_eq!(desk.session.status(), Status::Live);
+}
+
+#[test]
+fn a_lookup_asks_and_answers_in_wire_frames() {
+    let mut desk = Desk::live();
+    let sent = |desk: &Desk, number: u64, query: &str, args: Value, limit: u64| {
+        let req = format!("{FIRST}-{number}");
+        let expected = json!({
+            "t": "read", "req": req, "query": query, "args": args, "limit": limit
+        });
+        let text = desk.port.frames.try_recv().expect("a frame");
+        assert_eq!(text, canonical(&expected).expect("canonical JSON"));
+        req
+    };
+
+    let listing = desk.session.lookup(files("SRC/")).expect("queued");
+    let reading = desk.session.lookup(source("src/a.rs")).expect("queued");
+    let args = json!({ "repo": "orchard", "base": BASE, "filter": "SRC/" });
+    let first = sent(&desk, 1, "repo.files", args, 100);
+    let args = json!({ "repo": "orchard", "base": BASE, "path": "src/a.rs" });
+    let second = sent(&desk, 2, "repo.text", args, 1);
+
+    // The host may answer in any order.
+    let text = "fn main() {\n\t// caf\u{e9}\n}\n";
+    let reply = rows(&second, &[source_row("src/a.rs", text)], None);
+    let found = Found::Text {
+        path: "src/a.rs".into(),
+        text: text.into(),
+    };
+    let ticket = reading;
+    let seen = desk.give(reply);
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+
+    let paths = ["src/a.rs", "src/caf\u{e9}.rs"];
+    let reply = rows(&first, &paths.map(file_row), Some("more"));
+    let found = Found::Files {
+        paths: paths.map(String::from).to_vec(),
+        more: true,
+    };
+    let ticket = listing;
+    let seen = desk.give(reply);
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+
+    // Nothing matches, and an empty file is still a file.
+    let ticket = desk.session.lookup(files("zzz")).expect("queued");
+    let reply = rows(&request(desk.sent()), &[], None);
+    let (paths, more) = (vec![], false);
+    let found = Found::Files { paths, more };
+    let seen = desk.give(reply);
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+    let ticket = desk.session.lookup(source("a.rs")).expect("queued");
+    let reply = rows(&request(desk.sent()), &[source_row("a.rs", "")], None);
+    let (path, text) = ("a.rs".into(), String::new());
+    let found = Found::Text { path, text };
+    let seen = desk.give(reply);
+    assert_eq!(seen, Some(Observation::Found { ticket, found }));
+}
+
+#[test]
+fn an_answer_that_breaks_the_contract_is_dropped_whole() {
+    let edited = |mut row: Value, field: &str, value: Value| {
+        row[field] = value;
+        row
+    };
+    let good = "src/a.rs";
+    let long = "x".repeat(MAX_PATH_BYTES + 1);
+    let many: Vec<Value> = (0..=MAX_FOUND_PATHS)
+        .map(|number| file_row(&format!("src/{number}.rs")))
+        .collect();
+    let mut answers = vec![
+        (files(""), many, None),
+        (files(""), vec![file_row(good)], Some("c2")),
+        (files(""), vec![source_row(good, "x")], None),
+    ];
+    for path in [
+        "",
+        "/a.rs",
+        "../a.rs",
+        "src/./a.rs",
+        "src//a.rs",
+        "src/",
+        "src\\a.rs",
+        "C:a.rs",
+        "a\nb.rs",
+        "a\u{202e}sr.rs",
+        &long,
+    ] {
+        // One bad row spoils the good one beside it.
+        let listed = vec![file_row(good), file_row(path)];
+        answers.push((files(""), listed, None));
+    }
+    for (field, value) in [
+        ("table", json!("path")),
+        ("id", json!(digest(b"src/b.rs"))),
+        ("rev", json!(2)),
+        ("row", json!({ "path": good, "size": 1 })),
+        ("row", json!({ "path": 1 })),
+        ("row", json!({})),
+    ] {
+        let row = edited(file_row(good), field, value);
+        answers.push((files(""), vec![row], None));
+    }
+    let large = "x".repeat(MAX_SOURCE_BYTES + 1);
+    let whole = || source_row(good, "x");
+    for (listed, next) in [
+        (vec![], None),
+        (vec![whole(), source_row("src/b.rs", "x")], None),
+        (vec![whole()], Some("more")),
+        (vec![file_row(good)], None),
+        (vec![source_row("src/b.rs", "x")], None),
+        (vec![source_row(good, "a\0b")], None),
+        (vec![source_row(good, &large)], None),
+    ] {
+        answers.push((source(good), listed, next));
+    }
+    for (field, value) in [
+        ("rev", json!(0)),
+        ("row", json!({ "path": good })),
+        ("row", json!({ "path": good, "text": null })),
+        ("row", json!({ "path": good, "text": "x", "mode": 1 })),
+    ] {
+        let row = edited(whole(), field, value);
+        answers.push((source(good), vec![row], None));
+    }
+
+    let mut desk = Desk::live();
+    for (at, (query, listed, next)) in answers.into_iter().enumerate() {
+        let ticket = desk.session.lookup(query).expect("queued");
+        let reply = rows(&request(desk.sent()), &listed, next);
+        let error = LookupError::Damaged;
+        let seen = desk.give(reply);
+        let expected = Some(Observation::LookupFailed { ticket, error });
+        assert_eq!(seen, expected, "answer {at}");
+    }
+    assert_eq!(desk.session.status(), Status::Live);
+
+    // The largest file and path still arrive.
+    let text = &large[1..];
+    let path = &long[1..];
+    desk.session.lookup(source(path)).expect("queued");
+    let reply = rows(&request(desk.sent()), &[source_row(path, text)], None);
+    let seen = desk.give(reply);
+    assert!(matches!(seen, Some(Observation::Found { .. })));
+}
+
+#[test]
+fn an_answer_for_a_commit_that_was_left_is_dropped() {
+    let mut desk = Desk::live();
+    let ticket = desk.session.lookup(source("a.rs")).expect("queued");
+    let req = request(desk.sent());
+    let row = Some(repo(MOVED).row);
+    let moved = HostFrame::Delta {
+        epoch: "e1".into(),
+        from: "c1".into(),
+        to: "c2".into(),
+        changes: vec![Change {
+            table: "repo".into(),
+            id: "orchard".into(),
+            rev: 2,
+            row,
+        }],
+    };
+    assert_eq!(desk.give(moved), Some(Observation::Updated));
+    assert_eq!(desk.sent(), ack("c2"));
+    let error = LookupError::Outdated(Rejection::Changed);
+    assert_eq!(
+        desk.give(rows(&req, &[source_row("a.rs", "x")], None)),
+        Some(Observation::LookupFailed { ticket, error })
+    );
+    let stale = Err(SendError::Rejected(Rejection::Changed));
+    assert_eq!(desk.session.lookup(source("a.rs")), stale);
+    assert!(desk.port.frames.is_empty());
+}
+
+#[test]
+fn a_lookup_that_cannot_be_sent_sends_nothing() {
+    let offline = Err(SendError::Offline);
+    assert_eq!(Session::default().lookup(files("")), offline);
+    let mut desk = Desk::new();
+    let early = Err(SendError::Rejected(Rejection::NotLive));
+    assert_eq!(desk.session.lookup(files("")), early);
+
+    desk.greet("c1");
+    let elsewhere = Lookup::Files {
+        repo: "other".into(),
+        base: BASE.into(),
+        filter: String::new(),
+    };
+    let long = "\u{e9}".repeat(MAX_FILTER_BYTES / 2);
+    for (query, reason) in [
+        (elsewhere, Rejection::RepoUnavailable),
+        (files(&format!("{long}x")), Rejection::FilterTooLong),
+        (source("../secrets"), Rejection::PathInvalid),
+        (source(""), Rejection::PathInvalid),
+    ] {
+        let rejected = Err(SendError::Rejected(reason));
+        assert_eq!(desk.session.lookup(query), rejected);
+    }
+    assert!(desk.port.frames.is_empty());
+
+    // Each answer makes room for one more, and other requests keep their own room.
+    for _ in 0..MAX_LOOKUPS {
+        desk.session.lookup(files(&long)).expect("queued");
+    }
+    assert_eq!(desk.session.lookup(files("")), Err(SendError::Busy));
+    desk.session.send(stop("t1")).expect("queued");
+    let reply = rows(&request(desk.sent()), &[], None);
+    let seen = desk.give(reply);
+    assert!(matches!(seen, Some(Observation::Found { .. })));
+    desk.session.lookup(files("")).expect("queued");
+    assert_eq!(desk.session.lookup(files("")), Err(SendError::Busy));
+
+    desk.port.close(Reason::Closed);
+    while desk.session.is_open() {
+        next(&mut desk.session, &mut desk.events);
+    }
+    assert_eq!(desk.session.lookup(files("")), offline);
+}
+
+#[test]
+fn a_lookup_ends_once_whatever_the_host_answers() {
+    let mut desk = Desk::live();
+    let ticket = desk.session.lookup(files("")).expect("queued");
+    let declined = HostFrame::Refused {
+        req: request(desk.sent()),
+        code: "unknown_tag".into(),
+        detail: "This host does not support that request.".into(),
+    };
+    let error = LookupError::Refused {
+        code: "unknown_tag".into(),
+        detail: "This host does not support that request.".into(),
+    };
+    let refusal = Some(Observation::LookupFailed { ticket, error });
+    assert_eq!(desk.give(declined.clone()), refusal);
+    assert_eq!(desk.session.status(), Status::Live);
+    // The ticket is spent, so a second answer belongs to nothing.
+    assert_eq!(desk.give(declined), ended(Reason::Unexpected));
+
+    // An answer of another kind ends the connection, and the lookup is reported as lost.
+    let wrong: [fn(String) -> HostFrame; 2] = [
+        |req| accepted(&req),
+        |req| HostFrame::BlobPart {
+            req,
+            offset: 0,
+            bytes: vec![],
+            last: true,
+        },
+    ];
+    for answer in wrong {
+        let mut desk = Desk::live();
+        let ticket = desk.session.lookup(files("")).expect("queued");
+        let answer = answer(request(desk.sent()));
+        let lost = Lost {
+            lookups: vec![ticket],
+            ..Lost::default()
+        };
+        let reason = Reason::Unexpected;
+        let seen = desk.give(answer);
+        assert_eq!(seen, Some(Observation::Ended { reason, lost }));
+        assert!(desk.port.frames.is_closed());
+    }
+
+    // Rows cannot answer a command either, and its outcome stays open.
+    let mut desk = Desk::live();
+    let command = desk.session.send(stop("t1")).expect("queued");
+    let answer = rows(&request(desk.sent()), &[], None);
+    let lost = Lost {
+        commands: vec![command],
+        ..Lost::default()
+    };
+    let reason = Reason::Unexpected;
+    let seen = desk.give(answer);
+    assert_eq!(seen, Some(Observation::Ended { reason, lost }));
 }
 
 #[test]
@@ -535,6 +870,56 @@ mod local {
         assert_eq!(next(&mut session, &mut events), ended(Reason::Closed));
         assert_eq!(session.send(stop("t1")), Err(SendError::Offline));
         assert_eq!(session.model().tasks().len(), 1);
+    }
+
+    #[test]
+    fn a_lookup_works_over_a_real_socket() {
+        let (mut session, mut events, mut host) = meet(Local::PATIENCE);
+        for frame in [welcome(Door::Person), snapshot("c1")] {
+            host.write(&frame);
+            let seen = next(&mut session, &mut events);
+            assert_eq!(seen, Some(Observation::Updated));
+        }
+        assert_eq!(host.read(), ack("c1"));
+
+        // A file close to the limit, which reaches the client in many small writes.
+        let text = "let a = 1;\n".repeat(MAX_SOURCE_BYTES / 11);
+        let ticket = session.lookup(source("src/a.rs")).expect("queued");
+        let ClientFrame::Read {
+            req,
+            query,
+            args,
+            limit,
+        } = host.read()
+        else {
+            panic!("not a read");
+        };
+        assert_eq!((query.as_str(), limit), ("repo.text", 1));
+        let expected = json!({ "repo": "orchard", "base": BASE, "path": "src/a.rs" });
+        assert_eq!(args, expected);
+        host.write(&rows(&req, &[source_row("src/a.rs", &text)], None));
+        let path = "src/a.rs".into();
+        let found = Found::Text { path, text };
+        let seen = next(&mut session, &mut events);
+        assert_eq!(seen, Some(Observation::Found { ticket, found }));
+
+        // The host leaves in the middle of the next answer.
+        let ticket = session.lookup(files("src")).expect("queued");
+        let req = request(host.read());
+        let answer = encoded(&rows(&req, &[file_row("src/a.rs")], None));
+        let half = &answer[..answer.len() / 2];
+        host.stream.write_all(half).expect("a reader");
+        drop(host);
+        let code = ErrorCode::Truncated;
+        let reason = Reason::Malformed(WireError { code, path: "" });
+        let lost = Lost {
+            lookups: vec![ticket],
+            ..Lost::default()
+        };
+        let seen = next(&mut session, &mut events);
+        assert_eq!(seen, Some(Observation::Ended { reason, lost }));
+        assert!(wait(events.recv()).is_none());
+        assert_eq!(session.lookup(files("src")), Err(SendError::Offline));
     }
 
     #[test]

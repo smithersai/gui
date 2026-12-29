@@ -17,6 +17,12 @@ path = "src/main.rs"
 name = "ink"
 harness = false
 
+# Metal and native text shaping must run on the main thread.
+[[test]]
+name = "welcome-frames"
+path = "src/welcome_frames.rs"
+harness = false
+
 # The browser surface has its own entry, so this crate is empty for wasm32.
 [target.'cfg(unix)'.dependencies]
 async-channel = "=2.5.0"
@@ -25,6 +31,7 @@ gpui_platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.11.3"
+studio-composer = { path = "../composer" }
 studio-link = { path = "../link" }
 studio-model = { path = "../model" }
 studio-ui = { path = "../ui" }

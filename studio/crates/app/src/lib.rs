@@ -12,6 +12,7 @@
 mod drafts;
 mod host;
 mod live;
+pub mod setup;
 mod voice;
 
 #[cfg(test)]
@@ -35,6 +36,17 @@ type Events = Vec<Event<studio_link::Ticket>>;
 /// Opens the window and starts the connection. The task ends when the window is gone.
 pub fn show(cx: &mut App, port: Rc<RefCell<Live>>, inbox: Receiver<Message>) -> Task<Result<()>> {
     let opening = studio_ui::window::open(cx, port.clone());
+    run_window(cx, port, inbox, opening)
+}
+
+/// Start the same host session after opening Studio directly or replacing
+/// the setup view in the existing native window.
+pub fn run_window(
+    cx: &mut App,
+    port: Rc<RefCell<Live>>,
+    inbox: Receiver<Message>,
+    opening: Task<Result<WindowHandle<WorkingPage<Live>>>>,
+) -> Task<Result<()>> {
     port.borrow_mut().begin();
     cx.spawn(async move |cx| {
         let page = opening.await?;

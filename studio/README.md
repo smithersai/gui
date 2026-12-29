@@ -11,6 +11,17 @@ Studio is a voice-first coding workspace in development beside the existing Smit
 | `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
 | `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
 
+## First task
+
+1. Open [Smithers Studio.app](#build-the-app-bundle). Choose **Open a draft** to try the composer, or **Choose repository** to connect a local Git checkout with a commit on `main`.
+2. Check the proposed source folders. Choose a signed-in Claude Code client on Max, an isolated Codex profile on ChatGPT, or both. With both, Claude Opus handles implementation and Astra handles interface work. Review the exact client, account, model and effort before saving. The code and request can leave your computer when you start work.
+3. Press **⌘P** to find a file at the current commit. Select a line and insert its reference. Ask for one change to that file, for example “Trim the title before converting it to a slug.” Without references, the model receives the entire approved scope if it fits. With references, it receives only those files and cannot create others. [How references work](host/CONTEXT.md)
+4. For voice, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
+5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A correction replaces the full instruction.
+6. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. Quit and reopen Studio to find the task and the branch again.
+
+Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
+
 ## Run the host
 
 You need macOS 27 or Linux, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. On Linux, Git must be at `/usr/bin/git` and `/bin/ps` must be the one from procps. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.
@@ -66,7 +77,7 @@ To keep work moving when a model is unavailable, give it an ordered list of othe
 
 ## Run the native app
 
-Write and review the settings with `init` first, as shown above. Then run this from `studio` with the Rust toolchain from [Run the checks](#run-the-checks).
+Install the host dependencies and Rust toolchain in [Run the checks](#run-the-checks). From `studio`, start the app and use the setup screen or your existing host settings.
 
 ```sh
 cargo run --locked --release -p studio-app
@@ -82,16 +93,26 @@ cargo run --locked --release -p studio-app
 
 ### Build the app bundle
 
-This also needs the Xcode command line tools. Run it from `studio`.
+On Apple silicon, install Bun 1.4.1, Rust 1.100.0 and the Xcode command line tools. From `studio`, run `(cd host && bun install --frozen-lockfile --ignore-scripts)`. Choose an output folder that does not already contain an app by this name. The build refuses to overwrite an existing copy.
+
+For macOS 27, use the system SQLite.
 
 ```sh
 mac/bundle.sh ~/Applications
 ```
 
+For macOS 26, use [a compatible SQLite library](mac/README.md) at version 3.51.3 or newer. For example, with a current Homebrew SQLite installation on Apple silicon, use the following command instead.
+
+```sh
+mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.dylib
+```
+
+Run `open ~/Applications/"Smithers Studio.app"` and follow [First task](#first-task).
+
 - `Smithers Studio.app` carries its own Bun, host, browser client and dictation helper. It needs neither this checkout nor a developer tool to run.
-- The signature is ad hoc, so only the Mac that built it accepts the app. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything.
+- The default ad hoc signature is for local builds. Gatekeeper may refuse a downloaded copy. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything.
 - The first dictation asks for the microphone and for speech recognition. A rebuilt app with an ad hoc signature is new to macOS, so it asks again.
-- To write the settings without Bun, use the copy inside the app.
+- The setup screen writes settings. For command-line setup, use the copy of Bun inside the app.
 
 ```sh
 app=~/Applications/"Smithers Studio.app"/Contents
@@ -143,6 +164,14 @@ To see the native page without opening a window, let a small tool draw it. It us
 printf 'pause 1000\npicture /tmp/page.png\nquit\n' | cargo run --locked -p studio-app --example page -- --home PATH
 ```
 
+### Measure native performance
+
+From `studio` on macOS, the command below starts a temporary project, a local host and scripted workers. It reports median, p95 and maximum timings for each stage, including opening, typing and switching work. The GPU readback time includes copying a frame for measurement. It does not measure input to display latency.
+
+```sh
+cargo run --locked --release -p studio-app --example page -- --measure 200
+```
+
 ### Verify the operation ledger
 
 You need Bun 1.4.1 and `elan` on your `PATH`. Only the toolchain install uses the network.
@@ -161,10 +190,10 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ## Limitations
 
-- The app bundle is not notarized and nobody has tested dictation in it with a real voice yet. The browser surface needs the host on the same Mac.
-- `init` is the only way to add a repository. The app has no settings screen.
+- The app bundle is not notarized and nobody has tested dictation in it with a real voice yet. The browser surface needs a running host.
+- Setup connects one repository. To add others, edit the host settings and restart the host.
 - A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
-- The host refuses to start on macOS 26, because its SQLite can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
+- The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
 - The only built-in check looks for merge markers. Studio does not run your tests.

@@ -1,0 +1,1106 @@
+//! Committed sources share the conversation's working surface. Search requests are coalesced
+//! while a lookup is in flight. File text has no path to submission, execution, or draft storage.
+
+use super::*;
+use crate::controls::*;
+use crate::workspace::{
+    move_cursor,
+    reader::{tokens, visible},
+};
+use gpui::{
+    Div, Entity, FontWeight, KeyDownEvent, ListHorizontalSizingBehavior, Role as Aria,
+    ScrollStrategy, StyledText, div, px, rgb, uniform_list,
+};
+use studio_composer::{Buffer, Composer, ComposerEvent, Mode, Selection};
+use studio_model::{Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_SOURCE_BYTES, is_path};
+use studio_wire::CapabilityState;
+
+const INVALID: &str = "The host returned an invalid file result.";
+const SELECTED: u32 = 0xffefb6;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Pin {
+    task: Key,
+    revision: Option<u64>,
+    repo: String,
+    base: String,
+    epoch: String,
+}
+
+impl Pin {
+    fn current(key: &Key, draft: &Draft, model: &Model) -> Option<Self> {
+        if !model.is_live()
+            || model.door() != Some(Door::Person)
+            || model.capability("repo.read") != CapabilityState::Proven
+        {
+            return None;
+        }
+        let (repo, base) = draft.target.as_ref()?;
+        let row = model.repo(repo)?;
+        if !row.ready || &row.base != base {
+            return None;
+        }
+        if let Some(id) = key
+            && !draft.bound_to(model.task(id)?)
+        {
+            return None;
+        }
+        Some(Self {
+            task: key.clone(),
+            revision: draft.revision,
+            repo: repo.clone(),
+            base: base.clone(),
+            epoch: model.resume()?.epoch.clone(),
+        })
+    }
+
+    fn list(&self, filter: &str) -> Lookup {
+        Lookup::Files {
+            repo: self.repo.clone(),
+            base: self.base.clone(),
+            filter: filter.into(),
+        }
+    }
+
+    fn read(&self, path: &str) -> Lookup {
+        Lookup::Text {
+            repo: self.repo.clone(),
+            base: self.base.clone(),
+            path: path.into(),
+        }
+    }
+}
+
+fn safe_path(path: &str) -> bool {
+    is_path(path)
+        && !path
+            .split('/')
+            .any(|part| part.starts_with('.') || part.trim() != part)
+}
+
+fn valid_filter(text: &str) -> bool {
+    text.len() <= MAX_FILTER_BYTES && !text.chars().any(char::is_control)
+}
+
+struct Listing {
+    filter: String,
+    paths: Vec<String>,
+    folded_paths: Vec<String>,
+    more: bool,
+}
+
+impl Listing {
+    fn checked(filter: String, paths: Vec<String>, more: bool) -> Option<Self> {
+        if !valid_filter(&filter) || paths.len() > MAX_FOUND_PATHS || (more && paths.is_empty()) {
+            return None;
+        }
+        let mut unique = std::collections::HashSet::new();
+        let folded = filter.to_lowercase();
+        let mut folded_paths = Vec::with_capacity(paths.len());
+        for path in &paths {
+            if !safe_path(path) || !unique.insert(path) {
+                return None;
+            }
+            let name = path.to_lowercase();
+            // The host uses NFC. A decomposed query can legitimately return a composed path.
+            if filter.is_ascii() && !name.contains(&folded) {
+                return None;
+            }
+            folded_paths.push(name);
+        }
+        Some(Self {
+            filter: folded,
+            paths,
+            folded_paths,
+            more,
+        })
+    }
+
+    // Narrow a complete result locally. A truncated result is valid only for its exact filter.
+    fn matching(&self, filter: &str) -> Option<Vec<usize>> {
+        let folded = filter.to_lowercase();
+        let exact = folded == self.filter;
+        if !exact && (self.more || !filter.is_ascii() || !folded.contains(&self.filter)) {
+            return None;
+        }
+        let mut rows: Vec<_> = (0..self.paths.len())
+            .filter(|&i| exact || self.folded_paths[i].contains(&folded))
+            .collect();
+        if !folded.is_empty() {
+            rows.sort_by_key(|&i| {
+                let path = self.folded_paths[i].as_str();
+                let name = path.rsplit('/').next().unwrap_or_default();
+                (path != folded, name != folded, !name.starts_with(&folded))
+            });
+        }
+        Some(rows)
+    }
+}
+
+struct Source {
+    path: String,
+    doc: Diff,
+    empty: bool,
+    cursor: usize,
+    scroll: UniformListScrollHandle,
+    jumping: bool,
+}
+
+impl Source {
+    fn new(path: String, text: String) -> Option<Self> {
+        if !safe_path(&path) || text.len() > MAX_SOURCE_BYTES || text.contains('\0') {
+            return None;
+        }
+        Some(Self {
+            path,
+            empty: text.is_empty(),
+            doc: Diff::source(text),
+            cursor: 0,
+            scroll: UniformListScrollHandle::new(),
+            jumping: false,
+        })
+    }
+
+    fn line(&self) -> Option<usize> {
+        (self.cursor < self.doc.len()).then(|| self.doc.logical(self.cursor).0 + 1)
+    }
+
+    fn go_to(&mut self, input: &str) -> bool {
+        let row = input
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|line| self.doc.row_of(line));
+        let Some(row) = row else { return false };
+        self.cursor = row;
+        self.scroll
+            .scroll_to_item_strict(row, ScrollStrategy::Center);
+        self.jumping = false;
+        true
+    }
+
+    fn reference(&self, pin: &Pin) -> Option<String> {
+        Some(format!(
+            " [Source {}:{} · {}@{}] ",
+            self.path,
+            self.line()?,
+            pin.repo,
+            pin.base
+        ))
+    }
+}
+
+pub(super) struct Browser<T> {
+    pin: Pin,
+    input: Entity<Composer>,
+    jump: Entity<Composer>,
+    results_focus: FocusHandle,
+    source_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    listing: Option<Listing>,
+    rows: Vec<usize>,
+    cursor: usize,
+    pending: Option<(T, Lookup)>,
+    open_when_ready: Option<editor::Token>,
+    source: Option<Source>,
+    error: Option<String>,
+}
+
+impl<T> Browser<T> {
+    fn path(&self, index: usize) -> Option<&str> {
+        self.listing
+            .as_ref()?
+            .paths
+            .get(*self.rows.get(index)?)
+            .map(String::as_str)
+    }
+
+    fn owns_focus(&self, w: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(w)
+            || self.jump.focus_handle(cx).is_focused(w)
+            || self.source_focus.is_focused(w)
+            || self.results_focus.is_focused(w)
+    }
+}
+
+impl<P: Port> WorkingPage<P> {
+    pub(super) fn can_show_files(&self, model: &Model) -> bool {
+        self.recording.is_none()
+            && !self.here.draft.oversized()
+            && Pin::current(&self.key, &self.here.draft, model).is_some()
+    }
+
+    pub(super) fn files_marked(&self, cx: &App) -> bool {
+        self.files
+            .as_ref()
+            .is_some_and(|b| b.input.read(cx).is_composing() || b.jump.read(cx).is_composing())
+    }
+
+    fn file_field(
+        mode: Mode,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Cx<P>,
+    ) -> Entity<Composer> {
+        let field = cx.new(|cx| Composer::new(Buffer::default(), mode, placeholder, cx));
+        cx.subscribe_in(
+            &field,
+            window,
+            move |p, field, event: &ComposerEvent, w, cx| {
+                let Some(b) = &p.files else { return };
+                if field != &b.input && field != &b.jump {
+                    return;
+                }
+                let text = field.read(cx);
+                if text.is_composing() {
+                    return;
+                }
+                match event {
+                    ComposerEvent::Changed(token)
+                        if *token == text.edit_token() && field == &b.input =>
+                    {
+                        if let Some(b) = &mut p.files {
+                            b.open_when_ready = None;
+                            // A late text result cannot take over a newly filtered list.
+                            b.pending.take_if(|(_, q)| matches!(q, Lookup::Text { .. }));
+                        }
+                        p.query_files(cx);
+                    }
+                    ComposerEvent::SubmitRequested(token)
+                        if *token == text.edit_token() && field.focus_handle(cx).is_focused(w) =>
+                    {
+                        if field == &b.jump {
+                            p.go_to_line(w, cx);
+                        } else if let Some(path) = b.path(b.cursor).map(str::to_owned) {
+                            p.read_file(path, w, cx);
+                        } else if let Some(b) = &mut p.files
+                            && matches!(b.pending.as_ref(), Some((_, Lookup::Files { .. })))
+                        {
+                            b.open_when_ready = Some(token.clone());
+                        }
+                    }
+                    ComposerEvent::Rejected(error) => {
+                        if let Some(b) = &mut p.files {
+                            b.error = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .detach();
+        field
+    }
+
+    pub(super) fn show_files(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.sheet.is_some()
+            || self.editor.marked(cx)
+            || self.files_marked(cx)
+            || self.recording.is_some()
+            || self.here.draft.oversized()
+        {
+            return;
+        }
+        let Some(pin) = Pin::current(&self.key, &self.here.draft, self.port.borrow().model())
+        else {
+            return;
+        };
+        if let Some(b) = &mut self.files
+            && b.pin == pin
+        {
+            b.source = None;
+            b.error = None;
+            b.open_when_ready = None;
+            b.pending.take_if(|(_, q)| matches!(q, Lookup::Text { .. }));
+            w.focus(&b.input.focus_handle(cx), cx);
+            self.query_files(cx);
+            return;
+        }
+        let input = Self::file_field(Mode::FileSearch, "Search by file name or folder", w, cx);
+        let jump = Self::file_field(Mode::LineNumber, "Line number", w, cx);
+        w.focus(&input.focus_handle(cx), cx);
+        self.files = Some(Browser {
+            pin,
+            input,
+            jump,
+            results_focus: cx.focus_handle().tab_stop(true),
+            source_focus: cx.focus_handle().tab_stop(true),
+            scroll: UniformListScrollHandle::new(),
+            listing: None,
+            rows: Vec::new(),
+            cursor: 0,
+            pending: None,
+            open_when_ready: None,
+            source: None,
+            error: None,
+        });
+        self.query_files(cx);
+    }
+
+    /// The caller holds a model borrow. Invalidate the capture now, then stop
+    /// the helper after that borrow ends (check_context or found).
+    pub(super) fn check_files(&mut self, model: &Model, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        if let Some(b) = &self.files
+            && Pin::current(&self.key, &self.here.draft, model).as_ref() != Some(&b.pin)
+        {
+            if b.owns_focus(w, cx) && self.sheet.is_none() {
+                self.editor.focus(w, cx);
+            }
+            self.files = None;
+            if let Some(recording) = &mut self.recording {
+                recording.moved = true;
+            }
+            self.here.message =
+                Some("File view closed because the connection or revision changed.".into());
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn leave_files(&mut self, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        if self.files.is_none() {
+            return false;
+        }
+        if self.files_marked(cx) || self.editor.marked(cx) {
+            return true;
+        }
+        self.interrupt();
+        self.files = None;
+        self.editor.focus(w, cx);
+        cx.notify();
+        true
+    }
+
+    fn query_files(&mut self, cx: &mut Cx<P>) {
+        let Some(b) = &mut self.files else { return };
+        if Pin::current(&self.key, &self.here.draft, self.port.borrow().model()).as_ref()
+            != Some(&b.pin)
+        {
+            return;
+        }
+        if b.source.is_some() {
+            return;
+        }
+        let filter = b.input.read(cx).text();
+        b.error = None;
+        b.cursor = 0;
+        b.rows.clear();
+        b.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if !valid_filter(filter) {
+            b.error = Some("Use a single line up to 160 bytes.".into());
+        } else if let Some(rows) = b.listing.as_ref().and_then(|list| list.matching(filter)) {
+            b.pending = None;
+            b.rows = rows;
+        } else if b.pending.is_none() {
+            let query = b.pin.list(filter);
+            match self.port.borrow_mut().lookup(query.clone()) {
+                Ok(ticket) => b.pending = Some((ticket, query)),
+                Err(message) => b.error = Some(message),
+            }
+        }
+        cx.notify();
+    }
+
+    fn read_file(&mut self, path: String, w: &mut Window, cx: &mut Cx<P>) {
+        if self.editor.marked(cx) || self.files_marked(cx) || self.sheet.is_some() {
+            return;
+        }
+        let Some(b) = &mut self.files else { return };
+        if b.pending.is_some()
+            || b.source.is_some()
+            || !b
+                .rows
+                .iter()
+                .enumerate()
+                .any(|(i, _)| b.path(i) == Some(path.as_str()))
+        {
+            return;
+        }
+        if Pin::current(&self.key, &self.here.draft, self.port.borrow().model()).as_ref()
+            != Some(&b.pin)
+        {
+            return;
+        }
+        let query = b.pin.read(&path);
+        b.error = None;
+        match self.port.borrow_mut().lookup(query.clone()) {
+            Ok(ticket) => {
+                b.pending = Some((ticket, query));
+                w.focus(&b.results_focus, cx);
+            }
+            Err(message) => b.error = Some(message),
+        }
+        if b.pending.is_some() {
+            self.interrupt();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn found(
+        &mut self,
+        ticket: P::Ticket,
+        result: Result<Found, String>,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        let port = self.port.clone();
+        let closed = self.check_files(port.borrow().model(), w, cx);
+        if closed {
+            self.stop_recording();
+            return;
+        }
+        let Some(b) = &mut self.files else { return };
+        let Some((_, query)) = b.pending.take_if(|(t, _)| *t == ticket) else {
+            return;
+        };
+        if let Lookup::Files { filter, .. } = &query
+            && filter != b.input.read(cx).text()
+        {
+            self.query_files(cx);
+            return;
+        }
+        match (query, result) {
+            (Lookup::Files { filter, .. }, Ok(Found::Files { paths, more })) => {
+                if let Some(list) = Listing::checked(filter, paths, more) {
+                    let open = b.open_when_ready.take();
+                    b.listing = Some(list);
+                    self.query_files(cx);
+                    // Quick-open also works if Enter beats the first rows. A keystroke, focus
+                    // change or navigation while waiting cancels the deferred selection.
+                    if let Some(open) = open
+                        && let Some(b) = &self.files
+                        && b.input.focus_handle(cx).is_focused(w)
+                        && b.input.read(cx).edit_token() == open
+                        && let Some(path) = b.path(b.cursor).map(str::to_owned)
+                    {
+                        self.read_file(path, w, cx);
+                    }
+                } else {
+                    b.error = Some(INVALID.into());
+                }
+            }
+            (
+                Lookup::Text { path, .. },
+                Ok(Found::Text {
+                    path: returned,
+                    text,
+                }),
+            ) if path == returned => {
+                if let Some(source) = Source::new(path, text) {
+                    if b.owns_focus(w, cx) && self.sheet.is_none() {
+                        w.focus(&b.source_focus, cx);
+                    }
+                    b.source = Some(source);
+                    self.interrupt();
+                } else {
+                    b.error = Some(INVALID.into());
+                }
+            }
+            (_, Err(message)) => b.error = Some(message),
+            _ => b.error = Some(INVALID.into()),
+        }
+        cx.notify();
+    }
+
+    fn jump_box(&mut self, show: bool, w: &mut Window, cx: &mut Cx<P>) {
+        if self.files_marked(cx) || self.editor.marked(cx) {
+            return;
+        }
+        let Some(b) = &mut self.files else { return };
+        let Some(source) = &mut b.source else { return };
+        b.error = None;
+        source.jumping = show;
+        if show {
+            b.jump.update(cx, |field, cx| {
+                let _ = field.load_draft("", Selection::default(), w, cx);
+            });
+            w.focus(&b.jump.focus_handle(cx), cx);
+        } else {
+            w.focus(&b.source_focus, cx);
+        }
+        self.interrupt();
+        cx.notify();
+    }
+
+    fn go_to_line(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let Some(b) = &mut self.files else { return };
+        let Some(source) = &mut b.source else { return };
+        if !source.jumping || b.jump.read(cx).is_composing() {
+            return;
+        }
+        if source.go_to(b.jump.read(cx).text()) {
+            b.error = None;
+            w.focus(&b.source_focus, cx);
+        } else {
+            b.error = Some("Enter a line number in this file.".into());
+        }
+        cx.notify();
+    }
+
+    fn insert_source(
+        &mut self,
+        pin: &Pin,
+        expected: &str,
+        token: editor::Token,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        if self.editor.marked(cx)
+            || self.files_marked(cx)
+            || self.sheet.is_some()
+            || self.recording.is_some()
+            || self.here.draft.oversized()
+            || !self.here.draft.selection.is_empty()
+            || self.editor.text(cx).len().saturating_add(expected.len()) > MAX_TEXT_BYTES
+            || Pin::current(&self.key, &self.here.draft, self.port.borrow().model()).as_ref()
+                != Some(pin)
+        {
+            return;
+        }
+        let Some(b) = &self.files else { return };
+        if &b.pin != pin
+            || b.source.as_ref().and_then(|s| s.reference(pin)).as_deref() != Some(expected)
+        {
+            return;
+        }
+        if self.editor.insert(token, expected, w, cx) {
+            self.leave_files(w, cx);
+            self.changed(cx);
+        } else if let Some(b) = &mut self.files {
+            b.error = Some("The draft changed. Check its insertion point and try again.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn files_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        let Some(b) = &mut self.files else {
+            return false;
+        };
+        let key = e.keystroke.key.as_str();
+        let m = e.keystroke.modifiers;
+        if !e.is_held && ((key == "escape" && !m.modified()) || (key == "[" && m.secondary(cx))) {
+            if b.source.as_ref().is_some_and(|s| s.jumping) {
+                self.jump_box(false, w, cx);
+            } else {
+                self.leave_files(w, cx);
+            }
+            return true;
+        }
+        if b.source.is_some() && m.secondary(cx) && !m.shift && !m.alt && key == "g" && !e.is_held {
+            self.jump_box(true, w, cx);
+            return true;
+        }
+        if m.modified() {
+            return false;
+        }
+        if let Some(s) = &mut b.source {
+            if !b.source_focus.is_focused(w) {
+                return false;
+            }
+            if let Some(row) = move_cursor(key, s.cursor, s.doc.len()) {
+                s.cursor = row;
+                s.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                return true;
+            }
+        } else if b.results_focus.is_focused(w) || b.input.focus_handle(cx).is_focused(w) {
+            if key == "enter" && !e.is_held && b.results_focus.is_focused(w) {
+                if let Some(path) = b.path(b.cursor).map(str::to_owned) {
+                    self.read_file(path, w, cx);
+                }
+                return true;
+            }
+            if let Some(row) = move_cursor(key, b.cursor, b.rows.len()) {
+                b.cursor = row;
+                b.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn files_surface(&self, model: &Model, wide: bool, cx: &Cx<P>) -> Option<Div> {
+        let b = self.files.as_ref()?;
+        if Pin::current(&self.key, &self.here.draft, model).as_ref() != Some(&b.pin) {
+            return None;
+        }
+        let inset = px(if wide { 24. } else { 14. });
+        let repo = model.repo(&b.pin.repo)?;
+        let title = b.source.as_ref().map_or("Open file", |s| s.path.as_str());
+        let bar = row()
+            .px(inset)
+            .py(px(5.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .flex_none()
+            .child(
+                button(
+                    "close-files",
+                    "‹  Back",
+                    true,
+                    cx.listener(|p, _, w, cx| {
+                        p.leave_files(w, cx);
+                    }),
+                )
+                .aria_label("Back to request")
+                .aria_keyshortcuts("Escape"),
+            )
+            .child(
+                div()
+                    .id("source-title")
+                    .role(Aria::Heading)
+                    .aria_level(1)
+                    .aria_label(title.to_owned())
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .when(wide, |s| {
+                s.child(note(&repo.name).max_w(px(220.)).truncate())
+            })
+            .child(
+                code()
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(words(&b.pin.base[..8])),
+            );
+        let mut panel = column().flex_1().min_h_0().gap_0().child(bar);
+        if let Some(source) = &b.source {
+            return Some(panel.child(self.source_view(b, source, wide, cx)));
+        }
+        let count = b.rows.len();
+        let pending = b.pending.is_some();
+        let body = column()
+            .min_h_0()
+            .flex_1()
+            .gap(px(10.))
+            .items_center()
+            .px(inset)
+            .py(px(if wide { 24. } else { 10. }));
+        let mut picker = column().max_w(px(720.)).w_full().min_h_0().flex_1().child(
+            row()
+                .flex_none()
+                .child(icon(Glyph::Search))
+                .child(div().flex_1().min_w_0().child(b.input.clone())),
+        );
+        if let Some(message) = &b.error {
+            picker = picker.child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .child(note(message).text_color(rgb(RED)))
+                    .when(!pending && valid_filter(b.input.read(cx).text()), |s| {
+                        s.child(button(
+                            "refresh-files",
+                            "Reload files",
+                            true,
+                            cx.listener(|p, _, _, cx| {
+                                if let Some(b) = &mut p.files {
+                                    b.listing = None;
+                                }
+                                p.query_files(cx);
+                            }),
+                        ))
+                    }),
+            );
+        }
+        let summary = match b.pending.as_ref().map(|(_, query)| query) {
+            Some(Lookup::Text { .. }) => "Opening file…".to_owned(),
+            Some(_) => "Looking up files…".to_owned(),
+            _ if b.error.is_some() => String::new(),
+            _ if count == 0 => "No matching files in the allowed paths.".to_owned(),
+            _ if b.listing.as_ref().is_some_and(|l| l.more) => {
+                format!("First {count} matches · Refine the search to see more.")
+            }
+            _ if count == 1 => "1 file".to_owned(),
+            _ => format!("{count} files"),
+        };
+        picker = picker.child(
+            row()
+                .flex_none()
+                .flex_wrap()
+                .justify_between()
+                .child(note(summary))
+                .when(wide && count > 0, |s| {
+                    s.child(note("↑ ↓  Select     ↵  Open"))
+                }),
+        );
+        let active_pin = Rc::new(b.pin.clone());
+        let list = div()
+            .id("source-results")
+            .track_focus(&b.results_focus)
+            .role(Aria::List)
+            .aria_label("Matching files")
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden();
+        let rows = uniform_list(
+            "source-paths",
+            count,
+            cx.processor(move |p, rows: Range<usize>, w, cx| {
+                let Some(b) = &p.files else { return Vec::new() };
+                rows.filter_map(|i| {
+                    let path = b.path(i)?.to_owned();
+                    let pin = active_pin.clone();
+                    let active = i == b.cursor;
+                    let focused = active
+                        && (b.results_focus.is_focused(w)
+                            || b.input.focus_handle(cx).is_focused(w));
+                    let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
+                    let line = row()
+                        .id(("source-path", i))
+                        .role(Aria::ListItem)
+                        .aria_label(path.clone())
+                        .aria_selected(active)
+                        .aria_position_in_set(i + 1)
+                        .aria_size_of_set(count)
+                        .h(px(39.))
+                        .px(px(10.))
+                        .gap(px(9.))
+                        .rounded(px(5.))
+                        .when(active, |s| s.bg(rgb(WASH)))
+                        .when(focused, |s| s.bg(rgb(SELECTED)).aria_active_descendant())
+                        .child(icon(Glyph::File))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(file.to_owned()),
+                        )
+                        .child(
+                            small()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(folder.to_owned()),
+                        )
+                        .child(icon(Glyph::ChevronRight).size(px(13.)));
+                    Some(line.when(!pending, |s| {
+                        s.cursor_pointer()
+                            .hover(|s| s.bg(rgb(WASH)))
+                            .on_click(cx.listener(move |p, _, w, cx| {
+                                if p.files.as_ref().is_some_and(|b| {
+                                    b.pin == *pin && b.path(i) == Some(path.as_str())
+                                }) {
+                                    p.read_file(path.clone(), w, cx);
+                                }
+                            }))
+                    }))
+                })
+                .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&b.scroll)
+        .size_full();
+        panel = panel.child(body.child(picker.child(list.when(count > 0, |s| s.child(rows)))));
+        Some(panel)
+    }
+
+    fn source_view(&self, b: &Browser<P::Ticket>, src: &Source, wide: bool, cx: &Cx<P>) -> Div {
+        let count = src.doc.len();
+        let line = src.line();
+        let mut tools = row()
+            .px(px(10.))
+            .py(px(4.))
+            .flex_none()
+            .gap(px(5.))
+            .flex_wrap()
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .bg(rgb(WASH))
+            .child(
+                button(
+                    "another-file",
+                    if wide { "Open another file" } else { "Files" },
+                    self.recording.is_none(),
+                    cx.listener(|p, _, w, cx| p.show_files(w, cx)),
+                )
+                .aria_keyshortcuts("Meta+P"),
+            )
+            .child(
+                button(
+                    "jump-line",
+                    "Go to line",
+                    line.is_some(),
+                    cx.listener(|p, _, w, cx| {
+                        p.jump_box(true, w, cx);
+                    }),
+                )
+                .aria_keyshortcuts("Meta+G"),
+            )
+            .child(div().flex_1());
+        if let Some(reference) = src.reference(&b.pin) {
+            let pin = b.pin.clone();
+            let token = self.editor.token(cx);
+            let enabled = self.recording.is_none()
+                && !self.editor.marked(cx)
+                && !src.jumping
+                && self.here.draft.selection.is_empty()
+                && !self.here.draft.oversized()
+                && self.here.draft.text.len().saturating_add(reference.len()) <= MAX_TEXT_BYTES;
+            if wide {
+                tools = tools.child(note(format!("Line {}", line.unwrap_or_default())));
+            }
+            tools = tools.child(
+                button(
+                    "insert-source",
+                    "Insert reference",
+                    enabled,
+                    cx.listener(move |p, _, w, cx| {
+                        p.insert_source(&pin, &reference, token.clone(), w, cx)
+                    }),
+                )
+                .border_color(rgb(EDGE))
+                .aria_label(format!(
+                    "Insert reference to line {}",
+                    line.unwrap_or_default()
+                )),
+            );
+        }
+        let mut panel = column().flex_1().min_h_0().gap_0().child(tools);
+        if src.jumping {
+            panel = panel.child(
+                row()
+                    .px(px(12.))
+                    .py(px(4.))
+                    .flex_none()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .max_w(px(185.))
+                            .child(b.jump.clone()),
+                    )
+                    .child(button(
+                        "jump",
+                        "Go",
+                        true,
+                        cx.listener(|p, _, w, cx| p.go_to_line(w, cx)),
+                    ))
+                    .child(button(
+                        "cancel-jump",
+                        "Cancel",
+                        true,
+                        cx.listener(|p, _, w, cx| p.jump_box(false, w, cx)),
+                    )),
+            );
+        }
+        if let Some(message) = &b.error {
+            panel = panel.child(note(message).px(px(14.)).text_color(rgb(RED)).flex_none());
+        } else if !self.here.draft.selection.is_empty() {
+            panel = panel.child(
+                note("Place the cursor in the request to insert a reference.")
+                    .px(px(14.))
+                    .flex_none(),
+            );
+        } else if src
+            .reference(&b.pin)
+            .is_some_and(|r| self.here.draft.text.len().saturating_add(r.len()) > MAX_TEXT_BYTES)
+        {
+            panel = panel.child(
+                note("Shorten the request to fit the entire reference.")
+                    .px(px(14.))
+                    .flex_none(),
+            );
+        }
+        if src.empty {
+            panel = panel.child(note("Empty file").px(px(14.)).py(px(4.)).flex_none());
+        }
+        if !src.jumping && self.here.draft.selection.is_empty() {
+            panel = panel.child(
+                note("A reference limits edits to the files you cite.")
+                    .px(px(14.))
+                    .py(px(4.))
+                    .flex_none(),
+            );
+        }
+        let active_file = Rc::new((b.pin.clone(), src.path.clone()));
+        panel.child(
+            div()
+                .id("source-code")
+                .track_focus(&b.source_focus)
+                .role(Aria::List)
+                .aria_label("Committed source lines")
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(rgb(0xfffefa))
+                .child(
+                    uniform_list(
+                        "source-lines",
+                        count,
+                        cx.processor(move |p, rows: Range<usize>, w, cx| {
+                            let Some(b) = &p.files else { return Vec::new() };
+                            let Some(src) = &b.source else {
+                                return Vec::new();
+                            };
+                            rows.filter_map(|i| {
+                                let (logical, continued) = src.doc.logical(i);
+                                let selected = src.line() == Some(logical + 1);
+                                let focused = b.source_focus.is_focused(w) && src.cursor == i;
+                                let gutter = if continued {
+                                    "↳".to_owned()
+                                } else {
+                                    (logical + 1).to_string()
+                                };
+                                let text = visible(src.doc.piece(i)?);
+                                let hints = tokens(&text);
+                                let file = active_file.clone();
+                                Some(
+                                    row()
+                                        .min_w(gpui::relative(1.))
+                                        .id(("source-line", i))
+                                        .role(Aria::ListItem)
+                                        .aria_label(format!("Line {}. {text}", logical + 1))
+                                        .aria_position_in_set(i + 1)
+                                        .aria_size_of_set(count)
+                                        .aria_selected(selected)
+                                        .h(px(23.))
+                                        .gap(px(14.))
+                                        .pr(px(20.))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .when(selected, |s| s.bg(rgb(SELECTED)))
+                                        .when(focused, |s| s.aria_active_descendant())
+                                        .hover(|s| s.bg(rgb(WASH)))
+                                        .child(
+                                            code()
+                                                .text_size(px(12.))
+                                                .w(px(55.))
+                                                .text_right()
+                                                .flex_none()
+                                                .text_color(rgb(DIM))
+                                                .child(gutter),
+                                        )
+                                        .child(
+                                            code().text_size(px(13.)).flex_none().child(
+                                                StyledText::new(text).with_highlights(hints),
+                                            ),
+                                        )
+                                        .on_click(cx.listener(move |p, _, w, cx| {
+                                            if p.editor.marked(cx) || p.files_marked(cx) {
+                                                return;
+                                            }
+                                            if let Some(b) = &mut p.files
+                                                && b.pin == file.0
+                                                && let Some(src) = &mut b.source
+                                                && src.path == file.1
+                                                && i < src.doc.len()
+                                            {
+                                                src.cursor = i;
+                                                src.jumping = false;
+                                                b.error = None;
+                                                w.focus(&b.source_focus, cx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                        }),
+                    )
+                    .with_width_from_item(Some(src.doc.widest))
+                    .track_scroll(&src.scroll)
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .size_full(),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_results_can_answer_a_narrower_query_locally() {
+        let paths = vec![
+            "cli/slug.ts".into(),
+            "docs/slug.test.ts".into(),
+            "src/lib.rs".into(),
+        ];
+        let all = Listing::checked(String::new(), paths.clone(), false).unwrap();
+        assert_eq!(all.matching("SLuG"), Some(vec![0, 1]));
+        assert_eq!(all.matching(".rs"), Some(vec![2]));
+        let page = Listing::checked(String::new(), paths, true).unwrap();
+        assert_eq!(page.matching("slug"), None);
+        let exact = Listing::checked("slug".into(), vec!["cli/slug.ts".into()], false).unwrap();
+        assert_eq!(exact.matching("cli"), None);
+        let decomposed = "cafe\u{301}";
+        assert_eq!(all.matching(decomposed), None);
+        let unicode =
+            Listing::checked(decomposed.into(), vec!["src/café.ts".into()], false).unwrap();
+        assert_eq!(unicode.matching(decomposed), Some(vec![0]));
+    }
+
+    #[test]
+    fn invalid_paths_results_and_oversize_filters_are_rejected() {
+        for path in [
+            "",
+            "../out",
+            "/absolute",
+            "dir/./bad",
+            "a\\b",
+            ".git/config",
+            "src/\u{202e}rs",
+        ] {
+            assert!(!safe_path(path));
+            assert!(Listing::checked(String::new(), vec![path.into()], false).is_none());
+        }
+        assert!(valid_filter(&"🦀".repeat(40)));
+        assert!(!valid_filter(&"🦀".repeat(41)));
+        assert!(!valid_filter("one\ntwo"));
+        assert!(Listing::checked("lib".into(), vec!["src/other.rs".into()], false).is_none());
+        assert!(Listing::checked("".into(), vec!["dup".into(), "dup".into()], false).is_none());
+        assert!(
+            Listing::checked("".into(), (0..=100).map(|i| i.to_string()).collect(), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn references_are_pinned_physical_lines_and_never_quote_the_contents() {
+        let pin = Pin {
+            task: None,
+            revision: None,
+            base: "abc".into(),
+            repo: "orchard".into(),
+            epoch: "e1".into(),
+        };
+        let long = "🦀".repeat(1_000);
+        let mut source = Source::new("src/lib.rs".into(), format!("{long}\nprivate\n")).unwrap();
+        source.cursor = 2;
+        assert_eq!(source.line(), Some(1));
+        assert!(source.go_to("2"));
+        assert!(source.cursor > 2);
+        assert_eq!(
+            source.reference(&pin).as_deref(),
+            Some(" [Source src/lib.rs:2 · orchard@abc] ")
+        );
+        for invalid in ["0", "3", "abc", "-1", "99999999999999999999999"] {
+            assert!(!source.go_to(invalid));
+            assert_eq!(source.line(), Some(2));
+        }
+    }
+
+    #[test]
+    fn reject_binary_and_large_text_and_allow_line_one_in_an_empty_file() {
+        assert!(Source::new("src/x".into(), "a\0b".into()).is_none());
+        assert!(Source::new("src/x".into(), "x".repeat(MAX_SOURCE_BYTES + 1)).is_none());
+        let mut empty = Source::new("src/x".into(), String::new()).unwrap();
+        assert_eq!(empty.line(), Some(1));
+        assert_eq!(empty.doc.piece(0), Some(""));
+        assert!(empty.go_to("1"));
+        assert!(!empty.go_to("2"));
+        let single = Source::new("src/x".into(), "one\n".into()).unwrap();
+        assert_eq!(single.doc.len(), 1);
+        let mut tall = Source::new("src/x".into(), "x\n".repeat(MAX_SOURCE_BYTES / 2)).unwrap();
+        assert!(tall.go_to("65536"));
+        assert_eq!(tall.line(), Some(65536));
+    }
+}

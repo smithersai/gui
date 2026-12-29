@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, unbounded};
 use studio_link::{Local, Lost, Observation, Reason, SendError, Session, Ticket};
-use studio_model::{Command, Model, Status};
+use studio_model::{Command, Found, Lookup, Model, Status};
 use studio_ui::{Draft, Event, Microphone, Port};
 use studio_wire::Token;
 
@@ -203,6 +203,10 @@ impl Live {
                     result: Err(error.to_string()),
                 }]
             }
+            Some(Observation::Found { ticket, found }) => vec![answered(ticket, Ok(found))],
+            Some(Observation::LookupFailed { ticket, error }) => {
+                vec![answered(ticket, Err(error.to_string()))]
+            }
             Some(Observation::Ended { reason, lost }) => {
                 let mut events = forget(lost);
                 events.extend(self.after(&reason).map(Event::Notice));
@@ -241,16 +245,24 @@ impl Live {
     }
 }
 
+fn answered(ticket: Ticket, result: Result<Found, String>) -> Event<Ticket> {
+    Event::Found { ticket, result }
+}
+
 /// Tells the page about every request that will get no answer.
 fn forget(lost: Lost) -> Events {
+    const INTERRUPTED: &str = "The connection ended while this was loading. Open it again.";
     let texts = lost.texts.into_iter().map(|ticket| Event::Text {
         ticket,
-        result: Err("The connection ended while this was loading. Open it again.".into()),
+        result: Err(INTERRUPTED.into()),
     });
+    let lookups = lost.lookups.into_iter();
+    let lookups = lookups.map(|ticket| answered(ticket, Err(INTERRUPTED.into())));
     lost.commands
         .into_iter()
         .map(Event::Unknown)
         .chain(texts)
+        .chain(lookups)
         .collect()
 }
 
@@ -278,6 +290,10 @@ impl Port for Live {
 
     fn read_text(&mut self, digest: &str) -> Result<Ticket, String> {
         self.session.read_text(digest).map_err(said)
+    }
+
+    fn lookup(&mut self, query: Lookup) -> Result<Ticket, String> {
+        self.session.lookup(query).map_err(said)
     }
 
     fn reconnect(&mut self) -> Result<(), String> {
@@ -310,5 +326,72 @@ impl Port for Live {
 
     fn stop_listening(&mut self, id: u64) {
         self.voice.stop(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use serde_json::json;
+    use studio_link::Transport;
+    use studio_wire::{canonical, decode_host};
+
+    use super::*;
+
+    #[test]
+    fn a_lost_connection_answers_every_read_once() {
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let repo = json!({
+            "id": "orchard", "name": "Orchard", "base": base, "branch": null, "excluded": 0,
+            "where": "This Mac", "ready": true, "reason": null
+        });
+        let row = json!({ "table": "repo", "id": "orchard", "rev": 1, "row": repo });
+        let welcome = json!({
+            "t": "welcome", "proto": 1, "epoch": "e1", "door": "person",
+            "capabilities": [{ "id": "repo.read", "state": "proven" }]
+        });
+        let snapshot = json!({
+            "t": "snapshot", "epoch": "e1", "cursor": "c1", "part": 0, "parts": 1, "rows": [row]
+        });
+
+        let (transport, port) = Transport::pair("firstconnection1").unwrap();
+        let mut session = Session::default();
+        let (mut events, _) = session.connect(transport);
+        for frame in [welcome, snapshot] {
+            let frame = decode_host(canonical(&frame).unwrap()).unwrap();
+            port.events.try_send(frame).unwrap();
+            let mut next = pin!(events.recv());
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(event)) = next.as_mut().poll(&mut context) else {
+                panic!("the frame did not arrive");
+            };
+            session.receive(event);
+        }
+
+        let text = session.read_text(&"a".repeat(64)).unwrap();
+        let query = Lookup::Files {
+            repo: "orchard".into(),
+            base: base.into(),
+            filter: String::new(),
+        };
+        let lookup = session.lookup(query).unwrap();
+        let told = forget(session.disconnect());
+        let [
+            Event::Text {
+                ticket: first,
+                result: Err(_),
+            },
+            Event::Found {
+                ticket: second,
+                result: Err(_),
+            },
+        ] = told.as_slice()
+        else {
+            panic!("two answers were due and {} came", told.len());
+        };
+        assert_eq!((*first, *second), (text, lookup));
+        assert!(forget(session.disconnect()).is_empty());
     }
 }

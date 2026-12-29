@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+mod lookup;
 mod problems;
 mod rows;
 
@@ -47,6 +48,9 @@ use studio_wire::{
     Subject,
 };
 
+pub use lookup::{
+    Found, Lookup, MAX_FILTER_BYTES, MAX_FOUND_PATHS, MAX_PATH_BYTES, MAX_SOURCE_BYTES, is_path,
+};
 pub use problems::Problem;
 use rows::Record;
 pub use rows::{
@@ -106,12 +110,12 @@ impl fmt::Display for Fault {
 
 impl std::error::Error for Fault {}
 
-/// Why a command was not built. The display text can be shown to a person.
+/// Why a command or lookup was not built. The display text can be shown to a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rejection {
     /// The view is not [`Status::Live`].
     NotLive,
-    /// The connection is delegated, and only a person may confirm.
+    /// The connection is delegated, and only a person may confirm or read files.
     PersonOnly,
     /// The task is not listed.
     TaskMissing,
@@ -131,13 +135,17 @@ pub enum Rejection {
     TextMissing,
     /// The scope exceeds [`MAX_TEXT_BYTES`].
     TextTooLong,
+    /// The filter exceeds [`MAX_FILTER_BYTES`].
+    FilterTooLong,
+    /// The path does not pass [`is_path`].
+    PathInvalid,
 }
 
 impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotLive => "This view is not up to date, so nothing was sent.",
-            Self::PersonOnly => "Only a person can confirm this.",
+            Self::PersonOnly => "Only a person can do this.",
             Self::TaskMissing => "This task is no longer listed.",
             Self::Changed => "This changed after it was opened. Review it again.",
             Self::DecisionClosed => "This decision is no longer open.",
@@ -147,6 +155,8 @@ impl fmt::Display for Rejection {
             Self::RouteRole => "This model route cannot carry out a task.",
             Self::TextMissing => "Describe what should change.",
             Self::TextTooLong => "This request is longer than 16 KiB.",
+            Self::FilterTooLong => "This filter is too long. Use fewer letters.",
+            Self::PathInvalid => "This is not a file in the repository.",
         })
     }
 }
@@ -381,10 +391,7 @@ impl Model {
                 route,
                 text,
             } => {
-                let found = self.repo(repo).filter(|found| found.ready);
-                if found.ok_or(Rejection::RepoUnavailable)?.base != base {
-                    return Err(Rejection::Changed);
-                }
+                self.check_base(repo, base)?;
                 self.check_scope(route, text)?;
                 let payload = json!({
                     "text": text, "repo": repo, "base": base, "route": route, "branch": AUTO_BRANCH
@@ -447,6 +454,56 @@ impl Model {
             payload,
             expect,
         })
+    }
+
+    /// Builds the frame for a lookup, or says why the current rows rule it out.
+    ///
+    /// A host that cannot answer refuses it with `unknown_tag`. One that can lists `repo.read` as
+    /// proven, which [`capability`](Self::capability) reports.
+    pub fn lookup(&self, req: String, query: &Lookup) -> Result<ClientFrame, Rejection> {
+        if !self.is_live() {
+            return Err(Rejection::NotLive);
+        }
+        if self.door() != Some(Door::Person) {
+            return Err(Rejection::PersonOnly);
+        }
+        self.check_lookup(query)?;
+        let (name, args, limit) = match query {
+            Lookup::Files { repo, base, filter } => {
+                if filter.len() > MAX_FILTER_BYTES {
+                    return Err(Rejection::FilterTooLong);
+                }
+                let args = json!({ "repo": repo, "base": base, "filter": filter });
+                ("repo.files", args, MAX_FOUND_PATHS as u64)
+            }
+            Lookup::Text { repo, base, path } => {
+                if !is_path(path) {
+                    return Err(Rejection::PathInvalid);
+                }
+                let args = json!({ "repo": repo, "base": base, "path": path });
+                ("repo.text", args, 1)
+            }
+        };
+        Ok(ClientFrame::Read {
+            req,
+            query: name.into(),
+            args,
+            limit,
+        })
+    }
+
+    /// Whether the repository is still ready at the commit that a lookup names. Ask again before
+    /// using an answer, because the repository can move while the host reads.
+    pub fn check_lookup(&self, query: &Lookup) -> Result<(), Rejection> {
+        self.check_base(query.repo(), query.base())
+    }
+
+    fn check_base(&self, repo: &str, base: &str) -> Result<(), Rejection> {
+        let found = self.repo(repo).filter(|found| found.ready);
+        if found.ok_or(Rejection::RepoUnavailable)?.base != base {
+            return Err(Rejection::Changed);
+        }
+        Ok(())
     }
 
     fn bound(&self, expect: &Subject) -> Result<&Task, Rejection> {

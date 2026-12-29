@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use studio_model::{
-    AUTO_BRANCH, Command, Fault, Label, MAX_CATALOG, MAX_TEXT_BYTES, Model, Phase, Rejection,
-    Route, Status,
+    AUTO_BRANCH, Command, Fault, Found, Label, Lookup, MAX_CATALOG, MAX_FILTER_BYTES,
+    MAX_TEXT_BYTES, Model, Phase, Rejection, Route, Status,
 };
 use studio_wire::{
     AUDIO_CAPABILITY, Capability, CapabilityState, Change, Door, HostFrame, JsonObject, Proto, Row,
@@ -454,6 +454,89 @@ fn a_delegated_connection_cannot_press() {
     let pressed = sent(&model, press(1, "d1", SUBJECT));
     assert_eq!(pressed, Err(Rejection::PersonOnly));
     assert!(sent(&model, start(BASE, "build", "Go")).is_ok());
+}
+
+fn listing(repo: &str, base: &str, filter: &str) -> Lookup {
+    Lookup::Files {
+        repo: repo.into(),
+        base: base.into(),
+        filter: filter.into(),
+    }
+}
+
+fn reading(path: &str) -> Lookup {
+    Lookup::Text {
+        repo: "orchard".into(),
+        base: BASE.into(),
+        path: path.into(),
+    }
+}
+
+#[test]
+fn a_lookup_names_the_commit_on_screen() {
+    let mut model = live(Door::Person);
+    let asked = |model: &Model, query: &Lookup| -> Result<Value, Rejection> {
+        let frame = model.lookup("r1".into(), query)?;
+        let text = encode_client(&frame).expect("a valid frame");
+        Ok(serde_json::from_str(&text).expect("JSON"))
+    };
+    let filter = "x".repeat(MAX_FILTER_BYTES);
+    let args = json!({ "repo": "orchard", "base": BASE, "filter": filter });
+    let frame = json!({
+        "t": "read", "req": "r1", "query": "repo.files", "args": args, "limit": 100
+    });
+    let listed = asked(&model, &listing("orchard", BASE, &filter));
+    assert_eq!(listed, Ok(frame));
+    let args = json!({ "repo": "orchard", "base": BASE, "path": "src/a.rs" });
+    let frame = json!({
+        "t": "read", "req": "r1", "query": "repo.text", "args": args, "limit": 1
+    });
+    assert_eq!(asked(&model, &reading("src/a.rs")), Ok(frame));
+
+    let long = format!("{filter}x");
+    for (query, reason) in [
+        (listing("other", BASE, ""), Rejection::RepoUnavailable),
+        (listing("orchard", CANDIDATE, ""), Rejection::Changed),
+        (listing("orchard", BASE, &long), Rejection::FilterTooLong),
+        (reading("/etc/hosts"), Rejection::PathInvalid),
+        (reading("src/../../a.rs"), Rejection::PathInvalid),
+    ] {
+        assert_eq!(asked(&model, &query), Err(reason));
+    }
+    let delegated = live(Door::Frame);
+    let refused = asked(&delegated, &reading("src/a.rs"));
+    assert_eq!(refused, Err(Rejection::PersonOnly));
+
+    // A repository that stops being ready also stops answers that are on their way.
+    let mut paused = repo();
+    paused.rev = 2;
+    paused.row.insert("ready".into(), json!(false));
+    let changes = vec![put(paused)];
+    assert_eq!(send(&mut model, delta("c1", "c2", changes)), acked("c2"));
+    let query = reading("src/a.rs");
+    let unavailable = Err(Rejection::RepoUnavailable);
+    assert_eq!(model.check_lookup(&query), unavailable);
+    model.disconnect();
+    assert_eq!(asked(&model, &query), Err(Rejection::NotLive));
+}
+
+#[test]
+fn lookups_can_be_logged_without_their_content() {
+    let listed = Found::Files {
+        paths: vec!["private/plan.rs".into()],
+        more: true,
+    };
+    let read = Found::Text {
+        path: "private/plan.rs".into(),
+        text: "private words".into(),
+    };
+    let asked = [
+        listing("orchard", BASE, "private"),
+        reading("private/plan.rs"),
+    ];
+    let logged = format!("{asked:?} {listed:?} {read:?}");
+    assert!(logged.contains("orchard") && logged.contains("13"));
+    assert!(!logged.contains("private") && !logged.contains("plan"));
 }
 
 #[test]

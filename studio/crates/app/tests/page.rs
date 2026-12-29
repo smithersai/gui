@@ -656,6 +656,19 @@ fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestApp
     let diff = task.candidate.unwrap().diff;
 
     app.choose("Focus changes");
+    // A focused diff drops the conversation wrapper. Both file controls must retain
+    // distinct accessibility nodes even when the release renderer omits duplicate IDs.
+    let controls = app.controls();
+    for label in ["Open files", "Files (2)"] {
+        assert_eq!(
+            controls
+                .iter()
+                .filter(|c| c.role == "Button" && c.label == label)
+                .count(),
+            1,
+            "expected one {label:?} button"
+        );
+    }
     assert!(
         app.page().contains("+export const first = 0"),
         "{}",
@@ -716,4 +729,203 @@ fn inspect_changes_and_verified_logs_without_losing_the_request(cx: &mut TestApp
     assert_eq!(place.prompts(), 2);
     assert_eq!(place.branches(), "main");
     assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn inspect_a_pinned_file_and_insert_only_a_reference_at_the_caret(cx: &mut TestAppContext) {
+    let place = Place::new("browse");
+    fs::write(
+        place.project.join("src/slug.ts"),
+        "const one = 1\nconst two = 2\n",
+    )
+    .unwrap();
+    fs::write(place.project.join("src/empty.ts"), "").unwrap();
+    git(&place.project, &["add", "src/empty.ts"]);
+    git(
+        &place.project,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Two lines",
+            "--only",
+            "--",
+            "src/slug.ts",
+            "src/empty.ts",
+        ],
+    );
+    let base = git(&place.project, &["rev-parse", "HEAD"]);
+    // A dirty file of the same name must not enter the viewer.
+    fs::write(
+        place.project.join("src/slug.ts"),
+        "unfinished private work\n",
+    )
+    .unwrap();
+    let before = place.untouched();
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.cx.simulate_input("DraftX");
+    app.press("left");
+    app.choose("Open files");
+    let limit = Instant::now() + Duration::from_secs(15);
+    while !app
+        .controls()
+        .iter()
+        .any(|c| c.role == "ListItem" && c.label == "src/slug.ts")
+    {
+        assert!(
+            Instant::now() < limit,
+            "missing source list:\n{}",
+            app.page()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.page().contains("notes.md"));
+    app.cx.simulate_input("SLUG");
+    app.press("enter");
+    app.reach("Committed source lines");
+    let source = app.page();
+    assert!(
+        source.contains("const two = 2") && !source.contains("unfinished private work"),
+        "{source}"
+    );
+    assert_eq!(app.text(), "DraftX");
+    app.choose("Go to line");
+    app.cx.simulate_input("99");
+    app.press("enter");
+    assert!(app.page().contains("Enter a line number in this file."));
+    app.press("cmd-a");
+    app.cx.simulate_input("2");
+    app.press("enter");
+    app.choose("Insert reference to line 2");
+    let draft = format!("Draft [Source src/slug.ts:2 · orchard@{base}] X");
+    assert_eq!(app.text(), draft);
+    assert_eq!(place.untouched(), before);
+    assert_eq!(place.prompts(), 0);
+    assert!(app.live.borrow().model().tasks().is_empty());
+
+    // An external commit invalidates an open source view, never the person's own words.
+    app.choose("Open files");
+    app.reach("Matching files");
+    let limit = Instant::now() + Duration::from_secs(15);
+    while !app
+        .controls()
+        .iter()
+        .any(|c| c.role == "ListItem" && c.label == "src/slug.ts")
+    {
+        assert!(
+            Instant::now() < limit,
+            "missing source list:\n{}",
+            app.page()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The empty file comes first in path order. The host defines its one addressable line.
+    app.press("home");
+    app.press("enter");
+    app.reach("Committed source lines");
+    assert!(app.page().contains("Empty file"), "{}", app.page());
+    app.reach("Insert reference to line 1");
+    assert_eq!(app.text(), draft);
+    git(
+        &place.project,
+        &["commit", "-q", "--allow-empty", "-m", "Different base"],
+    );
+    app.until("the host updates the repository", |live| {
+        live.model().repos()[0].base != base
+    });
+    assert!(!app.page().contains("Committed source lines"));
+    assert_eq!(app.text(), draft);
+    assert_eq!(place.prompts(), 0);
+}
+
+#[gpui::test]
+fn toggle_dictation_is_local_to_the_active_request(cx: &mut TestAppContext) {
+    use studio_ui::Microphone;
+
+    fn wait_for(app: &mut App, visible: impl Fn(&mut App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !visible(app) {
+            assert!(Instant::now() < end, "dictation state:\n{}", app.page());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let place = Place::new("toggle");
+    let helper = place.root.join("StudioDictation");
+    let script = r#"#!/bin/sh
+case $1 in
+  probe) echo '{"type":"available"}' ;;
+  allow) echo '{"type":"ready"}' ;;
+  listen)
+    echo listen >> "$0.calls"
+    echo '{"type":"listening"}'
+    dd bs=1 count=1 2>/dev/null >/dev/null
+    echo '{"type":"ending"}'
+    echo '{"type":"final","text":"my words"}' ;;
+esac
+"#;
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut app = App::with_voice(place.host(0), Some(helper), cx);
+    app.ready();
+    let (toggle, search) = if app.cx.update(|_, cx| cx.platform_info().is_mac()) {
+        ("cmd-shift-m", "cmd-k")
+    } else {
+        ("ctrl-shift-m", "ctrl-k")
+    };
+    app.until("probe finishes", |live| {
+        live.microphone() == Microphone::NeedsPermission
+    });
+    app.press(toggle);
+    assert!(app.page().contains("Allow microphone"));
+    // Another keystroke in a sheet cannot grant access or start capture.
+    app.press(toggle);
+    assert!(app.live.borrow().microphone() == Microphone::NeedsPermission);
+    app.choose("Allow microphone");
+    app.until("helper ready", |live| {
+        live.microphone() == Microphone::Ready
+    });
+
+    let listening = |app: &mut App| {
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Status" && c.label == "Listening · Esc to finish")
+    };
+    app.press(toggle);
+    wait_for(&mut app, listening);
+    // A held-key repeat and an unrelated F8 release cannot stop a toggle session.
+    app.cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(toggle).unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    app.press("f8");
+    assert!(listening(&mut app));
+    app.press(toggle);
+    wait_for(&mut app, |a| a.text() == "my words");
+
+    // A different surface took focus before the final text arrived.
+    app.press(toggle);
+    wait_for(&mut app, listening);
+    app.press(search);
+    assert!(app.page().contains("Search work"));
+    app.press(toggle);
+    app.choose("Back");
+    wait_for(&mut app, |a| a.page().contains("Insert transcript"));
+    assert_eq!(app.text(), "my words");
+    // The request dock remains available beside sources. Closing that view
+    // makes a late result a suggestion, even when the draft hasn't changed.
+    app.choose("Discard");
+    app.choose("Open files");
+    app.reach("Matching files");
+    app.press(toggle);
+    wait_for(&mut app, listening);
+    app.choose("Back to request");
+    wait_for(&mut app, |a| a.page().contains("Insert transcript"));
+    assert_eq!(app.text(), "my words");
+    let log = fs::read_to_string(place.root.join("StudioDictation.calls")).unwrap();
+    assert_eq!(log.lines().count(), 3);
+    assert!(app.live.borrow().model().tasks().is_empty());
+    assert_eq!(place.prompts(), 0);
 }
