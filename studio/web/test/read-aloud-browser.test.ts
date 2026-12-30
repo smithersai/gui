@@ -1,18 +1,23 @@
 import { expect, test } from "bun:test";
-import { Chrome } from "../../host/test/support/chrome.ts";
+import { Chrome, type Tab } from "../../host/test/support/chrome.ts";
 import { launch, makePlace } from "../../host/test/support/hosts.ts";
 
 // Install before boot. Neither audio API nor microphone permission touches the device.
 const fakeAudio = `
   const audio = Object.assign(new EventTarget(), {
     voices: [{ lang: "en-US", localService: false }, { lang: "es", localService: true }],
-    phrases: [], speaking: false, stopped: 0, overlaps: 0,
+    phrases: [], speaking: false, stopped: 0, overlaps: 0, micRequests: 0,
     getVoices() { return this.voices },
     speak(item) {
       if (item.voice !== this.voices[2]) throw new Error("Wrong voice")
       this.phrases.push(item.text)
       this.speaking = true
       this.late = item.onend
+    },
+    finish() {
+      if (!this.speaking) throw new Error("No reading to finish")
+      this.speaking = false
+      this.late()
     },
     cancel() { this.speaking = false; this.stopped++ },
   })
@@ -24,13 +29,17 @@ const fakeAudio = `
     query: async () => ({ state: "prompt", addEventListener() {} })
   }})
   Object.defineProperty(navigator, "mediaDevices", { value: {
-    getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] })
+    async getUserMedia() {
+      audio.micRequests++
+      return { getTracks: () => [{ stop() {} }] }
+    }
   }})
   Object.defineProperty(window, "SpeechRecognition", { value: class {
     static available = async () => "available"
     get processLocally() { return true }
     set processLocally(value) {}
     start() {
+      audio.micRequests++
       if (audio.speaking) audio.overlaps++
       queueMicrotask(() => this.onstart())
     }
@@ -39,7 +48,7 @@ const fakeAudio = `
   }})
 `;
 
-test("only explicit gestures read a local status, interrupted by dictation, navigation or closing", async () => {
+async function withReader(run: (tab: Tab) => Promise<void>) {
   const place = makePlace();
   const cleanup: Array<() => unknown> = [place.remove];
   try {
@@ -57,23 +66,35 @@ test("only explicit gestures read a local status, interrupted by dictation, navi
       !document.querySelector("dialog[open]") && document.querySelector(".online")?.checkVisibility() &&
       document.querySelector(".dictate")?.innerText.includes("Turn on microphone")
     `);
-    const phrases = () => tab.read<string[]>("speechSynthesis.phrases");
-    const stopped = () => tab.read<number>("speechSynthesis.stopped");
-    const shortcut = async (key: string, code: number, modifiers: number) => {
-      for (const type of ["keyDown", "keyUp"]) {
-        await tab.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, modifiers });
-      }
-    };
     expect(await tab.read<boolean>(`!!document.querySelector(".read-status")?.checkVisibility()`)).toBe(false);
     await tab.read(`speechSynthesis.voices.push({ lang: "en-GB", localService: true });
       speechSynthesis.dispatchEvent(new Event("voiceschanged"))`);
     await tab.shows("Read status");
+    await run(tab);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}
+
+async function shortcut(tab: Tab, key: "F8" | "Escape") {
+  for (const type of ["keyDown", "keyUp"]) {
+    await tab.call("Input.dispatchKeyEvent", {
+      type, key, code: key, windowsVirtualKeyCode: key === "F8" ? 119 : 27, modifiers: key === "F8" ? 8 : 0,
+    });
+  }
+}
+
+test("only explicit gestures read a local status, interrupted by dictation, navigation or closing", () =>
+  withReader(async tab => {
+    const phrases = () => tab.read<string[]>("speechSynthesis.phrases");
+    const stopped = () => tab.read<number>("speechSynthesis.stopped");
     await tab.read(`document.querySelector(".read-status").click()`);
     expect(await phrases()).toEqual([]);
-    await shortcut("F8", 119, 8);
+    await shortcut(tab, "F8");
     expect(await phrases()).toEqual(["No tasks yet."]);
     await tab.read("window.firstEnd = speechSynthesis.late; true");
-    await shortcut("Escape", 27, 0);
+    await shortcut(tab, "Escape");
     expect(await stopped()).toBe(1);
     await tab.click("Read status");
     await tab.read("window.firstEnd()");
@@ -111,8 +132,78 @@ test("only explicit gestures read a local status, interrupted by dictation, navi
     ]);
     await tab.read(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))`);
     expect(await stopped()).toBe(6);
-    expect(tab.problems).toEqual([]);
-  } finally {
-    for (const action of cleanup.reverse()) await action();
-  }
-}, 90_000);
+  }), 90_000);
+
+test("releasing Stop after speech ends cannot restart audio or cancel a newer reading", () =>
+  withReader(async tab => {
+    const key = (code: "Space" | "Enter", type: "keyDown" | "keyUp", autoRepeat = false) =>
+      tab.call("Input.dispatchKeyEvent", {
+        type, code, autoRepeat, key: code === "Space" ? " " : "Enter", windowsVirtualKeyCode: code === "Space" ? 32 : 13,
+        text: type === "keyDown" ? (code === "Space" ? " " : "\r") : undefined,
+      });
+    const finish = () => tab.read("speechSynthesis.finish()");
+    const check = async (reads: number, stopped: number, speaking: boolean) => {
+      expect(await tab.read(`({
+        phrases: speechSynthesis.phrases, stopped: speechSynthesis.stopped, speaking: speechSynthesis.speaking,
+        micRequests: speechSynthesis.micRequests, focus: document.querySelector(".read-status:focus")?.textContent
+      })`)).toEqual({
+        phrases: Array(reads).fill("No tasks yet."), stopped, speaking, micRequests: 0,
+        focus: speaking ? "Stop speaking" : "Read status",
+      });
+    };
+    await tab.type("#request", "Private draft");
+    await tab.click("Read status");
+    await check(1, 0, true);
+    await key("Space", "keyDown");
+    await finish();
+    await key("Space", "keyUp");
+    await check(1, 0, false);
+
+    await key("Space", "keyDown");
+    await key("Space", "keyUp");
+    await check(2, 0, true);
+    await key("Space", "keyDown");
+    await finish();
+    await shortcut(tab, "F8");
+    await key("Space", "keyDown", true);
+    await key("Space", "keyUp");
+    await check(3, 0, true);
+
+    await key("Enter", "keyDown");
+    await check(3, 1, false);
+    await key("Enter", "keyDown", true);
+    await key("Enter", "keyUp");
+    await check(3, 1, false);
+    await key("Enter", "keyDown");
+    await key("Enter", "keyUp");
+    await check(4, 1, true);
+
+    // Press the button itself, clear of the SVG that changes with the action.
+    const point = await tab.read<{ x: number; y: number }>(`(() => {
+      const button = document.querySelector(".read-status")
+      const box = button.getBoundingClientRect()
+      const x = box.left + 4, y = box.top + box.height / 2
+      if (document.elementFromPoint(x, y) !== button) throw new Error("Missed the button")
+      return { x, y }
+    })()`);
+    const mouse = (type: "mousePressed" | "mouseReleased") =>
+      tab.call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    await mouse("mousePressed");
+    await finish();
+    await mouse("mouseReleased");
+    await check(4, 1, false);
+
+    await tab.click("Read status");
+    await mouse("mousePressed");
+    await finish();
+    await shortcut(tab, "F8");
+    await mouse("mouseReleased");
+    await check(6, 1, true);
+    await tab.click("Stop speaking");
+    await check(6, 2, false);
+    await shortcut(tab, "F8");
+    await key("Space", "keyDown");
+    await key("Space", "keyUp");
+    await check(7, 3, false);
+    expect(await tab.read(`document.querySelector("#request").value`)).toBe("Private draft");
+  }), 90_000);

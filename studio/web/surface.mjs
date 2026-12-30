@@ -252,10 +252,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const unavailable = node("details", "mic-unavailable meta",
     node("summary", "", icon("mic"), "Mic unavailable", icon("forward")), micReason)
   const micRow = node("div", "row mic-row", mic, hold, micStatus, unavailable)
-  const readStatus = button("Read status", toggleReader, "quiet square read-status", "speaker")
-  readStatus.lastChild.className = "sr"
-  readStatus.hidden = true
-  readStatus.setAttribute("aria-keyshortcuts", "Shift+F8")
+  let readStatus = null
   const repoSelect = picker("Repository")
   const routeSelect = picker("Model for this request")
   const start = button("Start", () => submitDraft(), "primary end", "arrow")
@@ -1300,7 +1297,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       ["End dictation for review, leave focus or cancel edit", "Esc"]
     ]
     if (view.queue) rows.splice(3, 0, ["After this · queue a follow-up while work is running", commandName + "Shift + Enter"])
-    if (!readStatus.hidden) rows.splice(2, 0, ["Read status or stop speaking", "Shift + F8"])
+    if (readStatus) rows.splice(2, 0, ["Read status or stop speaking", "Shift + F8"])
     if (view.voice.state === "ready") rows.splice(2, 0, ["Hold to talk in the editor", "Alt + Space"])
     if (!openFile.hidden) rows.splice(1, 0, ["Open file", commandName + "P"], ["Go to line in source", commandName + "G"])
     dialog.body.append(facts(rows))
@@ -1879,18 +1876,33 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function paintReader() {
-    readStatus.hidden = !speaker?.available
-    if (readStatus.hidden || !current) return
+    if (!speaker?.available || !current) {
+      readStatus?.remove()
+      readStatus = null
+      return
+    }
+    const active = speaker.active
+    const action = active ? "stop" : "read"
+    const focused = document.activeElement === readStatus
+    // A Space or pointer press belongs to one reading. Even another Stop
+    // must be a new button so an old release cannot activate it.
+    if (readStatus?.value !== action) {
+      readStatus?.remove()
+      readStatus = button(active ? "Stop speaking" : "Read status", event => {
+        if (event.currentTarget === readStatus && speaker.active === active) toggleReader(event)
+      }, "quiet square read-status", active ? "silence" : "speaker")
+      readStatus.value = action
+      readStatus.lastChild.className = "sr"
+      readStatus.title = active ? "Stop speaking (Esc)" : "Read status on this device (Shift + F8)"
+      readStatus.setAttribute("aria-keyshortcuts", active ? "Escape Shift+F8" : "Shift+F8")
+      readStatus.addEventListener("keydown", event => {
+        if (event.repeat && (event.key === " " || event.key === "Enter")) event.preventDefault()
+      })
+    }
     const row = current.editing ? micRow : closed
     if (readStatus.parentNode !== row) row.insertBefore(readStatus, current.editing ? hold : dictateEdit)
     readStatus.disabled = micBusy()
-    const active = speaker.active
-    const label = active ? "Stop speaking" : "Read status"
-    if (readStatus.lastChild.textContent !== label) {
-      readStatus.firstChild.replaceWith(icon(active ? "silence" : "speaker"))
-      put(readStatus.lastChild, label)
-    }
-    readStatus.title = active ? "Stop speaking (Esc)" : "Read status on this device (Shift + F8)"
+    if (focused && document.activeElement !== readStatus) readStatus.focus({ preventScroll: true })
   }
 
   function toggleReader(event) {
@@ -2542,7 +2554,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const command = (event.metaKey || event.ctrlKey) && !event.altKey
     const findWork = command && event.key.toLowerCase() === "k"
     if (root.querySelector("dialog[open]") && !(findWork && drawer?.dialog.open)) return
-    if (!readStatus.hidden && ((event.key === "Escape" && speaker.active) ||
+    if (readStatus && ((event.key === "Escape" && speaker.active) ||
         (event.key === "F8" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey))) {
       event.preventDefault()
       if (!event.repeat) toggleReader(event)
