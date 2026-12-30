@@ -3,6 +3,7 @@
  *
  *   const state = await askVoice(home, "open", repository, model, base)
  *   const state = await askVoice(home, "focus", repository, model, base, task, revision)
+ *   const { statusChecked } = await askVoice(home, "inspect")
  *   await bridgeVoice(home)
  *   const command = registration(process.execPath, entry, home)
  *
@@ -51,7 +52,11 @@ export async function askVoice(home: string, ...words: readonly string[]): Promi
   socket.on("close", fail)
   try {
     const reply = JSON.parse(await promise) as VoiceReply
-    if (!reply.ok) throw new VoiceError(reply.code)
+    if (!reply.ok) {
+      // `inspect` alone is always valid, so only a host from before it can call it invalid.
+      const isOlder = reply.code === "invalid" && words.length === 1 && words[0] === "inspect"
+      throw new VoiceError(isOlder ? "not_inspectable" : reply.code)
+    }
     return reply.state
   } finally {
     clearTimeout(timer)

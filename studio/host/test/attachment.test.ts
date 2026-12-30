@@ -1949,6 +1949,76 @@ test("expiry and revocation end access and leave accepted work alone", async () 
   expect(app.tasks()).toMatchObject([{ stopRequested: false, runs: [{ withdrawn: false }] }]);
 });
 
+test("only an answered status is reported to the host, and only while access holds", async () => {
+  const app = await open(held);
+  app.start();
+  let seen = 0;
+  const onStatus = (): void => {
+    seen++;
+  };
+  const status = toolCall(2, "task__status", {});
+  const link = connect(app, {}, { onStatus, waitMs: 100 });
+  expect(await link.code(status)).toBe(-32000);
+  await link.send(INITIALIZE);
+  expect(await link.code(status)).toBe(-32000);
+  await link.send(INITIALIZED);
+  const { id: _id, ...notification } = status;
+  expect(await link.send(notification)).toBeNull();
+  expect(await link.code([status])).toBe(-32600);
+  expect((await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools).not.toEqual([]);
+
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  // Both waits answer with a status. The second finds the place taken and only reads it, and is still a wait.
+  for (const waited of await Promise.all([link.call("task__wait", { task }), link.call("task__wait", { task })])) {
+    expect(waited).toMatchObject({ tasks: [{ task }] });
+  }
+  expect(await link.call("task__text", { task })).toMatchObject({ task });
+  for (const [args, code] of [
+    [{ task: "elsewhere@1" }, "not_found"], [{ task, after: "a" }, "invalid_payload"], [{ page: "2" }, "invalid_payload"],
+    [[], "invalid_payload"],
+  ] as const) {
+    expect(await link.call("task__status", args)).toMatchObject({ code, operation: "status", outcome: "refused" });
+  }
+  const broken = await attach(app, {}, {
+    onStatus,
+    tasks: () => {
+      throw new Error("lost at /private/place");
+    },
+  });
+  expect(await broken.call("task__status")).toMatchObject({ code: "unavailable" });
+  expect(seen).toBe(0);
+
+  // Access is revoked or runs out while the tasks are read. The empty list that is left is no status.
+  const ending = new AbortController();
+  const revoked = await attach(app, {}, {
+    onStatus,
+    signal: ending.signal,
+    tasks: () => {
+      ending.abort();
+      return [];
+    },
+  });
+  expect(await revoked.call("task__status")).toMatchObject({ tasks: [] });
+  let time = NOW;
+  const expired = await attach(app, {}, {
+    onStatus,
+    now: () => time,
+    tasks: () => {
+      time = GRANT.expiresAt;
+      return [];
+    },
+  });
+  expect(await expired.call("task__status")).toMatchObject({ tasks: [] });
+  expect(await expired.code(status)).toBe(-32001);
+  expect(seen).toBe(0);
+
+  expect(await link.call("task__status", { task })).toMatchObject({ tasks: [{ task }] });
+  expect(seen).toBe(1);
+  const empty = await attach(app, { route: "other" }, { onStatus });
+  expect(await empty.call("task__status")).toMatchObject({ tasks: [], next: null });
+  expect(seen).toBe(2);
+});
+
 test("framed bytes survive any split and an unfinished message never runs", async () => {
   const app = await open();
   const text = "Größe prüfen 🍏";

@@ -185,4 +185,5 @@ Later, `task__wait` returns `1f0c2a9b@3` without `queued`, so the message has st
 - A client can end its wait with `notifications/cancelled` and the exact request id. It gets no answer to it, and the work goes on. No other call can be cancelled. To stop work, the client calls `task__stop`.
 - Studio cannot make a client send a call while another one is open. If yours waits for each answer first, what you say during a wait can still arrive up to 25 seconds later. Let such a client use `task__status` in a live conversation.
 - Studio does not call the client. The client learns about a finished change when it asks.
+- [`voice-inspect`](CHATGPT.md#see-whether-a-status-check-reached-studio) covers only ChatGPT access. A status that an agent from `settings.json` reads does not show there.
 - Studio cannot tell whether the client understood you. The task in Studio shows the exact request that the model received.

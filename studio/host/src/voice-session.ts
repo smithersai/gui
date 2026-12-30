@@ -13,11 +13,15 @@
  * - `voice.ctl`  takes one command as a line of JSON and answers with one line. The command line uses it.
  *                ["status"]   ["open", repository, model, base]   ["close"]
  *                ["focus", repository, model, base, task, revision]
+ *                ["inspect"] answers like ["status"] and adds `statusChecked` while access is open
  * - `voice.sock` carries MCP for ChatGPT and nothing else. See attachment.ts.
  *
  * They are separate because ChatGPT chooses every byte that reaches `voice.sock`. No such byte can open,
  * extend or widen access. The grant lives only in the memory of this host, so no file can bring it back.
  * CHATGPT.md explains the use.
+ *
+ * `statusChecked` is true once this host answered a `task__status` call through the access that is open now. It
+ * does not tell who called, whether the answer arrived or whether anybody is still connected.
  */
 import { randomUUID } from "node:crypto"
 import { chmodSync, lstatSync, unlinkSync } from "node:fs"
@@ -59,6 +63,7 @@ export const VOICE_PROBLEMS = {
   already_open: "Voice access is already open. Close it before you open it again.",
   unavailable: "Studio did not confirm this. Check voice-status before you try again.",
   unsupported: "The running host does not offer voice access. Stop it and start it again.",
+  not_inspectable: "The running host is too old for voice-inspect. Use voice-status, or stop the host and start it again.",
   not_open: "Voice access is not open. Open it in Studio first.",
   ended: "Voice access has ended. Open it in Studio again."
 } as const
@@ -66,8 +71,10 @@ export type VoiceProblem = keyof typeof VOICE_PROBLEMS
 
 export class VoiceError extends Error {
   override readonly name = "VoiceError"
+  readonly code: VoiceProblem
   constructor(code: VoiceProblem) {
     super(VOICE_PROBLEMS[code])
+    this.code = code
   }
 }
 
@@ -80,10 +87,14 @@ export interface VoiceScope {
   readonly focus?: Subject
 }
 export type VoiceState =
-  | (VoiceScope & { readonly active: true; readonly expiresAt: number })
+  | (VoiceScope & {
+    readonly active: true; readonly expiresAt: number
+    /** Always there in the answer to `inspect` and never in any other. */
+    readonly statusChecked?: boolean
+  })
   | {
     readonly active: false; readonly repository: null; readonly model: null; readonly base: null
-    readonly focus?: undefined; readonly expiresAt: null
+    readonly focus?: undefined; readonly expiresAt: null; readonly statusChecked?: undefined
   }
 export type VoiceReply = { readonly ok: true; readonly state: VoiceState } | { readonly ok: false; readonly code: VoiceProblem }
 
@@ -119,6 +130,8 @@ interface Session {
   readonly expiresAt: number
   readonly revoked: AbortController
   readonly timer: ReturnType<typeof setTimeout>
+  /** Belongs to this grant alone, so a late call on an old connection never marks a newer grant. */
+  statusChecked: boolean
 }
 
 const refuse = (code: VoiceProblem): VoiceReply => ({ ok: false, code })
@@ -201,11 +214,11 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     return session
   }
 
-  function state(): VoiceState {
+  function state(isInspected = false): VoiceState {
     const found = current()
-    return found === null
-      ? { active: false, repository: null, model: null, base: null, expiresAt: null }
-      : { active: true, ...found.scope, expiresAt: found.expiresAt }
+    if (found === null) return { active: false, repository: null, model: null, base: null, expiresAt: null }
+    const { expiresAt, scope, statusChecked } = found
+    return { active: true, ...scope, expiresAt, ...(isInspected ? { statusChecked } : {}) }
   }
 
   async function open(peer: Socket, scope: VoiceScope): Promise<VoiceReply> {
@@ -225,7 +238,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     if (focus !== undefined && focused(scope)?.revision !== focus.revision) return refuse("task_changed")
     session = {
       id: `voice-${randomUUID()}`, scope, expiresAt: now() + lifetime, revoked: new AbortController(),
-      timer: setTimeout(() => end("expired"), lifetime)
+      timer: setTimeout(() => end("expired"), lifetime), statusChecked: false
     }
     monitor.record("voice.opened")
     return { ok: true, state: state() }
@@ -240,12 +253,12 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
       const focus = { task, revision: DECIMAL.test(revision) ? Number(revision) : 0 }
       return open(peer, { repository, model, base, focus })
     }
-    if (words.length > 0 || (action !== "status" && action !== "close")) return refuse("invalid")
+    if (words.length > 0 || (action !== "status" && action !== "inspect" && action !== "close")) return refuse("invalid")
     if (action === "close") {
       closes += 1
       end("closed")
     }
-    return { ok: true, state: state() }
+    return { ok: true, state: state(action === "inspect") }
   }
 
   /** One command per connection. The one timer covers a silent caller, a slow answer and one that never leaves. */
@@ -283,7 +296,8 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
       },
       tasks: () => (holds() ? tasks() : []), limits: options.limits,
       signal: revoked.signal, now,
-      onFault: (where) => monitor.fault(where, "voice")
+      onFault: (where) => monitor.fault(where, "voice"),
+      onStatus: () => { granted.statusChecked = true }
     })
     monitor.record("voice.connected")
     const served = attachment.serve(peer, peer).then((code) => monitor.record("voice.disconnected", { code }))

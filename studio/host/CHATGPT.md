@@ -43,6 +43,7 @@ bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app re
 | Command | Result |
 |---|---|
 | `voice-status` | Shows whether access is open |
+| `voice-inspect` | Shows the same and [whether a status check reached Studio](#see-whether-a-status-check-reached-studio) |
 | `voice-open REPO MODEL BASE` | Opens access for 60 minutes. `REPO` and `MODEL` are ids from `settings.json`. `BASE` is the full current commit |
 | `voice-focus REPO MODEL BASE TASK REVISION` | Opens access for 60 minutes to [one task](#limit-access-to-one-task) and nothing else |
 | `voice-close` | Ends access and drops every connection. Without open access it changes nothing |
@@ -54,7 +55,7 @@ Right after the host starts, `voice-open` and `voice-focus` wait up to 15 second
 
 If the host is not running, `voice-mcp` ends with the next step on standard error. The app's copy tells you to open Smithers Studio, or to choose **Reconnect** if it is already open. A checkout, or a host with another private folder, prints a start command that works from any folder. Then open access, because a new host starts without it.
 
-`voice-status`, `voice-open`, `voice-focus` and `voice-close` print exactly one line of JSON with these fields.
+`voice-status`, `voice-inspect`, `voice-open`, `voice-focus` and `voice-close` print exactly one line of JSON with these fields.
 
 | Field | Value |
 |---|---|
@@ -63,12 +64,28 @@ If the host is not running, `voice-mcp` ends with the next step on standard erro
 | `expiresAt` | When it ends, in UTC milliseconds since 1970, or `null` |
 | `connect` | The command that registers Studio. It is always present |
 | `focus` | `{"task":"<id>","revision":N}` while access is limited to one task. Otherwise the field is missing |
+| `statusChecked` | `true` or `false`, only from `voice-inspect` and only while access is open. Otherwise the field is missing |
 
 A problem prints one line to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
 
+### See whether a status check reached Studio
+
+`voice-inspect` prints the line of `voice-status` and adds `statusChecked` while access is open. It becomes `true` once Studio has answered a valid `task__status` call through this access, even if the list of tasks was empty.
+
+- It is about the past. It does not show who called, whether the answer arrived or whether anybody is connected now. Any local program can use open access, so it does not prove that ChatGPT did. It says nothing about audio.
+- Connecting, listing the tools, `task__wait`, a refused call, the commands above and an agent from `settings.json` do not count.
+- It starts as `false` each time you open access. It never extends access, and Studio writes it neither to disk nor to the log.
+- If the running host is older than this command, the exit code is 2 and nothing is printed to standard output. `voice-status` still works there.
+
 ### Limit access to one task
 
-Open the task in Studio and choose **ChatGPT Voice**. If access is already active, disconnect it first. Check the title and task ID, then choose **Allow this task for 1 hour**. Choose **Open ChatGPT** and start voice chat in a new local Codex task. Ask “Use Smithers Studio to check this task.” Selecting a different task in Studio leaves access where you granted it.
+Open the task in Studio and choose **ChatGPT Voice**. If access is already active, disconnect it first. Check the title and task ID, then choose **Allow this task for 1 hour**. Selecting a different task in Studio leaves access where you granted it.
+
+Then choose **Open ChatGPT**. On a Mac it opens a new local chat with this draft.
+
+> Use only Smithers Studio to check task status. Tell me what needs my attention. Do not change anything.
+
+Studio neither sends the draft nor turns on the microphone. Send it yourself, or start voice chat there and ask in your own words.
 
 To let ChatGPT start other tasks, disconnect first and open **ChatGPT Voice** from **New work**.
 
@@ -154,7 +171,7 @@ Access ends at the first of these, and every connection is dropped.
 
 Access that ended stays closed, even if the old commit, model or task comes back. To change anything, close it and open it again. Tasks that Studio already accepted continue.
 
-`voice-mcp` exits when access ends, so ChatGPT has to start the server again after you open new access. A new conversation or a restart of ChatGPT does that.
+`voice-mcp` exits when access ends, so ChatGPT has to start the server again after you open new access. Start a new chat for that. When we closed and reopened access with the ChatGPT app's own client, chats from before failed 4 of 4 times. New chats worked 4 of 4 times without a restart of the app.
 
 ## Limits
 

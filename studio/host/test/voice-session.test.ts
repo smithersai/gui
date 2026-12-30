@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto"
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs"
-import { connect } from "node:net"
+import { connect, createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
@@ -98,9 +98,9 @@ function speak(input: Writable, output: Readable) {
   return { ask, greet, heard: () => heard, send, tool }
 }
 
-/** A greeted client on the real socket, without a process between them. */
-async function attach(home: string) {
-  const socket = connect(join(home, "run", VOICE_SOCKET))
+/** A greeted client on the real socket, without a process between them. Another agent has a socket of its own. */
+async function attach(home: string, path = join(home, "run", VOICE_SOCKET)) {
+  const socket = connect(path)
   cleanups.push(() => socket.destroy())
   let closed = false
   socket.on("error", () => {})
@@ -126,11 +126,11 @@ const voiceLines = (home: string): Array<Record<string, unknown>> => readFileSyn
   .map(({ at: _at, ...line }) => line)
 
 /** A whole host in this process. Its builder has an approved alternate that is always ready. */
-async function desk(name = "home", now: () => number = Date.now) {
+async function desk(name = "home", now: () => number = Date.now, agents: readonly object[] = []) {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, name)
-  const usual = makeSettings(project, { agents: [] })
+  const usual = makeSettings(project, { agents })
   const settings = {
     ...usual,
     models: usual.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
@@ -539,6 +539,79 @@ test("a focus ends for good with its task, its time or its commit and leaves not
   expect(JSON.stringify(lines)).not.toContain(mine)
 })
 
+test("inspect tells whether a task status was read through this access, and voice-status stays as it was", async () => {
+  const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start"] }
+  const f = await desk("home", Date.now, [agent])
+  const studio = await f.open()
+  const run = (...words: string[]) => cli(f.home, ...words)
+  const scope = ["orchard", "builder", f.base]
+  const id = await begins(studio, f.base)
+  const task = `${id}@1`
+
+  // Without access there is nothing to tell, so both commands print the same line.
+  const closed = await run("voice-status")
+  expect(JSON.parse(closed.out)).toMatchObject(CLOSED)
+  expect(closed.out).not.toContain("statusChecked")
+  expect(await run("voice-inspect")).toEqual(closed)
+  expect(await run("voice-inspect", "now")).toMatchObject({ code: 2, out: "" })
+
+  const opened = await run("voice-open", ...scope)
+  const shown = JSON.parse(opened.out)
+  expect(shown).not.toHaveProperty("statusChecked")
+  // Exactly the line of `voice-status` with one more field at its end.
+  const inspected = (statusChecked: boolean) =>
+    ({ code: 0, out: `${JSON.stringify({ ...shown, statusChecked })}\n`, err: "" })
+  expect(await run("voice-inspect")).toEqual(inspected(false))
+
+  // A connection, its list of tools, a wait and every refused call are no status. Neither is what others read.
+  const client = await attach(f.home)
+  expect(await client.ask("ping")).toEqual({})
+  expect((await client.ask("tools/list")).tools).toHaveLength(7)
+  const quiet: Array<[name: string, args: object, answer: object]> = [
+    ["wait", { task }, { tasks: [{ task, phase: "review" }] }],
+    ["wait", { task: "elsewhere@1" }, { code: "not_found" }],
+    ["status", { task: "elsewhere@1" }, { code: "not_found" }],
+    ["status", { task, after: "a" }, { code: "invalid_payload" }],
+    ["status", { page: "2" }, { code: "invalid_payload" }],
+    ["text", { task }, { message: "Unknown tool" }]
+  ]
+  for (const [name, args, answer] of quiet) expect(await client.tool(`task__${name}`, args)).toMatchObject(answer)
+  const helper = await attach(f.home, studio.agents.get("helper"))
+  expect(await helper.tool("task__status")).toMatchObject({ tasks: [{ task }] })
+  expect(await run("voice-status")).toEqual(opened)
+  expect(await run("voice-inspect")).toEqual(inspected(false))
+
+  expect(await client.tool("task__status")).toMatchObject({ tasks: [{ task, phase: "review" }] })
+  expect(await run("voice-inspect")).toEqual(inspected(true))
+  // It is no second hour, and the older command knows nothing of it.
+  expect(await run("voice-status")).toEqual(opened)
+  // The client leaves. What happened during this access stays true, so it says nothing about a live connection.
+  client.socket.destroy()
+  await until(() => voiceLines(f.home).some(({ event }) => event === "voice.disconnected"))
+  expect(await run("voice-inspect")).toEqual(inspected(true))
+
+  // The next access starts over, and so does the one after it.
+  expect(await run("voice-close")).toEqual(closed)
+  expect(await run("voice-inspect")).toEqual(closed)
+  const focused = JSON.parse((await run("voice-focus", ...scope, id, "1")).out)
+  expect(focused).not.toHaveProperty("statusChecked")
+  const inspect = async () => JSON.parse((await run("voice-inspect")).out)
+  expect(await inspect()).toEqual({ ...focused, statusChecked: false })
+  const second = await attach(f.home)
+  expect(await second.tool("task__status", { task })).toMatchObject({ tasks: [{ task }] })
+  expect(await inspect()).toEqual({ ...focused, statusChecked: true })
+  await run("voice-close")
+  await run("voice-open", ...scope)
+  expect(await inspect()).toMatchObject({ active: true, statusChecked: false })
+
+  // Nothing of it reaches the client or the log.
+  for (const text of [client.heard(), second.heard(), readFileSync(join(f.home, "logs/host.jsonl"), "utf8")]) {
+    expect(text).not.toContain("statusChecked")
+  }
+  expect(new Set(voiceLines(f.home).map(({ event }) => event)))
+    .toEqual(new Set(["voice.opened", "voice.connected", "voice.disconnected", "voice.ended"]))
+})
+
 test("access never outlives its host, however the host ends", async () => {
   const f = await desk()
   const studio = await f.open()
@@ -583,9 +656,9 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
   await until(() => live.heard().split("Invalid request").length === 4)
   expect(await askVoice(f.home, "status")).toEqual(opened)
 
-  // The control socket takes exactly its four commands and never more than one line.
+  // The control socket takes exactly its five commands and never more than one line.
   for (const words of [
-    null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["close", 1], ["toString"],
+    null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["inspect", "now"], ["close", 1], ["toString"],
     ["focus"], focus, [...focus, 1], [...focus, "1", "now"], ["open", ...focus.slice(1), "1"]
   ]) {
     expect(JSON.parse(await raw(control, line(words)))).toEqual({ ok: false, code: "invalid" })
@@ -776,6 +849,71 @@ test("a focus is compared once the repository was read, and a workspace that can
   isReadable = true
   expect(await askVoice(home, "status")).toEqual(CLOSED)
   expect(readFileSync(join(home, "logs/host.jsonl"), "utf8")).not.toContain("Private")
+})
+
+test("an empty list is a status too, and a call that finds its access gone marks no grant", async () => {
+  let route: string | null = null
+  const { gate, home } = await bench(undefined, () => ({
+    rows: route === null ? [] : [{
+      table: "task", id: TASK.id, rev: 1,
+      row: taskRow({ ...TASK, plan: { ...TASK.plan, route: { ...TASK.plan.route, id: route } } })
+    }]
+  }))
+  gate.resolve()
+  const inspect = () => askVoice(home, "inspect")
+  const opened = await askVoice(home, ...SCOPE)
+  if (!opened.active) throw new Error("access did not open")
+  const first = await attach(home)
+  expect(await inspect()).toEqual({ ...opened, statusChecked: false })
+  expect(await first.tool("task__status")).toMatchObject({ tasks: [], next: null })
+  expect(await inspect()).toEqual({ ...opened, statusChecked: true })
+  expect(await askVoice(home, "status")).toEqual(opened)
+  await askVoice(home, "close")
+  await until(first.isClosed)
+
+  route = SCOPE[2]
+  const focus = () => askVoice(home, "focus", ...SCOPE.slice(1), TASK.id, "1")
+  await focus()
+  const second = await attach(home)
+  expect(await second.ask("ping")).toEqual({})
+  // The task leaves the scope and nobody has told the session yet. Only the read of this call finds out.
+  route = "backup"
+  second.send({ id: "late", method: "tools/call", params: { name: "task__status", arguments: {} } })
+  await until(second.isClosed)
+  expect(second.heard()).not.toContain("late")
+  expect(await inspect()).toEqual(CLOSED)
+  route = SCOPE[2]
+  const renewed = await focus()
+  if (!renewed.active) throw new Error("access did not open again")
+  expect(await inspect()).toEqual({ ...renewed, statusChecked: false })
+})
+
+test("a host from before inspect gives its own exit code, and voice-status still works there", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, "run"), { mode: 0o700 })
+  const path = join(home, "run", VOICE_CONTROL)
+  const asked: string[] = []
+  // It answers as that host does. The command line first looks whether a host runs, and this socket stands in for both.
+  const older = createServer((peer) => {
+    peer.on("error", () => {})
+    peer.on("data", (chunk: Buffer) => {
+      const [action = ""] = JSON.parse(chunk.toString())
+      asked.push(action)
+      peer.end(`${JSON.stringify(action === "status" ? { ok: true, state: CLOSED } : { ok: false, code: "invalid" })}\n`)
+    })
+  })
+  cleanups.push(() => void older.close())
+  await new Promise<void>((done) => void older.listen(path, done))
+  writeFileSync(join(home, "run/session.json"), JSON.stringify({ socket: path }))
+
+  expect(await cli(home, "voice-inspect")).toEqual({ code: 2, out: "", err: `${VOICE_PROBLEMS.not_inspectable}\n` })
+  // Nothing was tried again or answered from something else. The caller decides whether to ask the older question.
+  expect(asked).toEqual(["inspect"])
+  const { code, out } = await cli(home, "voice-status")
+  expect([code, JSON.parse(out).active]).toEqual([0, false])
+  // Another refusal keeps its own words.
+  await expect(askVoice(home, "close")).rejects.toThrow(VOICE_PROBLEMS.invalid)
 })
 
 test("only a focus can suggest a view, and only of its own task as it is now", async () => {

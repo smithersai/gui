@@ -31,6 +31,9 @@ pub enum Request {
 pub struct Grant {
     pub target: Target,
     pub expires: SystemTime,
+    /// Snapshot of successful task status checks during this grant only.
+    /// Opening a grant and reading an older host both return None.
+    pub status_checked: Option<bool>,
 }
 
 pub struct Status {
@@ -51,7 +54,9 @@ pub trait Access {
     }
 }
 
-/// Open the app alone, without passing a prompt, task or workspace.
+/// On an explicit click, open a new local ChatGPT chat with only the fixed,
+/// unsent status draft. Never pass task or workspace data, send or start Voice.
+/// Success only means the system accepted the request to open the app.
 pub trait Desktop {
     fn open(&self) -> Pin<Box<dyn Future<Output = bool>>>;
 }
@@ -364,41 +369,132 @@ impl<P: Port> WorkingPage<P> {
 
     fn registration(&self, cx: &Cx<P>) -> Div {
         let enabled = matches!(self.chatgpt.state, State::Known(_));
-        section("One-time setup", None)
-            .child(note(
-                "In Terminal, check “codex mcp list” for smithers-studio. If it’s missing, review and run the copied command once. It can overwrite an existing entry.",
-            ))
+        let copy = button(
+            "chatgpt-copy",
+            "Copy setup command",
+            enabled,
+            cx.listener(|page, _, _, cx| {
+                if let State::Known(status) = &page.chatgpt.state
+                    && matches!(page.sheet, Some(Sheet::ChatGpt))
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(status.connect.clone()));
+                    page.chatgpt.copied = true;
+                    cx.notify();
+                }
+            }),
+        )
+        .debug_selector(|| "chatgpt-copy".into())
+        .border_color(rgb(EDGE));
+        column()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .pt(px(14.))
             .child(
-                row().flex_wrap().child(
-                    button(
-                        "chatgpt-copy",
-                        "Copy setup command",
-                        enabled,
-                        cx.listener(|page, _, _, cx| {
-                            if let State::Known(status) = &page.chatgpt.state
-                                && matches!(page.sheet, Some(Sheet::ChatGpt))
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(status.connect.clone()));
-                                page.chatgpt.copied = true;
-                                cx.notify();
-                            }
-                        }),
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(16.))
+                            .child(words("One-time setup")),
                     )
-                    .debug_selector(|| "chatgpt-copy".into())
-                    .border_color(rgb(EDGE)),
-                )
-                .when(self.chatgpt.copied, |s| s.child(status_line("chatgpt-copy-result", "Command copied", GREEN))),
+                    .child(copy),
             )
+            .child(note(
+                "Check “codex mcp list” in Terminal. If smithers-studio is missing, review and run the copied command once. It can replace an existing entry.",
+            ))
+            .when(self.chatgpt.copied, |s| {
+                s.child(status_line("chatgpt-copy-result", "Command copied", GREEN))
+            })
+    }
+
+    /// Only the host's latest inspection is evidence. Opening an app or allowing
+    /// access says nothing about whether a client has checked status.
+    fn chatgpt_check(&self, grant: &Grant, cx: &Cx<P>) -> Div {
+        let (check, detail) = match grant.status_checked {
+            Some(true) => (
+                "Studio handled a status check after you allowed access",
+                "This is past activity. Studio can’t verify who asked or whether a reply arrived.",
+            ),
+            Some(false) => (
+                "No status check at last refresh",
+                "Send the request, then choose Refresh here. If an older chat stalls, try a fresh one.",
+            ),
+            None => (
+                "Status check unconfirmed",
+                "Send the request, then choose Refresh here. Older hosts can’t report status checks.",
+            ),
+        };
+        let mut check = column()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("chatgpt-check")
+                    .role(Aria::Status)
+                    .aria_label(check)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(check),
+            )
+            .child(note(detail));
+        let desktop = self
+            .port
+            .borrow()
+            .chatgpt_voice()
+            .and_then(Access::desktop)
+            .is_some();
+        if desktop {
+            let ready = self.chatgpt.opening.is_none();
+            let hint = "Starts a fresh local chat with an unsent status draft. You choose when to send or use Voice.";
+            let label = if ready { "Open ChatGPT" } else { "Opening…" };
+            let launch = cx.listener(|page, _: &gpui::ClickEvent, w, cx| page.open_chatgpt(w, cx));
+            // After a check, leave the current conversation as the natural next step.
+            let open = if grant.status_checked == Some(true) {
+                button("open-chatgpt", label, ready, launch)
+                    .flex_none()
+                    .border_color(rgb(EDGE))
+            } else {
+                primary(control("open-chatgpt", label, ready, launch), ready)
+            }
+            .debug_selector(|| "open-chatgpt".into())
+            .aria_description(hint);
+            check = check.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(open)
+                    .child(note(hint).flex_1().min_w(px(165.))),
+            );
+        }
+        if desktop && self.chatgpt.open_failed {
+            check = check.child(status_line(
+                "chatgpt-open-error",
+                "Couldn’t open ChatGPT. Open it from Applications.",
+                RED,
+            ));
+        }
+        if !desktop || self.chatgpt.open_failed {
+            check = check.child(words(
+                "In a new local chat, ask ChatGPT to check task status with Smithers Studio without making changes.",
+            ));
+        }
+        check.child(words(if grant.target.focus.is_some() {
+            "Match the reply to the task above, then use the same chat for follow-ups."
+        } else {
+            "Check the repository and task in the reply, then use the same chat for follow-ups."
+        }))
     }
 
     pub(super) fn chatgpt_sheet(&self, model: &Model, cx: &Cx<P>) -> Div {
         let grant = self.chatgpt.grant();
+        let remaining = grant.and_then(|g| countdown(g.expires, SystemTime::now()));
         let (status, color) = match &self.chatgpt.state {
             State::Idle => ("Check access".into(), DIM),
             State::Pending(label) => ((*label).to_owned(), DIM),
             State::Unknown => ("Access unknown".into(), RED),
             State::Known(_) => match grant {
-                Some(g) => match countdown(g.expires, SystemTime::now()) {
+                Some(_) => match remaining {
                     Some((minutes, _)) => (format!("Access active · {minutes} min left"), GREEN),
                     None => ("Access expired · Refresh to check".into(), GOLD),
                 },
@@ -407,12 +503,16 @@ impl<P: Port> WorkingPage<P> {
         };
         let can_disconnect = grant.is_some() || matches!(self.chatgpt.state, State::Unknown);
         let actions = row()
-            .child(button(
-                "chatgpt-refresh",
-                "Refresh",
-                !matches!(self.chatgpt.state, State::Pending(_)),
-                cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
-            ))
+            .child(
+                button(
+                    "chatgpt-refresh",
+                    "Refresh",
+                    !matches!(self.chatgpt.state, State::Pending(_)),
+                    cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
+                )
+                .debug_selector(|| "chatgpt-refresh".into())
+                .aria_description("Check access and past status checks without extending access."),
+            )
             .when(can_disconnect, |s| {
                 s.child(
                     button(
@@ -480,22 +580,34 @@ impl<P: Port> WorkingPage<P> {
                         |route| format!("{} · {}", route.name, terms(route)),
                     ))),
             );
-            access = access.child(words(if target.focus.is_some() {
-                "ChatGPT can check progress, wait, follow up, or stop this task. It can’t start new tasks or access other tasks. Only you can approve a branch in Studio."
-            } else {
-                "For up to one hour, local Codex tasks in ChatGPT can check status, start work, and follow up on or stop any matching task. Only you can approve a branch in Studio."
-            }));
-            if target.focus.is_some() && model.supports_layout() {
-                access = access.child(note(
-                    "ChatGPT can suggest a view for this task. Only you can accept it in Studio.",
-                ));
+            if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
+                access = access.child(self.chatgpt_check(current, cx));
             }
-            if model.supports_queue() {
-                access = access.child(note("ChatGPT can queue or remove a follow-up. Disconnecting leaves running and queued work in place."));
-            } else {
-                access = access.child(note("Running tasks continue after you disconnect."));
+            if grant.is_none() || remaining.is_some() {
+                let permissions = column().gap(px(5.)).when(grant.is_some(), |s| {
+                    s.mt(px(4.))
+                        .border_t_1()
+                        .border_color(rgb(RULE))
+                        .pt(px(14.))
+                });
+                let permissions = permissions
+                    .child(words(if target.focus.is_some() {
+                        "A local client can check progress, wait, follow up or stop this task. It can’t start new tasks or access other tasks. Only you can approve a branch in Studio."
+                    } else {
+                        "Local clients can check status, start work, follow up on or stop any matching task. Only you can approve a branch in Studio."
+                    }))
+                    .when(target.focus.is_some() && model.supports_layout(), |s| {
+                        s.child(note(
+                            "ChatGPT can suggest a view for this task. Only you can accept it in Studio.",
+                        ))
+                    })
+                    .child(note(if model.supports_queue() {
+                        "Clients can see task status and branch names, and queue or remove follow-ups. Running and queued work stays in place after you disconnect."
+                    } else {
+                        "Clients can see task status and branch names. Running tasks continue after you disconnect."
+                    }));
+                access = access.child(permissions);
             }
-            access = access.child(note("ChatGPT receives task status and branch names."));
         }
         if matches!(self.chatgpt.state, State::Unknown) {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));
@@ -534,66 +646,13 @@ impl<P: Port> WorkingPage<P> {
                 access = access.child(note(message).text_color(rgb(GOLD)));
             }
         }
-        let available = self.chatgpt.active()
-            && epoch(model).is_some()
-            && self
-                .port
-                .borrow()
-                .chatgpt_voice()
-                .and_then(Access::desktop)
-                .is_some();
-        let open = available.then(|| {
-            let ready = self.chatgpt.opening.is_none();
-            button(
-                "open-chatgpt",
-                if ready { "Open ChatGPT" } else { "Opening…" },
-                ready,
-                cx.listener(|page, _, w, cx| page.open_chatgpt(w, cx)),
-            )
-            .debug_selector(|| "open-chatgpt".into())
-            .border_color(rgb(EDGE))
-            .aria_description("Opens the desktop app. Start a voice chat there.")
-        });
-        let next = section("Talk in ChatGPT", open)
-            .when(available && self.chatgpt.open_failed, |s| {
-                s.child(status_line(
-                    "chatgpt-open-error",
-                    "Couldn’t open ChatGPT. Open it from Applications.",
-                    RED,
-                ))
-            })
-            .child(words(
-                "Open a new local Codex task in the ChatGPT desktop app and start a voice chat. ChatGPT handles the microphone and audio. F8 is for dictation in Studio.",
-            ))
-            .child(note("Try “Use Smithers Studio to check my work.” If the tools are missing, restart ChatGPT."));
-        let setup = self.registration(cx);
         let body = column().gap(px(18.)).flex_none();
-        if can_disconnect {
-            body.child(access).child(next).child(setup)
-        } else {
-            body.child(setup).child(access).child(next)
+        match &self.chatgpt.state {
+            State::Known(_) if grant.is_none() => body.child(self.registration(cx)).child(access),
+            State::Known(_) => body.child(access).child(self.registration(cx)),
+            _ => body.child(access),
         }
     }
-}
-
-fn section(title: &'static str, action: Option<Stateful<Div>>) -> Div {
-    column()
-        .flex_none()
-        .border_t_1()
-        .border_color(rgb(RULE))
-        .pt(px(14.))
-        .child(
-            row()
-                .flex_wrap()
-                .justify_between()
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(16.))
-                        .child(words(title)),
-                )
-                .children(action),
-        )
 }
 
 fn status_line(id: &'static str, text: &str, color: u32) -> Stateful<Div> {

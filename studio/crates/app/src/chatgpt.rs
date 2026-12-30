@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,13 +15,17 @@ use studio_wire::Subject;
 
 use crate::Host;
 
+/// Status with its fallback, close, and opening the desktop app.
 const LIMIT: Duration = Duration::from_secs(10);
+/// Longer than the host's 20 second control deadline, because Bun has to start first.
+/// Ending earlier could hide a grant that the host is about to confirm.
+const OPEN_LIMIT: Duration = Duration::from_secs(25);
 const MAX_BYTES: u64 = 32 * 1024;
 
 impl Access for Host {
     fn request(&self, request: Request) -> Reply {
         let host = self.clone();
-        background(move || run(&host, &request, LIMIT))
+        background(move || run(&host, &request, limit(&request)))
     }
 
     #[cfg(target_os = "macos")]
@@ -33,15 +37,32 @@ impl Access for Host {
 #[cfg(target_os = "macos")]
 impl studio_ui::chatgpt::Desktop for Host {
     fn open(&self) -> Pin<Box<dyn Future<Output = bool>>> {
-        background(|| execute(desktop_command(), LIMIT).is_some())
+        background(|| {
+            execute(desktop_command(), Instant::now() + LIMIT)
+                .and_then(Answer::success)
+                .is_some()
+        })
     }
 }
 
+/// Open a new local chat with a fixed draft. The person reviews and sends it.
+/// Never add a task, path, workspace or any other data to this link.
 #[cfg(any(target_os = "macos", test))]
 fn desktop_command() -> Command {
     let mut command = Command::new("/usr/bin/open");
-    command.args(["-b", "com.openai.codex"]);
+    command.args([
+        "-b",
+        "com.openai.codex",
+        "codex://threads/new?prompt=Use%20only%20Smithers%20Studio%20to%20check%20task%20status.%20Tell%20me%20what%20needs%20my%20attention.%20Do%20not%20change%20anything.",
+    ]);
     command
+}
+
+fn limit(request: &Request) -> Duration {
+    match request {
+        Request::Open(_) => OPEN_LIMIT,
+        Request::Status | Request::Close => LIMIT,
+    }
 }
 
 fn background<T: Default + Send + 'static>(
@@ -57,7 +78,20 @@ fn background<T: Default + Send + 'static>(
     Box::pin(async move { receive.recv().await.unwrap_or_default() })
 }
 
+/// Only an unsupported inspection leads to a second command. Both share one deadline.
 fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
+    let end = Instant::now() + limit;
+    let mut inspect = matches!(request, Request::Status);
+    let mut answer = execute(voice_command(host, request, inspect)?, end)?;
+    if inspect && answer.unsupported() {
+        inspect = false;
+        answer = execute(voice_command(host, request, inspect)?, end)?;
+    }
+    let bytes = answer.success()?;
+    decode(host, request, inspect, &bytes, SystemTime::now())
+}
+
+fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Command> {
     let program = host.program.as_ref()?;
     if !program.bun.is_absolute() || !program.entry.is_absolute() || !host.home.is_absolute() {
         return None;
@@ -67,6 +101,7 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
         .args(["--cwd=/", "--no-env-file", "--no-install"])
         .arg(&program.entry);
     match request {
+        Request::Status if inspect => command.arg("voice-inspect"),
         Request::Status => command.arg("voice-status"),
         Request::Open(target) => {
             let scope = [&target.repository, &target.route, &target.base];
@@ -86,12 +121,28 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
         Request::Close => command.arg("voice-close"),
     };
     command.arg("--home").arg(&host.home);
-    let reply = execute(command, limit)?;
-    decode(host, request, &reply, SystemTime::now())
+    Some(command)
 }
 
-fn execute(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
-    let end = Instant::now() + limit;
+/// What a program printed before it exited. There is none after a timeout or too much output.
+struct Answer {
+    exit: ExitStatus,
+    stdout: Vec<u8>,
+}
+
+impl Answer {
+    fn success(self) -> Option<Vec<u8>> {
+        self.exit.success().then_some(self.stdout)
+    }
+
+    /// Whether the command line or the running host is too old for `voice-inspect`. Either way
+    /// the command exits with 2 and prints nothing. Every other failure stays a failure.
+    fn unsupported(&self) -> bool {
+        self.exit.code() == Some(2) && self.stdout.is_empty()
+    }
+}
+
+fn execute(mut command: Command, end: Instant) -> Option<Answer> {
     let mut child = command
         // Never forward the project directory or Studio’s environment to another app.
         .current_dir("/")
@@ -101,35 +152,34 @@ fn execute(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let Some(reply) = collect(&mut child, end) else {
+    let answer = collect(&mut child, end);
+    if answer.is_none() {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
-    };
-    Some(reply)
+    }
+    answer
 }
 
-/// Bound both output and exit. A process can close stdout and keep running.
-fn collect(child: &mut Child, end: Instant) -> Option<Vec<u8>> {
+/// Bound both output and exit. A process can close its output and keep running.
+fn collect(child: &mut Child, end: Instant) -> Option<Answer> {
     let stdout = child.stdout.take()?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("studio-voice-reply".into())
         .spawn(move || {
             let mut bytes = Vec::new();
-            if stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_ok() {
+            let read = stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes);
+            // Otherwise the dropped sender ends the wait at once.
+            if read.is_ok_and(|size| size as u64 <= MAX_BYTES) {
                 let _ = send.send(bytes);
             }
         })
         .ok()?;
     let left = || end.saturating_duration_since(Instant::now());
-    let bytes = receive.recv_timeout(left()).ok()?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return None;
-    }
+    let stdout = receive.recv_timeout(left()).ok()?;
     while !left().is_zero() {
         if let Some(exit) = child.try_wait().ok()? {
-            return exit.success().then_some(bytes);
+            return Some(Answer { exit, stdout });
         }
         thread::sleep(left().min(Duration::from_millis(10)));
     }
@@ -162,6 +212,11 @@ fn focus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Subject>, D::Error> {
     Ok(Some(subject))
 }
 
+// A plain boolean when present. Null is not the same as omission.
+fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Output {
@@ -177,14 +232,26 @@ struct Output {
     connect: String,
     #[serde(default, deserialize_with = "focus")]
     focus: Option<Subject>,
+    #[serde(default, deserialize_with = "flag")]
+    status_checked: Option<bool>,
 }
 
-fn decode(host: &Host, request: &Request, bytes: &[u8], now: SystemTime) -> Option<Status> {
+fn decode(
+    host: &Host,
+    request: &Request,
+    inspect: bool,
+    bytes: &[u8],
+    now: SystemTime,
+) -> Option<Status> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
     let row: Output = serde_json::from_slice(bytes).ok()?;
     registration(host, &row.connect)?;
+    // An inspection of active access always has this field. No other answer may.
+    if row.status_checked.is_some() != (inspect && row.active) {
+        return None;
+    }
     let grant = match (
         row.active,
         row.repository,
@@ -217,7 +284,11 @@ fn decode(host: &Host, request: &Request, bytes: &[u8], now: SystemTime) -> Opti
             {
                 return None;
             }
-            Some(Grant { target, expires })
+            Some(Grant {
+                target,
+                expires,
+                status_checked: row.status_checked,
+            })
         }
         _ => return None,
     };

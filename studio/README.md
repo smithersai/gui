@@ -28,7 +28,9 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 ## Voice and local drafts
 
-To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Start a voice chat in a new local Codex task in the ChatGPT desktop app. ChatGPT handles audio. Studio runs the work.
+To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Choose **Open ChatGPT**. Studio asks the desktop app to [start a new local chat](https://learn.chatgpt.com/docs/app/commands) with a draft that asks for task status. You decide when to send it or [use Voice](https://learn.chatgpt.com/docs/features/voice).
+
+Return to Studio and choose **Refresh** to see whether Studio handled a status check since you allowed access. Check the repository and task in the answer before you send work. If you disconnect and allow access again, open a fresh chat. [What Studio can confirm](host/CHATGPT.md#see-whether-a-status-check-reached-studio)
 
 Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” While it runs, tell ChatGPT what to do next.
 
@@ -108,6 +110,7 @@ bun src/main.ts serve
 | `status` | Shows whether the host runs and its last log lines |
 | `stop` | Ends the host and keeps all work |
 | `voice-status` | Shows the current grant and the one-time setup command |
+| `voice-inspect` | Also shows whether Studio handled a status check during the current grant |
 | `voice-focus REPO MODEL BASE TASK REVISION` | Lets ChatGPT work on [one existing task](host/CHATGPT.md#limit-access-to-one-task) and nothing else |
 | `voice-close` | Ends access from ChatGPT immediately |
 | `mcp AGENT` | Connects an agent from `settings.json` over standard input and output |

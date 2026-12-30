@@ -121,6 +121,11 @@ export interface AttachmentOptions {
   readonly waitMs?: number;
   /** Receives a fixed place and never private text. It must not throw. */
   readonly onFault?: (where: string) => void;
+  /**
+   * Called when `task__status` was answered with a status while access holds, also with an empty list. A refused
+   * call and every other tool stay silent. The answer is not sent yet, so this proves no delivery. It must not throw.
+   */
+  readonly onStatus?: () => void;
 }
 
 export interface Attachment {
@@ -730,7 +735,12 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (!accepts(tool, args)) {
       return answered(refuse(tool.name, "invalid_payload", "The arguments must match the input schema exactly."));
     }
-    if (tool.name !== "wait" || waiting !== null) return answered(await run(tool, args, AT_ONCE));
+    if (tool.name !== "wait" || waiting !== null) {
+      const found = await run(tool, args, AT_ONCE);
+      // The read itself can find that access has ended. It then sees no tasks, and that is no status.
+      if (tool.name === "status" && !found.isError && lapse() === null) options.onStatus?.();
+      return answered(found);
+    }
     const quit = new AbortController();
     // Access can end during the wait, and no status may leave after that.
     const answer = run(tool, args, quit.signal)

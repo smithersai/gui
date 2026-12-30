@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Entity, TestAppContext, VisualTestContext, size};
+use std::cell::Cell;
 use studio_wire::{HostFrame, Json, Proto, Row};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -110,7 +111,9 @@ struct Fake {
     model: Model,
     calls: RefCell<Vec<Request>>,
     active: RefCell<Option<Target>>,
-    launches: std::cell::Cell<usize>,
+    checked: Cell<Option<bool>>,
+    desktop_available: bool,
+    launches: Cell<usize>,
     hold_launch: bool,
     fail: bool,
 }
@@ -119,12 +122,19 @@ impl Access for Fake {
     fn request(&self, request: Request) -> Reply {
         match &request {
             Request::Open(target) => *self.active.borrow_mut() = Some(target.clone()),
-            Request::Close => *self.active.borrow_mut() = None,
+            Request::Close => {
+                *self.active.borrow_mut() = None;
+                self.checked.set(Some(false));
+            }
             Request::Status => {}
         }
         let grant = self.active.borrow().clone().map(|target| Grant {
             target,
             expires: SystemTime::now() + Duration::from_secs(3570),
+            status_checked: match &request {
+                Request::Status => self.checked.get(),
+                _ => None,
+            },
         });
         self.calls.borrow_mut().push(request);
         Box::pin(std::future::ready((!self.fail).then_some(Status {
@@ -134,7 +144,7 @@ impl Access for Fake {
     }
 
     fn desktop(&self) -> Option<&dyn Desktop> {
-        Some(self)
+        self.desktop_available.then_some(self)
     }
 }
 
@@ -199,7 +209,9 @@ impl Fixture {
             model: catalog(door, "Personal"),
             calls: RefCell::default(),
             active: RefCell::default(),
-            launches: std::cell::Cell::default(),
+            checked: Cell::new(Some(false)),
+            desktop_available: true,
+            launches: Cell::default(),
             hold_launch: false,
             fail: false,
         }));
@@ -240,6 +252,13 @@ fn tree(cx: &mut VisualTestContext) -> String {
     cx.update(|w, _| w.refresh());
     cx.run_until_parked();
     cx.update(|w, _| w.debug_a11y_tree_json()).unwrap()
+}
+
+#[cfg(debug_assertions)]
+fn click(cx: &mut VisualTestContext, name: &'static str) {
+    let bounds = cx.debug_bounds(name).unwrap();
+    cx.simulate_click(bounds.center(), Default::default());
+    cx.run_until_parked();
 }
 
 fn target() -> Target {
@@ -287,12 +306,21 @@ fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut Tes
     });
     let active = tree(cx);
     assert!(active.contains("One task only · t1") && active.contains("Open ChatGPT"));
+    assert!(active.contains("Match the reply to the task above"));
     assert!(!active.contains("any matching task"));
     cx.simulate_resize(size(px(390.), px(544.)));
     assert!(tree(cx).contains("Fix the search box"));
-    let disconnect = cx.debug_bounds("chatgpt-disconnect").unwrap();
-    assert!(disconnect.left() >= px(0.) && disconnect.right() <= px(390.));
-    assert!(disconnect.top() >= px(44.) && disconnect.bottom() <= px(544.));
+    for id in ["chatgpt-refresh", "chatgpt-disconnect", "open-chatgpt"] {
+        let bounds = cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(390.),
+            "{id}"
+        );
+        assert!(
+            bounds.top() >= px(44.) && bounds.bottom() <= px(544.),
+            "{id}"
+        );
+    }
     cx.simulate_resize(size(px(1280.), px(810.)));
     f.page.update_in(cx, |p, w, cx| {
         p.voice_access(Request::Open(target()), w, cx);
@@ -361,11 +389,6 @@ fn a_stale_or_rerouted_task_never_offers_repository_access(cx: &mut TestAppConte
 #[gpui::test]
 fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, Door::Person);
-    let click = |cx: &mut VisualTestContext, name: &'static str| {
-        let bounds = cx.debug_bounds(name).unwrap();
-        cx.simulate_click(bounds.center(), Default::default());
-        cx.run_until_parked();
-    };
     cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
     cx.simulate_resize(size(px(390.), px(544.)));
     assert!(tree(cx).contains("ChatGPT Voice"));
@@ -394,6 +417,9 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     click(cx, "chatgpt-allow");
     let active = tree(cx);
     assert!(active.contains("min left") && active.contains("Disconnect"));
+    assert!(active.contains("fresh local chat") && active.contains("unsent status draft"));
+    assert!(active.contains("Status check unconfirmed") && active.contains("Refresh here"));
+    assert!(!active.contains(COMMAND) && !active.contains("codex://"));
     assert!(!active.contains("Allow for 1 hour") && active.contains("Open ChatGPT"));
     assert_eq!(f.port.borrow().launches.get(), 0);
     f.port.borrow_mut().fail = true;
@@ -402,12 +428,96 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     assert!(failure.contains("Applications") && failure.contains("Disconnect"));
     f.port.borrow_mut().fail = false;
     click(cx, "open-chatgpt");
-    assert!(!tree(cx).contains("Applications"));
+    let opened = tree(cx);
+    assert!(!opened.contains("Applications") && opened.contains("Status check unconfirmed"));
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), COMMAND);
     assert_eq!(f.port.borrow().launches.get(), 2);
     click(cx, "chatgpt-disconnect");
     let ended = tree(cx);
     assert!(ended.contains("Access off") && !ended.contains("Open ChatGPT"));
     f.calls(&[Request::Status, Request::Open(target()), Request::Close]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn checks_only_change_on_inspection_and_end_with_the_grant(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    assert!(tree(cx).contains("Allow for 1 hour"));
+    click(cx, "chatgpt-allow");
+    let allowed = tree(cx);
+    assert!(allowed.contains("Access active") && allowed.contains("Status check unconfirmed"));
+    assert!(!allowed.contains("No status check") && !allowed.contains("handled a status check"));
+
+    click(cx, "chatgpt-refresh");
+    let unchecked = tree(cx);
+    assert!(unchecked.contains("No status check at last refresh"));
+    assert!(unchecked.contains("If an older chat stalls") && unchecked.contains("Open ChatGPT"));
+    f.port.borrow().checked.set(Some(true));
+    assert!(tree(cx).contains("No status check at last refresh"));
+    f.calls(&[Request::Status, Request::Open(target()), Request::Status]);
+
+    click(cx, "chatgpt-refresh");
+    let checked = tree(cx);
+    assert!(checked.contains("Studio handled a status check after you allowed access"));
+    assert!(checked.contains("past activity") && checked.contains("whether a reply arrived"));
+    assert!(checked.contains("repository and task") && checked.contains("Disconnect"));
+    assert!(!checked.contains("No status check") && !checked.contains("unconfirmed"));
+    assert_eq!(f.port.borrow().launches.get(), 0);
+    click(cx, "chatgpt-disconnect");
+    let closed = tree(cx);
+    assert!(closed.contains("Access off") && !closed.contains("handled a status check"));
+    assert!(!closed.contains("Open ChatGPT") && !closed.contains("status draft"));
+
+    click(cx, "chatgpt-allow");
+    assert!(tree(cx).contains("Status check unconfirmed"));
+    click(cx, "chatgpt-refresh");
+    assert!(tree(cx).contains("No status check at last refresh"));
+    f.calls(&[
+        Request::Status,
+        Request::Open(target()),
+        Request::Status,
+        Request::Status,
+        Request::Close,
+        Request::Open(target()),
+        Request::Status,
+    ]);
+}
+
+#[gpui::test]
+fn reopening_inspects_again_and_older_hosts_never_imply_no_check(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow_mut().desktop_available = false;
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(focused()), w, cx);
+    });
+    cx.run_until_parked();
+    f.port.borrow().checked.set(Some(true));
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    let checked = tree(cx);
+    assert!(checked.contains("handled a status check") && checked.contains("One task only · t1"));
+    assert!(checked.contains("In a new local chat") && !checked.contains("Open ChatGPT"));
+
+    f.port.borrow().checked.set(None);
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Status, w, cx);
+    });
+    let older = tree(cx);
+    assert!(older.contains("Status check unconfirmed") && older.contains("Older hosts"));
+    assert!(!older.contains("No status check") && !older.contains("handled a status check"));
+    assert!(older.contains("Disconnect") && !older.contains("unsent status draft"));
+    f.calls(&[
+        Request::Status,
+        Request::Open(focused()),
+        Request::Status,
+        Request::Status,
+    ]);
 }
 
 #[cfg(debug_assertions)]
@@ -506,12 +616,19 @@ fn the_same_route_id_cannot_transfer_active_access_to_a_different_payer(cx: &mut
         p.voice_access(Request::Open(target()), w, cx)
     });
     assert!(tree(cx).contains("Access active"));
+    f.port.borrow().checked.set(Some(true));
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Status, w, cx);
+    });
+    assert!(tree(cx).contains("handled a status check"));
     f.port.borrow_mut().model = catalog(Door::Person, "Another");
     f.page
         .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
     let text = tree(cx);
     assert!(text.contains("Access unknown") && !text.contains("Access active"));
-    f.calls(&[Request::Status, Request::Open(target())]);
+    assert!(text.contains("Disconnect") && !text.contains("handled a status check"));
+    assert!(!text.contains("Open ChatGPT") && !text.contains("unconfirmed"));
+    f.calls(&[Request::Status, Request::Open(target()), Request::Status]);
 }
 
 #[gpui::test]
@@ -523,6 +640,11 @@ fn a_late_click_cannot_open_chatgpt_after_expiry(cx: &mut TestAppContext) {
         p.voice_access(Request::Open(target()), w, cx)
     });
     assert!(tree(cx).contains("Open ChatGPT"));
+    f.port.borrow().checked.set(Some(true));
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Status, w, cx);
+    });
+    assert!(tree(cx).contains("handled a status check"));
     f.page.update_in(cx, |p, w, cx| {
         let State::Known(status) = &mut p.chatgpt.state else {
             panic!("missing grant")
@@ -530,6 +652,19 @@ fn a_late_click_cannot_open_chatgpt_after_expiry(cx: &mut TestAppContext) {
         status.grant.as_mut().unwrap().expires = SystemTime::UNIX_EPOCH;
         p.open_chatgpt(w, cx);
     });
-    assert!(!tree(cx).contains("Open ChatGPT"));
+    let expired = tree(cx);
+    assert!(expired.contains("Access expired") && expired.contains("Disconnect"));
+    assert!(!expired.contains("Open ChatGPT") && !expired.contains("handled a status check"));
+    assert!(!expired.contains("No status check") && !expired.contains("unconfirmed"));
     assert_eq!(f.port.borrow().launches.get(), 0);
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Close, w, cx);
+    });
+    assert!(tree(cx).contains("Access off"));
+    f.calls(&[
+        Request::Status,
+        Request::Open(target()),
+        Request::Status,
+        Request::Close,
+    ]);
 }

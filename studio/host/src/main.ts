@@ -9,9 +9,10 @@
  *   bun src/main.ts status                tells whether the host runs and what it recorded last
  *   bun src/main.ts stop                  ends the host and keeps all work
  *
- * Access for ChatGPT voice, which CHATGPT.md explains. The first four print one line of JSON.
+ * Access for ChatGPT voice, which CHATGPT.md explains. The first five print one line of JSON.
  *
  *   bun src/main.ts voice-status                    tells whether it is open, for what and until when
+ *   bun src/main.ts voice-inspect                   adds whether a task status was read through it
  *   bun src/main.ts voice-open REPO MODEL BASE      opens it for one repository, model and commit
  *   bun src/main.ts voice-focus REPO MODEL BASE TASK REVISION
  *                                                   opens it for one task there and nothing else
@@ -19,7 +20,8 @@
  *   bun src/main.ts voice-mcp                       connects ChatGPT over standard input and output
  *
  * `--home PATH` selects another private folder. Exit codes are 0 for success, 1 for a problem that the
- * message explains and 2 for a wrong command.
+ * message explains and 2 for a wrong command. `voice-inspect` also ends with 2 if the running host is too old for
+ * it, so a caller sees the same code whichever side is older and can ask `voice-status` instead.
  */
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
@@ -61,6 +63,7 @@ const USAGE = `Usage: ${PROGRAM} <command> [--home PATH]
 
 ChatGPT voice, explained in CHATGPT.md
   voice-status       print whether access is open, and the command that registers Studio once
+  voice-inspect      print the same, and whether a task status was read through this access
   voice-open REPO MODEL BASE
                      let ChatGPT start, follow up and stop tasks there for up to 60 minutes
   voice-focus REPO MODEL BASE TASK REVISION
@@ -152,10 +155,10 @@ async function voiceHome(home: string): Promise<string> {
 /** Prints one line for the native app. Only the person runs its `connect`, once, and nothing here ever does. */
 async function voice(home: string, ...words: readonly string[]): Promise<void> {
   const folder = await voiceHome(home)
-  const { active, base, expiresAt, focus, model, repository } = await askVoice(folder, ...words)
+  const { active, base, expiresAt, focus, model, repository, statusChecked } = await askVoice(folder, ...words)
   const register = registration(process.execPath, ENTRY, folder)
-  // Without a focus the line has no such key at all.
-  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register, focus }))
+  // Without a focus the line has no such key at all. The same holds for `statusChecked` outside `voice-inspect`.
+  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register, focus, statusChecked }))
 }
 
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
@@ -282,6 +285,7 @@ async function main(): Promise<number> {
       case "status": await status(home); break
       case "stop": await stop(home); break
       case "voice-status": await voice(home, "status"); break
+      case "voice-inspect": await voice(home, "inspect"); break
       case "voice-open": await voice(home, "open", ...words.slice(1)); break
       case "voice-focus": await voice(home, "focus", ...words.slice(1)); break
       case "voice-close": await voice(home, "close"); break
@@ -296,7 +300,7 @@ async function main(): Promise<number> {
       error instanceof VoiceError
     process.stderr.write(`${known ? error.message : "Studio stopped because of an unexpected problem."}\n`)
     if (!known && process.env.STUDIO_DEBUG === "1") console.error(error)
-    return 1
+    return error instanceof VoiceError && error.code === "not_inspectable" ? 2 : 1
   }
 }
 

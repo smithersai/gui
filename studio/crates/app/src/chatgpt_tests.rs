@@ -55,7 +55,13 @@ fn on() -> Value {
 
 fn answer(request: &Request, body: &Value) -> Option<Status> {
     let now = UNIX_EPOCH + Duration::from_millis(NOW);
-    decode(&host(), request, body.to_string().as_bytes(), now)
+    decode(&host(), request, false, body.to_string().as_bytes(), now)
+}
+
+fn inspected(body: &Value) -> Option<Status> {
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    let bytes = body.to_string();
+    decode(&host(), &Request::Status, true, bytes.as_bytes(), now)
 }
 
 #[test]
@@ -150,7 +156,44 @@ fn no_ambiguous_status_or_untrusted_clipboard_text() {
     row["model"] = "extra".into();
     assert!(answer(&Request::Status, &row).is_none());
     let extra = format!("{}\n{}", off(), on());
-    assert!(decode(&host(), &Request::Status, extra.as_bytes(), UNIX_EPOCH).is_none());
+    let bytes = extra.as_bytes();
+    assert!(decode(&host(), &Request::Status, false, bytes, UNIX_EPOCH).is_none());
+}
+
+#[test]
+fn only_an_inspection_of_active_access_reports_a_status_check() {
+    let open = Request::Open(target());
+    for request in [&open, &Request::Status] {
+        let grant = answer(request, &on()).unwrap().grant.unwrap();
+        assert_eq!(grant.status_checked, None);
+    }
+    assert!(inspected(&off()).unwrap().grant.is_none());
+    for checked in [true, false] {
+        let mut row = on();
+        row["statusChecked"] = checked.into();
+        let grant = inspected(&row).unwrap().grant.unwrap();
+        assert_eq!(grant.status_checked, Some(checked));
+        assert_eq!(grant.target, target());
+        for request in [&open, &Request::Status, &Request::Close] {
+            assert!(answer(request, &row).is_none());
+        }
+        row["expiresAt"] = NOW.into();
+        assert!(inspected(&row).is_none());
+        let mut row = off();
+        row["statusChecked"] = checked.into();
+        assert!(inspected(&row).is_none());
+        assert!(answer(&Request::Close, &row).is_none());
+    }
+    assert!(inspected(&on()).is_none());
+    for invalid in [Value::Null, json!("true"), json!(1), json!([true])] {
+        let mut row = on();
+        row["statusChecked"] = invalid;
+        assert!(inspected(&row).is_none(), "{row}");
+    }
+    let twice = r#"{"statusChecked":true,"statusChecked":false,"#;
+    let twice = on().to_string().replacen('{', twice, 1);
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    assert!(decode(&host(), &Request::Status, true, twice.as_bytes(), now).is_none());
 }
 
 #[test]
@@ -180,7 +223,7 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
     ).into();
     fs::write(home.join("reply"), row.to_string()).unwrap();
     for (request, name) in [
-        (Request::Status, "voice-status"),
+        (Request::Status, "voice-inspect"),
         (Request::Close, "voice-close"),
     ] {
         assert!(run(&host, &request, LIMIT).unwrap().grant.is_none());
@@ -217,12 +260,122 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
 }
 
 #[test]
+fn falls_back_to_plain_status_only_when_inspection_is_unsupported() {
+    let folder = Folder::new();
+    let home = &folder.0;
+    let body = r#"
+        for home in "$@"; do :; done
+        echo "$5" >> "$home/calls"
+        if [ "$5" = voice-status ]; then
+            if [ -e "$home/refuse" ]; then exit 2; fi
+            if [ -e "$home/slow" ]; then /bin/sleep 0.3; fi
+            exec /bin/cat "$home/status"
+        fi
+        . "$home/script"
+    "#;
+    let bun = folder.program("bun", body);
+    let mut row = on();
+    row["connect"] = format!(
+        "codex mcp add smithers-studio -- '{}' --cwd=/ --no-env-file --no-install /entry.js voice-mcp --home '{}'",
+        bun.display(),
+        home.display()
+    )
+    .into();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    row["expiresAt"] = (now.as_millis() as u64 + 1_800_000).into();
+    fs::write(home.join("status"), row.to_string()).unwrap();
+    let host = Host {
+        home: home.clone(),
+        program: Some(Program {
+            bun,
+            entry: "/entry.js".into(),
+        }),
+    };
+    let ask = |request: &Request, script: &str, limit: Duration| {
+        fs::write(home.join("script"), script).unwrap();
+        fs::write(home.join("calls"), "").unwrap();
+        let status = run(&host, request, limit);
+        (status, fs::read_to_string(home.join("calls")).unwrap())
+    };
+
+    // An old command line and an old running host look the same. Only the code counts, so
+    // the message can say anything and be longer than a pipe holds.
+    let old = "echo Usage >&2; exit 2";
+    let noisy = "/usr/bin/head -c 200000 /dev/zero >&2; exit 2";
+    for script in [old, noisy, "exit 2"] {
+        let (status, calls) = ask(&Request::Status, script, LIMIT);
+        let grant = status.unwrap().grant.unwrap();
+        assert_eq!(grant.target, target());
+        assert_eq!(grant.status_checked, None);
+        assert_eq!(calls, "voice-inspect\nvoice-status\n");
+    }
+    // An earlier command line said this for an old host. The words never decide.
+    let words = "echo 'Name a repository, a model and the full base commit exactly as Studio lists them.' >&2; exit 1";
+    for script in [
+        words,
+        "exit 1",
+        "echo 'Studio did not confirm this.' >&2; exit 1",
+        "echo Usage >&2; exit 1",
+        "exit 3",
+        "kill -9 $$",
+        "exit 0",
+        "echo '{}'",
+        r"printf '{\377'",
+        "echo '{}'; exit 2",
+        "echo; exit 2",
+        // Active access without the required field.
+        r#"/bin/cat "$home/status""#,
+    ] {
+        let (status, calls) = ask(&Request::Status, script, LIMIT);
+        assert!(status.is_none(), "{script}");
+        assert_eq!(calls, "voice-inspect\n", "{script}");
+    }
+    for (request, name) in [
+        (Request::Open(target()), "voice-open\n"),
+        (Request::Open(focused()), "voice-focus\n"),
+        (Request::Close, "voice-close\n"),
+    ] {
+        for script in [old, words] {
+            let (status, calls) = ask(&request, script, LIMIT);
+            assert!(status.is_none());
+            assert_eq!(calls, name);
+        }
+    }
+    let short = Duration::from_millis(150);
+    let (status, calls) = ask(&Request::Status, "exec /bin/sleep 20", short);
+    assert!(status.is_none());
+    assert!(!calls.contains("voice-status"));
+    // Each command fits this limit alone. Together they do not.
+    fs::write(home.join("slow"), "").unwrap();
+    let script = "/bin/sleep 0.3; exit 2";
+    let (status, _) = ask(&Request::Status, script, Duration::from_millis(500));
+    assert!(status.is_none());
+    // The older question is asked once, even if it is refused with the same code.
+    fs::write(home.join("refuse"), "").unwrap();
+    let (status, calls) = ask(&Request::Status, old, LIMIT);
+    assert!(status.is_none());
+    assert_eq!(calls, "voice-inspect\nvoice-status\n");
+}
+
+#[test]
+fn only_opening_access_outlasts_the_host_control_deadline() {
+    let control = Duration::from_secs(20);
+    for target in [target(), focused()] {
+        assert!(limit(&Request::Open(target)) > control);
+    }
+    for request in [Request::Status, Request::Close] {
+        assert_eq!(limit(&request), LIMIT);
+        assert!(limit(&request) < control);
+    }
+}
+
+#[test]
 fn bounds_the_read_and_the_wait_after_eof() {
     let folder = Folder::new();
     for (name, script) in [
         ("silent", "exec /bin/sleep 20"),
-        ("closed", "exec 1>&-; exec /bin/sleep 20"),
-        ("too-much", "exec /usr/bin/yes"),
+        ("closed", "exec 1>&- 2>&-; exec /bin/sleep 20"),
+        ("endless", "exec /usr/bin/yes"),
     ] {
         let host = Host {
             home: folder.0.clone(),
@@ -235,6 +388,35 @@ fn bounds_the_read_and_the_wait_after_eof() {
         assert!(run(&host, &Request::Status, Duration::from_millis(150)).is_none());
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+}
+
+#[test]
+fn too_much_output_ends_and_reaps_the_program_before_the_deadline() {
+    let folder = Folder::new();
+    let script = r#"
+        for home in "$@"; do :; done
+        echo $$ > "$home/pid"
+        /usr/bin/head -c 40000 /dev/zero
+        exec /bin/sleep 20
+    "#;
+    let host = Host {
+        home: folder.0.clone(),
+        program: Some(Program {
+            bun: folder.program("bun", script),
+            entry: "/entry.ts".into(),
+        }),
+    };
+    let start = Instant::now();
+    assert!(run(&host, &Request::Status, LIMIT).is_none());
+    assert!(start.elapsed() < LIMIT);
+    // A process that was killed but not reaped would still accept this signal.
+    let pid = fs::read_to_string(folder.0.join("pid")).unwrap();
+    let probe = Command::new("/bin/sh")
+        .args(["-c", r#"kill -0 "$0""#, pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!probe.success());
 }
 
 #[test]
@@ -268,15 +450,17 @@ fn the_registration_may_resolve_bun_and_home_links_but_cannot_switch_installatio
 }
 
 #[test]
-fn opening_chatgpt_only_targets_the_desktop_bundle() {
+fn opening_chatgpt_only_passes_the_fixed_draft_to_the_desktop_bundle() {
     // Inspect the invocation without starting Launch Services or opening a real app.
     let command = desktop_command();
     assert_eq!(command.get_program().to_str(), Some("/usr/bin/open"));
+    let draft = "Use only Smithers Studio to check task status. Tell me what needs my attention. Do not change anything.";
+    let link = format!("codex://threads/new?prompt={}", draft.replace(' ', "%20"));
     assert_eq!(
         command
             .get_args()
             .map(|s| s.to_str().unwrap())
             .collect::<Vec<_>>(),
-        ["-b", "com.openai.codex"]
+        ["-b", "com.openai.codex", link.as_str()]
     );
 }
