@@ -34,11 +34,11 @@
  */
 import { Principal } from "@smthrs/app-core"
 import { Database } from "bun:sqlite"
-import { execFile, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import {
-  type FSWatcher, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync,
-  unlinkSync, watch, writeFileSync
+  type FSWatcher, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync,
+  watch, writeFileSync
 } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
 import { isAbsolute, join } from "node:path"
@@ -53,6 +53,7 @@ import {
 } from "./enact.ts"
 import { type Apply, EvidenceStore } from "./evidence.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
+import { findGit } from "./git-program.ts"
 import { openHistory } from "./history.ts"
 import { LAYOUT_CAPABILITY } from "./layout.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
@@ -65,8 +66,7 @@ import type { Row } from "./wire.ts"
 import { createClaudeMaxWorker, type TextWorker } from "./worker.ts"
 import { openWorkspace, type Workspace } from "./workspace.ts"
 
-/** Apple's launcher. It finds the real program again on every call, which more than doubles the time. */
-export const GIT = "/usr/bin/git"
+export { GIT } from "./git-program.ts"
 export const SESSION_FILE = "session.json"
 const OWNER = "owner"
 const PERSON_ACTOR = "you"
@@ -240,22 +240,6 @@ function grantOf({ author, checks, models, repositories, reviewer }: Settings): 
     author, requirements,
     repos: repositories.map(({ create, files, folders, id, path }) => ({ id, project: path, files, create, folders })),
     routes: models.map(({ alternates, role, route }) => ({ role, route, alternates }))
-  }
-}
-
-/** The program behind Apple's launcher, or the launcher itself when there is no safe answer. */
-export async function findGit(): Promise<string> {
-  const found = await new Promise<string>((done) => {
-    execFile("/usr/bin/xcrun", ["--find", "git"], { timeout: 10_000, encoding: "utf8" }, (error, out) =>
-      done(error === null ? out.trim() : ""))
-  })
-  try {
-    const path = realpathSync(found)
-    const { mode, uid } = statSync(path)
-    // Only a program that this user cannot replace stands in for the system's own.
-    return uid === 0 && (mode & 0o022) === 0 && (mode & 0o111) !== 0 ? path : GIT
-  } catch {
-    return GIT
   }
 }
 
