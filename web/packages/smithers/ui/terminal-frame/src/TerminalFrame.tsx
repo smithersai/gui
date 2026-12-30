@@ -2,7 +2,7 @@
 import { newNonce, themeRegistry, useNearScreen, useResolvedPalette } from "@smthrs/ui";
 import { cn } from "@smthrs/ui-css";
 import { ViewCsp } from "@smthrs/views";
-import { type ComponentProps, type Ref, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { type ComponentProps, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { terminalFrameCss } from "./frameCss";
 import {
   acceptsInitialize,
@@ -57,6 +57,10 @@ export type TerminalFrameProps = Omit<ComponentProps<"div">, "children" | "title
 
 const encoder = new TextEncoder();
 
+const sendFocus = (port: MessagePort) => {
+  port.postMessage({ jsonrpc: "2.0", method: "terminal/focus", params: {} });
+};
+
 const openLink = (url: string) => {
   globalThis.open(url, "_blank", "noopener,noreferrer");
 };
@@ -106,33 +110,39 @@ export function TerminalFrame({
   const frame = useRef<HTMLIFrameElement>(null);
   const colors = themeRegistry[useResolvedPalette()].terminal[theme];
   const options = useMemo(() => ({ theme, colors, readOnly, screenReaderMode }), [theme, colors, readOnly, screenReaderMode]);
-  const latest = useRef({ options, stream, onInput, onResize, onKey, onLink });
-  latest.current = { options, stream, onInput, onResize, onKey, onLink };
-  const port = useRef<MessagePort | undefined>(undefined);
+  const connection = useRef<{ source: Window; nonce: string; port: MessagePort } | null>(null);
+  const pendingFocus = useRef<Window | null>(null);
 
   // A fresh connection for each document, including a replacement runtime.
   const nonce = useMemo(() => (visible ? newNonce() : ""), [visible, runtime]);
+  // Seed each new document with this render's theme. Later changes travel over the port.
   const srcDoc = useMemo(
     () =>
       visible
-        ? ViewCsp.frameDocument({ runtime, nonce, theme: latest.current.options.theme, styles: terminalFrameCss })
+        ? ViewCsp.frameDocument({ runtime, nonce, theme, styles: terminalFrameCss })
         : undefined,
     [visible, runtime, nonce],
   );
 
+  // A suspended render must not change the mounted terminal's input policy or callbacks.
+  const latest = useRef({ nonce, options, stream, onInput, onResize, onKey, onLink });
+  useLayoutEffect(() => {
+    if (latest.current.nonce !== nonce) pendingFocus.current = null;
+    latest.current = { nonce, options, stream, onInput, onResize, onKey, onLink };
+  });
+
   useEffect(() => {
     if (!visible) return;
-    let connectedWindow: Window | undefined;
     let teardown: (() => void) | undefined;
     const disconnect = () => {
-      port.current?.close();
-      port.current = undefined;
+      connection.current?.port.close();
+      connection.current = null;
       teardown?.();
       teardown = undefined;
     };
     const route = (raw: unknown) => {
       const message = decodeFrameMessage(raw);
-      if (message === undefined) return;
+      if (message === undefined || latest.current.nonce !== nonce) return;
       const current = latest.current;
       if (message.method === "terminal/input") {
         if (!current.options.readOnly) current.onInput(message.data);
@@ -141,23 +151,26 @@ export function TerminalFrame({
       else if (activated()) (current.onLink ?? openLink)(message.url);
     };
     const onMessage = (event: MessageEvent) => {
+      const target = frame.current;
       const source = event.source;
-      if (source === null || source !== frame.current?.contentWindow || source === connectedWindow) return;
-      if (!acceptsInitialize(event.data, nonce)) return;
+      if (!target || !source || source !== target.contentWindow || source === connection.current?.source) return;
+      if (latest.current.nonce !== nonce || !acceptsInitialize(event.data, nonce)) return;
       // Reinserting an iframe during a DOM reorder creates a new window on the same element.
       // Retire the previous stream before starting the replacement.
       disconnect();
-      connectedWindow = source;
       const channel = new MessageChannel();
       const connected = channel.port1;
-      port.current = connected;
+      connection.current = { source, nonce, port: connected };
       connected.onmessage = (message) => route(message.data);
       source.postMessage({ jsonrpc: "2.0", id: initializeId, result: latest.current.options }, "*", [
         channel.port2,
       ]);
+      const requested = pendingFocus.current;
+      pendingFocus.current = null;
+      if (requested === source && target.ownerDocument.activeElement === target) sendFocus(connected);
       teardown = latest.current.stream({
         output: (data) => {
-          if (port.current !== connected) return;
+          if (connection.current?.port !== connected) return;
           const bytes = transferable(data);
           connected.postMessage({ jsonrpc: "2.0", method: "terminal/output", params: { bytes } }, [bytes.buffer]);
         },
@@ -171,13 +184,19 @@ export function TerminalFrame({
   }, [visible, nonce]);
 
   useEffect(() => {
-    port.current?.postMessage({ jsonrpc: "2.0", method: "terminal/options", params: options });
+    connection.current?.port.postMessage({ jsonrpc: "2.0", method: "terminal/options", params: options });
   }, [options]);
 
   useImperativeHandle(ref, () => ({
     focus: () => {
-      frame.current?.focus();
-      port.current?.postMessage({ jsonrpc: "2.0", method: "terminal/focus", params: {} });
+      const target = frame.current;
+      if (!target) return;
+      target.focus();
+      const source = target.contentWindow;
+      if (!source || target !== frame.current) return;
+      const active = connection.current;
+      if (active?.source === source && active.nonce === latest.current.nonce) sendFocus(active.port);
+      else if (target.ownerDocument.activeElement === target) pendingFocus.current = source;
     },
   }), []);
 
@@ -196,6 +215,7 @@ export function TerminalFrame({
           sandbox={ViewCsp.sandbox}
           referrerPolicy="no-referrer"
           srcDoc={srcDoc}
+          onBlur={() => { pendingFocus.current = null; }}
           style={{ display: "block", width: "100%", height: "100%", border: 0 }}
         />
       )}

@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { Annotation, type ChangeSet, Compartment, EditorState, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
+import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
+import { Annotation, ChangeSet, Compartment, EditorState, MapMode, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, EditorView, keymap, lineNumbers, WidgetType } from "@codemirror/view";
 import { type Collaborator, type FieldSelection, personLane } from "@smthrs/ui";
 import { useLayoutEffect, useRef } from "react";
@@ -11,7 +11,7 @@ import { useLayoutEffect, useRef } from "react";
  * edit the person makes comes out through `onChange` with the text it was
  * made on (`base`), so the host can merge it with edits that arrived
  * meanwhile. A `value` that changes from outside, someone else's typing,
- * goes in as one change that CodeMirror maps the person's selection and
+ * goes in as one transaction that CodeMirror maps the person's selection and
  * scroll through, and never comes back out as an edit. Everyone else's
  * carets and selections show in their colors, flagged with their names, as
  * `ChatComposer`'s do, with `@smthrs/ui`'s styles on the page.
@@ -94,6 +94,70 @@ const theme = EditorView.theme({
   ".cm-gutters": { backgroundColor: "transparent", borderRight: "1px solid var(--border, #e5e0d6)", color: "var(--text-faint, #8a8579)" },
 });
 
+// History stores normalized text. Remember only the spellings of removed breaks.
+// When CodeMirror groups edits it maps the new inverse through the previous
+// ChangeSet. Peer ChangeDescs move the insertions but preserve their order.
+const restoreBreak = StateEffect.define<{ at: number; text: string; before?: number }>({
+  map(value, mapping) {
+    if (!(mapping instanceof ChangeSet)) return value;
+    // Drop breaks canceled by the group. Count the earlier inverse's inserted
+    // breaks preceding this one, even if a peer has moved the whole group.
+    if (mapping.mapPos(value.at, 1, MapMode.TrackAfter) === null) return undefined;
+    let before = 0;
+    mapping.iterChanges((_from, to, _fromB, _toB, inserted) => {
+      if (to <= value.at) before += inserted.lines - 1;
+    });
+    return { ...value, before };
+  },
+});
+
+// Joining a lone CR and LF expands the CR to CRLF. Track that boundary too.
+const restoreCR = StateEffect.define<number>({
+  map: (at, mapping) => {
+    if (mapping instanceof ChangeSet) return at;
+    return at <= mapping.length ? mapping.mapPos(at, -1, MapMode.TrackBefore) ?? undefined : undefined;
+  },
+});
+
+function rememberBreaks(changes: ChangeSet, text: string, inFile: (position: number) => number) {
+  const effects: StateEffect<unknown>[] = [];
+  changes.iterChangedRanges((from, to, fromB) => {
+    const start = inFile(from);
+    // Both deletion and insertion can put a new LF next to a lone CR.
+    // Remember which side originally owned a single character.
+    if (text[start - 1] === "\r") effects.push(restoreCR.of(fromB));
+    if (from === to) return;
+    const end = inFile(to);
+    let extra = 0;
+    for (const match of text.slice(start, end).matchAll(/\r\n?|\n/g)) {
+      effects.push(restoreBreak.of({ at: from + match.index! - extra, text: match[0] }));
+      extra += match[0].length - 1;
+    }
+  });
+  return effects;
+}
+
+function restoredBreaks(effects: readonly StateEffect<unknown>[]) {
+  const breaks: string[] = [];
+  const loneCRs = new Set<number>();
+  // History delivers the newest edit first. Rebuild the stack oldest first
+  // so popping one spelling per inserted break follows document order.
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const effect = effects[i]!;
+    if (effect.is(restoreBreak)) {
+      const { text, before = 0 } = effect.value;
+      breaks.splice(breaks.length - before, 0, text);
+    }
+    if (effect.is(restoreCR)) loneCRs.add(effect.value);
+  }
+  return {
+    loneCRs,
+    insert: (text: Text, separator: string) => breaks.length
+      ? text.toString().replace(/\n/g, () => breaks.pop() ?? separator)
+      : text.sliceString(0, text.length, separator),
+  };
+}
+
 /** CodeMirror counts each line break as one character. The host counts both halves of CRLF. */
 const editorText = (value: string): string => value.replace(/\r\n?/g, "\n");
 
@@ -107,7 +171,9 @@ function sourceOffset(doc: Text, value: string, position: number): number {
 }
 
 /** Apply only the changed ranges so even a file with mixed endings keeps its untouched bytes. */
-function applyEdits(doc: Text, base: string, changes: ChangeSet): string {
+function applyEdits(base: string, { startState, changes, effects }: Transaction): string {
+  const doc = startState.doc;
+  const { loneCRs, insert } = restoredBreaks(effects);
   const lineBreak = base.match(/\r\n?|\n/)?.[0] ?? "\n";
   let next = "";
   let start = 0;
@@ -118,7 +184,8 @@ function applyEdits(doc: Text, base: string, changes: ChangeSet): string {
   }
   changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
     append(base.slice(start, sourceOffset(doc, base, from)));
-    append(inserted.sliceString(0, inserted.length, lineBreak));
+    if (loneCRs.has(from) && next.endsWith("\r\n")) next = next.slice(0, -1);
+    append(insert(inserted, lineBreak));
     start = sourceOffset(doc, base, to);
   });
   append(base.slice(start));
@@ -130,6 +197,47 @@ const selectionIn = (state: EditorState, value: string): FieldSelection => ({
   anchor: sourceOffset(state.doc, value, state.selection.main.anchor),
   head: sourceOffset(state.doc, value, state.selection.main.head),
 });
+
+// The host sends snapshots. Keep unchanged text around the selection out of
+// the replacements so CodeMirror can map both the selection and local Undo.
+function peerChanges(before: string, after: string, selection: FieldSelection) {
+  const changes: Array<{ from: number; to: number; insert: string }> = [];
+  const focus = Math.floor((selection.anchor + selection.head) / 2);
+
+  function compare(from: number, to: number, start: number, end: number, depth: number) {
+    while (from < to && start < end && before[from] === after[start]) {
+      from++;
+      start++;
+    }
+    while (from < to && start < end && before[to - 1] === after[end - 1]) {
+      to--;
+      end--;
+    }
+    if (from === to && start === end) return;
+
+    // Split only on a unique match in both gaps. Three levels give at most
+    // eight edits. Each gap tries up to six samples of at most 32 code units.
+    if (depth < 3 && from < to && start < end) {
+      const oldGap = before.slice(from, to);
+      const newGap = after.slice(start, end);
+      const center = from < focus && focus < to ? focus : Math.floor((from + to) / 2);
+      for (let size = Math.min(32, oldGap.length, newGap.length); size > 0; size = Math.floor(size / 2)) {
+        const offset = Math.max(0, Math.min(oldGap.length - size, center - from - Math.floor(size / 2)));
+        const sample = oldGap.slice(offset, offset + size);
+        const match = newGap.indexOf(sample);
+        if (match < 0 || newGap.lastIndexOf(sample) !== match) continue;
+        if (oldGap.indexOf(sample) !== offset || oldGap.lastIndexOf(sample) !== offset) continue;
+        compare(from, from + offset, start, start + match, depth + 1);
+        compare(from + offset + size, to, start + match + size, end, depth + 1);
+        return;
+      }
+    }
+    changes.push({ from, to, insert: after.slice(start, end) });
+  }
+
+  compare(0, before.length, 0, after.length, 0);
+  return changes;
+}
 
 const editorAttributes = (readOnly: boolean, label: string | undefined) => [
   EditorState.readOnly.of(readOnly),
@@ -167,6 +275,9 @@ export function CodeEditor({
         extensions: [
           lineNumbers(),
           history(),
+          invertedEffects.of(({ startState, changes }) =>
+            rememberBreaks(changes, source.current, (position) => sourceOffset(startState.doc, source.current, position)),
+          ),
           drawSelection(),
           keymap.of([...defaultKeymap, ...historyKeymap]),
           theme,
@@ -176,7 +287,9 @@ export function CodeEditor({
             const typed = update.docChanged && !update.transactions.some((transaction) => transaction.annotation(outside));
             if (typed) {
               const base = source.current;
-              source.current = applyEdits(update.startState.doc, base, update.changes);
+              for (const transaction of update.transactions) {
+                if (transaction.docChanged) source.current = applyEdits(source.current, transaction);
+              }
               latest.current.onChange?.(source.current, {
                 base,
                 selection: selectionIn(update.state, source.current),
@@ -201,14 +314,8 @@ export function CodeEditor({
     const next = editorText(value);
     const now = view.state.doc.toString();
     if (now !== next) {
-      // One change between the common start and end, which CodeMirror maps the selection and scroll through.
-      let from = 0;
-      const shortest = Math.min(now.length, next.length);
-      while (from < shortest && now[from] === next[from]) from++;
-      let end = 0;
-      while (end < shortest - from && now[now.length - 1 - end] === next[next.length - 1 - end]) end++;
       view.dispatch({
-        changes: { from, to: now.length - end, insert: next.slice(from, next.length - end) },
+        changes: peerChanges(now, next, view.state.selection.main),
         annotations: [outside.of(true), Transaction.addToHistory.of(false)],
       });
     }
