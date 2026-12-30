@@ -1109,6 +1109,52 @@ test("the reasons of a weaker pass come from the sealed change and the exact com
   expect((await direct(f, { grant, evidence })).enactment.limits(weaker)).toEqual(edited)
 })
 
+test("the files of a change are counted against its base from the sealed list alone, or not at all", async () => {
+  const f = await fixture()
+  const { enactment, evidence, run } = await direct(f)
+  /** The task as it is once a real attempt was sealed. */
+  const sealed = async (changes: Partial<Attempt>): Promise<Task & { candidate: Candidate }> => {
+    const launch = attemptOf(f, changes)
+    const { base, repo, revision, route, seed, task, text } = launch
+    return {
+      id: task, rev: 1, at: 0, revision, updated: revision, text, branch: "smithers/fixture", seed,
+      plan: { repo, base, route: { id: route, provider: "anthropic" }, requirements: [] },
+      stopRequested: false, problem: null, note: null, runs: [], candidate: candidateOf(await run(launch)), proofs: [],
+      decision: null, applied: null
+    }
+  }
+  const TESTED = "append src/slug.test.ts export const tested = true"
+  const first = await sealed({ text: TESTED })
+  // This revision says one new thing, and its change still holds the file from before.
+  const second = await sealed({ task: first.id, revision: 2, seed: first.candidate.digest, text: `${TESTED}\n${TEXT}` })
+  const reads = spyOn(evidence, "read")
+  for (const [task, counts] of [
+    [first, { added: 1, modified: 0, deleted: 0 }], [second, { added: 1, modified: 1, deleted: 0 }]
+  ] as const) {
+    reads.mockClear()
+    expect(enactment.fileCounts(task)).toEqual(counts)
+    // The list of files is the only text that is opened. The diff stays closed.
+    expect(reads.mock.calls).toEqual([[task.candidate.files]])
+  }
+  reads.mockClear()
+  expect(enactment.fileCounts({ ...second, candidate: null })).toBeNull()
+  expect(reads).not.toHaveBeenCalled()
+
+  const { candidate, plan } = second
+  const broken: ReadonlyArray<readonly [changes: Partial<Task>, code: string]> = [
+    [{ id: "elsewhere" }, "candidate_missing"], [{ candidate: { ...candidate, digest: hex("0") } }, "candidate_missing"],
+    [{ plan: { ...plan, base: hex("0").slice(24) } }, "candidate_missing"], [{ plan: { ...plan, repo: "meadow" } }, "not_granted"],
+    // The change of an earlier revision, and one of this revision with something else beside it
+    [{ candidate: first.candidate }, "candidate_mismatch"], [{ revision: 3 }, "candidate_mismatch"],
+    [{ candidate: { ...candidate, tree: f.base } }, "candidate_mismatch"],
+    [{ candidate: { ...candidate, files: first.candidate.files } }, "candidate_mismatch"]
+  ]
+  for (const [changes, code] of broken) expect(() => enactment.fileCounts({ ...second, ...changes })).toThrow(code)
+
+  // A host that opens the same state later counts the same.
+  expect((await direct(f, { evidence })).enactment.fileCounts(second)).toEqual({ added: 1, modified: 1, deleted: 0 })
+})
+
 test("stop refuses a late answer and holds a lost one as unknown", async () => {
   const f = await fixture()
   const app = await openApp(f)

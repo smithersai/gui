@@ -46,6 +46,7 @@ Other clients ask for the same command and arguments in their MCP settings. If y
 - Every tool is limited to one repository, its commit at the time of connecting, and one model. This includes tasks that you started there yourself. After you commit, reconnect the client.
 - No tool can approve a branch, whatever anyone says in the conversation. You do that in Studio.
 - No word in `may` lets an agent suggest a view of a task. `task__suggest_view` exists only in [ChatGPT access to one task](CHATGPT.md#ask-for-another-view).
+- No word in `may` tells an agent how many files a change touches. That too comes only with [ChatGPT access to one task](CHATGPT.md#ask-how-many-files-changed).
 - Give `text` only if the client should read requests back. What a tool returns goes to the provider of your client. Without `text`, that still includes the branch name, which holds words of the request.
 - Access ends `hours` after the host started. To end it sooner, remove the agent and restart the host. Accepted work continues, and you can stop it in Studio.
 

@@ -1953,6 +1953,126 @@ test("a weaker pass names its exact reason only where the host is certain, and i
   expect(asked).toEqual([row.id]);
 });
 
+test("only the task in focus has its files counted, once per answer and only in the revision that was named", async () => {
+  const app = await open();
+  app.start();
+  const scope = { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH };
+  for (const req of ["mine", "beside"]) await app.person(req, "task.start", scope);
+  await app.idle();
+  const [row, beside] = app.tasks();
+  if (row === undefined || beside === undefined) throw new Error("expected two tasks");
+  const focus = row.id;
+  const task = `${focus}@1`;
+
+  const asked: string[] = [];
+  const fileCounts = ({ id, revision }: Task) => {
+    asked.push(`${id}@${revision}`);
+    // More than it should ever hand over
+    return Object.assign({ added: 1, modified: 3, deleted: 0 }, { paths: ["src/private.ts"] });
+  };
+  const changedFiles = { total: 4, added: 1, modified: 3, deleted: 0 };
+  const [plain] = (await (await attach(app, { may: [], focus })).call("task__status")).tasks;
+  expect(plain).toMatchObject({ task, phase: "review", candidate: CANDIDATE.digest });
+  expect(plain).not.toHaveProperty("changedFiles");
+
+  // One new field with four numbers, whichever call asks. Everything else stays as it was.
+  const link = await attach(app, { may: [], focus }, { fileCounts });
+  const calls = [["task__status", {}], ["task__status", { task }], ["task__wait", { task }]] as const;
+  for (const [name, args] of calls) {
+    expect((await link.call(name, args)).tasks).toEqual([{ ...plain, changedFiles }]);
+    expect(asked.splice(0)).toEqual([task]);
+  }
+
+  // No permission brings a count to wider access, and a focus has none for a task that it does not reach.
+  const wide = await attach(app, { may: [...PERMISSIONS] }, { fileCounts });
+  expect((await wide.call("task__status")).tasks).toHaveLength(2);
+  for (const [name, args] of calls) {
+    for (const found of (await wide.call(name, args)).tasks) expect(found).not.toHaveProperty("changedFiles");
+  }
+  for (const name of ["task__status", "task__wait"]) {
+    expect(await link.call(name, { task: `${beside.id}@1` })).toMatchObject({ code: "not_found" });
+  }
+  expect(asked).toEqual([]);
+
+  const read = async (found: TaskRow, name: string, args: object): Promise<any> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: found }] }), GRANT);
+    return (await (await attach(app, { may: [], focus }, { fileCounts, tasks })).call(name, args)).tasks[0];
+  };
+  // The task moved on. A call that still speaks of another revision gets the status as before and no count.
+  const moved = taskRow({ ...row, revision: 2, updated: 2 });
+  const current = `${focus}@2`;
+  for (const name of ["task__status", "task__wait"]) {
+    for (const other of [task, `${focus}@3`]) {
+      const found = await read(moved, name, { task: other });
+      expect(found.task).toBe(current);
+      expect(found).not.toHaveProperty("changedFiles");
+    }
+    expect(asked).toEqual([]);
+    expect(await read(moved, name, { task: current })).toMatchObject({ task: current, changedFiles });
+    expect(asked.splice(0)).toEqual([current]);
+  }
+  const empty = await read(taskRow({ ...row, candidate: null, proofs: [] }), "task__status", {});
+  expect(empty).toMatchObject({ task, phase: "failed", candidate: null });
+  expect(empty).not.toHaveProperty("changedFiles");
+  expect(asked).toEqual([]);
+
+  // A wait looks at its task many times and counts once, right before it answers.
+  const checking = taskRow({
+    ...row,
+    runs: [{
+      id: "run-1", flow: "check", revision: 1, candidate: CANDIDATE.digest, ref: "unit", status: "requested", withdrawn: false, at: NOW,
+    }],
+  });
+  let looks = 0;
+  const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: ++looks < 6 ? checking : row }] }), GRANT);
+  const waited = await (await attach(app, { may: [], focus }, { fileCounts, tasks })).call("task__wait", { task });
+  expect(waited.tasks).toEqual([{ ...plain, changedFiles }]);
+  expect(looks).toBeGreaterThanOrEqual(6);
+  expect(asked).toEqual([task]);
+
+  // A model has only this text to learn what the numbers mean, and it is there only where they can appear.
+  const rules = async (from: typeof link): Promise<string[]> =>
+    (await from.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools
+      .map(({ description }: { description: string }) => description);
+  const [status, wait, ...others] = await rules(link);
+  for (const rule of [
+    "compared with the base, across all revisions", "does not say that the change is correct", "never guess it",
+  ]) for (const text of [status, wait]) expect(text).toContain(rule);
+  for (const text of [...others, ...(await rules(wide))]) expect(text).not.toContain("changedFiles");
+});
+
+test("counts that cannot be read or make no sense are left out, and the status stays as it is", async () => {
+  const app = await open();
+  app.start();
+  await app.person("start", "task.start", { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await app.idle();
+  const focus = app.tasks()[0]?.id ?? "";
+  const task = `${focus}@1`;
+  const [plain] = (await (await attach(app, { may: [], focus })).call("task__status")).tasks;
+  expect(plain).toMatchObject({ task, phase: "review" });
+
+  type Counter = NonNullable<AttachmentOptions["fileCounts"]>;
+  type Case = readonly [fileCounts: Counter, faults: string[]];
+  const numbers = [
+    [0, 0, 0], [-1, 2, 0], [0.5, 1, 0], [Number.NaN, 1, 0], [Number.POSITIVE_INFINITY, 1, 0], [Number.MAX_SAFE_INTEGER, 1, 0],
+  ].map(([added = 0, modified = 0, deleted = 0]): Case => [() => ({ added, modified, deleted }), []]);
+  const cases: readonly Case[] = [
+    ...numbers,
+    [() => null, []],
+    [() => JSON.parse('{"added":"src/private.ts","modified":1,"deleted":0}'), []],
+    [() => JSON.parse('{"added":1}'), []],
+    [() => { throw new Error("lost at /private/place"); }, ["attachment/evidence"]],
+  ];
+  for (const [fileCounts, faults] of cases) {
+    const heard: string[] = [];
+    const link = await attach(app, { may: [], focus }, { fileCounts, onFault: (where) => void heard.push(where) });
+    for (const [name, args] of [["task__status", {}], ["task__status", { task }], ["task__wait", { task }]] as const) {
+      expect(await link.call(name, args)).toEqual({ repo: "orchard", base: BASE, route: "opus", tasks: [plain], next: null });
+      expect(heard.splice(0)).toEqual(faults);
+    }
+  }
+});
+
 test("the default check of a real host is reported as a scan and not as a test run", async () => {
   const { base, project, root } = makeProject();
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));

@@ -70,9 +70,11 @@ import {
 } from "./changes.ts"
 import { CodexFailure, type CodexFailureCode } from "./codex.ts"
 import { citedFiles, citedLines, ContextError, type ContextErrorCode, referencesIn } from "./context.ts"
-import { isPlan, type Launch, type Plan, type Task } from "./domain.ts"
+import { type Candidate, isPlan, type Launch, type Plan, type Task } from "./domain.ts"
 import problems from "../../protocol/problems.json" with { type: "json" }
-import { type Apply, type Attempt, EvidenceError, type EvidenceStore, type SealedEvidence } from "./evidence.ts"
+import {
+  type Apply, type Attempt, countFiles, EvidenceError, type EvidenceStore, type FileCounts, type SealedEvidence
+} from "./evidence.ts"
 import type { TerminalReport } from "./flows.ts"
 import { type Candidate as Snapshot, GitError, type GitErrorCode, type GitWorkspaces } from "./git.ts"
 import type { ModelRequest, RequestOutcome } from "./monitor.ts"
@@ -157,6 +159,12 @@ export interface Enactment {
    * reads nothing. It throws when the sealed change is missing or does not match the task.
    */
   readonly limits: (task: Task) => CheckLimits | null
+  /**
+   * How many files the change of a task adds, modifies and deletes compared with its base, or null while there is
+   * no change. It reads the sealed list of changed files once, and neither the diff nor Git. It throws when that
+   * list is missing or does not match the task.
+   */
+  readonly fileCounts: (task: Task) => FileCounts | null
 }
 
 export type EnactErrorCode =
@@ -443,7 +451,18 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     return found
   }
 
-  function limits({ candidate, id, plan, proofs, revision }: Task): CheckLimits | null {
+  /** The sealed change that this task shows now, with exactly the list of files that the task names. */
+  function shown({ id, plan, revision }: Task, { digest, files, tree }: Candidate): SealedEvidence {
+    const found = named(repoFor(plan), { base: plan.base, candidate: digest, revision, task: id, tree })
+    if (found.candidate.files !== files) throw new EnactError("candidate_mismatch")
+    return found
+  }
+
+  const fileCounts = (task: Task): FileCounts | null =>
+    task.candidate === null ? null : countFiles(shown(task, task.candidate).files)
+
+  function limits(task: Task): CheckLimits | null {
+    const { candidate, plan, proofs } = task
     const weaker = proofs.filter(({ verdict }) => verdict === "consistent")
     if (candidate === null || weaker.length === 0) return null
     // Only the exact definition that gave the verdict can explain it. Commands alone belong to a repository.
@@ -454,10 +473,8 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
       return found === undefined || found.command === null ? [] : [found.command]
     })
     if (commands.length < weaker.length) return null
-    const { digest, files, tree } = candidate
-    const found = named(repoFor(plan), { base: plan.base, candidate: digest, revision, task: id, tree })
-    if (found.candidate.files !== files) throw new EnactError("candidate_mismatch")
-    const each = commands.map((command) => limitsOf(found.files, command))
+    const { files } = shown(task, candidate)
+    const each = commands.map((command) => limitsOf(files, command))
     // This rule always has a reason for a weaker pass. Without one, another rule gave the verdict.
     if (each.some(({ edited, partial }) => !edited && !partial)) return null
     return { edited: each.some(({ edited }) => edited), partial: each.some(({ partial }) => partial) }
@@ -635,6 +652,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
 
   return {
     envelope,
+    fileCounts,
     limits,
     resolve: ({ base, repo, route }) => {
       const plan = plans.find((item) => item.repo === repo && item.route.id === route)

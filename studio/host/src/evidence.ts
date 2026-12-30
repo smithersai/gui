@@ -73,6 +73,23 @@ export interface SealedEvidence {
   readonly files: ReadonlyArray<{ readonly change: string; readonly path: string }>
 }
 
+/** How many files a sealed change touches, each counted once against the base. It names none of them. */
+export interface FileCounts {
+  readonly added: number
+  readonly modified: number
+  readonly deleted: number
+}
+
+/** Null when a file changed in any other way. No seal holds such a file today, and leaving it out would be a wrong total. */
+export function countFiles(files: SealedEvidence["files"]): FileCounts | null {
+  const counts = { added: 0, modified: 0, deleted: 0 }
+  for (const { change } of files) {
+    if (change !== "added" && change !== "modified" && change !== "deleted") return null
+    counts[change] += 1
+  }
+  return counts
+}
+
 export type EvidenceErrorCode =
   | "invalid_input"
   | "nested_transaction"

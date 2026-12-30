@@ -1,4 +1,5 @@
 /** Opens voice access the way a person does and uses it the way ChatGPT does. No real account takes part. */
+import { Database } from "bun:sqlite"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { execFileSync, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -13,6 +14,7 @@ import { openStudio, type Studio } from "../src/app.ts"
 import type { FrameClient, SubmitFrame } from "../src/catalog.ts"
 import { type Task, type TaskRow, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
+import { workspaceFile } from "../src/store.ts"
 import { askVoice, registration } from "../src/voice-client.ts"
 import {
   MAX_CONTROL_BYTES, openVoice, VOICE_CONTROL, VOICE_MS, VOICE_PROBLEMS, VOICE_SOCKET, type VoiceOptions
@@ -542,6 +544,96 @@ test("ChatGPT replaces the next step in one call through both kinds of access, a
   const told = [wide.heard(), focused.heard(), readFileSync(join(f.home, "logs/host.jsonl"), "utf8")]
   for (const text of [...told, ...builder.prompts, source]) expect(text).not.toMatch(/const (?:dropped|swapped|extra) = 1/)
   for (const text of told) expect(text).not.toContain("const chosen")
+})
+
+test("a focus tells how many files the whole change touches, after a restart too, and wider access never does", async () => {
+  const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start"] }
+  const f = await desk("home", Date.now, [agent])
+  const studio = await f.open()
+  const scope = ["orchard", "builder", f.base]
+  const mine = await begins(studio, f.base, "builder", "append src/extra.ts export const hidden = 1")
+  const other = await begins(studio, f.base)
+  type Client = Awaited<ReturnType<typeof attach>>
+  const clients: Client[] = []
+  const dial = async (path?: string): Promise<Client> => {
+    const client = await attach(f.home, path)
+    clients.push(client)
+    return client
+  }
+  const [first, second] = [{ task: `${mine}@1` }, { task: `${mine}@2` }] as const
+
+  await askVoice(f.home, "open", ...scope)
+  const wide = await dial()
+  for (const client of [wide, await dial(studio.agents.get("helper"))]) {
+    expect((await client.tool("task__status")).tasks).toHaveLength(2)
+    for (const args of [{}, first]) expect(await client.tool("task__status", args)).toMatchObject({ next: null })
+    expect(await client.tool("task__wait", first)).toMatchObject({ tasks: [{ phase: "review" }] })
+    expect(client.heard()).not.toContain("changedFiles")
+  }
+  await askVoice(f.home, "close")
+  await until(wide.isClosed)
+
+  await askVoice(f.home, "focus", ...scope, mine, "1")
+  const live = await dial()
+  // A new conversation knows no task name yet, so it asks without one.
+  const one = { total: 1, added: 1, modified: 0, deleted: 0 }
+  const [ready] = (await live.tool("task__status")).tasks
+  expect(ready.changedFiles).toEqual(one)
+  for (const name of ["task__status", "task__wait"]) expect((await live.tool(name, first)).tasks).toEqual([ready])
+  expect(await live.tool("task__status", { task: `${other}@1` })).toMatchObject({ code: "not_found" })
+
+  // While the next revision has no change of its own, the count of the one before is not shown for it.
+  const gate = Promise.withResolvers<void>()
+  f.model("builder").reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  expect(await live.tool("task__followup", { key: "voice-key-1", ...first, text: REQUEST })).toEqual({ outcome: "accepted", ...second })
+  const [working] = (await live.tool("task__status")).tasks
+  expect(working).toMatchObject({ ...second, candidate: null })
+  expect(working).not.toHaveProperty("changedFiles")
+  const waiting = live.tool("task__wait", second)
+  gate.resolve()
+  // The follow-up changed one more file. Both count, because the numbers belong to the whole change.
+  const two = { total: 2, added: 1, modified: 1, deleted: 0 }
+  const [done] = (await waiting).tasks
+  expect(done).toMatchObject({ ...second, phase: "review", changedFiles: two })
+  // This call still names the revision before.
+  const { tasks: [late] } = await live.tool("task__status", first)
+  expect(late).toMatchObject({ ...second, phase: "review" })
+  expect(late).not.toHaveProperty("changedFiles")
+
+  // The next host has only what was sealed, and its answer is the same to the last field.
+  await studio.idle()
+  const files = (rowOf(studio, mine) as unknown as TaskRow).candidate?.files ?? ""
+  expect(await studio.close()).toBe(true)
+  const next = await f.open()
+  await askVoice(f.home, "focus", ...scope, mine, "2")
+  expect((await (await dial()).tool("task__status")).tasks).toEqual([done])
+  expect(await next.close()).toBe(true)
+  const log = (): string => readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
+  expect(log()).not.toContain("attachment/evidence")
+
+  // The sealed list is damaged while no host runs. The status loses only its count, and the log names no value.
+  const [id = ""] = readdirSync(join(f.home, "workspaces"))
+  const db = new Database(join(f.home, "workspaces", id, "state", workspaceFile(id)), { readwrite: true, strict: true })
+  try {
+    expect(db.run("UPDATE evidence_blob SET body = CAST('changed' AS BLOB) WHERE digest = ?", [files]).changes).toBe(1)
+  } finally {
+    db.close()
+  }
+  await f.open()
+  await askVoice(f.home, "focus", ...scope, mine, "2")
+  const hurt = await dial()
+  const { changedFiles: _changedFiles, ...rest } = done
+  for (const [name, args] of [["task__status", {}], ["task__wait", second]] as const) {
+    expect((await hurt.tool(name, args)).tasks).toEqual([rest])
+  }
+  expect(log().split("attachment/evidence")).toHaveLength(3)
+
+  // Only numbers ever left. No path, no text and no digest of the list came with them.
+  for (const text of [...clients.map(({ heard }) => heard()), log()]) expect(text).not.toMatch(/src\/|extra|slug|hidden/)
+  for (const { heard } of clients) expect(heard()).not.toContain(files)
 })
 
 test("a focus opens only on the task exactly as it is now and never on the whole repository instead", async () => {

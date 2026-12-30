@@ -482,21 +482,25 @@ impl<P: Port> WorkingPage<P> {
             }),
         )
         .debug_selector(|| "chatgpt-copy".into())
+        .aria_description("Review before running. This can overwrite a smithers-studio entry.")
         .border_color(rgb(EDGE));
         column()
             .flex_none()
             .border_t_1()
             .border_color(rgb(RULE))
-            .pt(px(14.))
+            .pt(px(10.))
             .child(
                 row()
                     .flex_wrap()
                     .justify_between()
                     .child(
                         div()
+                            .id("chatgpt-setup")
+                            .role(Aria::Heading)
+                            .aria_level(2)
+                            .aria_label("One-time setup")
                             .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(16.))
-                            .child(words("One-time setup")),
+                            .child("One-time setup"),
                     )
                     .child(copy),
             )
@@ -550,7 +554,7 @@ impl<P: Port> WorkingPage<P> {
             let hint = if grant.status_checked == Some(true) {
                 "Opens a fresh local chat with an unsent status draft."
             } else {
-                "Opens a fresh local chat with an unsent status draft. Send it or use Voice, then switch back to Studio to refresh the status below."
+                "Opens a fresh local chat with an unsent status draft. Send it or use Voice, then switch back to Studio."
             };
             let label = if opening {
                 "Opening…"
@@ -585,16 +589,16 @@ impl<P: Port> WorkingPage<P> {
         }
         if !desktop || self.chatgpt.open_failed {
             check = check.child(words(
-                "In a new local chat, ask ChatGPT to check task status with Smithers Studio without making changes. Then switch back to Studio.",
+                "In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.” Then switch back to Studio.",
             ));
         }
         check
-            .child(receipt)
-            .child(note(if grant.target.focus.is_some() {
-                "Match the reply to the task above before following up in the same chat."
+            .child(words(if grant.target.focus.is_some() {
+                "Match the reply to the task above. In the same chat, ask “What changed?” or give the next step."
             } else {
-                "Check the repository and task in the reply before following up in the same chat."
+                "Check the repository and task in the reply. Keep using the same chat to start or steer work."
             }))
+            .child(receipt)
     }
 
     pub(super) fn chatgpt_sheet(&self, model: &Model, cx: &Cx<P>) -> Div {
@@ -712,13 +716,19 @@ impl<P: Port> WorkingPage<P> {
                         .pt(px(14.))
                 });
                 let permissions = permissions
+                    .debug_selector(|| "chatgpt-permissions".into())
                     .child(words(if target.focus.is_some() {
                         "Any local client can see task status and branch names, wait, follow up or stop this task. It can’t start new tasks or access other tasks."
                     } else {
                         "Any local client can see task status and branch names, start work, wait, follow up on or stop any matching task."
                     }))
+                    .when(target.focus.is_some(), |s| {
+                        s.child(note(
+                            "Status can include file counts for a finished change. It excludes paths and source code from the diff.",
+                        ))
+                    })
                     .child(note(if model.supports_queue() {
-                        "Clients can queue or remove follow-ups. On supported hosts, they can also replace a queued message while the task runs. Disconnecting leaves running and queued work in place."
+                        "Clients can queue or remove follow-ups. Some hosts let them replace one while work runs. Disconnecting leaves running and queued work in place."
                     } else {
                         "Running tasks continue after you disconnect."
                     }))
@@ -737,23 +747,27 @@ impl<P: Port> WorkingPage<P> {
         }
         if grant.is_none() && matches!(self.chatgpt.state, State::Known(_)) {
             if let Some(target) = target.cloned() {
-                access = access.child(
-                    row().child(primary(
-                        control(
-                            "chatgpt-allow",
-                            if target.focus.is_some() {
-                                "Allow this task for 1 hour"
-                            } else {
-                                "Allow for 1 hour"
-                            },
-                            true,
-                            cx.listener(move |page, _, w, cx| {
-                                page.voice_access(Request::Open(target.clone()), w, cx);
-                            }),
-                        )
-                        .debug_selector(|| "chatgpt-allow".into()),
+                let allow = primary(
+                    control(
+                        "chatgpt-allow",
+                        if target.focus.is_some() {
+                            "Allow this task for 1 hour"
+                        } else {
+                            "Allow for 1 hour"
+                        },
                         true,
-                    )),
+                        cx.listener(move |page, _, w, cx| {
+                            page.voice_access(Request::Open(target.clone()), w, cx);
+                        }),
+                    )
+                    .debug_selector(|| "chatgpt-allow".into()),
+                    true,
+                );
+                access = access.child(
+                    row()
+                        .flex_wrap()
+                        .child(allow)
+                        .child(note("First time? Set up below.")),
                 );
             } else {
                 let message = if self
@@ -769,12 +783,13 @@ impl<P: Port> WorkingPage<P> {
                 access = access.child(note(message).text_color(rgb(GOLD)));
             }
         }
-        let body = column().gap(px(18.)).flex_none();
-        match &self.chatgpt.state {
-            State::Known(_) if grant.is_none() => body.child(self.registration(cx)).child(access),
-            State::Known(_) => body.child(access).child(self.registration(cx)),
-            _ => body.child(access),
-        }
+        column()
+            .gap(px(16.))
+            .flex_none()
+            .child(access)
+            .when(matches!(self.chatgpt.state, State::Known(_)), |body| {
+                body.child(self.registration(cx))
+            })
     }
 }
 

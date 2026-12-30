@@ -68,6 +68,10 @@ If the host is not running, `voice-mcp` ends with the next step on standard erro
 
 A problem prints one line to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
 
+### If status works but a task does not start
+
+Check the local ChatGPT conversation for a request to approve the action. A client can read status while its approval rules prevent it from starting a worker. Review the project and request before approving. If the answer got lost, ask for the current status and check the task in Studio before trying again.
+
 ### See whether a status check reached Studio
 
 `voice-inspect` prints the line of `voice-status` and adds `statusChecked` while access is open. It becomes `true` once Studio has answered a valid `task__status` call through this access, even if the list of tasks was empty.
@@ -101,6 +105,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
 - ChatGPT can read, wait for, follow up and stop this task. It can queue one message for it, and replace or discard that message. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
+- ChatGPT can say [how many files the change touches](#ask-how-many-files-changed). Only access to one task tells it that.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
 ## What ChatGPT can do
@@ -124,7 +129,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.
 - It has no tool that reads the text of a request, a queued message, a diff, a file, a log or your saved view. No tool can ask for a branch, approve one, change your view or change its own access.
-- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. For a queued message it holds only an id and whether the message is held. Once a branch exists, it also holds the branch name, which contains words of the request.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. Once a branch exists, it also holds the branch name, which contains words of the request.
 
 ### Now or after that
 
@@ -146,6 +151,20 @@ While a model works on a task, say which of these you mean.
 - If the work ended just before your message arrived, nothing is queued. ChatGPT reads the status and can send the message as a follow-up instead.
 - If the message has already started, it can no longer be discarded. Stop the task or correct it.
 - A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.
+
+### Ask how many files changed
+
+With [access to one task](#limit-access-to-one-task), ask “How many files changed overall? Did anything get deleted? Which checks ran?” The status and wait tools can return this field.
+
+```json
+{
+  "changedFiles": { "total": 5, "added": 1, "modified": 4, "deleted": 0 }
+}
+```
+
+The counts compare the whole change across all revisions with the starting commit. Studio counts entries in the file list saved with the candidate. The field contains no filenames, paths or code. Open **Changes** in Studio to read the patch and **Evidence** to check the result.
+
+Studio leaves out the counts when there is no finished candidate or its file list is missing or inconsistent. A request naming an older revision also gets no counts. If a queued message started during a wait, ask for the current status again once work finishes. Repository-wide access and agents from `settings.json` never get these counts.
 
 ### Ask for another view
 

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { isReport } from "../src/domain.ts"
-import { type Apply, type Attempt, EvidenceError, EvidenceStore, LIMITS } from "../src/evidence.ts"
+import { type Apply, type Attempt, countFiles, EvidenceError, EvidenceStore, LIMITS } from "../src/evidence.ts"
 import { type Candidate as Snapshot, type ChangedFile, GitWorkspaces, type Work } from "../src/git.ts"
 import { StateStore } from "../src/store.ts"
 
@@ -200,6 +200,22 @@ test("summarizes files in one canonical and readable form", () => {
     snapshot({ files: [...files].reverse() })
   )
   expect(again.files).toBe(sealed.files)
+})
+
+test("counts each file of a sealed change once and gives no total beside a kind that it does not know", () => {
+  const files = [
+    // Its path reads like another line of the summary.
+    file("deleted 100644 none +0 -4 old.ts\nadded"),
+    file("a.ts", { change: "added", before: null, lines: { added: 3, deleted: 0 } }),
+    file("b.ts"),
+    file("old.ts", { change: "deleted", after: null, lines: { added: 0, deleted: 4 } })
+  ]
+  store.seal(attempt(), work, snapshot({ files }))
+  const sealed = store.find("t1", "orchard", base, digest, 1)?.files ?? []
+  expect(countFiles(sealed)).toEqual({ added: 1, modified: 2, deleted: 1 })
+  for (const change of ["retyped", "renamed", "constructor", ""]) {
+    expect(countFiles([...sealed, { change, path: "link" }])).toBeNull()
+  }
 })
 
 test("refuses every snapshot that a person could not review completely", () => {

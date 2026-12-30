@@ -41,6 +41,8 @@
  *   the two messages in one step or changes nothing. This is no permission of its own and no other tool.
  * - `suggest_view` is no permission. It exists only in a grant with a `focus`, and it only proposes which blocks a
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
+ * - A `focus` also brings `changedFiles` to the status of that task. It says how many files the current change adds,
+ *   modifies and deletes compared with the base, and never which ones. No permission brings it.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
  * What goes on at the same time
@@ -65,6 +67,7 @@ import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { MERGE_MARKERS } from "./enact.ts";
+import type { FileCounts } from "./evidence.ts";
 import { BLOCKS, isBlocks } from "./layout.ts";
 import { StoreError } from "./store.ts";
 import type { JsonObject, Subject } from "./wire.ts";
@@ -91,7 +94,10 @@ export interface Grant {
   readonly base: string;
   readonly route: string;
   readonly may: readonly Permission[];
-  /** The id of the only task in reach. It alone brings `suggest_view`. Set it only when a person chose this task. */
+  /**
+   * The id of the only task in reach. It alone brings `suggest_view` and `changedFiles`. Set it only when a person chose
+   * this task.
+   */
   readonly focus?: string;
   /** Host time in milliseconds from which nothing is allowed. */
   readonly expiresAt: number;
@@ -117,6 +123,11 @@ export interface AttachmentOptions {
    * weaker pass. Without it, or when it is not certain or throws, that answer names both possible reasons.
    */
   readonly limits?: (task: Task) => CheckLimits | null;
+  /**
+   * From `Enactment.fileCounts`. It is asked only for the task in `focus` while that has a candidate, at most once per
+   * answer and never while a wait is open. Without it, or when it gives no plain counts or throws, the answer has none.
+   */
+  readonly fileCounts?: (task: Task) => FileCounts | null;
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
@@ -198,6 +209,10 @@ const INSTRUCTIONS = [
 ].join("\n");
 /** A count looks the same for every kind of check, so each tool that returns counts says what they leave open. */
 const COUNTS = "The numbers in checks do not by themselves prove that project tests ran.";
+/** Added to the two tools that read a status, and only in a focus. */
+const FILE_COUNTS = "changedFiles counts the files that the whole change adds, modifies and deletes compared with the base, " +
+  "across all revisions and not only the last one. It does not say that the change is correct. It is missing without a " +
+  "candidate, after a call that named an older revision, or when Studio is not certain. Then never guess it.";
 
 /** The harness never learns the old words, so only the person can say what the whole new message is. */
 const REPLACE_RULES = " ticket is only for replacing the queued message, and only when the person explicitly asks for that. " +
@@ -414,8 +429,11 @@ function isOffered({ name }: Tool, { focus, may }: Grant): boolean {
 const canReplace = (may: readonly Permission[]): boolean => may.includes("queue") && may.includes("unqueue");
 
 const toolsFor = (grant: Grant): Tool[] =>
-  TOOLS.filter((tool) => isOffered(tool, grant))
-    .map((tool) => (tool.name === "queue" && canReplace(grant.may) ? REPLACING_QUEUE : tool));
+  TOOLS.filter((tool) => isOffered(tool, grant)).map((tool) => {
+    if (tool.name === "queue" && canReplace(grant.may)) return REPLACING_QUEUE;
+    const isCounting = grant.focus !== undefined && (tool.name === "status" || tool.name === "wait");
+    return isCounting ? { ...tool, description: `${tool.description} ${FILE_COUNTS}` } : tool;
+  });
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
   plan.repo === repo && plan.base === base && plan.route.id === route;
@@ -629,15 +647,36 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const visible = (): TaskRow[] =>
     options.tasks().filter((task) => inScope(task, grant) && (focus === undefined || task.id === focus));
 
-  /** The exact reason is only help, so evidence that cannot be read never costs the answer. */
-  const limitsOf: LimitsOf = (row) => {
+  /** What the evidence adds to a status is only help, so evidence that cannot be read never costs the answer. */
+  function evidenceOf<T>(read: () => T | null | undefined): T | null {
     try {
-      return options.limits?.(row) ?? null;
+      return read() ?? null;
     } catch {
       onFault?.("attachment/evidence");
       return null;
     }
-  };
+  }
+
+  const limitsOf: LimitsOf = (row) => evidenceOf(() => options.limits?.(row));
+
+  /** Copies single numbers and nothing else, so whatever the host hands over beside them stays here. */
+  function countsOf(row: TaskRow): JsonObject | null {
+    if (row.id !== focus || row.candidate === null) return null;
+    return evidenceOf(() => {
+      const found = options.fileCounts?.(row) ?? null;
+      if (found === null) return null;
+      const { added, deleted, modified } = found;
+      const total = added + modified + deleted;
+      const isPlain = total > 0 && [total, added, modified, deleted].every((count) => Number.isSafeInteger(count) && count >= 0);
+      return isPlain ? { total, added, modified, deleted } : null;
+    });
+  }
+
+  /** `isCurrent` is false when the call named another revision than the one that the answer is about. */
+  function describe(row: TaskRow, isCurrent = true): JsonObject {
+    const changedFiles = isCurrent ? countsOf(row) : null;
+    return { ...summary(row, grant.may, limitsOf), ...(changedFiles === null ? {} : { changedFiles }) };
+  }
 
   /** Finds a task by its name. The revision is what the harness saw and may be old. */
   function locate(name: string): { row: TaskRow; expect: Subject } | null {
@@ -652,14 +691,15 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (task !== "") {
       const found = locate(task);
       if (found === null) return missing("status");
-      return succeed({ repo, base, route, tasks: [summary(found.row, grant.may, limitsOf)], next: null });
+      const { expect, row } = found;
+      return succeed({ repo, base, route, tasks: [describe(row, expect.revision === row.revision)], next: null });
     }
     const rows = visible()
       .filter(({ id, phase }) => phase !== "applied" && id > after)
       .sort((left, right) => (left.id < right.id ? -1 : 1));
     const page = rows.slice(0, PAGE_SIZE);
     const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;
-    return succeed({ repo, base, route, tasks: page.map((row) => summary(row, grant.may, limitsOf)), next });
+    return succeed({ repo, base, route, tasks: page.map((row) => describe(row)), next });
   }
 
   /** Answers when the task needs somebody, once `quit` is aborted or after `waitMs`, with the state at that time. */

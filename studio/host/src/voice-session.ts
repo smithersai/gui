@@ -3,7 +3,8 @@
  * one model. It ends after an hour, on request, with this host, or as soon as one of the three changes.
  * The person can put one task there in focus. Then no other task is in reach and none can be started. Access
  * follows that task through later revisions and ends when the task moves to another model. Only a focus lets
- * ChatGPT suggest a view of the task, which changes nothing until the person uses it.
+ * ChatGPT suggest a view of the task, which changes nothing until the person uses it, and tells it how many files
+ * the current change touches.
  *
  *   const voice = await openVoice({ control, socket, now, monitor, refresh, problem, frame, view })
  *   workspace.onCommit(voice.check)
@@ -111,8 +112,9 @@ export interface VoiceOptions {
   /** A client that acts as VOICE_ACTOR and has no way to press. */
   readonly frame: (grant: string) => FrameClient
   readonly view: () => { readonly rows: readonly Row[] }
-  /** Handed to every attachment as it is. */
+  /** Both are handed to every attachment as they are. Only one with a focus ever asks `fileCounts`. */
   readonly limits?: AttachmentOptions["limits"]
+  readonly fileCounts?: AttachmentOptions["fileCounts"]
   /** Tests use a shorter one and the product never does. */
   readonly lifetimeMs?: number
 }
@@ -294,7 +296,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
         submit: async (frame) => holds() ? client.submit(frame)
           : { t: "refused", req: frame.req, code: "forbidden", detail: VOICE_PROBLEMS.ended }
       },
-      tasks: () => (holds() ? tasks() : []), limits: options.limits,
+      tasks: () => (holds() ? tasks() : []), limits: options.limits, fileCounts: options.fileCounts,
       signal: revoked.signal, now,
       onFault: (where) => monitor.fault(where, "voice"),
       onStatus: () => { granted.statusChecked = true }

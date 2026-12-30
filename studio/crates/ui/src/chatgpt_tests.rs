@@ -10,6 +10,10 @@ const PATCH: &str = "diff --git a/find b/find\n--- a/find\n+++ b/find\n@@ -1 +1 
 const PATCH_DIGEST: &str = "5c1eede666746e3d46a75d3c4f55b1dfa25f9d4fca9758a5c5d115bf54861598";
 
 fn catalog(door: Door, payer: &str) -> Model {
+    catalog_with(door, payer, &["task.layout"])
+}
+
+fn catalog_with(door: Door, payer: &str, capabilities: &[&str]) -> Model {
     let row = |table: &str, id: &str, fields: &[(&str, Json)]| Row {
         table: table.into(),
         id: id.into(),
@@ -55,10 +59,13 @@ fn catalog(door: Door, payer: &str) -> Model {
         proto: Proto,
         door,
         epoch: "e1".into(),
-        capabilities: vec![studio_wire::Capability {
-            id: "task.layout".into(),
-            state: studio_wire::CapabilityState::Proven,
-        }],
+        capabilities: capabilities
+            .iter()
+            .map(|&id| studio_wire::Capability {
+                id: id.into(),
+                state: studio_wire::CapabilityState::Proven,
+            })
+            .collect(),
     })
     .unwrap();
     live.apply(HostFrame::Snapshot {
@@ -73,11 +80,11 @@ fn catalog(door: Door, payer: &str) -> Model {
 }
 
 fn with_task(revision: u64, route: &str, applied: bool) -> Model {
-    task_with_text(revision, route, applied, "Fix the search box")
+    task_with_text("t1", revision, route, applied, "Fix the search box")
 }
 
-fn task_with_text(revision: u64, route: &str, applied: bool, text: &str) -> Model {
-    let mut live = catalog(Door::Person, "Personal");
+fn task_with_text(id: &str, revision: u64, route: &str, applied: bool, text: &str) -> Model {
+    let mut live = catalog_with(Door::Person, "Personal", &["task.layout", "task.queue"]);
     let example = include_str!("../../../protocol/TASKS.md")
         .split_once("```row\n")
         .unwrap()
@@ -92,7 +99,9 @@ fn task_with_text(revision: u64, route: &str, applied: bool, text: &str) -> Mode
     let HostFrame::Delta { changes, .. } = &mut delta else {
         unreachable!()
     };
+    changes[0].id = id.into();
     let task = changes[0].row.as_mut().unwrap();
+    task.insert("id".into(), id.into());
     task["candidate"]["diff"] = PATCH_DIGEST.into();
     task["plan"]["route"]["id"] = route.into();
     task.insert("revision".into(), revision.into());
@@ -271,13 +280,13 @@ impl Fixture {
     }
 
     fn show_task_voice(&self, cx: &mut VisualTestContext) {
-        self.show_task_voice_with_text(cx, "Fix the search box");
+        self.show_task_voice_with_text(cx, "t1", "Fix the search box");
     }
 
-    fn show_task_voice_with_text(&self, cx: &mut VisualTestContext, text: &str) {
-        self.port.borrow_mut().model = task_with_text(2, "builder", false, text);
+    fn show_task_voice_with_text(&self, cx: &mut VisualTestContext, id: &str, text: &str) {
+        self.port.borrow_mut().model = task_with_text(id, 2, "builder", false, text);
         self.page.update_in(cx, |p, w, cx| {
-            p.go(Some("t1".into()), w, cx);
+            p.go(Some(id.into()), w, cx);
             // Selecting the task independently requests its candidate diff.
             p.observe(
                 Event::Text {
@@ -320,6 +329,19 @@ fn click(cx: &mut VisualTestContext, name: &'static str) {
     cx.run_until_parked();
 }
 
+#[cfg(debug_assertions)]
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    cx.run_until_parked();
+}
+
 fn target() -> Target {
     Target {
         repository: "orchard".into(),
@@ -337,6 +359,48 @@ fn focused() -> Target {
         }),
         ..target()
     }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn review_and_allow_fit_before_setup_with_a_full_task_id(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let id = "12345678-90ab-4cde-a123-456789abcdef";
+    let title = "Fix the search box and keep its keyboard shortcuts. ".repeat(10);
+    f.show_task_voice_with_text(cx, id, title.trim());
+    for (width, height) in [(390., 664.), (1280., 810.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        let offered = tree(cx);
+        assert!(offered.contains(title.trim()) && offered.contains(id));
+        assert!(offered.contains("Orchard · main · 0123456789"));
+        assert!(offered.contains("Personal pays"));
+        assert!(offered.contains("file counts"));
+        assert!(offered.contains("paths and source code from the diff"));
+        assert!(offered.contains("queue or remove") && offered.contains("replace one"));
+        assert!(offered.contains("Disconnecting leaves running and queued work in place"));
+        assert!(offered.contains("First time?") && offered.contains("One-time setup"));
+        assert!(offered.contains("codex mcp list") && offered.contains("overwrite an entry"));
+        let title = cx.debug_bounds("chatgpt-task").unwrap();
+        let permissions = cx.debug_bounds("chatgpt-permissions").unwrap();
+        let allow = cx.debug_bounds("chatgpt-allow").unwrap();
+        let copy = cx.debug_bounds("chatgpt-copy").unwrap();
+        assert!(title.bottom() <= permissions.top());
+        assert!(permissions.bottom() <= allow.top() && allow.bottom() <= copy.top());
+        assert!(allow.left() >= px(0.) && allow.right() <= px(width));
+        assert!(allow.top() >= px(44.) && allow.bottom() <= px(height));
+    }
+
+    // From the heading, reach setup even when it is below the viewport.
+    cx.simulate_resize(size(px(390.), px(390.)));
+    cx.run_until_parked();
+    for _ in 0..4 {
+        press(cx, "tab"); // Back, Refresh, Allow, Copy setup command.
+    }
+    let copy = cx.debug_bounds("chatgpt-copy").unwrap();
+    assert!(copy.top() >= px(44.) && copy.bottom() <= px(390.));
+    press(cx, "enter");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), COMMAND);
+    f.calls(&[Request::Status]);
 }
 
 #[cfg(debug_assertions)]
@@ -366,6 +430,7 @@ fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut Tes
     let active = tree(cx);
     assert!(active.contains("One task only · t1") && active.contains("Open ChatGPT"));
     assert!(active.contains("Match the reply to the task above"));
+    assert!(active.contains("file counts") && active.contains("same chat"));
     assert!(!active.contains("any matching task"));
     cx.simulate_resize(size(px(390.), px(544.)));
     assert!(tree(cx).contains("Fix the search box"));
@@ -455,11 +520,7 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     assert!(entry.left() >= px(0.) && entry.right() <= px(390.));
     f.calls(&[]);
     click(cx, "chatgpt-voice");
-    cx.simulate_event(gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse("f8").unwrap(),
-        is_held: false,
-        prefer_character_input: false,
-    });
+    press(cx, "f8");
     let setup = tree(cx);
     assert!(setup.contains("One-time setup") && !setup.contains("Allow microphone"));
     assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
@@ -471,11 +532,13 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     let shown = tree(cx);
     assert!(shown.contains("Orchard") && shown.contains("Personal pays"));
     assert!(shown.contains("Only you can approve") && shown.contains("Allow for 1 hour"));
+    assert!(shown.contains("Running tasks continue") && !shown.contains("file counts"));
     assert!(!shown.contains("suggest a view"));
     assert!(!shown.contains("Open ChatGPT"));
     click(cx, "chatgpt-allow");
     let active = tree(cx);
     assert!(active.contains("min left") && active.contains("Disconnect"));
+    assert!(active.contains("same chat") && !active.contains("file counts"));
     assert!(active.contains("fresh local chat") && active.contains("unsent status draft"));
     assert!(
         active.contains("Status check unconfirmed") && active.contains("switch back to Studio")
@@ -587,7 +650,7 @@ fn returning_inspects_once_in_place_without_opening_chatgpt(cx: &mut TestAppCont
     let (f, cx) = Fixture::mount(cx, Door::Person);
     let title = "Review the long list of changes to the search box. ".repeat(10);
     f.port.borrow().active.replace(Some(focused()));
-    f.show_task_voice_with_text(cx, title.trim());
+    f.show_task_voice_with_text(cx, "t1", title.trim());
     cx.simulate_resize(size(px(390.), px(544.)));
     let before = tree(cx);
     assert!(before.contains(title.trim()) && before.contains("One task only · t1"));
