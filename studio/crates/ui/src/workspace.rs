@@ -568,7 +568,7 @@ impl<P: Port> WorkingPage<P> {
                 View::Output => "Output",
                 View::Thread => unreachable!(),
             };
-            let first = task.text.lines().next().unwrap_or_default();
+            let request = self.workspace.task_title(task, model);
             let heading = row()
                 .flex_none()
                 .h(px(42.))
@@ -602,8 +602,8 @@ impl<P: Port> WorkingPage<P> {
                     small()
                         .id("reader-request")
                         .role(Aria::Label)
-                        .aria_value(first.to_owned())
-                        .child(compact_references(first).unwrap_or_else(|| first.to_owned()))
+                        .aria_value(request.to_owned())
+                        .child(compact_references(request).unwrap_or_else(|| request.to_owned()))
                         .truncate()
                         .min_w_0()
                         .flex_1(),

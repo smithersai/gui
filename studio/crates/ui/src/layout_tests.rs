@@ -1,5 +1,5 @@
 use super::*;
-use studio_wire::{Capability, CapabilityState};
+use studio_wire::{Capability, CapabilityState, Json};
 
 fn layout(version: u64, blocks: &str, previous: Option<&str>, suggestion: Option<&str>) -> Row {
     Row {
@@ -448,4 +448,98 @@ fn interrupted_edits_reopen_only_on_request_for_the_same_task_and_epoch(cx: &mut
     assert!(cx.debug_bounds("layout-block-request").is_some());
     assert!(cx.debug_bounds("layout-block-branch").is_none());
     assert!(f.port.borrow().actions.is_empty());
+}
+
+/// Task a after the host accepted each message as its own revision. The saved
+/// view shows only Checks and Changes.
+fn followed_up(state: CapabilityState, messages: &[&str]) -> Model {
+    let mut task = built_in_pair("a");
+    let revision = messages.len() as u64;
+    task.row.insert("revision".into(), revision.into());
+    task.row.insert("updated".into(), revision.into());
+    let text = messages.join(FOLLOW_UP_SEPARATOR);
+    task.row.insert("text".into(), text.into());
+    let hello = HostFrame::Welcome {
+        proto: Proto,
+        door: Door::Person,
+        epoch: "e1".into(),
+        capabilities: [
+            ("task.layout", CapabilityState::Proven),
+            (studio_model::FOLLOW_UP_CAPABILITY, state),
+        ]
+        .map(|(id, state)| Capability {
+            id: id.into(),
+            state,
+        })
+        .into(),
+    };
+    projection(hello, vec![task, layout(1, "proofs,changes", None, None)])
+}
+
+fn open_reader(cx: &mut TestAppContext, model: Model) -> (Fixture, &mut VisualTestContext) {
+    let (f, cx) = Fixture::mount(cx, model);
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    click(cx, "my-view");
+    (f, cx)
+}
+
+fn says(tree: &Json, text: &str) -> bool {
+    let nodes = tree["nodes"].as_object().unwrap();
+    nodes.values().any(|node| node["aria"]["value"] == text)
+}
+
+/// Reads the two elements by id. Work already has the right title, so a search
+/// of the whole page would pass with the wrong request beside the revision.
+#[track_caller]
+fn names_request(cx: &mut VisualTestContext, title: &str, revision: u64) -> Json {
+    let tree: Json = accessible(cx).parse().unwrap();
+    let aria = |id: &'static str| {
+        let id = format!("{:?}", gpui::ElementId::from(id));
+        let mut nodes = tree["nodes"].as_object().unwrap().values();
+        let node = nodes.find(|node| node["element_id"] == id);
+        &node.unwrap_or_else(|| panic!("missing {id}"))["aria"]
+    };
+    let work = aria("task-a")["label"].as_str().unwrap();
+    assert!(work.starts_with(&format!("{title}, ")), "{work}");
+    assert!(says(&tree, &format!("r{revision}")));
+    assert_eq!(aria("reader-request")["value"], title);
+    tree
+}
+
+#[gpui::test]
+fn readers_name_the_latest_request_beside_its_revision(cx: &mut TestAppContext) {
+    // The screen may shorten a source ID. Its accessible text may not.
+    let base = "0".repeat(40);
+    let source = format!("Add one regression for [Source src/slug.ts:12 · orchard@{base}]");
+    let literal = format!("Keep the public API{FOLLOW_UP_SEPARATOR}Literal example");
+    let messages: [&str; 3] = ["Fix duplicate slugs", &source, &literal];
+
+    // After a break, the page opens on revision 2 without having seen revision 1.
+    let (f, cx) = open_reader(cx, followed_up(CapabilityState::Proven, &messages[..2]));
+    assert!(cx.debug_bounds("layout-block-proofs").is_some());
+    assert!(cx.debug_bounds("layout-block-request").is_none());
+    names_request(cx, &source, 2);
+
+    // The next message contains the separator and arrives while My view is open.
+    f.port.borrow_mut().model = followed_up(CapabilityState::Proven, &messages);
+    f.event(cx, Event::Updated);
+    assert!(cx.debug_bounds("layout-block-proofs").is_some());
+    names_request(cx, "Keep the public API", 3);
+
+    // Activity uses the same heading and keeps the literal text of every message.
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Activity, w, cx));
+    let activity = names_request(cx, "Keep the public API", 3);
+    assert!(says(&activity, &messages.join(FOLLOW_UP_SEPARATOR)));
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn a_reader_splits_no_request_without_a_proven_follow_up(cx: &mut TestAppContext) {
+    // A person can type the separator while editing the full request.
+    let messages = ["Fix duplicate slugs", "Literal example"];
+    let (_f, cx) = open_reader(cx, followed_up(CapabilityState::Configured, &messages));
+    names_request(cx, messages[0], 2);
 }
