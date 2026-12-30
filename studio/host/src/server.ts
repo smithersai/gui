@@ -127,6 +127,7 @@ const REFUSALS = {
   proof_missing: "A required check or review has no result yet.",
   decision_open: "Another decision is already open.",
   decision_closed: "That decision is closed.",
+  queue_pending: "A follow-up already waits on this task. Remove it before you change anything else.",
 } as const;
 type KnownCode = keyof typeof REFUSALS;
 

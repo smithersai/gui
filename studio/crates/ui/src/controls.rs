@@ -12,6 +12,8 @@ use studio_model::{Problem, Repo, Status};
 #[path = "glyphs.rs"]
 mod glyphs;
 pub(super) use glyphs::{Glyph, icon};
+#[path = "queue.rs"]
+mod queue;
 
 const RAIL: u32 = 0xf1f0eb;
 const HOVER: u32 = 0xe8e7e0;
@@ -214,6 +216,7 @@ pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
 pub(super) fn waits(task: &Task) -> bool {
     use Phase::{Deciding, Failed, Review, Unknown};
     matches!(task.phase, Deciding | Failed | Unknown | Review)
+        || task.queued.as_ref().is_some_and(|q| q.held)
 }
 
 pub(super) fn phase(task: &Task) -> &'static str {
@@ -1198,7 +1201,11 @@ impl<P: Port> WorkingPage<P> {
                                             Some(code) if review::CheckIssue::of(task).is_none() => Problem::of(code).what,
                                             _ => phase(task).into(),
                                         };
-                                        let detail = format!("{repo} · {status}");
+                                        let detail = match &task.queued {
+                                            Some(q) if q.held => format!("{repo} · {status} · Held"),
+                                            Some(_) => format!("{repo} · {status} · Queued"),
+                                            None => format!("{repo} · {status}"),
+                                        };
                                         Some(
                                             row()
                                                 .id(format!("task-{id}"))
@@ -1863,7 +1870,7 @@ impl<P: Port> WorkingPage<P> {
                             .text_size(px(12.))
                             .flex_none(),
                         );
-                } else if draft.follow_up || model.allows_follow_up(task) {
+                } else if draft.follow_up || model.can_draft_follow_up(task) {
                     let (action, hint) = if draft.follow_up {
                         ("Edit request", "Edit the complete instruction instead")
                     } else {
@@ -1955,8 +1962,14 @@ impl<P: Port> WorkingPage<P> {
     fn composer(&self, model: &Model, mic: Microphone, narrow: bool, cx: &Cx<P>) -> Div {
         let task = self.current(model);
         let draft = &self.here.draft;
-        let blocked = self.blocked(model, cx);
+        let blocked = self.blocked(model, Delivery::Now, cx);
+        let after = task.filter(|t| draft.follow_up && model.allows_queue(t));
         let mut body = column().gap(px(5.)).w_full().flex_none();
+        if let Some(task) = task
+            && let Some(queued) = &task.queued
+        {
+            body = body.child(self.queued_message(model, task, queued, cx));
+        }
         if draft.oversized() {
             return body
                 .child(
@@ -2076,6 +2089,7 @@ impl<P: Port> WorkingPage<P> {
             }
         } else {
             let label = match task {
+                Some(_) if after.is_some() => "Send now",
                 Some(_) if draft.follow_up => "Send follow-up",
                 Some(t)
                     if t.text == draft.text
@@ -2091,7 +2105,7 @@ impl<P: Port> WorkingPage<P> {
                 "submit",
                 label,
                 enabled,
-                cx.listener(|p, _, _, cx| p.submit(cx)),
+                cx.listener(|p, _, _, cx| p.submit(Delivery::Now, cx)),
             )
             .aria_keyshortcuts("Meta+Enter")
             .when(!narrow, |s| s.child(keycap("⌘↵")))
@@ -2133,11 +2147,20 @@ impl<P: Port> WorkingPage<P> {
         } else {
             bar = bar.child(div().flex_1());
         }
-        bar = bar.child(
-            submit
-                .when(narrow, |s| s.px(px(8.)))
-                .when(task.is_none(), |s| s.h(px(35.))),
-        );
+        let submit = submit
+            .when(narrow, |s| s.px(px(8.)))
+            .when(task.is_none(), |s| s.h(px(35.)));
+        // Keep the two choices together if the voice controls need their own line.
+        if let Some(active) = after {
+            let choices = row()
+                .gap(px(5.))
+                .flex_none()
+                .child(self.after_button(model, active, narrow, cx))
+                .when(model.supports_follow_up(), |s| s.child(submit));
+            bar = bar.child(choices);
+        } else {
+            bar = bar.child(submit);
+        }
         let mut frame = column()
             .w_full()
             .flex_none()
@@ -2233,7 +2256,13 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
-        if let Some(reason) = blocked {
+        let queue_only = after.is_some() && !model.supports_follow_up();
+        let detail = if queue_only {
+            self.blocked(model, Delivery::After, cx)
+        } else {
+            blocked
+        };
+        if let Some(reason) = detail {
             // The placeholder and connection banner already explain the empty
             // and offline states. Keep every blocker on the action itself.
             let needs_detail = self.busy()
@@ -2254,7 +2283,11 @@ impl<P: Port> WorkingPage<P> {
             }
         } else if draft.follow_up {
             let active = task.is_some_and(|t| t.runs.iter().any(|r| !r.withdrawn));
-            notices.push(note(if active {
+            notices.push(note(if queue_only {
+                "After this waits for a clean result."
+            } else if after.is_some() {
+                "Send now may lose unfinished work. After this waits for a clean result."
+            } else if active {
                 "Restarts active work. Unfinished changes may be lost."
             } else {
                 "Adds to this request using the same model and file scope."
@@ -2302,7 +2335,7 @@ impl<P: Port> WorkingPage<P> {
                 || !draft.bound_to(task)
                 || draft.has_edits(task)
                 || draft.follow_up == follow_up
-                || (follow_up && !model.allows_follow_up(task))
+                || (follow_up && !model.can_draft_follow_up(task))
             {
                 return;
             }

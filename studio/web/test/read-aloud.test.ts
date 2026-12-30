@@ -46,6 +46,10 @@ test("only fixed phrases and counts reach speech, including stale or unavailable
   expect(spokenStatus({ kind: "task", phase: "private request", blocked: "private reason" })).toBe("Current status is unavailable.");
   const task = { kind: "task", phase: "working", blocked: null, text: "private request", note: "private log" } as const;
   expect(spokenStatus(task)).toBe("This task is in progress.");
+  expect(spokenStatus({ ...task, queue: "queued" })).toBe("This task is in progress. A follow-up is queued.");
+  expect(spokenStatus({ ...task, phase: "stopped", queue: "held" }))
+    .toBe("This task was stopped. A follow-up is on hold and needs your attention.");
+  expect(spokenStatus({ ...task, phase: "private", queue: "held" })).toBe("Current status is unavailable.");
 });
 
 test("recaps speak only bounded counts and use the existing interruptible local reader", () => {

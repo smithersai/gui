@@ -19,14 +19,16 @@
  *   Launch as `input`.
  * - A halt is the `withdrawn` mark in `runs()`. It commits with the task and stays listed until a
  *   report ends the run. Check it before delivering a launch and again after a restart.
+ * - A report that completes the work also starts a message that waited for it, in the same commit. When that
+ *   attempt cannot be recorded, the report is recorded without it and the message is held.
  */
 import { Core, Principal } from "@smthrs/app-core";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  applySubject, type Command, type Door, type Input, isCommand, isPress, isReport, isTask, LIMITS, type Plan,
-  readCommand, type Report, type Run, step, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
+  applySubject, type Command, continued, type Door, type Input, isCommand, isPress, isReport, isTask, LIMITS,
+  type Plan, readCommand, type Report, type Run, step, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { ownsBranch, taskBranch } from "./branch.ts";
 import { ContextError, referencesIn } from "./context.ts";
@@ -37,6 +39,8 @@ import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 export const AUTO_BRANCH = "smithers/auto";
 /** A host that takes `task.followup` announces it under the same name. See protocol/FOLLOWUP.md. */
 export const FOLLOWUP_CAPABILITY = "task.followup";
+/** A host with this capability takes both `task.queue` and `task.unqueue`. */
+export const QUEUE_CAPABILITY = "task.queue";
 
 export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
 export type PressFrame = Extract<ClientFrame, { t: "press" }>;
@@ -116,6 +120,8 @@ const COMMANDS: Record<Command["t"], { readonly title: string; readonly fields: 
   start: { title: "Start a task", fields: ["text", "repo", "base", "route", "branch"] },
   revise: { title: "Revise a task", fields: ["task", "revision", "text", "route"] },
   followup: { title: "Add to a task", fields: ["task", "revision", "text", "route"] },
+  queue: { title: "Add to a task once its work is done", fields: ["task", "revision", "text", "route"] },
+  unqueue: { title: "Remove the waiting follow-up", fields: ["task", "revision", "ticket"] },
   stop: { title: "Stop a task", fields: ["task", "revision"] },
   recheck: { title: "Run open checks again", fields: ["task", "revision", "candidate"] },
   propose: { title: "Ask to create the branch", fields: ["task", "revision", "candidate", "branch"] },
@@ -158,6 +164,7 @@ const DETAILS: Readonly<Record<string, string>> = {
   proof_missing: "A required check or review has no result yet.",
   decision_open: "A decision is already open.",
   decision_closed: "That decision is closed.",
+  queue_pending: "A follow-up already waits on this task. Remove it before you change anything else.",
 };
 const UNAVAILABLE = "Smithers could not confirm this request. Try it again.";
 
@@ -243,10 +250,23 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   });
   const host = await Effect.runPromise(issuer.mint({ kind: "sdk", runCredential: Redacted.make(capability) }));
 
+  /** Runs whose report has just tried to start a waiting message. `report` reads and clears them. */
+  const tried = new Set<string>();
+  /** Runs whose report is being recorded without the waiting message. */
+  const alone = new Set<string>();
+
+  /** The route that this input could start work on, or null when it cannot start any. */
+  function routeFor(task: Task, input: Input): string | null {
+    if (input.t === "revise" || input.t === "followup" || input.t === "queue") return input.route;
+    // Any report can be the last one that a waiting message needs. Without a plan the message is held.
+    const isDue = "run" in input && task.queued?.held === false && !alone.has(input.run);
+    return isDue ? task.plan.route.id : null;
+  }
+
   function planFor(task: Task | null, input: Input): Plan | null {
     if (input.t === "start") return resolve({ repo: input.repo, base: input.base, route: input.route });
-    if ((input.t !== "revise" && input.t !== "followup") || task === null) return null;
-    return resolve({ repo: task.plan.repo, base: task.plan.base, route: input.route });
+    const route = task === null ? null : routeFor(task, input);
+    return task === null || route === null ? null : resolve({ repo: task.plan.repo, base: task.plan.base, route });
   }
 
   /** Runs inside one app-core commit. Everything written here becomes durable together or not at all. */
@@ -270,9 +290,12 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     });
     if (!decided.ok) return failed(decided.code);
     if (input.t === "propose" && input.branch !== task?.branch) return failed("stale_subject");
-    if (input.t === "followup" && task !== null && !keepsSource(task.text, decided.task.text)) {
+    // A waiting message is judged here with the request that it will join, because nobody is asked again later.
+    if ((input.t === "followup" || input.t === "queue") && task !== null &&
+      !keepsSource(task.text, continued(task.text, input.text))) {
       return failed("invalid_payload");
     }
+    if ("run" in input && decided.task.revision !== task?.revision) tried.add(input.run);
     // Every new revision gets its own name.
     const next: Task = decided.task.revision === task?.revision
       ? decided.task
@@ -393,7 +416,19 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
 
   async function report(door: "worker" | "host", by: string, request: string, input: unknown): Promise<Outcome> {
     if (!isReport(input)) return { ok: false, code: "invalid_payload" };
-    return call(digest([door, by]), request, REPORT, { door, actor: by, report: canonical(input) }, asHost);
+    const send = (): Promise<Outcome> =>
+      call(digest([door, by]), request, REPORT, { door, actor: by, report: canonical(input) }, asHost);
+    const first = await send();
+    if (!("run" in input) || !tried.delete(input.run) || first.ok || first.code === "stale_engine") return first;
+    // The next attempt could not be recorded, for example because the outbox is full. What the run did is a fact
+    // that must not wait for that, so it is recorded alone. The content is the same, so a later repeat matches.
+    options.onFault?.(REPORT, first.code);
+    alone.add(input.run);
+    try {
+      return await send();
+    } finally {
+      alone.delete(input.run);
+    }
   }
 
   // Follows the journal. No row is ever removed, so the epoch holds and `seen` stays valid.

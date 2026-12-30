@@ -35,6 +35,8 @@
  *   settings, accounts, files or logs. Those tools do not exist here.
  * - `followup` is a permission of its own, and no other permission includes it. The harness sends only the
  *   new message. The host adds it to the request and never shows the harness what was asked before.
+ * - `queue` and `unqueue` are two more, and `followup` includes neither. One message can wait for the running
+ *   work of a task. The harness learns its id and whether it is held, and never its words, not even with `text`.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
  * Revocation closes the connection and stops new work. Work that the host already accepted continues, and
@@ -57,7 +59,9 @@ export const PAGE_SIZE = 20;
 /** The longest answer to one wait. It stays below the time after which common harnesses give up. */
 export const WAIT_MS = 25_000;
 /** What a person may allow in addition to reading status. */
-export const PERMISSIONS = ["text", "start", "revise", "followup", "stop", "recheck", "propose"] as const;
+export const PERMISSIONS = [
+  "text", "start", "revise", "followup", "queue", "unqueue", "stop", "recheck", "propose",
+] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 export interface Grant {
@@ -107,7 +111,7 @@ export interface Attachment {
 
 type Id = string | number;
 type Change = Exclude<Permission, "text">;
-type Argument = "after" | "candidate" | "key" | "task" | "text";
+type Argument = "after" | "candidate" | "key" | "task" | "text" | "ticket";
 type Arguments = { readonly [name in Argument]?: string };
 type Outcome = "accepted" | "refused" | "unknown";
 interface Answer {
@@ -141,6 +145,7 @@ const INSTRUCTIONS = [
   "A task is named id@revision. Pass the name back exactly as you received it, so you act on what you saw.",
   "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
   "The nextStep of a task says what can happen now. Follow it.",
+  "A task with queued has one message that waits for the running work. While held is true, it never starts by itself.",
   "Outcome refused means that this call changed nothing.",
   "Outcome unknown means that the request may have been recorded. Send the same tool, arguments and key again. " +
   "A recorded request never runs twice.",
@@ -155,7 +160,8 @@ const TOOLS: readonly Tool[] = [
     description: "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of " +
       "next as after to read the next page. A task whose branch exists is only shown when you name it. " +
       "definitionsChanged counts checks that passed but prove less, because the change edits their definition or they " +
-      `did not get every changed file. passed does not include them. ${COUNTS}`,
+      `did not get every changed file. passed does not include them. ${COUNTS} queued is there only while a message ` +
+      "waits. It holds the id of that message and whether it is held, and never its words.",
     required: [],
     optional: ["task", "after"],
   },
@@ -163,7 +169,8 @@ const TOOLS: readonly Tool[] = [
     name: "wait",
     title: "Wait for a task",
     description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
-      `returns its status. Call it again while nextStep says so. Use it and never poll task__status. ${COUNTS}`,
+      "returns its status. Call it again while nextStep says so. Use it and never poll task__status. If a queued " +
+      `message starts in the meantime, the wait goes on with it and the answer names the new revision. ${COUNTS}`,
     required: ["task"],
   },
   {
@@ -187,19 +194,47 @@ const TOOLS: readonly Tool[] = [
   {
     name: "followup",
     title: "Follow up on a task",
-    description: "Continues the same task with one more message. Use it for every correction or addition, and start " +
-      "another task only for separate work. Send only the new message, because Studio keeps everything that was asked " +
-      "before. While the model, a check or a review is running, this replaces that work. Its result is never used and " +
-      "unfinished edits are lost. The new attempt gets the whole request on the same route, builds on the last " +
-      "finished change if there is one, and is checked again. The answer names the new revision, so pass that name " +
-      "next. A stale_subject refusal means that the task changed and nothing was added, so read the status first. It " +
-      "is also refused after a stop, while the person decides about a branch and after the person approved one.",
+    description: "Continues the same task with one more message at once. Use it for every correction or addition that " +
+      "has to count now, and start another task only for separate work. When the person says after that or wants the " +
+      "running work to finish first, use task__queue instead if you have it. Send only the new message, because Studio " +
+      "keeps everything that was asked before. While the model, a check or a review is running, this replaces that " +
+      "work. Its result is never used and unfinished edits are lost. The new attempt gets the whole request on the " +
+      "same route, builds on the last finished change if there is one, and is checked again. The answer names the new " +
+      "revision, so pass that name next. A stale_subject refusal means that the task changed and nothing was added, so " +
+      "read the status first. It is also refused after a stop, while the person decides about a branch, after the " +
+      "person approved one, and as queue_pending while a message is queued.",
     required: ["key", "task", "text"],
+  },
+  {
+    name: "queue",
+    title: "Queue a message for later",
+    description: "Keeps one message until the running work of a task is done, and then continues the task with it. Use " +
+      "it when the person says after that, next or once this is done. To correct the running work now, use " +
+      "task__followup instead if you have it. Send only the new message. Nothing that runs now is changed, and the " +
+      "answer repeats the current task name. The message starts by itself once this work ends and every required " +
+      "check has passed. It then builds on the finished change, and the task gets its next revision. After anything " +
+      "else, such as a failure, a stop, a weaker pass, a new commit in the repository or an outcome that nobody can " +
+      "prove, it is held and never starts by itself. A task holds one queued message, so a second is refused as " +
+      "queue_pending. To add to it, ask the person, discard it with task__unqueue if you have it and queue one message " +
+      "with both. Any refusal means that nothing was queued. nothing_running says that the work had already ended, and " +
+      "stale_subject that the task changed. Read the status then and follow its nextStep.",
+    required: ["key", "task", "text"],
+  },
+  {
+    name: "unqueue",
+    title: "Discard the queued message",
+    description: "Discards the queued message of a task and leaves its running work alone. Take ticket from queued.id " +
+      "in the status. Call it when the person no longer wants that message, or wants something else first. Only that " +
+      "one message can be discarded. A stale_subject refusal means that nothing was discarded, because the message " +
+      "has already started, is gone or was replaced by another one. Read the status and tell the person. A message " +
+      "that has started is part of the request, and task__stop ends its work.",
+    required: ["key", "task", "ticket"],
   },
   {
     name: "stop",
     title: "Stop a task",
-    description: "Asks the running work of a task to stop. Read the status to see when it has ended.",
+    description: "Asks the running work of a task to stop. Read the status to see when it has ended. A queued message " +
+      "is not discarded. It is held and never starts by itself.",
     required: ["key", "task"],
   },
   {
@@ -305,10 +340,24 @@ const nameOf = (task: string, revision: number): string => `${task}@${revision}`
 /** Phases that end without the harness. */
 const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
 
+/** True when no required check or review failed or is open. One that proves less has passed as well. */
+const hasPassed = ({ proofs }: TaskRow): boolean =>
+  proofs.every(({ verdict }) => verdict === "passed" || verdict === "consistent");
+
+/**
+ * True when a finished change waits only for the end of older work that it replaced. A held message needs the
+ * person now, so it never waits for that.
+ */
+const isEnding = (row: TaskRow): boolean =>
+  row.phase === "review" && row.blocked === "busy" && row.queued?.held !== true && hasPassed(row);
+
+/** True while Studio goes on by itself. `nextStep` asks for a wait in each of these states, so no wait ends early. */
+const isMoving = (row: TaskRow): boolean => MOVING.has(row.phase) || isEnding(row);
+
 /** Holds for both reasons of a weaker pass. The check log in Studio names the one that applies. */
-const INSPECT = " At least one required check passed but proves less, because the change edits its definition or it did " +
+const WEAKER = " At least one required check passed but proves less, because the change edits its definition or it did " +
   "not get every changed file. Tell the person to inspect every changed test or check definition and the check log in " +
-  "Studio before they approve a branch.";
+  "Studio";
 const SCAN_ONLY = " The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
   "the result.";
 
@@ -322,31 +371,71 @@ function isScanOnly({ plan, proofs }: TaskRow): boolean {
     proofs.some(({ id, verdict }) => id === check.id && verdict === "passed");
 }
 
+/** What a queued message means for the next call. Only the person decides about one that is held. */
+function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permission[]): string {
+  const discards = may.includes("unqueue");
+  const call = "call task__unqueue with queued.id as ticket";
+  if (!held) {
+    return "One message is queued. It starts by itself once this work ends and every required check has passed. Nothing " +
+      `else can be added before that. ${discards ? `To discard it, ${call}.` : "The person can discard it in Studio."}`;
+  }
+  return "The queued message is held. It never starts by itself, and nothing else can be added while it is there. " +
+    (discards
+      ? `Tell the person. If they agree to discard it, ${call}, then read the status and follow its nextStep.`
+      : "Tell the person, who can discard it in Studio.");
+}
+
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
 function nextStep(row: TaskRow, may: readonly Permission[]): string {
-  const { applied, blocked, evidence, phase, problem } = row;
+  const { applied, candidate, evidence, phase, problem, proofs, queued } = row;
   // Used only where everything required has passed, so it never softens a failed or missing result.
   const scan = isScanOnly(row) ? SCAN_ONLY : "";
-  const revise = may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.";
-  // Named only where the host accepts one, so never after a stop, an open decision or an approval.
-  const canFollowUp = may.includes("followup") && applied === null;
+  // The host refuses every other change while a message is queued, so this replaces the advice to make one.
+  const queue = queued === undefined ? null : queueStep(queued, may);
+  const pending = queue === null ? "" : ` ${queue}`;
+  const revise = queue ??
+    (may.includes("revise") ? "Call task__revise to try again." : "The person can change the request in Studio.");
+  // Both are named only where the host accepts them. A branch closes the change that it holds and no later one.
+  const isOpen = queue === null && (applied === null || applied.candidate !== candidate?.digest);
+  const canFollowUp = isOpen && may.includes("followup");
   const correct = canFollowUp ? "Call task__followup to say what to correct." : revise;
   const add = canFollowUp ? " To add something to the request, call task__followup." : "";
+  // Once a check failed, proved less or ended without a result, this work can no longer end well, and the host queues
+  // nothing after it.
+  const canQueue = isOpen && may.includes("queue") && problem === null &&
+    proofs.every(({ verdict }) => verdict === null || verdict === "passed");
+  const replace = canFollowUp ? " To correct this work now, call task__followup, which replaces it." : "";
+  const steer = canQueue ? `${replace} To add something after this work, call task__queue.` : `${add}${pending}`;
   switch (phase) {
     case "starting":
     case "working":
-      return `The model is working. Call task__wait.${add}`;
+      return `The model is working. Call task__wait.${steer}`;
     case "checking":
-      return `The change is being checked. Call task__wait.${add}`;
+      return `The change is being checked. Call task__wait.${steer}`;
     case "applying":
-      return "Studio is creating the branch. Call task__wait.";
+      return `Studio is creating the branch. Call task__wait.${pending}`;
     case "stopping":
-      return "The work is stopping. Call task__wait.";
+      return `The work is stopping. Call task__wait.${pending}`;
     case "review": {
-      if (blocked !== null) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
-      const caution = evidence.consistent > 0 ? INSPECT : scan;
+      // `blocked` names only one reason. Older work can hide a failed check, and a queued message is no failure.
+      if (!hasPassed(row)) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
+      if (isEnding(row)) {
+        return `The change is finished, and older work that it replaced is still ending. Call task__wait.${add}${pending}`;
+      }
+      const isWeaker = evidence.consistent > 0;
+      // Nobody can approve a branch while a message is queued, so only the other case speaks of it.
+      const caution = isWeaker ? `${WEAKER}${queue === null ? " before they approve a branch" : ""}.` : scan;
       if (problem !== null) {
-        return `The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.${caution}`;
+        return "The last step did not finish and the problem says why. The change is kept. The person can look at it in " +
+          `Studio.${caution}${pending}`;
+      }
+      if (queue !== null) {
+        // The row does not say why the host held it, so without a weaker pass this names only examples.
+        const reason = isWeaker
+          ? "A weaker pass does not start a queued message."
+          : "The queued message did not start although no required check failed, for example because the repository or its " +
+            "settings changed.";
+        return `The change is finished, but no branch is possible while a message is queued.${caution} ${reason} ${queue}`;
       }
       const branch = may.includes("propose")
         ? "To ask the person for its branch, call task__propose with this candidate."
@@ -354,21 +443,25 @@ function nextStep(row: TaskRow, may: readonly Permission[]): string {
       return `The change is ready and nothing is running.${caution} ${branch}${add}`;
     }
     case "deciding":
-      return `The person decides about the branch in Studio. You cannot.${scan} Call task__wait only if you need the decision.`;
+      return "The person decides about the branch in Studio. You cannot." +
+        `${scan} Call task__wait only if you need the decision.${pending}`;
     case "applied":
-      return `The branch exists. Nothing is left to do.${scan}`;
+      return `The branch exists. ${queue ?? "Nothing is left to do."}${scan}`;
     case "stopped":
       return `The task was stopped. ${revise}`;
     case "failed":
       return `There is no change. The problem says why. ${correct}`;
     case "unknown":
-      return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio.";
+      return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio." + pending;
   }
 }
 
-/** Evidence stays in separate counts, because no single word may call a whole task verified. */
+/**
+ * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
+ * queued message stay with the person.
+ */
 const summary = (row: TaskRow, may: readonly Permission[]): JsonObject => {
-  const { applied, blocked, candidate, evidence, id, phase, problem, revision } = row;
+  const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
   return {
     task: nameOf(id, revision),
     phase,
@@ -380,6 +473,7 @@ const summary = (row: TaskRow, may: readonly Permission[]): JsonObject => {
     reviews: { passed: evidence.reviews, independent: evidence.independent },
     failures: evidence.failures,
     created: applied === null ? null : { branch: applied.branch, commit: applied.commit },
+    ...(queued === undefined ? {} : { queued: { id: queued.id, held: queued.held } }),
   };
 };
 
@@ -437,8 +531,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   async function wait(task: string): Promise<Answer> {
     const from = locate(task)?.row.phase;
     for (const end = performance.now() + waitMs; performance.now() < end && lapse() === null && !gone;) {
-      const phase = locate(task)?.row.phase;
-      if (phase === undefined || (!MOVING.has(phase) && (phase !== "deciding" || from !== "deciding"))) break;
+      const row = locate(task)?.row;
+      if (row === undefined || (!isMoving(row) && (row.phase !== "deciding" || from !== "deciding"))) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     return locate(task) === null ? missing("wait") : status({ task });
@@ -450,7 +544,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
    * the host judges the phase. A check here would refuse the repeat of a follow-up that was accepted.
    */
   async function change(name: Change, args: Arguments): Promise<Answer> {
-    const { candidate = "", key = "", task = "", text = "" } = args;
+    const { candidate = "", key = "", task = "", text = "", ticket = "" } = args;
     if (!KEY.test(key)) {
       return refuse(name, "invalid_payload", "key must hold 8 to 64 letters, digits, dots, colons, dashes or underscores.");
     }
@@ -460,6 +554,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       start: { text, repo, base, route, branch: AUTO_BRANCH },
       revise: { text, route },
       followup: { text, route },
+      queue: { text, route },
+      unqueue: { ticket },
       stop: {},
       recheck: { candidate },
       propose: { candidate, branch: AUTO_BRANCH },
@@ -468,7 +564,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     const tag = `${TAG_PREFIX}${name}`;
     if (readCommand(tag, payload, expect) === null) {
       return refuse(name, "invalid_payload",
-        `text must hold 1 to ${LIMITS.textBytes} bytes and candidate must be the digest from the status.`);
+        `text must hold 1 to ${LIMITS.textBytes} bytes. candidate and ticket must be the values from the status.`);
     }
     // The tool is not part of the identity, so one key cannot name two different actions.
     const identity = createHash("sha256").update(JSON.stringify([grant.id, grant.caller, key])).digest("hex");
@@ -480,6 +576,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       return refuse(name, "unavailable", "The outcome is not known. Repeat this call with the same key.", "unknown");
     }
     if (reply.t === "accepted") {
+      // A queued message changes the revision only when it starts, so its answer keeps the name.
       const isNewRevision = name === "start" || name === "revise" || name === "followup";
       return succeed({ outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)) });
     }

@@ -60,6 +60,7 @@ enum Summary {
         // Cancels playback if the scope changes, even in the same phase.
         revision: u64,
         checks: Checks,
+        held: Option<bool>,
     },
 }
 
@@ -165,6 +166,7 @@ impl Summary {
                 phase: task.phase,
                 revision: task.revision,
                 checks: Checks::for_task(task),
+                held: task.queued.as_ref().map(|queued| queued.held),
             };
         }
         if model.tasks().is_empty() {
@@ -209,9 +211,19 @@ impl Summary {
                 }
                 status
             }
-            Self::Current { phase, checks, .. } => {
+            Self::Current {
+                phase,
+                checks,
+                held,
+                ..
+            } => {
+                let follow_up = match held {
+                    Some(true) => " A follow-up is on hold. It won’t run automatically.",
+                    Some(false) => " A follow-up is queued.",
+                    None => "",
+                };
                 if let Some(issue) = checks.issue {
-                    return issue.advice().into();
+                    return format!("{}{follow_up}", issue.advice());
                 }
                 let state = match phase {
                     Phase::Starting => "This task is starting.",
@@ -227,9 +239,9 @@ impl Summary {
                     Phase::Unknown => "The outcome of this task is unknown.",
                 };
                 if matches!(phase, Phase::Checking | Phase::Review | Phase::Deciding) {
-                    format!("{state}{}", checks.sentence())
+                    format!("{state}{}{follow_up}", checks.sentence())
                 } else {
-                    state.into()
+                    format!("{state}{follow_up}")
                 }
             }
         }

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { openStudio } from "../src/app.ts";
 import {
-  type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, scopedTasks,
+  type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, PERMISSIONS, scopedTasks,
 } from "../src/attachment.ts";
 import { AUTO_BRANCH, type SubmitFrame } from "../src/catalog.ts";
 import { type Candidate, type Phase, type Plan, type Proof, type Task, type TaskRow, taskRow } from "../src/domain.ts";
@@ -35,6 +35,17 @@ const check = (id: string, spec = hex("a")): Requirement => ({ kind: "check", id
 const SCAN = check("merge-markers", MERGE_MARKERS.spec);
 const SCAN_ONLY = "The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
   "the result.";
+const FAILED = "A required check failed or has no result, so no branch is possible yet.";
+const WEAKER = "At least one required check passed but proves less, because the change edits its definition or it did not " +
+  "get every changed file. Tell the person to inspect every changed test or check definition and the check log in Studio";
+/** What a harness that may discard a held message is told about it. */
+const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. Tell " +
+  "the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow " +
+  "its nextStep.";
+/** How a finished change begins when only the queued message holds it back. */
+const FINISHED = "The change is finished, but no branch is possible while a message is queued.";
+const UNEXPLAINED = "The queued message did not start although no required check failed, for example because the repository " +
+  "or its settings changed.";
 /** Every permission from before follow-ups existed. It stays this way, because old grants must gain nothing. */
 const GRANT: Grant = {
   id: "grant-1", caller: "harness-1", repo: "orchard", base: BASE, route: "opus",
@@ -94,8 +105,32 @@ const held: WorkspaceEnact = async ({ run, task }, signal) => {
   return { t: "settled", task, run, outcome: "ended", code: "stopped" };
 };
 
+/** Each attempt works until `finish` is called, and a stop still ends it. Everything else is up to `usual`. */
+const paced = (usual: WorkspaceEnact = work()) => {
+  const asked: string[] = [];
+  let gate = Promise.withResolvers<null>();
+  const enact: WorkspaceEnact = async (launch, signal, accept, channel) => {
+    if (launch.flow !== "attempt") return usual(launch, signal, accept, channel);
+    // Taken first, so `finish` ends exactly the attempts that had begun by then.
+    const { promise } = gate;
+    asked.push(launch.text);
+    await channel?.acknowledge();
+    return (await Promise.race([promise, held(launch, signal, accept, channel)])) ?? usual(launch, signal, accept, channel);
+  };
+  const finish = (): void => {
+    gate.resolve(null);
+    gate = Promise.withResolvers<null>();
+  };
+  return { asked, enact, finish };
+};
+
+/** Fails after a while, so a state that never comes cannot keep polling behind the next test. */
 const until = async (holds: () => boolean): Promise<void> => {
-  while (!holds()) await Bun.sleep(5);
+  const end = performance.now() + 20_000;
+  while (!holds()) {
+    if (performance.now() > end) throw new Error("the expected state never came");
+    await Bun.sleep(5);
+  }
 };
 
 const cleanups: Array<() => unknown> = [];
@@ -115,7 +150,9 @@ const open = async (enact: WorkspaceEnact = work(), requirements: Requirement[] 
     directory,
     credentials: Principal.make({ verify: Principal.sessions(sessions, { [PLUGIN]: [] }) }),
     person: PERSON,
-    resolve: ({ base, repo, route: id }) => ({ repo, base, route: { id, provider: "anthropic" }, requirements }),
+    // Each plan has its own list, so a test can change `requirements` later without touching a stored plan.
+    resolve: ({ base, repo, route: id }) =>
+      ({ repo, base, route: { id, provider: "anthropic" }, requirements: [...requirements] }),
     rows: ROWS,
     readBlob: () => null,
     enact: (launch, ...rest) => {
@@ -496,6 +533,452 @@ test("a follow-up is refused during a decision, after an approval and after a st
   await isRefused(other, stopper, running, "follow-0001");
 });
 
+test("a queued message leaves the running work alone, starts once after it and never shows its words", async () => {
+  const { asked, enact, finish } = paced();
+  const app = await open(enact);
+  app.start();
+  const link = await attach(app, { may: ["text", "start", "followup", "queue", "unqueue", "stop"] });
+  const request = "Make slugs unique";
+  const { task } = await link.call("task__start", { key: "start-0001", text: request });
+  const id = app.tasks()[0]?.id ?? "";
+  await until(() => app.tasks()[0]?.phase === "working");
+  const heard: unknown[] = [];
+  const read = async (name = "task__status") => {
+    const answer = await link.call(name, { task });
+    heard.push(answer);
+    return answer.tasks[0];
+  };
+  expect(await read()).not.toHaveProperty("queued");
+
+  // The answer keeps the name, because nothing has changed for the running work.
+  const change = { key: "queue-0001", task, text: "Then rename the private field" };
+  const accepted = await link.call("task__queue", change);
+  expect(accepted).toEqual({ outcome: "accepted", task });
+  expect(await link.call("task__queue", change)).toEqual(accepted);
+  expect(await link.call("task__queue", { ...change, text: "Something else" }))
+    .toMatchObject({ code: "identity_conflict", outcome: "refused" });
+  const waiting = await read();
+  expect(waiting).toMatchObject({ task, phase: "working" });
+  expect(waiting.queued).toEqual({ id: expect.any(String), held: false });
+  for (const name of ["queue", "followup"]) {
+    const refused = await link.call(`task__${name}`, { key: `more-${name}`, task, text: "One more" });
+    expect(refused).toMatchObject({ code: "queue_pending", operation: name, outcome: "refused" });
+    heard.push(refused);
+  }
+  expect(await link.call("task__text", { task })).toEqual({ task, text: request, note: null });
+  expect(app.tasks()).toMatchObject([{
+    revision: 1, text: request, queued: { id: waiting.queued.id, text: change.text, held: false },
+  }]);
+  expect(app.flows).toEqual(["attempt"]);
+
+  // One wait lasts through the check and into the queued work, and its answer names the new revision.
+  const waited = read("task__wait");
+  finish();
+  await until(() => asked.length === 2 && app.tasks()[0]?.phase === "working");
+  const started = await read();
+  expect(started).toMatchObject({ task: `${id}@2`, phase: "working" });
+  expect(started).not.toHaveProperty("queued");
+  finish();
+  const done = await waited;
+  expect(done).toMatchObject({ task: `${id}@2`, phase: "review", blocked: null });
+  expect(done).not.toHaveProperty("queued");
+
+  // The repeat still gets its first answer. Any new call about the old state is refused.
+  expect(await link.call("task__queue", change)).toEqual(accepted);
+  expect(await link.call("task__queue", { ...change, key: "queue-0002" }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  expect(await link.call("task__unqueue", { key: "unqueue-01", task, ticket: waiting.queued.id }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  // Nothing runs any more, and the host does not turn the message into a follow-up by itself.
+  expect(await link.call("task__queue", { ...change, key: "queue-0003", task: `${id}@2` }))
+    .toMatchObject({ code: "nothing_running", outcome: "refused" });
+  await app.idle();
+  expect(asked).toEqual([request, `${request}\n\nFollow-up:\n${change.text}`]);
+  expect(app.tasks()).toMatchObject([{ revision: 2, phase: "review" }]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+  expect(JSON.stringify(heard)).not.toContain("private field");
+});
+
+test("a lost reply never queues a message twice and never discards a newer one", async () => {
+  const { asked, enact, finish } = paced();
+  const app = await open(enact);
+  app.start();
+  const may: Grant["may"] = ["start", "queue", "unqueue"];
+  const link = await attach(app, { may });
+  const real = app.frame(FRAME, GRANT.id);
+  const lossy = await attach(app, { may }, {
+    client: {
+      submit: async (frame) => {
+        await real.submit(frame);
+        throw new Error("lost");
+      },
+    },
+  });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const ticketNow = async (): Promise<string | undefined> =>
+    (await link.call("task__status", { task })).tasks[0].queued?.id;
+  const accepted = { outcome: "accepted", task };
+  const lost = { code: "unavailable", outcome: "unknown" };
+
+  const first = { key: "queue-0001", task, text: "Rename it" };
+  expect(await lossy.call("task__queue", first)).toMatchObject(lost);
+  const ticket = await ticketNow();
+  expect(ticket).toBeString();
+  expect(await link.call("task__queue", first)).toEqual(accepted);
+  expect(await ticketNow()).toBe(ticket);
+
+  const discard = { key: "unqueue-01", task, ticket };
+  expect(await lossy.call("task__unqueue", discard)).toMatchObject(lost);
+  expect(await ticketNow()).toBeUndefined();
+  const second = { key: "queue-0002", task, text: "Document it" };
+  expect(await link.call("task__queue", second)).toEqual(accepted);
+  const newer = await ticketNow();
+  expect(newer).toBeString();
+  expect(newer).not.toBe(ticket);
+  // The repeat only gets its first answer, and a new call names a message that is gone.
+  expect(await link.call("task__unqueue", discard)).toEqual(accepted);
+  expect(await link.call("task__unqueue", { ...discard, key: "unqueue-02" }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  expect(await ticketNow()).toBe(newer);
+
+  // New access knows no old key. The one place, and later the old name, keep the message from a second turn.
+  const renewed = await attach(app, { id: "grant-2", may });
+  expect(await renewed.call("task__queue", second)).toMatchObject({ code: "queue_pending", outcome: "refused" });
+  finish();
+  await until(() => asked.length === 2);
+  expect(await link.call("task__queue", second)).toEqual(accepted);
+  expect(await renewed.call("task__queue", { ...second, key: "queue-0003" }))
+    .toMatchObject({ code: "stale_subject", outcome: "refused" });
+  finish();
+  await app.idle();
+  expect(asked).toEqual(["Make slugs unique", "Make slugs unique\n\nFollow-up:\nDocument it"]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+});
+
+test("a queued message is held after anything but a clean end, and only a discard makes room again", async () => {
+  const settle = (outcome: "ended" | "unknown"): WorkspaceEnact => async ({ run, task }) =>
+    ({ t: "settled", task, run, outcome, code: "worker_failed" });
+  type Case = readonly [phase: Phase, blocked: TaskRow["blocked"], said: string, then: string, usual: WorkspaceEnact];
+  /** `then` is what a new message meets after the discard. */
+  const cases: readonly Case[] = [
+    ["review", "proof_failed", FAILED, "accepted", work(() => "failed")],
+    ["review", "queue_pending", `${FINISHED} ${WEAKER}. A weaker pass`, "accepted", work(() => "consistent")],
+    ["failed", "no_candidate", "There is no change. The problem says why.", "accepted", settle("ended")],
+    ["stopped", "stopped", "The task was stopped.", "stopped", work()],
+    ["unknown", "outcome_unknown", "Studio cannot prove how the work ended.", "outcome_unknown", settle("unknown")],
+  ];
+  for (const [phase, blocked, said, then, usual] of cases) {
+    const { asked, enact, finish } = paced(usual);
+    const app = await open(enact);
+    app.start();
+    const link = await attach(app, { may: ["start", "followup", "queue", "unqueue", "stop"] });
+    const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+    await until(() => app.tasks()[0]?.phase === "working");
+    const accepted = { outcome: "accepted", task };
+    expect(await link.call("task__queue", { key: "queue-0001", task, text: "Rename it" })).toEqual(accepted);
+    if (phase === "stopped") expect(await link.call("task__stop", { key: "stop-0001", task })).toEqual(accepted);
+    else finish();
+    await app.idle();
+
+    // Only the person can go on from here, so the wait answers at once.
+    const before = performance.now();
+    const found = (await link.call("task__wait", { task })).tasks[0];
+    expect(performance.now() - before).toBeLessThan(2_000);
+    expect(found).toMatchObject({ task, phase, blocked });
+    expect(found.queued).toEqual({ id: expect.any(String), held: true });
+    expect(found.nextStep).toStartWith(said);
+    expect(found.nextStep).toEndWith(HELD);
+    // Nothing sounds ready for a branch, and no other call is suggested, because the host would refuse it.
+    expect(found.nextStep).not.toMatch(/\bready\b|approve a branch|task__(?:followup|queue|revise|recheck|propose|wait)/);
+    expect(await link.call("task__followup", { key: "follow-0001", task, text: "Try again" }))
+      .toMatchObject({ operation: "followup", outcome: "refused" });
+    expect(asked).toEqual(["Make slugs unique"]);
+
+    expect(await link.call("task__unqueue", { key: "unqueue-01", task, ticket: found.queued.id })).toEqual(accepted);
+    const [free] = (await link.call("task__status", { task })).tasks;
+    // Only a block by the message itself goes away with it.
+    const isFree = blocked === "queue_pending";
+    expect(free).toMatchObject({ task, phase, blocked: isFree ? null : blocked });
+    expect(free).not.toHaveProperty("queued");
+    expect(free.nextStep).not.toContain("queued");
+    expect(free.nextStep).toStartWith(
+      isFree ? `The change is ready and nothing is running. ${WEAKER} before they approve a branch.` : said,
+    );
+    expect(await link.call("task__followup", { key: "follow-0002", task, text: "Try again" }))
+      .toMatchObject(then === "accepted" ? { outcome: then } : { code: then, outcome: "refused" });
+  }
+});
+
+test("a message held by changed settings makes the finished change sound neither failed nor ready", async () => {
+  const { asked, enact, finish } = paced();
+  const requirements = [check("unit")];
+  const app = await open(enact, requirements);
+  app.start();
+  const link = await attach(app, { may: ["start", "followup", "queue", "unqueue", "propose"] });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const accepted = { outcome: "accepted", task };
+  expect(await link.call("task__queue", { key: "queue-0001", task, text: "Rename it" })).toEqual(accepted);
+
+  // The person approves another check before the work ends. The work still passes the one that it started with.
+  requirements[0] = check("unit", hex("9"));
+  finish();
+  await app.idle();
+  const found = (await link.call("task__wait", { task })).tasks[0];
+  expect(found).toMatchObject({
+    task, phase: "review", blocked: "queue_pending", problem: null, candidate: CANDIDATE.digest,
+    checks: { required: 1, passed: 1, definitionsChanged: 0 }, failures: 0, queued: { held: true },
+    nextStep: `${FINISHED} ${UNEXPLAINED} ${HELD}`,
+  });
+  const propose = { task, candidate: CANDIDATE.digest };
+  expect(await link.call("task__propose", { key: "propose-01", ...propose }))
+    .toMatchObject({ code: "queue_pending", outcome: "refused" });
+  expect(asked).toEqual(["Make slugs unique"]);
+
+  // The change was never the problem, so it is ready as soon as the message is gone.
+  expect(await link.call("task__unqueue", { key: "unqueue-01", task, ticket: found.queued.id })).toEqual(accepted);
+  const [free] = (await link.call("task__status", { task })).tasks;
+  expect(free).toMatchObject({ phase: "review", blocked: null });
+  expect(free.nextStep).toStartWith("The change is ready and nothing is running. To ask the person for its branch");
+  expect(await link.call("task__propose", { key: "propose-02", ...propose })).toEqual(accepted);
+  expect(app.flows).toEqual(["attempt", "check"]);
+});
+
+test("a wait goes on until replaced work has ended, because the queued message starts only then", async () => {
+  const replaced = Promise.withResolvers<void>();
+  const { asked, enact, finish } = paced();
+  const app = await open(async (launch, ...rest) => {
+    const report = await enact(launch, ...rest);
+    // The first attempt is told to end and takes its time.
+    if (launch.flow === "attempt" && launch.revision === 1) await replaced.promise;
+    return report;
+  });
+  cleanups.push(() => replaced.resolve());
+  app.start();
+  const isWorkingOn = (attempt: number) => (): boolean =>
+    asked.length === attempt && app.tasks()[0]?.phase === "working";
+  const link = await attach(app, { may: ["start", "followup", "queue", "unqueue"] });
+  const request = "Make slugs unique";
+  const { task } = await link.call("task__start", { key: "start-0001", text: request });
+  const id = app.tasks()[0]?.id ?? "";
+  await until(isWorkingOn(1));
+  const steered = `${id}@2`;
+  expect(await link.call("task__followup", { key: "follow-0001", task, text: "Keep the old links" }))
+    .toEqual({ outcome: "accepted", task: steered });
+  await until(isWorkingOn(2));
+  expect(await link.call("task__queue", { key: "queue-0001", task: steered, text: "Add a test" }))
+    .toEqual({ outcome: "accepted", task: steered });
+
+  // The second change has passed. Only the first attempt is left, and that is no failed check.
+  finish();
+  await until(() => app.tasks()[0]?.phase === "review");
+  const [found] = (await link.call("task__status", { task: steered })).tasks;
+  expect(found).toMatchObject({
+    task: steered, blocked: "busy", checks: { required: 1, passed: 1 }, failures: 0, queued: { held: false },
+    nextStep: "The change is finished, and older work that it replaced is still ending. Call task__wait. One message is " +
+      "queued. It starts by itself once this work ends and every required check has passed. Nothing else can be added " +
+      "before that. To discard it, call task__unqueue with queued.id as ticket.",
+  });
+
+  let hasAnswered = false;
+  const waited = link.call("task__wait", { task: steered }).finally(() => {
+    hasAnswered = true;
+  });
+  await Bun.sleep(300);
+  expect(hasAnswered).toBe(false);
+  expect(asked).toHaveLength(2);
+  replaced.resolve();
+  await until(isWorkingOn(3));
+  finish();
+  const [done] = (await waited).tasks;
+  expect(done).toMatchObject({ task: `${id}@3`, phase: "review", blocked: null });
+  expect(done).not.toHaveProperty("queued");
+  await app.idle();
+  expect(asked.at(-1)).toBe(`${request}\n\nFollow-up:\nKeep the old links\n\nFollow-up:\nAdd a test`);
+  expect(app.flows).toEqual(["attempt", "attempt", "check", "attempt", "check"]);
+});
+
+test("a queued message is reached only through its own task, by its own id and inside the grant", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  const scope = { text: "Make slugs unique", repo: "orchard", base: BASE, branch: AUTO_BRANCH };
+  for (const route of ["opus", "other"]) await app.person(`start-${route}`, "task.start", { ...scope, route });
+  const on = (route: string): TaskRow => {
+    const found = app.tasks().find(({ plan }) => plan.route.id === route);
+    if (found === undefined) throw new Error("expected a task");
+    return found;
+  };
+  await until(() => app.tasks().every(({ phase }) => phase === "working"));
+  // The person queues one message on each task in Studio.
+  for (const route of ["opus", "other"]) {
+    await app.person(`queue-${route}`, "task.queue", { text: "Private words", route }, { task: on(route).id, revision: 1 });
+  }
+  const [mine, theirs] = [on("opus").queued?.id ?? "", on("other").queued?.id ?? ""];
+  expect(new Set([mine, theirs, ""]).size).toBe(3);
+
+  const link = await attach(app, { may: [...PERMISSIONS] });
+  const [task, outside] = [`${on("opus").id}@1`, `${on("other").id}@1`];
+  const heard: unknown[] = [];
+  const ask = async (name: string, args: object) => {
+    const answer = await link.call(`task__${name}`, args);
+    heard.push(answer);
+    return answer;
+  };
+  expect(await ask("status", {})).toMatchObject({ next: null, tasks: [{ task, queued: { id: mine, held: false } }] });
+  expect(await ask("text", { task })).toEqual({ task, text: scope.text, note: null });
+  const refusals: ReadonlyArray<readonly [name: string, args: object, code: string]> = [
+    ["queue", { key: "queue-0001", task: outside, text: "More" }, "not_found"],
+    ["unqueue", { key: "unqueue-01", task: outside, ticket: theirs }, "not_found"],
+    ["unqueue", { key: "unqueue-02", task, ticket: theirs }, "stale_subject"],
+    ["unqueue", { key: "unqueue-03", task: `${on("opus").id}@2`, ticket: mine }, "stale_subject"],
+    ["unqueue", { key: "unqueue-04", task }, "invalid_payload"],
+    ["unqueue", { key: "unqueue-05", task, ticket: mine, text: "More" }, "invalid_payload"],
+    ["queue", { key: "queue-0002", task, text: "More", route: "other" }, "invalid_payload"],
+    ["queue", { key: "queue-0003", task, text: " " }, "invalid_payload"],
+    ["queue", { key: "queue-0004", task, text: "x".repeat(16_385) }, "invalid_payload"],
+  ];
+  for (const [name, args, code] of refusals) {
+    expect(await ask(name, args)).toMatchObject({ code, operation: name, outcome: "refused" });
+  }
+  expect([on("opus").queued?.id, on("other").queued?.id]).toEqual([mine, theirs]);
+
+  expect(await ask("unqueue", { key: "unqueue-06", task, ticket: mine })).toEqual({ outcome: "accepted", task });
+  expect(on("opus")).not.toHaveProperty("queued");
+  expect(on("opus")).toMatchObject({ revision: 1, phase: "working", stopRequested: false });
+  expect(on("other")).toMatchObject({ phase: "working", queued: { id: theirs, held: false } });
+  expect(app.flows).toEqual(["attempt", "attempt"]);
+  for (const secret of ["Private words", theirs]) expect(JSON.stringify(heard)).not.toContain(secret);
+});
+
+test("the next step offers the queue only where the host takes a message and only to who may use it", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const nextStep = async (may: Grant["may"], changes: Partial<Task> = {}): Promise<string> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...changes }) }] }), GRANT);
+    const answer = await (await attach(app, { may }, { tasks })).call("task__status", { task: `${row.id}@1` });
+    expect(JSON.stringify(answer)).not.toContain("Private words");
+    return answer.tasks[0].nextStep;
+  };
+  const working = "The model is working. Call task__wait.";
+  const add = "To add something to the request, call task__followup.";
+  const later = "To add something after this work, call task__queue.";
+  const both = `To correct this work now, call task__followup, which replaces it. ${later}`;
+  expect(await nextStep(["unqueue", "stop"])).toBe(working);
+  expect(await nextStep(["followup"])).toBe(`${working} ${add}`);
+  expect(await nextStep(["queue"])).toBe(`${working} ${later}`);
+  expect(await nextStep(["followup", "queue"])).toBe(`${working} ${both}`);
+
+  const queued = { id: "ticket-1", text: "Private words", held: false };
+  const waits = "One message is queued. It starts by itself once this work ends and every required check has passed. " +
+    "Nothing else can be added before that.";
+  expect(await nextStep([...PERMISSIONS], { queued }))
+    .toBe(`${working} ${waits} To discard it, call task__unqueue with queued.id as ticket.`);
+  // An older agent also learns of a message that the person queued, and it has no tool for it.
+  expect(await nextStep(["followup", "queue"], { queued })).toBe(`${working} ${waits} The person can discard it in Studio.`);
+  expect(await nextStep(["followup", "revise"], { queued: { ...queued, held: true }, stopRequested: true, runs: [] })).toBe(
+    "The task was stopped. The queued message is held. It never starts by itself, and nothing else can be added while it " +
+    "is there. Tell the person, who can discard it in Studio.",
+  );
+
+  // While checks run, one that failed or proved less already rules out a clean end.
+  const checking = (verdict: Verdict | null): Partial<Task> => ({
+    plan: { ...row.plan, requirements: [check("unit"), check("types")] },
+    candidate: CANDIDATE,
+    proofs: (["unit", "types"] as const).map((id): Proof => ({
+      id, kind: "check", independent: false, verdict: id === "unit" ? verdict : null,
+      log: id === "unit" && verdict !== null ? hex("e") : null, failures: id === "unit" && verdict === "failed" ? 1 : 0,
+    })),
+    runs: [{
+      id: "run-1", flow: "check", revision: 1, candidate: CANDIDATE.digest, ref: "types", status: "requested",
+      withdrawn: false, at: NOW,
+    }],
+  });
+  const checked = "The change is being checked. Call task__wait.";
+  for (const verdict of [null, "passed"] as const) {
+    expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${both}`);
+  }
+  for (const verdict of ["failed", "consistent"] as const) {
+    expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${add}`);
+    expect(await nextStep(["queue"], checking(verdict))).toBe(checked);
+  }
+  // So does one that ended without any result. The row then still has a problem while the other check runs.
+  const stalled: Partial<Task> = { ...checking(null), problem: "worker_failed" };
+  expect(await nextStep(["followup", "queue"], stalled)).toBe(`${checked} ${add}`);
+  expect(await nextStep(["queue"], stalled)).toBe(checked);
+
+  // A branch closes the change that it holds. Later work on the same task can be corrected and continued.
+  const applied = (candidate: string): Partial<Task> => ({
+    applied: { revision: 1, candidate, branch: row.branch, commit: COMMIT, decision: "decision-1" },
+  });
+  expect(await nextStep(["followup", "queue"], applied(hex("0")))).toBe(`${working} ${both}`);
+  expect(await nextStep(["followup", "queue"], { ...checking("passed"), ...applied(CANDIDATE.digest) })).toBe(checked);
+});
+
+test("a finished change says what really holds it back, and a wait goes on only while Studio does", async () => {
+  const app = await open();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const [task] = app.tasks();
+  if (task === undefined) throw new Error("expected a task");
+  const queued = { id: "ticket-1", text: "Private words", held: true };
+  /** An older attempt that was replaced and has not ended yet. */
+  const runs: Task["runs"] = [{
+    id: "run-1", flow: "attempt", revision: 1, candidate: null, ref: null, status: "acknowledged", withdrawn: true, at: NOW,
+  }];
+  const [unit, types] = [check("unit"), check("types")];
+  const kept = "The last step did not finish and the problem says why. The change is kept. The person can look at it in Studio.";
+  const weaker = `${FINISHED} ${WEAKER}. A weaker pass does not start a queued message. ${HELD}`;
+  const ending = "The change is finished, and older work that it replaced is still ending. Call task__wait.";
+
+  type Judged = readonly [requirement: Requirement, verdict: Verdict | null];
+  type Case = readonly [judged: readonly Judged[], changes: Partial<Task>, blocked: TaskRow["blocked"], nextStep: string];
+  const cases: readonly Case[] = [
+    // Everything passed, so only the message holds the change back
+    [[[unit, "passed"]], { queued }, "queue_pending", `${FINISHED} ${UNEXPLAINED} ${HELD}`],
+    [[[SCAN, "passed"]], { queued }, "queue_pending", `${FINISHED} ${SCAN_ONLY} ${UNEXPLAINED} ${HELD}`],
+    [[[unit, "consistent"], [types, "passed"]], { queued }, "queue_pending", weaker],
+    [[[unit, "consistent"], [types, "passed"]], { queued, runs }, "busy", weaker],
+    // A failed or missing result comes first, also when `blocked` names something else
+    [[[unit, "failed"], [types, "consistent"]], { queued }, "proof_failed", `${FAILED} ${HELD}`],
+    [[[unit, "failed"]], { queued, runs }, "busy", `${FAILED} ${HELD}`],
+    [[[unit, null]], { queued, problem: "worker_failed" }, "proof_missing", `${FAILED} ${HELD}`],
+    [[[unit, "failed"]], { runs }, "busy", `${FAILED} Call task__followup to say what to correct.`],
+    // A step that did not finish keeps its own explanation
+    [[[unit, "passed"]], { queued, problem: "host_lost" }, "queue_pending", `${kept} ${HELD}`],
+    [[[unit, "consistent"]], { queued, problem: "host_lost" }, "queue_pending", `${kept} ${WEAKER}. ${HELD}`],
+    // Nobody has to act while only replaced work is left
+    [[[unit, "passed"]], { runs }, "busy", `${ending} To add something to the request, call task__followup.`],
+    [[[unit, "consistent"]], { runs }, "busy", `${ending} To add something to the request, call task__followup.`],
+  ];
+  const waitMs = 1_000;
+  for (const [judged, changes, blocked, nextStep] of cases) {
+    // An impossible task is dropped before it is read and fails the test.
+    const row = taskRow({
+      ...task,
+      plan: { ...task.plan, requirements: judged.map(([requirement]) => requirement) },
+      candidate: CANDIDATE,
+      proofs: judged.map(([{ id, kind }, verdict]): Proof => ({
+        id, kind, independent: false, verdict, log: verdict === null ? null : hex("e"), failures: verdict === "failed" ? 1 : 0,
+      })),
+      runs: [],
+      ...changes,
+    });
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row }] }), GRANT);
+    const link = await attach(app, { may: [...PERMISSIONS] }, { tasks, waitMs });
+    const before = performance.now();
+    const answer = await link.call("task__wait", { task: `${task.id}@1` });
+    const hasWaited = performance.now() - before >= waitMs;
+    expect(answer.tasks).toMatchObject([{ phase: "review", blocked, nextStep }]);
+    expect(answer.tasks[0].queued).toEqual(changes.queued === undefined ? undefined : { id: queued.id, held: true });
+    expect(hasWaited).toBe(nextStep.includes("Call task__wait"));
+    expect(JSON.stringify(answer)).not.toContain(queued.text);
+  }
+});
+
 test("a harness can ask for a branch and only the person can confirm it", async () => {
   let verdict: "passed" | "failed" = "failed";
   const app = await open(work(() => verdict));
@@ -851,7 +1334,8 @@ test("only the approved tools exist", async () => {
     expect(description).toContain("The numbers in checks do not by themselves prove that project tests ran.");
   }
   for (const name of [
-    "task__text", "task__start", "task__revise", "task__followup", "task__stop", "task__recheck", "task__propose",
+    "task__text", "task__start", "task__revise", "task__followup", "task__queue", "task__unqueue", "task__stop",
+    "task__recheck", "task__propose",
   ]) {
     expect(await reader.code(toolCall(5, name, { key: "start-0001", text: "Not allowed" }))).toBe(-32602);
   }
@@ -878,6 +1362,31 @@ test("only the approved tools exist", async () => {
     "also the old task name, with the same key", "never runs twice", "A used key with other arguments is refused",
   ]) expect(followup.description).toContain(rule);
   expect(await follower.code(toolCall(5, "task__revise", follow))).toBe(-32602);
+
+  // The two tools of the queue are permissions of their own. Nothing includes them, and neither brings the other.
+  const discard = { key: "unqueue-01", task: "elsewhere@1", ticket: "ticket-1" };
+  const queueing = await attach(app, { may: ["queue"] });
+  const discarding = await attach(app, { may: ["unqueue"] });
+  for (const [name, args, holder, others] of [
+    ["queue", follow, queueing, [reader, earlier, follower, discarding]],
+    ["unqueue", discard, discarding, [reader, earlier, follower, queueing]],
+  ] as const) {
+    const [, , tool, ...more] = await listed(holder);
+    expect(more).toEqual([]);
+    expect(tool).toMatchObject({
+      name: `task__${name}`, inputSchema: { required: Object.keys(args), additionalProperties: false },
+    });
+    expect(tool.description).toContain("also the old task name, with the same key");
+    expect(await holder.call(tool.name, args)).toMatchObject({ code: "not_found", operation: name, outcome: "refused" });
+    for (const link of others) expect(await link.code(toolCall(5, tool.name, args))).toBe(-32602);
+  }
+  // A model has to choose between the two kinds of message and must not repeat one that is held.
+  expect(followup.description).toContain("use task__queue instead if you have it");
+  const [, , { description: queueRules }] = await listed(queueing);
+  for (const rule of [
+    "when the person says after that", "To correct the running work now, use task__followup instead",
+    "Nothing that runs now is changed", "held and never starts by itself", "queue_pending", "nothing_running",
+  ]) expect(queueRules).toContain(rule);
 
   const starter = await attach(app, { may: ["start"] });
   const tools = await listed(starter);

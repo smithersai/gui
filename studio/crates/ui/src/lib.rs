@@ -250,7 +250,7 @@ impl Draft {
     }
 
     fn for_task(task: &Task, model: &Model) -> Self {
-        let follow_up = task.phase != Phase::Failed && model.allows_follow_up(task);
+        let follow_up = task.phase != Phase::Failed && model.can_draft_follow_up(task);
         Self::for_mode(task, model, follow_up)
     }
 
@@ -358,8 +358,16 @@ impl Recording {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Now,
+    After,
+}
+
 enum Intent {
     Submit(Box<Draft>),
+    Queue(Box<Draft>),
+    Unqueue(String),
     Stop,
     Recheck,
     Propose,
@@ -746,7 +754,9 @@ impl<P: Port> WorkingPage<P> {
     /// the old one, which is theirs to resolve.
     fn follow(&mut self, window: &mut Window, cx: &mut Cx<P>) {
         // `reconcile` settles what this page sent, and it compares the draft with that.
-        let sent = |p: &Pending<_>| p.key == self.key && matches!(p.intent, Intent::Submit(_));
+        let sent = |p: &Pending<_>| {
+            p.key == self.key && matches!(p.intent, Intent::Submit(_) | Intent::Queue(_))
+        };
         if self.editor.marked(cx) || self.recording.is_some() || self.requests.iter().any(sent) {
             return;
         }
@@ -770,7 +780,7 @@ impl<P: Port> WorkingPage<P> {
                 let draft = &self.here.draft;
                 let closed = model.is_live()
                     && draft.follow_up
-                    && (offer_retry || !model.allows_follow_up(task));
+                    && (offer_retry || !model.can_draft_follow_up(task));
                 if (draft.bound_to(task) && !closed) || self.here.edited() {
                     return None;
                 }
@@ -867,7 +877,7 @@ impl<P: Port> WorkingPage<P> {
         self.requests.iter().any(|p| p.key == self.key)
     }
 
-    fn blocked<'a>(&self, model: &'a Model, cx: &App) -> Option<&'a str> {
+    fn blocked<'a>(&self, model: &'a Model, delivery: Delivery, cx: &App) -> Option<&'a str> {
         let draft = &self.here.draft;
         if self.recording.is_some() {
             return Some("Finish dictation and review your words.");
@@ -883,6 +893,13 @@ impl<P: Port> WorkingPage<P> {
         }
         if self.busy() {
             return Some("Waiting for the host…");
+        }
+        if let Some(queued) = self.current(model).and_then(|task| task.queued.as_ref()) {
+            return Some(if queued.held {
+                "Remove the held follow-up before sending another request."
+            } else {
+                "Wait for the queued follow-up or remove it first."
+            });
         }
         if draft
             .text
@@ -918,7 +935,10 @@ impl<P: Port> WorkingPage<P> {
                 );
             }
             if draft.follow_up {
-                if !model.allows_follow_up(task) {
+                if delivery == Delivery::After && !model.allows_queue(task) {
+                    return Some("Nothing can be queued now. Your message is still here.");
+                }
+                if delivery == Delivery::Now && !model.allows_follow_up(task) {
                     return Some("Follow-ups are unavailable. Your message is still here.");
                 }
                 if draft.text.contains("[Source ") {
@@ -963,13 +983,19 @@ impl<P: Port> WorkingPage<P> {
         None
     }
 
-    fn submit(&mut self, cx: &mut Cx<P>) {
+    fn submit(&mut self, delivery: Delivery, cx: &mut Cx<P>) {
         if self.sheet.is_some() || self.editor.marked(cx) {
             return;
         }
         self.changed(cx);
-        if let Some(reason) = self.blocked(self.port.borrow().model(), cx) {
-            self.here.message = Some(reason.into());
+        if let Some(reason) = self.blocked(self.port.borrow().model(), delivery, cx) {
+            // The queue notice tracks the live ticket. A sticky copy would outlive removal.
+            if self
+                .current(self.port.borrow().model())
+                .is_none_or(|t| t.queued.is_none())
+            {
+                self.here.message = Some(reason.into());
+            }
             return;
         }
         let draft = self.here.draft.clone();
@@ -979,6 +1005,25 @@ impl<P: Port> WorkingPage<P> {
         let Some((repo, base)) = &draft.target else {
             return;
         };
+        if delivery == Delivery::After {
+            let (Some(task), Some(revision), true) = (&self.key, draft.revision, draft.follow_up)
+            else {
+                return;
+            };
+            self.enqueue(
+                Command::Queue {
+                    expect: Subject {
+                        task: task.clone(),
+                        revision,
+                    },
+                    route: &route.id,
+                    text: &draft.text,
+                },
+                Intent::Queue(Box::new(draft.clone())),
+                cx,
+            );
+            return;
+        }
         let command = if let (Some(task), Some(revision)) = (&self.key, draft.revision) {
             let expect = Subject {
                 task: task.clone(),
@@ -1071,14 +1116,34 @@ impl<P: Port> WorkingPage<P> {
             if !model.is_live() || pending.rev.is_some_and(|rev| task.rev <= rev) {
                 continue;
             }
-            if let Intent::Submit(sent) = &pending.intent
-                && sent.revision.is_some_and(|rev| task.revision <= rev)
-            {
+            if pending.key.as_ref().is_some_and(|key| key != id) {
                 continue;
+            }
+            match &pending.intent {
+                Intent::Submit(sent) if sent.revision.is_some_and(|rev| task.revision <= rev) => {
+                    continue;
+                }
+                // Removal and queuing advance the row, not the scope. A progress report
+                // could have arrived before our receipt while the old ticket was still present.
+                Intent::Unqueue(ticket)
+                    if task.queued.as_ref().is_some_and(|q| q.id == *ticket) =>
+                {
+                    continue;
+                }
+                // One step with no ticket cannot include our queue. Two steps could
+                // already include both the accepted queue and removal on a second device.
+                Intent::Queue(sent)
+                    if sent.revision == Some(task.revision)
+                        && task.queued.is_none()
+                        && pending.rev.is_some_and(|rev| task.rev == rev + 1) =>
+                {
+                    continue;
+                }
+                _ => {}
             }
             let id = id.clone();
             let pending = self.requests.remove(index);
-            let Intent::Submit(sent) = pending.intent else {
+            let (Intent::Submit(sent) | Intent::Queue(sent)) = pending.intent else {
                 continue;
             };
             let mut next = if pending.key.is_some() {

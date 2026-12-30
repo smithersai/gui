@@ -90,6 +90,167 @@ const draft = (tab: Tab) => tab.read(`["value","selectionStart","selectionEnd","
 const response = (tab: Tab) => tab.read<string>('document.querySelector(".voice-answer").textContent');
 const phrases = (tab: Tab) => tab.read<string[]>("speechSynthesis.phrases");
 
+// The builder waits for one signal per attempt, so both clients can act on
+// the exact same live revision without sleeps or timing assumptions.
+async function runningTask(run: (tab: Tab, peer: Peer, id: string, release: () => void) => Promise<void>) {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, "held");
+    cleanup.push(host.kill);
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    await peer.until(() => peer.row("route", "builder")?.ready === true && peer.row("repo", "orchard")?.ready === true);
+    const request = "append src/slug.ts export const apple = 1";
+    const id = await peer.start(request, place.base);
+    // A held builder records the prompt before it can answer. It may still
+    // be Starting until we release it, so waiting for Working deadlocks.
+    await peer.until(() => place.prompts()[0] === "builder" && peer.tasks().some(task => task.id === id));
+    expect(["starting", "working"]).toContain(peer.task(id).phase);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await pair(chrome, host.url, host.tokens.web);
+    await tab.click(request);
+    await tab.shows("Send now restarts the work.");
+    await tab.shows("After this");
+    await run(tab, peer, id, () => { expect(host.child.kill("SIGUSR2")).toBe(true); });
+    expect(peer.tasks()).toHaveLength(1);
+    expect(branches(place.project)).toEqual(["main"]);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}
+
+// Delay only this submit. Continue receiving host projections and sending
+// acknowledgements so a second client can win a race with the browser.
+async function delaySubmit(tab: Tab, tag: string) {
+  await tab.read(`{
+    const send = WebSocket.prototype.send
+    WebSocket.prototype.send = function(data) {
+      const frame = JSON.parse(data)
+      if (frame.t !== "submit" || frame.tag !== ${JSON.stringify(tag)}) return send.call(this, data)
+      WebSocket.prototype.send = send
+      window.releaseSubmit = () => { delete window.releaseSubmit; send.call(this, data) }
+    }
+  }`);
+}
+
+const turn = 'document.querySelector("#followup")';
+const preview = 'document.querySelector("#queued-text")';
+const queuedButton = 'document.querySelector(".queued button")';
+const now = 'document.querySelector(".editor-footer button.end")';
+const after = 'document.querySelector(".editor-footer button.after")';
+async function sendShortcut(tab: Tab, shift = false) {
+  for (const type of ["keyDown", "keyUp"]) {
+    await tab.call("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", modifiers: shift ? 10 : 2, windowsVirtualKeyCode: 13 });
+  }
+}
+
+test("a queued dictation survives reload and runs on the completed change without replacing a newer draft", () =>
+  runningTask(async (tab, peer, id, release) => {
+    const original = peer.task(id);
+    const words = "Add a <strong>literal</strong> example next.";
+    await speak(tab, words);
+    await tab.until("dictated words are ready for either action", `${turn}.value === ${JSON.stringify(words)} &&
+      !${after}.disabled && !${now}.disabled`);
+    await tab.click("After this");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    await tab.until("the same revision shows the queued instruction", `${preview}.checkVisibility() &&
+      ${preview}.textContent === ${JSON.stringify(words)} && !${turn}.value`);
+    const current = peer.task(id);
+    expect([current.revision, current.text, current.queued?.held, current.queued?.text])
+      .toEqual([1, original.text, false, words]);
+    expect(peer.task(id).runs.map(run => run.id)).toEqual(original.runs.map(run => run.id));
+    expect(await tab.read(`[${preview}.childElementCount, document.activeElement.id, ${now}.disabled, ${after}.hidden, effects]`))
+      .toEqual([0, "followup", true, true, ["submit"]]);
+    await tab.click("Read status");
+    const phase = await tab.read<string>('document.querySelector("article .status").dataset.phase');
+    expect(["starting", "working"]).toContain(phase);
+    expect(await phrases(tab)).toEqual([phase === "starting" ? "This task is starting. A follow-up is queued." :
+      "This task is in progress. A follow-up is queued."]);
+    await tab.read("window.oldPage = true");
+    await tab.call("Page.reload");
+    await tab.until("the host restored the queue", `!window.oldPage && ${preview}?.checkVisibility() &&
+      ${preview}.textContent === ${JSON.stringify(words)} && !${queuedButton}.disabled`);
+    expect(await tab.read("JSON.stringify(localStorage)")).not.toContain(words);
+    const draft = "Keep my unsent words.";
+    await tab.type("#followup", draft);
+    await sendShortcut(tab);
+    expect(await tab.read("effects")).toEqual([]);
+    release();
+    await peer.until(() => peer.task(id).revision === 2);
+    expect(peer.task(id).queued).toBeUndefined();
+    expect(peer.task(id).seed).toBeTruthy();
+    expect(peer.task(id).text).toBe(original.text + "\n\nFollow-up:\n" + words);
+    await tab.shows("Compare requests");
+    expect(await tab.read(`[${turn}.value, ${now}.disabled, ${preview}.checkVisibility(), effects]`))
+      .toEqual([draft, true, false, []]);
+  }), 90_000);
+
+test("a late removal cannot discard a replacement, and a held follow-up can be removed on a phone", () =>
+  runningTask(async (tab, peer, id, release) => {
+    const followup = "Check phone sizes.";
+    await tab.type("#followup", followup);
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, mobile: true, deviceScaleFactor: 2 });
+    expect(await tab.read(`[${after}, ${now}].every(b => b.checkVisibility() && b.offsetHeight >= 44) &&
+      ${after}.offsetTop === ${now}.offsetTop && document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
+    await delaySubmit(tab, "task.queue");
+    await tab.read(`${turn}.focus()`);
+    await sendShortcut(tab, true);
+    await tab.until("the queue command is in flight", "window.releaseSubmit");
+    const unsent = "Keep this separate.";
+    await tab.type("#followup", unsent);
+    await tab.read("releaseSubmit()");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    await tab.until("can remove the queued instruction", `${queuedButton}?.disabled === false`);
+    expect(await tab.read(`[${turn}.value, ${preview}.textContent, ${queuedButton}.getAttribute("aria-label")]`))
+      .toEqual([unsent, followup, "Remove queued follow-up"]);
+    const ticket = peer.task(id).queued!.id;
+    await delaySubmit(tab, "task.unqueue");
+    await tab.click("Remove");
+    await tab.until("the original removal is in flight", "window.releaseSubmit");
+    const expectTask = { task: id, revision: 1 };
+    const next = "Include a " + "longword".repeat(35);
+    expect((await peer.ask({ t: "submit", tag: "task.unqueue", expect: expectTask, payload: { ticket } })).t).toBe("accepted");
+    expect((await peer.ask({ t: "submit", tag: "task.queue", expect: expectTask, payload: { route: "builder", text: next } })).t)
+      .toBe("accepted");
+    await tab.until("the replacement is visible", `${preview}.textContent === ${JSON.stringify(next)}`);
+    await tab.read("releaseSubmit()");
+    await tab.shows("The queued follow-up changed.");
+    expect(peer.task(id).queued?.id).not.toBe(ticket);
+    expect(peer.task(id).queued?.text).toBe(next);
+    await tab.click("Stop work");
+    await tab.shows("Won’t run automatically.");
+    release();
+    await peer.until(() => peer.task(id).phase === "stopped");
+    await tab.until("the stop is confirmed", 'document.querySelector("article .status")?.dataset.phase === "stopped"');
+    expect(peer.task(id).queued?.held).toBe(true);
+    expect(await tab.read(`${queuedButton}.offsetHeight >= 44 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
+    await tab.click("Remove");
+    await peer.until(() => !peer.task(id).queued);
+    await tab.until("the queue closes and the unsent draft still has focus", `!${preview}.checkVisibility() &&
+      ${turn}.value === ${JSON.stringify(unsent)} && document.activeElement === ${turn}`);
+    expect(peer.task(id).revision).toBe(1);
+  }), 90_000);
+
+test("finishing before a queued submit never silently converts it to an immediate follow-up", () =>
+  runningTask(async (tab, peer, id, release) => {
+    const draft = "Keep this draft to review.";
+    await tab.type("#followup", draft);
+    await delaySubmit(tab, "task.queue");
+    await tab.click("After this");
+    await tab.until("the queue command is in flight", "window.releaseSubmit");
+    release();
+    await peer.until(() => peer.task(id).phase === "review");
+    await tab.read("releaseSubmit()");
+    await tab.shows("The work finished before this could be queued.");
+    expect(await tab.read(`[${turn}.value, ${after}.hidden, ${now}.textContent, effects]`))
+      .toEqual([draft, true, "Send follow-up", ["submit"]]);
+    expect(peer.task(id).revision).toBe(1);
+    expect(peer.task(id).queued).toBeUndefined();
+  }), 90_000);
+
 test("dictate a follow-up during a run, then reconcile another turn after a reload", async () => {
   const place = makePlace();
   const cleanup: Array<() => unknown> = [place.remove];
@@ -106,9 +267,11 @@ test("dictate a follow-up during a run, then reconcile another turn after a relo
     cleanup.push(chrome.close);
     const tab = await pair(chrome, host.url, host.tokens.web);
     await tab.click(first);
-    await tab.shows("Send follow-up");
+    await tab.shows("Send now");
+    await tab.shows("After this");
     const field = 'document.querySelector("#followup")';
     const send = 'document.querySelector(".editor-footer button.end")';
+    const defer = 'document.querySelector(".editor-footer button.after")';
     const label = 'document.querySelector("label[for=followup]")?.textContent';
     const latest = 'document.querySelector("h1.scope")?.textContent';
     expect(await tab.read(`[${field}.value, ${send}.disabled, ${label}]`)).toEqual(["", true, "Follow-up · r1"]);
@@ -122,10 +285,10 @@ test("dictate a follow-up during a run, then reconcile another turn after a relo
     await tab.click("Back to request");
     await tab.type("#followup", `[Source src/slug.ts:1 · orchard@${place.base}]`);
     await tab.shows("Use Edit request to change source references.");
-    expect(await tab.read(`${send}.disabled`)).toBe(true);
+    expect(await tab.read(`[${send}.disabled, ${defer}.disabled]`)).toEqual([true, true]);
     await tab.type("#followup", "🍏".repeat(4094));
     await tab.shows("The full request would exceed 16 KiB.");
-    expect(await tab.read(`${send}.disabled`)).toBe(true);
+    expect(await tab.read(`[${send}.disabled, ${defer}.disabled]`)).toEqual([true, true]);
     await tab.type("#followup", "");
     const dictated = "Keep the first line.";
     await speak(tab, dictated);
@@ -176,7 +339,7 @@ test("dictate a follow-up during a run, then reconcile another turn after a relo
       .toEqual(["Follow-up · r3", false, draft, "followup"]);
     await tab.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
     expect(await tab.read("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
-    await tab.click("Send follow-up");
+    await tab.click("Send now");
     await peer.until(() => peer.task(id).revision === 4);
     expect(peer.task(id).text).toBe(accepted + "\n\nFollow-up:\n" + remote + "\n\nFollow-up:\n" + draft);
     await tab.until("the latest turn is visible", `${latest} === ${JSON.stringify(draft)} && !${field}.value`);

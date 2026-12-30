@@ -4,7 +4,7 @@ type Status =
   | { kind: "unpaired" | "connecting" | "offline" | "missing" | "pending" }
   | { kind: "overview"; total: number; attention: number; running: number }
   | { kind: "recap"; counts: { files: number; added: number; removed: number } | null }
-  | { kind: "task"; phase: string; blocked: string | null };
+  | { kind: "task"; phase: string; blocked: string | null; queue?: "queued" | "held" };
 
 const UNAVAILABLE = "Current status is unavailable.";
 const NO_RECAP = "No change summary is ready.";
@@ -35,6 +35,12 @@ export function spokenStatus(status: Status): string {
       return `${needs} your attention.${active}`;
     }
     case "task":
+      if (status.queue === "queued" || status.queue === "held") {
+        const phase = spokenStatus({ kind: "task", phase: status.phase, blocked: status.blocked });
+        if (phase === UNAVAILABLE) return phase;
+        return phase + (status.queue === "held" ? " A follow-up is on hold and needs your attention." :
+          " A follow-up is queued.");
+      }
       switch (status.phase) {
         case "starting": return "This task is starting.";
         case "working": return "This task is in progress.";

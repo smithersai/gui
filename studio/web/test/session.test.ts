@@ -194,7 +194,7 @@ describe("connection", () => {
       if (view.status === "online") acksWhenShown = socket.sent.filter((frame) => frame.t === "ack").length;
     });
     socket.onopen();
-    expect(socket.sent).toEqual([expect.objectContaining({ t: "hello", token: TOKEN })]);
+    expect(socket.sent.map(frame => frame.t === "hello" ? [frame.t, frame.token] : [frame.t])).toEqual([["hello", TOKEN]]);
     expect(socket.last("hello").resume).toBeUndefined();
     socket.host({ t: "welcome", proto: 1, epoch: "e1", door: "person", capabilities: [] });
     socket.host({ t: "snapshot", epoch: "e1", cursor: "c1", part: 0, parts: 2, rows: [row(deciding())] });
@@ -306,6 +306,106 @@ describe("commands", () => {
     made.time.run(500);
     serve(made.socket(), [REPO, ROUTE, row(ready)]);
     expect(made.view().followup).toBe(false);
+  });
+
+  test("one proven person capability covers queue and removal, with no implied permission from follow-up", async () => {
+    const subject = { task: "t1", revision: 1 };
+    const payload = { text: "Polish the label.", route: START.route };
+    const queue: Capability = { id: "task.queue", state: "proven" };
+    const followup: Capability = { id: "task.followup", state: "proven" };
+    const active = advance(null, { t: "start", ...START }, {
+      ids: [subject.task, "run1"], plan: { repo: START.repo, base: BASE, route: { id: START.route, provider: "anthropic" }, requirements: [] },
+    });
+    async function connect(capabilities: Capability[], door: "person" | "frame" = "person", task = active) {
+      const made = rig();
+      const done = made.port.connect(TOKEN);
+      serve(made.socket(), [REPO, ROUTE, row(task)], door, capabilities);
+      await done;
+      return made;
+    }
+    for (const made of [
+      await connect([]), await connect([followup]), await connect([{ ...queue, state: "configured" }]),
+      await connect([queue], "frame"),
+    ]) {
+      expect(made.view().queue).toBe(false);
+      expect((await failure(made.port.submit("task.queue", payload, subject))).code).toBe("unknown_tag");
+      expect((await failure(made.port.submit("task.unqueue", { ticket: "first" }, subject))).code).toBe("unknown_tag");
+      expect(made.socket().last("submit")).toBeUndefined();
+    }
+    const ready = await connect([queue], "person", { ...deciding(), decision: null });
+    expect((await failure(ready.port.submit("task.queue", payload, subject))).code).toBe("nothing_running");
+    expect(ready.socket().last("submit")).toBeUndefined();
+
+    // A fresh attempt can accept a queue while a withdrawn one drains.
+    // Only the host decides when the follow-up may actually start.
+    const restarted = advance(active, { t: "followup", ...subject, text: "Restart.", route: START.route },
+      { ids: ["run2"], plan: active.plan });
+    const busy = await connect([queue], "person", restarted);
+    expect(restarted.runs.map(run => run.withdrawn)).toEqual([true, false]);
+    const queued = busy.port.submit("task.queue", payload, { task: subject.task, revision: 2 });
+    const sentQueue = busy.socket().last("submit");
+    expect(sentQueue.tag).toBe("task.queue");
+    busy.socket().host({ t: "accepted", req: sentQueue.req, run: subject.task, seq: 3 });
+    expect(await queued).toEqual({ task: subject.task, seq: 3 });
+
+    const made = await connect([queue]);
+    const { port } = made;
+    const socket = made.socket();
+    expect(made.view().queue).toBe(true);
+    expect(made.view().followup).toBe(false);
+    for (const bad of [
+      { ...payload, route: "other" }, { ...payload, text: "🍏".repeat(4094) },
+      { ...payload, text: "[Source broken" }, { ...payload, text: `· orchard@${BASE}]` },
+      { ...payload, ticket: "client-chosen" },
+    ]) {
+      expect((await failure(port.submit("task.queue", bad, subject))).uncertain).toBe(false);
+    }
+    expect((await failure(port.submit("task.queue", payload, { ...subject, revision: 2 }))).code).toBe("stale_subject");
+    expect(socket.last("submit")).toBeUndefined();
+    const answer = port.submit("task.queue", payload, subject);
+    const sent = socket.last("submit");
+    expect(sent).toEqual({ t: "submit", req: sent.req, tag: "task.queue", expect: subject, payload });
+    socket.host({ t: "accepted", req: sent.req, run: subject.task, seq: 2 });
+    expect(await answer).toEqual({ task: subject.task, seq: 2 });
+    expect(made.view().tasks[0]?.queued).toBeUndefined();
+    const pending = advance(active, { t: "queue", ...subject, ...payload }, { ids: ["first"], plan: active.plan });
+    socket.host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [row(pending)] });
+    expect(made.view().tasks[0]?.queued).toEqual({ id: "first", text: payload.text, held: false });
+    expect(Object.isFrozen(made.view().tasks[0]?.queued)).toBe(true);
+    expect(made.map.size).toBe(0);
+    expect((await failure(port.submit("task.unqueue", { ticket: "other" }, subject))).code).toBe("stale_subject");
+    expect((await failure(port.submit("task.unqueue", { ticket: "first" }, { ...subject, revision: 2 }))).code)
+      .toBe("stale_subject");
+    expect(socket.last("submit")).toBe(sent);
+    const remove = failure(port.submit("task.unqueue", { ticket: "first" }, subject));
+    const discarded = socket.last("submit");
+    expect(discarded).toEqual({ t: "submit", req: discarded.req, tag: "task.unqueue", expect: subject, payload: { ticket: "first" } });
+    socket.onclose();
+    expect((await remove).uncertain).toBe(true);
+    expect(made.view().queue).toBe(false);
+    made.time.run(500);
+    serve(made.socket(), [REPO, ROUTE, row(pending)], "person", [followup, queue]);
+    expect(made.socket().sent.map(frame => frame.t)).toEqual(["hello", "ack"]);
+    expect(made.view().tasks[0]?.queued?.id).toBe("first");
+    for (const tag of ["task.revise", "task.followup", "task.queue"]) {
+      expect((await failure(port.submit(tag, payload, subject))).code).toBe("queue_pending");
+    }
+    expect((await failure(port.submit("task.recheck", { candidate: CANDIDATE.digest }, subject))).code).toBe("queue_pending");
+    expect((await failure(port.submit("task.propose", { candidate: CANDIDATE.digest, branch: START.branch }, subject))).code)
+      .toBe("queue_pending");
+    expect(made.socket().last("submit")).toBeUndefined();
+    const stop = port.submit("task.stop", {}, subject);
+    const sentStop = made.socket().last("submit");
+    made.socket().host({ t: "accepted", req: sentStop.req, run: subject.task, seq: 3 });
+    await stop;
+    const held = advance(pending, { t: "stop", ...subject }, {});
+    made.socket().host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [row(held)] });
+    expect(made.view().tasks[0]?.queued).toEqual({ id: "first", text: payload.text, held: true });
+    const discard = port.submit("task.unqueue", { ticket: "first" }, subject);
+    const removeHeld = made.socket().last("submit");
+    expect(removeHeld.tag).toBe("task.unqueue");
+    made.socket().host({ t: "accepted", req: removeHeld.req, run: subject.task, seq: 4 });
+    expect(await discard).toEqual({ task: subject.task, seq: 4 });
   });
 
   test("acceptance, refusal and a lost answer stay distinct, and nothing is resent", async () => {

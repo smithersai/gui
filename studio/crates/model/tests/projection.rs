@@ -527,6 +527,206 @@ fn follow_ups_bind_the_same_route_and_send_only_the_new_message() {
 }
 
 #[test]
+fn queued_instructions_are_optional_strict_and_private() {
+    let mut model = live(Door::Person);
+    let queued = json!({"id":"q1", "text":"Private message 🌱", "held":true});
+    let held = task(
+        "t1",
+        6,
+        json!({
+            "phase":"stopped", "decision":null, "stopRequested":true, "queued":queued
+        }),
+    );
+    let expected = held.row.clone();
+    assert_eq!(
+        send(&mut model, delta("c1", "c2", vec![put(held)])),
+        acked("c2")
+    );
+    let shown = model.task("t1").unwrap();
+    assert_eq!(
+        serde_json::to_value(shown).unwrap(),
+        Value::Object(expected)
+    );
+    assert!(!format!("{shown:?}").contains("Private message"));
+    for invalid in [
+        Value::Null,
+        json!({"id":"q1", "text":"Next"}),
+        json!({"id":"x x", "text":"Next", "held":false}),
+        json!({"id":"prototype", "text":"Next", "held":false}),
+        json!({"id":"q1", "text":"Next", "held":0}),
+        json!({"id":"q1", "text":"Next", "held":false, "extra":1}),
+        json!({"id":"q1", "text":" \u{feff}", "held":false}),
+        json!({"id":"q1", "text":"x".repeat(MAX_TEXT_BYTES), "held":false}),
+    ] {
+        let bad = task("t1", 7, json!({"queued":invalid, "decision":null}));
+        assert_eq!(
+            send(&mut model, snapshot("c3", 0, 1, vec![bad])),
+            Err(Fault::Row("task"))
+        );
+        assert_eq!(model.task("t1").unwrap().rev, 6);
+    }
+}
+
+#[test]
+fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
+    let text = "Keep the URLs working.";
+    let queue = |revision| Command::Queue {
+        expect: bound(revision),
+        route: "opus",
+        text,
+    };
+    let remove = |revision| Command::Unqueue {
+        expect: bound(revision),
+        ticket: "q1",
+    };
+    for (door, state, reason) in [
+        (Door::Frame, CapabilityState::Proven, Rejection::PersonOnly),
+        (
+            Door::Person,
+            CapabilityState::Absent,
+            Rejection::QueueUnavailable,
+        ),
+        (
+            Door::Person,
+            CapabilityState::Configured,
+            Rejection::QueueUnavailable,
+        ),
+    ] {
+        let model = stating(door, "task.queue", state);
+        assert_eq!(sent(&model, queue(3)), Err(reason.clone()));
+        assert_eq!(sent(&model, remove(3)), Err(reason));
+    }
+    let mut model = stating(Door::Person, "task.queue", CapabilityState::Proven);
+    let working = json!({
+        "revision":3, "updated":3, "decision":null, "phase":"working", "candidate":null, "proofs":[],
+        "runs":[{"id":"prior", "flow":"attempt", "revision":2, "candidate":null, "ref":null,
+                 "status":"acknowledged", "withdrawn":true, "at":0},
+                {"id":"a1", "flow":"attempt", "revision":3, "candidate":null, "ref":null,
+                 "status":"acknowledged", "withdrawn":false, "at":1}]
+    });
+    let rows = vec![
+        task("t1", 6, working.clone()),
+        route("opus", "build"),
+        route("other", "build"),
+    ];
+    assert_eq!(send(&mut model, snapshot("c2", 0, 1, rows)), acked("c2"));
+    assert_eq!(
+        sent(&model, queue(3)),
+        Ok(json!({
+            "t":"submit", "req":"r1", "tag":"task.queue", "expect":{"task":"t1","revision":3},
+            "payload":{"route":"opus", "text":text}
+        }))
+    );
+    // A known withdrawn worker can coexist with a clean current attempt.
+    // Neither an unknown outcome nor a withdrawn attempt alone qualifies.
+    let mut changed = model.task("t1").unwrap().clone();
+    assert!(model.allows_queue(&changed));
+    for index in [0, 1] {
+        changed.runs[index].status = studio_model::RunStatus::Unknown;
+        assert!(!model.allows_queue(&changed));
+        changed.runs[index].status = studio_model::RunStatus::Acknowledged;
+    }
+    changed.runs[1].withdrawn = true;
+    assert!(!model.allows_queue(&changed));
+    changed.runs[1].withdrawn = false;
+    changed.runs[1].flow = studio_model::Flow::Apply;
+    assert!(!model.allows_queue(&changed));
+    assert_eq!(sent(&model, queue(2)), Err(Rejection::Changed));
+    assert_eq!(sent(&model, remove(3)), Err(Rejection::Changed));
+    let limit = MAX_TEXT_BYTES - model.task("t1").unwrap().text.len() - "\n\nFollow-up:\n".len();
+    let fits = "x".repeat(limit);
+    let over = format!("{}🌱", &fits[..limit - 3]);
+    for (route, text, result) in [
+        ("opus", fits.as_str(), Ok(())),
+        ("opus", over.as_str(), Err(Rejection::TextTooLong)),
+        ("opus", "  ", Err(Rejection::TextMissing)),
+        ("other", text, Err(Rejection::Changed)),
+        ("opus", "[Source src/x:1", Err(Rejection::FollowUpSource)),
+    ] {
+        let command = Command::Queue {
+            expect: bound(3),
+            route,
+            text,
+        };
+        assert_eq!(sent(&model, command).map(|_| ()), result);
+    }
+    let mut pending = working;
+    pending["queued"] = json!({"id":"q1", "text":text, "held":false});
+    let change = put(task("t1", 7, pending.clone()));
+    assert_eq!(
+        send(&mut model, delta("c2", "c3", vec![change])),
+        acked("c3")
+    );
+    assert_eq!(sent(&model, remove(2)), Err(Rejection::Changed));
+    assert_eq!(
+        sent(&model, remove(3)),
+        Ok(json!({
+            "t":"submit", "req":"r1", "tag":"task.unqueue", "expect":{"task":"t1","revision":3},
+            "payload":{"ticket":"q1"}
+        }))
+    );
+    for command in [
+        queue(3),
+        Command::FollowUp {
+            expect: bound(3),
+            route: "opus",
+            text,
+        },
+        Command::Revise {
+            expect: bound(3),
+            route: "opus",
+            text,
+        },
+        Command::Propose {
+            expect: bound(3),
+            candidate: CANDIDATE,
+        },
+        Command::Recheck {
+            expect: bound(3),
+            candidate: CANDIDATE,
+        },
+    ] {
+        assert_eq!(sent(&model, command), Err(Rejection::QueuePending));
+    }
+    assert!(sent(&model, Command::Stop { expect: bound(2) }).is_ok());
+    // Same revision, same words, different ticket. A delayed Remove must fail.
+    pending["queued"]["id"] = "q2".into();
+    pending["queued"]["held"] = true.into();
+    pending["stopRequested"] = true.into();
+    pending["phase"] = "stopped".into();
+    pending["runs"] = json!([]);
+    let change = put(task("t1", 9, pending));
+    assert_eq!(
+        send(&mut model, delta("c3", "c4", vec![change])),
+        acked("c4")
+    );
+    assert_eq!(sent(&model, remove(3)), Err(Rejection::Changed));
+    assert!(
+        sent(
+            &model,
+            Command::Unqueue {
+                expect: bound(3),
+                ticket: "q2"
+            }
+        )
+        .is_ok()
+    );
+    let ready = task(
+        "t1",
+        10,
+        json!({"revision":3, "updated":3, "decision":null, "phase":"review"}),
+    );
+    assert_eq!(
+        send(&mut model, delta("c4", "c5", vec![put(ready)])),
+        acked("c5")
+    );
+    assert_eq!(sent(&model, queue(3)), Err(Rejection::QueueClosed));
+    model.disconnect();
+    assert_eq!(sent(&model, queue(3)), Err(Rejection::NotLive));
+    assert_eq!(sent(&model, remove(3)), Err(Rejection::NotLive));
+}
+
+#[test]
 fn a_delegated_connection_cannot_press() {
     let model = live(Door::Frame);
     let pressed = sent(&model, press(1, "d1", SUBJECT));

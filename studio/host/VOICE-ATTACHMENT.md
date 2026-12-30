@@ -6,13 +6,13 @@ An agent client that you already use can hand work to Studio and keep steering i
 
 ## Turn it on
 
-`followup` is a permission of its own. No other permission includes it, and an agent that already has all the others does not get it until you add the word.
+`followup`, `queue` and `unqueue` are three permissions of their own. No other permission includes them and none of them includes another, so an agent gets each one only when you add its word.
 
 1. Add an agent to `settings.json`. `repository` and `model` are ids from the same file.
 
 ```json
 "agents": [
-  { "id": "voice", "name": "Voice client", "repository": "my-app", "model": "opus", "may": ["start", "followup", "stop"], "hours": 8 }
+  { "id": "voice", "name": "Voice client", "repository": "my-app", "model": "opus", "may": ["start", "followup", "queue", "unqueue", "stop"], "hours": 8 }
 ]
 ```
 
@@ -25,16 +25,18 @@ codex mcp add studio -- "$(command -v bun)" "$PWD/src/main.ts" mcp voice
 
 Other clients ask for the same command and arguments in their MCP settings. If your host uses another folder, add `--home PATH` at the end. Let a tool call take at least 30 seconds, because `task__wait` can use 25.
 
-4. Ask the client to list its Studio tools. With the settings above it has `task__status`, `task__wait`, `task__start`, `task__followup` and `task__stop`, and nothing else.
+4. Ask the client to list its Studio tools. With the settings above it has `task__status`, `task__wait`, `task__start`, `task__followup`, `task__queue`, `task__unqueue` and `task__stop`, and nothing else.
 
 ## What each word in `may` allows
 
 | Permission | Tool | Allows |
 |---|---|---|
-| Always | `task__status` `task__wait` | Read phase, checks, problem codes and the created branch |
-| `text` | `task__text` | Read the whole current request and the latest note of the model |
+| Always | `task__status` `task__wait` | Read phase, checks, problem codes, the created branch and whether a message is queued |
+| `text` | `task__text` | Read the whole current request and the latest note of the model. A queued message is not part of the request until it starts |
 | `start` | `task__start` | Start a task |
-| `followup` | `task__followup` | Add a message to a request |
+| `followup` | `task__followup` | Add a message to a request at once |
+| `queue` | `task__queue` | Keep one message until the running work is done |
+| `unqueue` | `task__unqueue` | Discard a queued message, also one from you |
 | `revise` | `task__revise` | Replace a whole request |
 | `stop` | `task__stop` | Stop running work |
 | `recheck` | `task__recheck` | Repeat failed or missing checks |
@@ -59,6 +61,7 @@ Keep the old links working.
 - It works while a model is working. That attempt is interrupted, and a new one starts with the longer request. Edits that the interrupted attempt had not finished are lost.
 - It also works when a change is ready for review or a check failed. The new attempt then builds on the last finished change.
 - It is refused after a stop, while you decide about a branch and after you approved one. Continue in Studio or start another task.
+- It is also refused while a [message is queued](#what-a-queued-message-does). Discard that one first.
 - Repository, commit and model stay the same. A follow-up cannot widen the files that your settings allow.
 - The whole request, with every follow-up, may hold 16 KiB.
 - The answer names the new revision and never repeats the earlier request.
@@ -66,6 +69,25 @@ Keep the old links working.
 `task` is the name from the last answer, such as `1f0c2a9b@1`. The part after `@` is the revision that the client saw. If you or another client changed the task since then, the follow-up is refused as `stale_subject` and nothing changes. The client reads the status and decides again.
 
 `key` is a new name for each new message. After a lost reply, the client repeats the same call with the same key, and the message is added only once. The same key with other words is refused as `identity_conflict`. A change to the agent's settings starts a new set of keys, so settle open calls first.
+
+## What a queued message does
+
+`task__queue` is for “after that”. It keeps one message in the task and changes nothing else. The work goes on, and the answer repeats the current task name.
+
+| How the running work ends | The message |
+|---|---|
+| With a change, and every required check and review passed | Starts by itself, once, as the next revision. It is added to the request like a follow-up and builds on that change |
+| In any other way, such as a failure, a stop, a weaker pass or an unknown outcome, or after a new commit in the repository | Is held. It never starts by itself, not even after a restart |
+
+- `queued` is in the status only while a message waits, as `{"id":"<ticket>","held":false}`. No tool returns its words. You see them in Studio.
+- A task holds one queued message. Until it starts or is discarded, a second one and every other change except a stop is refused as `queue_pending`.
+- To discard it, the client calls `task__unqueue` with `queued.id` as `ticket`. The running work goes on. If that message has started, is gone or was replaced, the call is refused as `stale_subject` and nothing is discarded.
+- `task__queue` works only while a model, a check or a review is running and nothing has failed. If the work ended just before, it is refused as `nothing_running`. Studio never turns the message into a follow-up. The client reads the status and decides.
+- The message has the same limits as a follow-up. The joined request may hold 16 KiB, and a message cannot change which source the model receives.
+- An accepted message stays when the client disconnects or its access ends.
+- A repeat with the same key gets the first answer, also after the message has started or was discarded.
+
+When a message is held, `nextStep` tells the client to ask you. After the discard, the status says what is possible, for example a follow-up that says what to correct.
 
 ## A short conversation
 
@@ -94,8 +116,8 @@ The words are an example. The answers show the fields that Studio returns.
   "repo": "my-app", "base": "0123456789abcdef0123456789abcdef01234567", "route": "opus",
   "tasks": [{
     "task": "1f0c2a9b@1", "phase": "working",
-    "nextStep": "The model is working. Call task__wait. To add something to the request, call task__followup.",
-    "blocked": null, "problem": null, "candidate": null,
+    "nextStep": "The model is working. Call task__wait. To correct this work now, call task__followup, which replaces it. To add something after this work, call task__queue.",
+    "blocked": "busy", "problem": null, "candidate": null,
     "checks": { "required": 0, "passed": 0, "definitionsChanged": 0 },
     "reviews": { "passed": 0, "independent": 0 },
     "failures": 0, "created": null
@@ -118,6 +140,20 @@ The words are an example. The answers show the fields that Studio returns.
 
 > **Client:** Added. The work started again with both requests.
 >
+> **You:** After that, write a test for it.
+
+```json
+{ "name": "task__queue", "arguments": { "key": "slugs-test-1", "task": "1f0c2a9b@2", "text": "Write a test for it." } }
+```
+
+```json
+{ "outcome": "accepted", "task": "1f0c2a9b@2" }
+```
+
+> **Client:** Queued. It starts by itself if this work passes its checks.
+
+Later, `task__wait` returns `1f0c2a9b@3` without `queued`, so the message has started and that work is done as well.
+
 > **You:** Looks good, create the branch.
 >
 > **Client:** I can't approve that. Open the task in Studio, look at the change and choose **Create branch…** there.

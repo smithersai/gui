@@ -251,6 +251,8 @@ const samples: Input[] = [
   start,
   { t: "revise", ...S, text: "Unique per tenant", route: "opus" },
   { t: "followup", ...S, text: "Also per tenant", route: "opus" },
+  { t: "queue", ...S, text: "Then document it", route: "opus" },
+  { t: "unqueue", ...S, ticket: "q1" },
   { t: "stop", ...S },
   { t: "recheck", ...S, candidate: A.digest },
   { t: "propose", ...S, candidate: A.digest, branch: "smithers/slugs" },
@@ -266,7 +268,8 @@ const samples: Input[] = [
 ];
 const asking: Door[] = ["person", "frame"];
 const allowed: Record<Input["t"], Door[]> = {
-  start: asking, revise: asking, followup: asking, stop: asking, recheck: asking, propose: asking, deny: asking,
+  start: asking, revise: asking, followup: asking, queue: asking, unqueue: asking, stop: asking, recheck: asking,
+  propose: asking, deny: asking,
   press: ["person"],
   acknowledge: ["worker"], progress: ["worker"],
   candidate: ["host"], edited: ["host"], proved: ["host"], applied: ["host"], settled: ["host"],
@@ -302,7 +305,7 @@ test("validators accept exact shapes only", () => {
       expect(isInput(Object.fromEntries(Object.entries(sample).filter(([name]) => name !== key)))).toBe(false);
     }
   }
-  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(7);
+  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(9);
   expect(samples.filter((sample) => isReport(sample))).toHaveLength(7);
 
   const branches = (names: string[]) => names.map((branch) => isCommand({ ...start, branch }));
@@ -321,6 +324,21 @@ test("validators accept exact shapes only", () => {
   const decision = { id: "d1", subject: A.digest, by: "p1", at: 1 };
   expect([task, { ...task, updated: 9 }, { ...task, decision }, { ...task, extra: 1 }].map((value) => isTask(value)))
     .toEqual([true, false, false, false]);
+
+  // A task from before messages could wait has no such field, and nothing adds an empty one.
+  expect(Object.hasOwn(taskRow(task), "queued")).toBe(false);
+  const queued = { id: "q1", text: "Then document it", held: false };
+  const waits = [queued, { ...queued, held: true }];
+  expect(waits.map((value) => isTask({ ...task, queued: value }))).toEqual([true, true]);
+  expect(taskRow({ ...task, queued }).queued).toEqual(queued);
+  const damaged: unknown[] = [
+    null, undefined, [], [queued], "q1", {}, { ...queued, at: 1 }, { ...queued, id: "" }, { ...queued, text: " " },
+    { ...queued, text: "a".repeat(LIMITS.textBytes + 1) }, { ...queued, held: null }, { id: "q1", text: "More" },
+  ];
+  for (const value of damaged) expect([value, isTask({ ...task, queued: value })]).toEqual([value, false]);
+  // Nobody is asked about a branch while a message waits.
+  const ready = prove(publish(task).task, "check", "passed");
+  expect([isTask({ ...ready, decision }), isTask({ ...ready, decision, queued })]).toEqual([true, false]);
 });
 
 test("every documented example is canonical and accepted", async () => {

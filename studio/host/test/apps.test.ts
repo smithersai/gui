@@ -508,7 +508,8 @@ test("a real host serves an installed app to both clients until it is removed", 
   const bare = await f.open()
   const late = await f.enter(bare)
   for (const back of late) {
-    expect(announced(back).sort()).toEqual(["repo.read proven", "task.followup proven", "task.history proven"])
+    expect(announced(back).sort())
+      .toEqual(["repo.read proven", "task.followup proven", "task.history proven", "task.queue proven"])
     expect(await back.ask(read())).toEqual(refused("unknown_tag"))
     expect(back.task(id).phase).toBe("review")
   }

@@ -333,6 +333,10 @@ test("clients send allowed input and see only task rows", async () => {
     [{ ...start("x"), expect: { task: "t1", revision: 1 } }, "invalid_payload"],
     [start("x", { repo: "meadow" }), "plan_mismatch"],
     [submit("x", "stop", {}, { id: "missing", revision: 1 }), "not_found"],
+    [submit("x", "queue", { text: "More", route: "opus" }, { id: "missing", revision: 1 }), "not_found"],
+    [submit("x", "queue", { text: "More", route: "opus" }), "invalid_payload"],
+    [submit("x", "unqueue", {}, { id: "missing", revision: 1 }), "invalid_payload"],
+    [submit("x", "unqueue", { ticket: "q1" }, { id: "missing", revision: 1 }), "not_found"],
   ];
   for (const [frame, expected] of refused) expect(code(await app.person.submit(frame))).toBe(expected);
   expect(app.store.cursor().seq).toBe(0);

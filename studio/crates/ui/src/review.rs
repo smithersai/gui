@@ -406,6 +406,7 @@ impl Confirmation {
             && model.repo(&self.task.plan.repo) == self.repository.as_ref()
             && task == Some(&self.task)
             && self.task.decision.is_some()
+            && self.task.queued.is_none()
             && self.task.blocked.is_none()
             && self.task.phase == Phase::Deciding
     }
@@ -521,6 +522,7 @@ impl<P: Port> WorkingPage<P> {
         model.is_live()
             && model.door() == Some(Door::Person)
             && self.key.as_ref() == Some(&task.id)
+            && task.queued.is_none()
             && task.blocked.is_none()
             && draft.bound_to(task)
             && !draft.has_edits(task)
@@ -596,7 +598,7 @@ impl<P: Port> WorkingPage<P> {
                 button(
                     "recheck",
                     "Recheck",
-                    model.is_live() && !self.busy(),
+                    model.is_live() && !self.busy() && task.queued.is_none(),
                     cx.listener(move |page, _, _, cx| {
                         page.enqueue(
                             Command::Recheck {
@@ -667,6 +669,9 @@ impl<P: Port> WorkingPage<P> {
                     ),
                     enabled,
                 ));
+        } else if task.queued.is_some() {
+            // Keep the evidence and any coverage warning visible. The composer owns dismissal.
+            return actions;
         } else if let Some(code) = &task.blocked {
             if let Some(reason) = hold(task, code) {
                 actions = actions.child(note(reason.to_owned()));

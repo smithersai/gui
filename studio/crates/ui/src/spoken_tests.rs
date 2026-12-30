@@ -920,6 +920,9 @@ fn request_history_rejects_wrong_late_and_failed_replies(cx: &mut TestAppContext
 #[path = "apps_tests.rs"]
 mod installed;
 
+#[path = "queue_tests.rs"]
+mod queue;
+
 #[gpui::test]
 fn repair_action_tracks_the_proof_even_while_the_same_log_is_open(cx: &mut TestAppContext) {
     let mut row = built_in_pair("a");

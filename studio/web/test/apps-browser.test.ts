@@ -172,6 +172,7 @@ const installFixture = `(async () => {
   window.dispatchEvent(new PageTransitionEvent("pagehide"))
   const pending = []
   const effects = []
+  const painted = []
   let publish
   let latest
   const appView = {
@@ -196,10 +197,11 @@ const installFixture = `(async () => {
     subscribe(fn) { publish = next => { latest = next; fn(next) }; publish(view); return () => {} },
     apps() { return new Promise((resolve, reject) => pending.push({ resolve, reject })) },
     blob: async () => "patch", draft: () => null, save() {},
+    paint(frame, row) { painted.push(row) },
     submit() { effects.push("submit") }, press() { effects.push("press") }
   })
   window.fixture = {
-    pending, effects, dispose, answer(many = false) {
+    pending, effects, painted, dispose, answer(many = false) {
       const extra = { ...appView, title: "Second", id: "notes/second" }
       pending.shift().resolve(many ? [extra, appView] : [appView])
     },
@@ -208,6 +210,7 @@ const installFixture = `(async () => {
     },
     limited() {
       publish({ ...view, tasks: [{ ...task, rev: 2, phase: "review", runs: [], blocked: null,
+        queued: { id: "for-the-composer", held: true, text: "Private queued words" },
         workersUpdated: true, note: "I haven't run the tests.",
         plan: { ...task.plan, requirements: [...task.plan.requirements, { kind: "check", id: "tests", spec: "b" }] },
         evidence: { checks: 2, passed: 1, consistent: 1, failures: 2 },
@@ -252,6 +255,7 @@ test("unavailable apps take no space, late replies are dropped, and a view canno
     expect(await tab.read('document.querySelector(".app-heading .mono").textContent')).toBe("notes/brief");
     await tab.read("fixture.limited()");
     await tab.shows("Passed · Limited coverage");
+    expect(await tab.read(`${app}.textContent`)).not.toContain("Private queued words");
     await tab.shows("2 recorded failures");
     await tab.shows("See the check log.");
     await tab.click("Show evidence");
@@ -259,6 +263,11 @@ test("unavailable apps take no space, late replies are dropped, and a view canno
     await tab.shows("did not receive every changed file");
     await tab.click("Back to app");
     await tab.click("Back to request");
+    await tab.shows("Follow-up held");
+    expect(await tab.read('document.querySelector(".next .primary").disabled')).toBe(true);
+    await tab.click("Visual flow");
+    await tab.until("the visual renderer saw the accepted request", 'fixture.painted.at(-1)?.text === "Probe task"');
+    expect(await tab.read('Object.hasOwn(fixture.painted.at(-1), "queued")')).toBe(false);
     // The host's latest results outrank the worker note and earlier failures.
     const summary = 'document.querySelector(".status .proof-summary")';
     await tab.shows("I haven't run the tests.");

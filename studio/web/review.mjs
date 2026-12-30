@@ -195,6 +195,7 @@ function blocker(task) {
     no_candidate: task.phase === "failed" && !task.problem ? "The work ended without a change. Send the request again." : "",
     proof_failed: "Required evidence failed. Inspect the results and recheck or revise the request.",
     proof_missing: "Required evidence is incomplete. Recheck the missing results.",
+    queue_pending: "A follow-up is waiting. Review it in the request editor.",
     already_applied: ""
   }
   return explanations[task.blocked] ?? (task.blocked || "")
@@ -946,6 +947,14 @@ function earlierRequests(article, port, announce) {
   }
 }
 
+// A queued instruction belongs to the person’s composer. Neither the
+// installed view nor an optional visual renderer receives that field.
+function taskForView(task) {
+  if (!task?.queued) return task
+  const { queued, ...accepted } = task
+  return Object.freeze(accepted)
+}
+
 // Installed views are data. Only Studio supplies controls, navigation targets
 // and live values. App copy is always literal and distinct from task results.
 export function createApps(parent, leave, inspect, reload) {
@@ -1070,7 +1079,8 @@ export function createApps(parent, leave, inspect, reload) {
   function refresh() {
     if (!render.length) return put(status, "")
     put(status, task ? `${task.plan.repo} · r${task.revision} · ${phaseName(task)}` : "Open a task to see its data.")
-    for (const draw of render) draw(task)
+    const shown = taskForView(task)
+    for (const draw of render) draw(shown)
   }
   return {
     exit,
@@ -1281,7 +1291,7 @@ export function createReview(article, port, actions) {
     painted = task
     message(paintStatus, `Visual snapshot · r${task.revision} · ${time(task.at)}`)
     try {
-      paintDispose = port.paint(frame, task)
+      paintDispose = port.paint(frame, taskForView(task))
     } catch {
       releasePaint()
       message(paintStatus, "Visual rendering is unavailable. The change and evidence remain readable here.")
@@ -1309,13 +1319,13 @@ export function createReview(article, port, actions) {
   }
 
   function canRecheck() {
-    return Boolean(task?.candidate && !task.stopRequested && !task.runs.length &&
+    return Boolean(task?.candidate && !task.queued && !task.stopRequested && !task.runs.length &&
       task.proofs.some(p => p.verdict === "failed" || p.verdict === null) &&
       flags.online && !flags.busy)
   }
 
   function canCreate() {
-    return Boolean(task?.candidate && diff?.state === "ready" && task.blocked === null && repo?.ready &&
+    return Boolean(task?.candidate && !task.queued && diff?.state === "ready" && task.blocked === null && repo?.ready &&
       flags.online && !flags.busy && !flags.dirty && !flags.capture)
   }
 
@@ -1518,7 +1528,8 @@ export function createReview(article, port, actions) {
       diff?.state === "closed" ? `Open Sealed change to review r${task.revision}.` :
       diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Sealed change.` :
       `Loading the diff for r${task.revision} before branch review.`
-    const otherReason = flags.dirty ?
+    const otherReason = task.queued?.held ? "Remove the held follow-up before creating a branch." :
+      task.queued ? "Wait for the queued follow-up or remove it before creating a branch." : flags.dirty ?
       `Send or discard the unsent ${flags.followup ? "follow-up" : "correction"} before creating a branch.` :
       flags.capture ? "Finish dictation before reviewing the decision." :
       !repo?.ready ? repo?.reason || "The destination is unavailable." :

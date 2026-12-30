@@ -107,6 +107,8 @@ pub enum ComposerEvent {
     Changed(EditToken),
     /// Command-Return requests this draft. In Search, Return opens the selected result.
     SubmitRequested(EditToken),
+    /// Shift-Command-Return in a follow-up is a separate request, never a fallback to Submit.
+    QueueRequested(EditToken),
     /// An edit was refused without truncating or discarding the draft.
     Rejected(EditError),
 }
@@ -391,17 +393,23 @@ impl Composer {
         if self.mode.search() && !m.modified() && matches!(key, "up" | "down") {
             return;
         }
-        if key == "enter" && (self.mode.field() || (m.platform && !m.control && !m.alt && !m.shift))
+        let queue = self.mode == Mode::FollowUp && m.platform && m.shift;
+        if key == "enter"
+            && (self.mode.field() || (m.platform && !m.control && !m.alt && (!m.shift || queue)))
         {
             if !event.is_held
                 && !self.guard_return
                 && !self.is_composing()
                 && !m.control
                 && !m.alt
-                && !m.shift
+                && (!m.shift || queue)
                 && (self.mode.search() || !self.text().trim().is_empty())
             {
-                cx.emit(ComposerEvent::SubmitRequested(self.edit_token()));
+                cx.emit(if queue {
+                    ComposerEvent::QueueRequested(self.edit_token())
+                } else {
+                    ComposerEvent::SubmitRequested(self.edit_token())
+                });
             }
             window.prevent_default();
             cx.stop_propagation();

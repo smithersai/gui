@@ -65,7 +65,7 @@ pub use problems::Problem;
 use rows::Record;
 pub use rows::{
     Applied, Candidate, Decision, Evidence, Flow, Label, Phase, Plan, PlanRoute, Proof, ProofKind,
-    Repo, Requirement, Role, Route, Run, RunStatus, Task, Verdict,
+    Queued, Repo, Requirement, Role, Route, Run, RunStatus, Task, Verdict,
 };
 
 /// The branch named when a task starts. The host replaces it once the task has an identity.
@@ -73,6 +73,8 @@ pub const AUTO_BRANCH: &str = "smithers/auto";
 /// The largest task scope in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const FOLLOW_UP_CAPABILITY: &str = "task.followup";
+/// The same capability covers both adding and removing one queued follow-up.
+pub const QUEUE_CAPABILITY: &str = "task.queue";
 /// The host joins the previous instruction to the new message with these bytes.
 pub const FOLLOW_UP_SEPARATOR: &str = "\n\nFollow-up:\n";
 /// The most tasks held. Each task row is bounded as well, so this bounds memory.
@@ -152,6 +154,9 @@ pub enum Rejection {
     FollowUpUnavailable,
     FollowUpClosed,
     FollowUpSource,
+    QueueUnavailable,
+    QueueClosed,
+    QueuePending,
     /// The filter exceeds [`MAX_FILTER_BYTES`].
     FilterTooLong,
     /// The path does not pass [`is_path`].
@@ -179,6 +184,9 @@ impl fmt::Display for Rejection {
             Self::FollowUpUnavailable => "This host does not support follow-ups.",
             Self::FollowUpClosed => "This task cannot accept a follow-up right now.",
             Self::FollowUpSource => "Edit the full request to change source references.",
+            Self::QueueUnavailable => "This host does not support queued follow-ups.",
+            Self::QueueClosed => "Work changed. Review the task before sending your follow-up.",
+            Self::QueuePending => "Wait for the queued follow-up or remove it first.",
             Self::FilterTooLong => "This filter is too long. Use fewer letters.",
             Self::PathInvalid => "This is not a file in the repository.",
             Self::HistoryUnavailable => "This host does not keep earlier requests.",
@@ -214,6 +222,17 @@ pub enum Command<'a> {
         expect: Subject,
         route: &'a str,
         text: &'a str,
+    },
+    /// Add one follow-up without interrupting the current work.
+    Queue {
+        expect: Subject,
+        route: &'a str,
+        text: &'a str,
+    },
+    /// Remove this exact follow-up. Multiple tickets can share a scope revision.
+    Unqueue {
+        expect: Subject,
+        ticket: &'a str,
     },
     Stop {
         expect: Subject,
@@ -404,11 +423,21 @@ impl Model {
         self.view.routes.get(id)
     }
 
-    /// An unavailable route may recover while a person is drafting a follow-up.
-    pub fn allows_follow_up(&self, task: &Task) -> bool {
-        self.capability(FOLLOW_UP_CAPABILITY) == CapabilityState::Proven
-            && self.door() == Some(Door::Person)
-            && !task.stop_requested
+    /// Keep the message editor open while a ticket exists. Drafting never sends anything.
+    pub fn can_draft_follow_up(&self, task: &Task) -> bool {
+        Self::open_for_message(task)
+            && (self.supports_follow_up()
+                || self.allows_queue(task)
+                || (task.queued.is_some() && self.supports_queue()))
+    }
+
+    pub fn supports_follow_up(&self) -> bool {
+        self.door() == Some(Door::Person)
+            && self.capability(FOLLOW_UP_CAPABILITY) == CapabilityState::Proven
+    }
+
+    fn open_for_message(task: &Task) -> bool {
+        !task.stop_requested
             && task.decision.is_none()
             && !task.runs.iter().any(|run| run.flow == Flow::Apply)
             && !matches!(
@@ -419,6 +448,37 @@ impl Model {
                 task.phase,
                 Phase::Starting | Phase::Working | Phase::Checking | Phase::Review | Phase::Failed
             )
+    }
+
+    pub fn allows_follow_up(&self, task: &Task) -> bool {
+        task.queued.is_none() && self.supports_follow_up() && Self::open_for_message(task)
+    }
+
+    pub fn supports_queue(&self) -> bool {
+        self.door() == Some(Door::Person)
+            && self.capability(QUEUE_CAPABILITY) == CapabilityState::Proven
+    }
+
+    /// Only an active attempt, check or review can receive a deferred instruction.
+    /// The host still verifies the plan and source references in its transaction.
+    pub fn allows_queue(&self, task: &Task) -> bool {
+        self.supports_queue()
+            && Self::open_for_message(task)
+            && task.queued.is_none()
+            && task.problem.is_none()
+            && matches!(task.phase, Phase::Starting | Phase::Working | Phase::Checking)
+            // An earlier attempt can still be stopping while its replacement works.
+            // An unknown outcome on either attempt blocks the whole task.
+            && !task.runs.iter().any(|run| run.status == RunStatus::Unknown)
+            && task
+                .runs
+                .iter()
+                .any(|run| !run.withdrawn && run.revision == task.revision)
+            && !matches!(task.evidence.label, Label::Failed | Label::Consistent)
+            && task.evidence.consistent == 0
+            && task.proofs.iter().all(|proof| {
+                matches!(proof.verdict, None | Some(Verdict::Passed))
+            })
     }
 
     /// Builds the frame for a command, or says why the current rows rule it out.
@@ -452,7 +512,7 @@ impl Model {
                 route,
                 text,
             } => {
-                self.bound(&expect)?;
+                self.unqueued(&expect)?;
                 self.check_scope(route, text)?;
                 let payload = json!({ "text": text, "route": route });
                 ("task.revise", payload, Some(expect))
@@ -462,7 +522,7 @@ impl Model {
                 route,
                 text,
             } => {
-                let task = self.bound(&expect)?;
+                let task = self.unqueued(&expect)?;
                 if self.door() != Some(Door::Person) {
                     return Err(Rejection::PersonOnly);
                 }
@@ -472,22 +532,31 @@ impl Model {
                 if !self.allows_follow_up(task) {
                     return Err(Rejection::FollowUpClosed);
                 }
-                self.check_scope(route, text)?;
-                if task.plan.route.id != route
-                    || self
-                        .route(route)
-                        .is_none_or(|r| r.provider != task.plan.route.provider)
-                {
-                    return Err(Rejection::Changed);
-                }
-                if text.contains("[Source ") {
-                    return Err(Rejection::FollowUpSource);
-                }
-                if task.text.len() + FOLLOW_UP_SEPARATOR.len() + text.len() > MAX_TEXT_BYTES {
-                    return Err(Rejection::TextTooLong);
-                }
+                self.check_message(task, route, text)?;
                 let payload = json!({ "text": text, "route": route });
                 (FOLLOW_UP_CAPABILITY, payload, Some(expect))
+            }
+            Command::Queue {
+                expect,
+                route,
+                text,
+            } => {
+                self.check_queue_capability()?;
+                let task = self.unqueued(&expect)?;
+                if !self.allows_queue(task) {
+                    return Err(Rejection::QueueClosed);
+                }
+                self.check_message(task, route, text)?;
+                let payload = json!({ "text": text, "route": route });
+                (QUEUE_CAPABILITY, payload, Some(expect))
+            }
+            Command::Unqueue { expect, ticket } => {
+                self.check_queue_capability()?;
+                let task = self.bound(&expect)?;
+                if task.queued.as_ref().is_none_or(|next| next.id != ticket) {
+                    return Err(Rejection::Changed);
+                }
+                ("task.unqueue", json!({ "ticket": ticket }), Some(expect))
             }
             Command::Stop { expect } => {
                 self.task(&expect.task).ok_or(Rejection::TaskMissing)?;
@@ -627,8 +696,16 @@ impl Model {
         Ok(task)
     }
 
-    fn sealed(&self, expect: &Subject, candidate: &str) -> Result<&Task, Rejection> {
+    fn unqueued(&self, expect: &Subject) -> Result<&Task, Rejection> {
         let task = self.bound(expect)?;
+        if task.queued.is_some() {
+            return Err(Rejection::QueuePending);
+        }
+        Ok(task)
+    }
+
+    fn sealed(&self, expect: &Subject, candidate: &str) -> Result<&Task, Rejection> {
+        let task = self.unqueued(expect)?;
         match &task.candidate {
             Some(sealed) if sealed.digest == candidate => Ok(task),
             _ => Err(Rejection::Changed),
@@ -639,6 +716,34 @@ impl Model {
         let open = self.bound(expect)?.decision.as_ref();
         open.filter(|open| open.id == decision)
             .ok_or(Rejection::DecisionClosed)
+    }
+
+    fn check_queue_capability(&self) -> Result<(), Rejection> {
+        if self.door() != Some(Door::Person) {
+            return Err(Rejection::PersonOnly);
+        }
+        if !self.supports_queue() {
+            return Err(Rejection::QueueUnavailable);
+        }
+        Ok(())
+    }
+
+    fn check_message(&self, task: &Task, route: &str, text: &str) -> Result<(), Rejection> {
+        self.check_scope(route, text)?;
+        if task.plan.route.id != route
+            || self
+                .route(route)
+                .is_none_or(|r| r.provider != task.plan.route.provider)
+        {
+            return Err(Rejection::Changed);
+        }
+        if text.contains("[Source ") {
+            return Err(Rejection::FollowUpSource);
+        }
+        if task.text.len() + FOLLOW_UP_SEPARATOR.len() + text.len() > MAX_TEXT_BYTES {
+            return Err(Rejection::TextTooLong);
+        }
+        Ok(())
     }
 
     fn check_scope(&self, route: &str, text: &str) -> Result<(), Rejection> {

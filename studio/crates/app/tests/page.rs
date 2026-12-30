@@ -518,7 +518,7 @@ esac
     }
     assert_eq!((place.prompts(), app.task().unwrap().revision), (1, 1));
     assert!(!app.page().contains("Edit request"));
-    app.choose("Send follow-up");
+    app.choose("Send now");
     app.until("follow-up accepted", |live| {
         live.model().tasks()[0].revision == 2
     });
@@ -570,6 +570,103 @@ esac
     assert_eq!(third.plan, task.plan);
     assert_eq!(app.live.borrow().model().tasks().len(), 1);
     assert_eq!(place.untouched(), before);
+    assert_eq!(place.branches(), "main");
+}
+
+#[gpui::test]
+fn after_this_keeps_running_work_and_the_next_unsent_draft(cx: &mut TestAppContext) {
+    let place = Place::new("after-this");
+    let before = place.untouched();
+    let mut app = App::open(place.held(), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.until("the first worker starts", |_| place.prompts() == 1);
+    app.reach("Edit request");
+    app.cx
+        .simulate_resize(gpui::size(gpui::px(390.), gpui::px(640.)));
+    let message = "append src/slug.ts export const label = 2";
+    app.rewrite(message);
+    assert!(app.page().contains("Send now"));
+    app.choose("After this");
+    app.reach("Remove queued follow-up");
+    let queued = app.task().unwrap();
+    assert_eq!((queued.revision, queued.text.as_str()), (1, REQUEST));
+    let next = queued.queued.unwrap();
+    assert_eq!(next.text, message);
+    assert!(!next.held);
+    assert_eq!(app.runs(), [(1, false)]);
+    assert_eq!(app.text(), "");
+    assert!(app.page().contains(message));
+    assert!(!app.page().contains("After this"));
+    app.rewrite("Keep these words for later.");
+    app.press("cmd-enter");
+    assert_eq!(app.task().unwrap().revision, 1);
+    assert_eq!(place.prompts(), 1);
+    place.release();
+    app.until("a review and exactly one new attempt", |live| {
+        live.model().tasks()[0].revision == 2 && place.prompts() == 3
+    });
+    let active = app.task().unwrap();
+    assert!(active.seed.is_some() && active.queued.is_none());
+    assert_eq!(active.text, format!("{REQUEST}\n\nFollow-up:\n{message}"));
+    assert_eq!(app.runs(), [(2, false)]);
+    assert_eq!(app.text(), "Keep these words for later.");
+    assert!(app.page().contains("Draft for r1 · Now r2"));
+    app.choose("Keep my edits for r2");
+    place.release();
+    app.arrive(Phase::Review);
+    // The active work ended between drafting and using the queue shortcut.
+    // The same keystroke must never become an immediate new revision.
+    app.press("cmd-l");
+    app.press("cmd-shift-enter");
+    assert!(app.page().contains("Nothing can be queued now."));
+    assert_eq!(app.task().unwrap().revision, 2);
+    assert_eq!(place.prompts(), 4);
+    assert_eq!(app.text(), "Keep these words for later.");
+    assert_eq!(place.untouched(), before);
+    assert_eq!(place.branches(), "main");
+}
+
+#[gpui::test]
+fn keyboard_queue_stop_and_remove_preserve_the_original_work_and_draft(cx: &mut TestAppContext) {
+    let place = Place::new("held-queue");
+    let mut app = App::open(place.held(), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.until("the first worker starts", |_| place.prompts() == 1);
+    app.reach("Edit request");
+    let message = "Keep these URLs.\nInclude a redirect test.";
+    app.rewrite(message);
+    app.press("cmd-shift-enter");
+    app.reach("Remove queued follow-up");
+    app.choose("Stop work");
+    app.until("stop holds the follow-up", |live| {
+        live.model().tasks()[0]
+            .queued
+            .as_ref()
+            .is_some_and(|q| q.held)
+    });
+    place.release();
+    app.arrive(Phase::Stopped);
+    assert!(app.page().contains("Held follow-up"));
+    assert!(app.page().contains("Work was stopped."));
+    app.rewrite("An unrelated local draft.");
+    app.choose("Copy queued follow-up");
+    assert_eq!(
+        app.cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .as_deref(),
+        Some(message)
+    );
+    app.choose("Remove queued follow-up");
+    app.until("the ticket disappears", |live| {
+        live.model().tasks()[0].queued.is_none()
+    });
+    assert_eq!(app.text(), "An unrelated local draft.");
+    let stopped = app.task().unwrap();
+    assert_eq!((stopped.revision, stopped.text.as_str()), (1, REQUEST));
+    assert_eq!(place.prompts(), 1);
     assert_eq!(place.branches(), "main");
 }
 

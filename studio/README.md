@@ -19,7 +19,7 @@ Speak or type a coding request, inspect the proposed change, and create a local 
 2. Check the proposed source folders. Choose a signed-in Claude Code client on Max, an isolated Codex profile on ChatGPT, or both. With both, Claude Opus handles implementation and Astra handles interface work. Review the exact client, account, model and effort before saving. The code and request can leave your computer when you start work.
 3. Press **⌘P** to find a file at the current commit. Select a line and insert its reference. Ask for one change to that file, for example “Trim the title before converting it to a slug.” Without references, the model receives the entire approved scope if it fits. With references, it receives only those files and cannot create others. [How references work](host/CONTEXT.md)
 4. For a conversation, use [ChatGPT Voice](#voice-and-local-drafts). For dictation, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
-5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A correction replaces the full instruction.
+5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A follow-up adds to the conversation. Editing the full request replaces it.
 6. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. Quit and reopen Studio to find the task and the branch again.
 
 The default check looks for new merge markers. To run your own tests, [configure a project check](#run-a-project-check).
@@ -30,9 +30,19 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Start a voice chat in a new local Codex task in the ChatGPT desktop app. ChatGPT handles audio. Studio runs the work.
 
-Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” Then say “Also show the CSS count on the same task.” Ask “What passed?” Check the diff and the evidence in Studio. Only a person can confirm a branch.
+Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” While it runs, tell ChatGPT what to do next.
 
-This repository grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work alone. Closing a conversation in ChatGPT does not revoke access in Studio.
+| Say | Or choose | What happens |
+|---|---|---|
+| “After that, add the CSS count.” | **After this** (⌘⇧↵) | Keep the current work. One message waits for the result and all required checks, then continues from the finished change. |
+| “Actually, count CSS files instead. Change it now.” | **Send now** (⌘↵) | Interrupt the current work. The next attempt gets the conversation and the last finished change. Unfinished edits are lost. |
+| “Remove the queued message.” | **Remove** | Drop only that message. The current work continues. |
+
+While a message waits, remove it before changing direction. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
+
+Ask “What passed?” The default check looks for merge markers. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
+
+This repository grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work and accepted follow-ups in place. Remove a queued message separately if you no longer want it. Closing a conversation in ChatGPT does not revoke access in Studio.
 
 To [limit access to one task](host/CHATGPT.md#limit-access-to-one-task), open the task in the Mac app, choose **ChatGPT Voice**, check its title and choose **Allow this task for 1 hour**. ChatGPT then follows that task through its revisions, cannot see the others and cannot start new work. Close that access before you choose another task.
 

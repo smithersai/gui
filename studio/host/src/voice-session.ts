@@ -40,8 +40,8 @@ export const MAX_CONTROL_BYTES = 1_024
 const REFRESH_MS = 15_000
 const MAX_CONNECTIONS = 4
 /** In addition to status and wait. It cannot read task text, change a scope or ask for a branch. */
-const MAY: readonly Permission[] = ["start", "followup", "stop"]
-const MAY_IN_FOCUS: readonly Permission[] = ["followup", "stop"]
+const MAY_IN_FOCUS: readonly Permission[] = ["followup", "queue", "unqueue", "stop"]
+const MAY: readonly Permission[] = ["start", ...MAY_IN_FOCUS]
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const DECIMAL = /^[1-9][0-9]*$/

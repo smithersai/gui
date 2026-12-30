@@ -1,6 +1,7 @@
 // The task state machine. step() is pure and synchronous. It decides and the host acts.
-// protocol/TASKS.md documents every shape, host duty and refusal, and protocol/FOLLOWUP.md the follow-up.
-import type { Subject } from "./wire.ts";
+// protocol/TASKS.md documents every shape, host duty and refusal. protocol/FOLLOWUP.md documents the follow-up,
+// now or once the current work is done.
+import { canonical, type Subject } from "./wire.ts";
 
 export const TASK_TABLE = "task";
 export const TAG_PREFIX = "task.";
@@ -15,6 +16,8 @@ export const LIMITS = {
 } as const;
 /** Stands between the request so far and a message that continues it. */
 const FOLLOWUP = "\n\nFollow-up:\n";
+/** The whole request once `message` continues `text`, whether it goes out at once or waits first. */
+export const continued = (text: string, message: string): string => `${text}${FOLLOWUP}${message}`;
 
 type Guard<T> = (value: unknown) => value is T;
 type Infer<G> = G extends Guard<infer T> ? T : never;
@@ -102,7 +105,8 @@ const isProof = record({
   log: nullable(digest),
   failures: count,
 });
-const taskShape = record({
+const isQueued = record({ id, text: words, held: flag });
+const taskFields = record({
   id,
   rev: count,
   at: count,
@@ -126,7 +130,15 @@ export type Plan = Infer<typeof isPlan>;
 export type Candidate = Infer<typeof isCandidate>;
 export type Run = Infer<typeof isRun>;
 export type Proof = Infer<typeof isProof>;
-export type Task = Infer<typeof taskShape>;
+/** One message that waits for the current work. A held one never goes out by itself again. */
+export type Queued = Infer<typeof isQueued>;
+/** `queued` is absent while nothing waits, never null, so a task from before it existed is still exact. */
+export type Task = Infer<typeof taskFields> & { queued?: Queued };
+const taskShape: Guard<Task> = (value): value is Task => {
+  if (!isObject(value) || !Object.hasOwn(value, "queued")) return taskFields(value);
+  const { queued, ...rest } = value;
+  return isQueued(queued) && taskFields(rest);
+};
 
 const subject = { task: id, revision };
 /** What a person or a delegated frame may submit. */
@@ -134,6 +146,8 @@ export const isCommand = anyOf(
   record({ t: oneOf("start"), text: words, repo: id, base: oid, route: id, branch }),
   record({ t: oneOf("revise"), ...subject, text: words, route: id }),
   record({ t: oneOf("followup"), ...subject, text: words, route: id }),
+  record({ t: oneOf("queue"), ...subject, text: words, route: id }),
+  record({ t: oneOf("unqueue"), ...subject, ticket: id }),
   record({ t: oneOf("stop"), ...subject }),
   record({ t: oneOf("recheck"), ...subject, candidate: digest }),
   record({ t: oneOf("propose"), ...subject, candidate: digest, branch }),
@@ -183,7 +197,7 @@ export type Refusal =
   | "bad_context" | "forbidden" | "invalid_payload" | "task_exists" | "not_found" | "stale_subject" | "plan_mismatch"
   | "outcome_unknown" | "busy" | "over_limit" | "stopped" | "nothing_running" | "nothing_to_check"
   | "no_candidate" | "already_applied" | "proof_failed" | "proof_missing" | "decision_open"
-  | "decision_closed" | "stale_run" | "not_acknowledged" | "invalid_verdict";
+  | "decision_closed" | "stale_run" | "not_acknowledged" | "invalid_verdict" | "queue_pending";
 export type Step =
   | { ok: true; task: Task; launches: Launch[]; halts: string[] }
   | { ok: false; code: Refusal };
@@ -192,6 +206,8 @@ const DOORS: Record<Input["t"], readonly Door[]> = {
   start: ["person", "frame"],
   revise: ["person", "frame"],
   followup: ["person", "frame"],
+  queue: ["person", "frame"],
+  unqueue: ["person", "frame"],
   stop: ["person", "frame"],
   recheck: ["person", "frame"],
   propose: ["person", "frame"],
@@ -205,6 +221,9 @@ const DOORS: Record<Input["t"], readonly Door[]> = {
   applied: ["host"],
   settled: ["host"],
 };
+/** All that would change the request or its work. While a message waits, only Stop and its removal may. */
+const CLOSED_BY_QUEUE: ReadonlySet<Input["t"]> =
+  new Set<Input["t"]>(["revise", "followup", "queue", "recheck", "propose", "edited"]);
 
 /** Joins the parts of a submit frame. The payload may not restate t, task or revision. */
 export function readCommand(tag: string, payload: unknown, expect?: Subject): Command | null {
@@ -223,7 +242,7 @@ export function applyBlock(task: Task): Refusal | null {
   if (task.applied?.candidate === task.candidate.digest) return "already_applied";
   if (task.proofs.some((proof) => proof.verdict === "failed")) return "proof_failed";
   if (task.proofs.some((proof) => proof.verdict === null)) return "proof_missing";
-  return null;
+  return task.queued === undefined ? null : "queue_pending";
 }
 
 /** Validates a stored task, including the relations between its fields. */
@@ -340,6 +359,22 @@ function followupBlock(task: Task): Refusal | null {
   return task.candidate !== null && task.applied?.candidate === task.candidate.digest ? "already_applied" : null;
 }
 
+/** True once the current work can no longer complete with everything passed and nothing left open. */
+const isSpoiled = (task: Task): boolean =>
+  task.stopRequested || task.problem !== null || task.runs.some((run) => run.status === "unknown") ||
+  task.proofs.some((proof) => proof.verdict === "failed" || proof.verdict === "consistent");
+
+/** Why no message may wait for this task, or null. It waits only for work that can still complete cleanly. */
+function queueBlock(task: Task): Refusal | null {
+  if (task.runs.some((run) => run.status === "unknown")) return "outcome_unknown";
+  if (task.stopRequested) return "stopped";
+  const active = task.runs.find((run) => !run.withdrawn);
+  if (active === undefined) return "nothing_running";
+  if (active.flow === "apply") return "busy";
+  if (task.proofs.some((proof) => proof.verdict === "failed")) return "proof_failed";
+  return isSpoiled(task) ? "proof_missing" : null;
+}
+
 /** Records each launch as a requested run, so the task and its outbox change together. */
 function dispatch(task: Task, launches: Launch[], context: Context, halts: string[] = []): Step {
   const runs = launches.map((launch): Run => ({
@@ -421,8 +456,38 @@ function advance(task: Task, text: string, route: string, context: Context): Ste
   }, context.ids[0], context, runIds(task));
 }
 
+const isSamePlan = (plan: Plan | null, other: Plan): boolean =>
+  plan !== null && canonical(plan) === canonical(other);
+
+/**
+ * Decides after each accepted step what becomes of a message that waits. It goes on waiting while the work is
+ * clean, also for earlier runs that have not ended. Once nothing runs and everything passed under the same plan,
+ * it goes out as the next revision, in this very step. In every other case it is held, and nothing releases a
+ * held one, so no replay, restart or late report can send it. It never refuses the step that was accepted.
+ */
+function settleQueue(done: Extract<Step, { ok: true }>, context: Context): Step {
+  const { queued, ...task } = done.task;
+  if (queued === undefined || queued.held) return done;
+  if (!isSpoiled(task)) {
+    if (task.runs.length > 0) return done;
+    const text = continued(task.text, queued.text);
+    const isComplete = applyBlock(task) === null && task.decision === null && task.updated === task.revision;
+    if (isComplete && words(text) && isSamePlan(context.plan, task.plan)) {
+      const next = advance(task, text, task.plan.route.id, context);
+      // Both changes are one accepted step.
+      if (next.ok) return { ...next, task: { ...next.task, rev: task.rev } };
+    }
+  }
+  return { ...done, task: { ...task, queued: { ...queued, held: true } } };
+}
+
 /** Decides one input. A refusal changes nothing. The task passed in is never modified. */
 export function step(task: Task | null, input: Input, context: Context): Step {
+  const done = decide(task, input, context);
+  return done.ok ? settleQueue(done, context) : done;
+}
+
+function decide(task: Task | null, input: Input, context: Context): Step {
   if (!isContext(context)) return refuse("bad_context");
   if (!DOORS[input.t].includes(context.door)) return refuse("forbidden");
   if (input.t === "start") return task === null ? start(input, context) : refuse("task_exists");
@@ -430,6 +495,7 @@ export function step(task: Task | null, input: Input, context: Context): Step {
   if (task.runs.some((run) => context.ids.includes(run.id))) return refuse("bad_context");
   // Stop also works from an old screen, because a race with a correction must not keep work alive.
   if (input.t !== "stop" && "revision" in input && input.revision !== task.revision) return refuse("stale_subject");
+  if (task.queued !== undefined && CLOSED_BY_QUEUE.has(input.t)) return refuse("queue_pending");
 
   switch (input.t) {
     case "revise": {
@@ -440,8 +506,22 @@ export function step(task: Task | null, input: Input, context: Context): Step {
       const blocked = followupBlock(task);
       if (blocked !== null) return refuse(blocked);
       if (input.route !== task.plan.route.id) return refuse("plan_mismatch");
-      const text = `${task.text}${FOLLOWUP}${input.text}`;
+      const text = continued(task.text, input.text);
       return words(text) ? advance(task, text, input.route, context) : refuse("invalid_payload");
+    }
+    case "queue": {
+      const blocked = queueBlock(task);
+      if (blocked !== null) return refuse(blocked);
+      if (input.route !== task.plan.route.id || !isSamePlan(context.plan, task.plan)) return refuse("plan_mismatch");
+      if (!words(continued(task.text, input.text))) return refuse("invalid_payload");
+      const [ticket] = context.ids;
+      if (ticket === undefined) return refuse("bad_context");
+      return accept({ ...task, queued: { id: ticket, text: input.text, held: false } }, context);
+    }
+    case "unqueue": {
+      // The ticket names one message, so an old screen cannot remove the one that came after it.
+      const { queued, ...rest } = task;
+      return queued?.id === input.ticket ? accept(rest, context) : refuse("stale_subject");
     }
     case "stop":
       if (task.runs.length === 0) return refuse("nothing_running");

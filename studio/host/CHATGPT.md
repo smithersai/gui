@@ -1,6 +1,6 @@
 # Use Studio from ChatGPT voice
 
-Talk to [ChatGPT voice](https://learn.chatgpt.com/docs/features/voice) in the ChatGPT desktop app and let it start, follow up and stop coding tasks in Studio. ChatGPT reaches Studio through a [local MCP server](https://learn.chatgpt.com/docs/extend/mcp) that you register once. It works only while you have opened access.
+Talk to [ChatGPT voice](https://learn.chatgpt.com/docs/features/voice) in the ChatGPT desktop app and let it start, correct, continue and stop coding tasks in Studio. ChatGPT reaches Studio through a [local MCP server](https://learn.chatgpt.com/docs/extend/mcp) that you register once. It works only while you have opened access.
 
 | ChatGPT desktop owns | Studio owns |
 |---|---|
@@ -78,7 +78,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 
 - `TASK` is the task id alone, without `@`. `REVISION` is its current revision as a plain number. Once a model has finished with that revision, its [model request](MONITORING.md) in the host log names both.
 - Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
-- ChatGPT can read, wait for, follow up and stop this task. It cannot start another one. Any other task looks to it like one that does not exist.
+- ChatGPT can read, wait for, follow up and stop this task, and queue one message for it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
@@ -89,17 +89,37 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 | `task__status` | Read the state of the tasks |
 | `task__wait` | Wait up to 25 seconds until a task needs somebody |
 | `task__start` | Start a task from a complete description. Missing while access is limited to one task |
-| `task__followup` | Add a message to the same task on the same model |
+| `task__followup` | Add a message to the same task on the same model at once |
+| `task__queue` | Keep one message until the running work is done |
+| `task__unqueue` | Discard the queued message |
 | `task__stop` | Stop a task |
 
 - A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
+- A queued message leaves the running work alone. See [Now or after that](#now-or-after-that).
 - After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
 - A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`, and ChatGPT is told to send you to the changed tests, check definitions and check log before you approve a branch.
 - The built-in check only looks for merge markers. When it is the only check and it passed, ChatGPT is told to say exactly that, and that Studio did not run your project tests. The numbers in `checks` alone never prove that tests ran. To run your own, [add a project check](CHECKS.md).
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.
-- It has no tool that reads the text of a request, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
-- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. Once a branch exists, it also holds the branch name, which contains words of the request.
+- It has no tool that reads the text of a request, a queued message, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. For a queued message it holds only an id and whether the message is held. Once a branch exists, it also holds the branch name, which contains words of the request.
+
+### Now or after that
+
+While a model works on a task, say which of the two you mean.
+
+| You say | ChatGPT uses | Running work |
+|---|---|---|
+| “No, keep the old links working.” | `task__followup` | Replaced at once |
+| “After that, add a test.” | `task__queue` | Goes on. The message starts when it is done |
+| “Forget the test.” | `task__unqueue` | Goes on. The queued message is discarded |
+
+- A queued message starts by itself only if the running work ends with a change and every required check and review has passed. It builds on that change, and the task gets its next revision.
+- After anything else, Studio holds the message and never starts it by itself. That covers a failure, a stop, a check that [proves less](#what-chatgpt-can-do), an outcome that Studio cannot prove, a new commit in your repository and a model that is no longer offered. ChatGPT is told to tell you. Decide whether to discard the message, then say what should happen next.
+- One task holds one queued message. Until it has started or been discarded, Studio refuses a second one, a follow-up, a changed request, a repeated check and a request for a branch. You can always stop the work.
+- If the work ended just before your message arrived, nothing is queued. ChatGPT reads the status and can send the message as a follow-up instead.
+- If the message has already started, it can no longer be discarded. Stop the task or correct it.
+- A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.
 
 ## When access ends
 

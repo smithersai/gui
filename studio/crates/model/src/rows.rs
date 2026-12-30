@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use studio_wire::{JsonObject, MAX_ID_LENGTH, MAX_NAME_LENGTH, Subject};
 
-use crate::{MAX_CATALOG, MAX_TASKS, MAX_TEXT_BYTES};
+use crate::{FOLLOW_UP_SEPARATOR, MAX_CATALOG, MAX_TASKS, MAX_TEXT_BYTES};
 
 const MAX_NOTE_BYTES: usize = 2048;
 const MAX_BRANCH_LENGTH: usize = 200;
@@ -50,6 +50,13 @@ pub struct Task {
     pub updated: u64,
     /// The complete current scope. Show it as literal text.
     pub text: String,
+    /// A separate human instruction, never part of the current worker's scope.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "queued"
+    )]
+    pub queued: Option<Queued>,
     pub plan: Plan,
     /// The short name of the local branch that approval would create.
     pub branch: String,
@@ -80,6 +87,21 @@ pub struct Task {
     pub blocked: Option<String>,
     /// Whether a worker acknowledged the current revision.
     pub workers_updated: bool,
+}
+
+/// A ticket names one instruction even if a replacement has identical text.
+/// Like a draft, the text must stay out of debug output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Queued {
+    pub id: String,
+    pub text: String,
+    pub held: bool,
+}
+
+// Missing is the legacy shape. An explicit null is a malformed row.
+fn queued<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Queued>, D::Error> {
+    Queued::deserialize(deserializer).map(Some)
 }
 
 impl Task {
@@ -123,6 +145,13 @@ impl Record for Task {
             && self.updated <= self.revision
             && self.workers_updated == (self.updated == self.revision)
             && (1..=MAX_TEXT_BYTES).contains(&self.text.len())
+            && self.queued.as_ref().is_none_or(|next| {
+                is_id(&next.id)
+                    && !matches!(next.id.as_str(), "constructor" | "prototype")
+                    // The host uses JavaScript trim, which preserves NEXT LINE.
+                    && next.text.chars().any(|c| c == '\u{85}' || (!c.is_whitespace() && c != '\u{feff}'))
+                    && self.text.len() + FOLLOW_UP_SEPARATOR.len() + next.text.len() <= MAX_TEXT_BYTES
+            })
             && self.plan.valid()
             && is_branch(&self.branch)
             && optional(&self.seed, is_digest)

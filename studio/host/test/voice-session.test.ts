@@ -242,7 +242,7 @@ test("the printed command connects ChatGPT with its own few tools, and a close d
   await client.greet()
   const { tools } = await client.ask("tools/list")
   expect(tools.map(({ name }: { name: string }) => name).sort())
-    .toEqual(["task__followup", "task__start", "task__status", "task__stop", "task__wait"])
+    .toEqual(["task__followup", "task__queue", "task__start", "task__status", "task__stop", "task__unqueue", "task__wait"])
   for (const name of ["text", "revise", "recheck", "propose", "press", "approve", "grant"]) {
     expect(await client.tool(`task__${name}`)).toMatchObject({ message: "Unknown tool" })
   }
@@ -343,7 +343,7 @@ test("a focus reaches one task through all its revisions while another on the sa
   await client.greet()
   const { tools } = await client.ask("tools/list")
   expect(tools.map(({ name }: { name: string }) => name).sort())
-    .toEqual(["task__followup", "task__status", "task__stop", "task__wait"])
+    .toEqual(["task__followup", "task__queue", "task__status", "task__stop", "task__unqueue", "task__wait"])
   for (const name of ["start", "text", "revise", "recheck", "propose", "press", "focus"]) {
     expect(await client.tool(`task__${name}`, { key: "voice-key-1", text: REQUEST })).toMatchObject({ message: "Unknown tool" })
   }
@@ -351,7 +351,8 @@ test("a focus reaches one task through all its revisions while another on the sa
 
   // Named exactly, the other task still looks like one that does not exist.
   for (const [name, more] of [
-    ["status", {}], ["wait", {}], ["followup", { key: "voice-key-2", text: REQUEST }], ["stop", { key: "voice-key-3" }]
+    ["status", {}], ["wait", {}], ["followup", { key: "voice-key-2", text: REQUEST }], ["stop", { key: "voice-key-3" }],
+    ["queue", { key: "voice-key-8", text: REQUEST }], ["unqueue", { key: "voice-key-9", ticket: "ticket-1" }]
   ] as const) {
     const answer = await client.tool(`task__${name}`, { task: `${other}@1`, ...more })
     expect(answer).toMatchObject({ code: "not_found" })
@@ -396,6 +397,65 @@ test("a focus reaches one task through all its revisions while another on the sa
   const next = await attach(f.home)
   expect(await next.tool("task__status")).toMatchObject({ tasks: [{ task: `${other}@1` }] })
   expect(await next.tool("task__status", { task: `${mine}@4` })).toMatchObject({ code: "not_found" })
+})
+
+test("a queued message outlives the conversation that sent it, and its words never come back to ChatGPT", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const builder = f.model("builder")
+  const gate = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  const scope = ["orchard", "builder", f.base]
+  await askVoice(f.home, "open", ...scope)
+  const first = await attach(f.home)
+  const { task } = await first.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  await until(() => builder.prompts.length === 1)
+  const [id = ""] = String(task).split("@")
+
+  const message = { key: "voice-key-2", task, text: "append src/slug.ts export const later = 1" }
+  const accepted = { outcome: "accepted", task }
+  expect(await first.tool("task__queue", message)).toEqual(accepted)
+  const seen = (await first.tool("task__status", { task })).tasks[0]
+  // Plain values only. Bun 1.4.1 writes an `expect.any` into the object it checks, and from there into the live row.
+  const ticket = seen.queued.id
+  expect(ticket).toBeString()
+  expect(ticket).not.toBe("")
+  expect(seen).toMatchObject({ task, queued: { id: ticket, held: false } })
+  await askVoice(f.home, "close")
+  await until(first.isClosed)
+  expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { id: ticket, text: message.text, held: false } })
+
+  // New access to this one task finds the message, cannot add another and may discard exactly this one.
+  await askVoice(f.home, "focus", ...scope, id, "1")
+  const second = await attach(f.home)
+  expect((await second.tool("task__status")).tasks).toMatchObject([{ task, queued: { id: ticket, held: false } }])
+  expect(await second.tool("task__queue", message)).toMatchObject({ code: "queue_pending", outcome: "refused" })
+  const discard = { key: "voice-key-3", task, ticket }
+  expect(await second.tool("task__unqueue", discard)).toEqual(accepted)
+  expect((await second.tool("task__status")).tasks[0]).not.toHaveProperty("queued")
+  expect(await second.tool("task__queue", { ...message, key: "voice-key-4" })).toEqual(accepted)
+  expect(await second.tool("task__unqueue", { ...discard, key: "voice-key-5" })).toMatchObject({ code: "stale_subject" })
+  expect(builder.prompts).toHaveLength(1)
+
+  // Nobody is connected when the first change passes its checks, and the message still starts once.
+  await askVoice(f.home, "close")
+  await until(second.isClosed)
+  gate.resolve()
+  await studio.idle()
+  expect(rowOf(studio, id)).toMatchObject({ revision: 2, phase: "review", blocked: null })
+  expect(rowOf(studio, id)).not.toHaveProperty("queued")
+  expect(builder.prompts).toHaveLength(2)
+
+  await askVoice(f.home, "focus", ...scope, id, "2")
+  const third = await attach(f.home)
+  const { tasks: [done] } = await third.tool("task__wait", { task })
+  expect(done).toMatchObject({ task: `${id}@2`, phase: "review" })
+  expect(done).not.toHaveProperty("queued")
+  for (const { heard } of [first, second, third]) expect(heard()).not.toContain("later = 1")
+  expect(readFileSync(join(f.home, "logs/host.jsonl"), "utf8")).not.toContain("later = 1")
 })
 
 test("a focus opens only on the task exactly as it is now and never on the whole repository instead", async () => {

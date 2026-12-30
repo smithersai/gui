@@ -332,6 +332,8 @@ textarea, .source-preview {
 .fresh:not(.inspecting) .editor { padding: 18px 18px 12px }
 textarea::placeholder { color: var(--muted); opacity: 1 }
 .editor-footer { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.send-actions { margin-inline-start: auto; justify-content: flex-end; max-width: 100% }
+.send-actions:has(.after:not([hidden])) .send-hint { display: none }
 .editor-footer .primary.end { flex: none; margin-inline-start: auto }
 .mic-row { flex: 1 1 auto; gap: 4px; min-width: 0 }
 .mic-row button.quiet:first-child { margin-left: -7px }
@@ -364,6 +366,11 @@ textarea::placeholder { color: var(--muted); opacity: 1 }
 .following .editor { padding-block: 10px 7px }
 .following .editor-footer { margin-top: 6px }
 .following .context { font-size: 12px }
+.queued { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px }
+.queued > button { grid-column: 2; grid-row: 1 / 3; align-self: center }
+.queued .meta { grid-column: 1 / -1 }
+.queued.held .row, .queued.held::before { color: var(--error) }
+.queued-text { grid-row: 2; max-height: 4.5em; overflow: auto; font-size: 14px }
 .destination .picker { display: flex; position: relative; max-width: 100%; min-width: 0 }
 .picker .icon { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); pointer-events: none }
 .destination select {
@@ -817,6 +824,11 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .mic-row button { font-size: 13px; padding-inline: 8px }
   .mic-row .meta { font-size: 12px }
   .editor-footer { gap: 4px }
+  .send-actions:has(.after:not([hidden])) { width: 100%; gap: 6px }
+  .following .send-actions:has(.after:not([hidden])) button { flex: 1 1 0; padding-inline: 6px }
+  .queued { column-gap: 6px }
+  .queued button { padding-inline: 7px }
+  .queued button .icon { display: none }
   .following .destination button { padding-inline: 7px }
   .following .mic-row { flex: 1 1 144px }
   .following .mic-row .hold { min-width: 44px }

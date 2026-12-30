@@ -4,6 +4,8 @@
 
 A host that takes it lists the capability `task.followup` as `proven` in `welcome`. An older host lists nothing and refuses the command with `unknown_tag`.
 
+A follow-up replaces the work in progress. When somebody says "after that", they want to keep that work and build on its result. Use `task.queue` for this. It is described under [A message that waits](#a-message-that-waits).
+
 ## Command
 
 The payload and `expect` have the same fields as those of `task.revise`.
@@ -55,9 +57,88 @@ A refusal changes nothing.
 | `stopped` | The task was stopped |
 | `decision_open` | A person is asked about the branch. Decline it first |
 | `already_applied` | The current change already has a branch |
+| `queue_pending` | Another message already waits. Remove it first |
 
 `task.revise` continues a stopped task, one with an open decision and one with a branch. A task that failed, or whose branch was declined, takes a follow-up.
 
 ## Source
 
 A [reference](../host/CONTEXT.md) decides which files the model receives, so a follow-up never brings one. That includes a repeated reference and a damaged one. A follow-up is also refused when the request itself holds a damaged reference. Use `task.revise` to choose other source.
+
+## A message that waits
+
+`task.queue` leaves the current work alone and stores one message for the time after it. `task.unqueue` removes that message. A host that takes both lists the one capability `task.queue` as `proven`.
+
+| Command | Payload | `expect` |
+|---|---|---|
+| `task.queue` | `text` and `route`, as for `task.followup` | The task and the revision that the sender saw |
+| `task.unqueue` | `ticket`, the `id` of the waiting message | The same |
+
+```submit
+{"expect":{"revision":1,"task":"t1"},"payload":{"route":"opus","text":"Then document it"},"req":"r3","t":"submit","tag":"task.queue"}
+```
+
+```submit
+{"expect":{"revision":1,"task":"t1"},"payload":{"ticket":"q1"},"req":"r4","t":"submit","tag":"task.unqueue"}
+```
+
+Neither command changes the request, the revision, the branch name or any run. A repeat with the same `req` and content returns the first answer.
+
+### The row
+
+While a message waits, the task and its row have one more field. Without one the field is absent and never `null`, so every other task keeps the exact shape it had before.
+
+| Field of `queued` | Value |
+|---|---|
+| `id` | The ticket. The host makes a new one for each message |
+| `text` | Only the waiting message |
+| `held` | `false` while it goes out by itself, `true` once only a person can decide about it |
+
+A task holds at most one. Until it is gone, a second `task.queue`, `task.followup`, `task.revise`, `task.recheck`, `task.propose` and a manual edit are refused with `queue_pending`. `task.stop` works as always. When nothing else prevents Apply, `blocked` is `queue_pending`.
+
+### When it goes out
+
+It goes out in the same transaction as the report that completes the work. All of this must hold at that moment.
+
+- The current revision has a sealed change, and every required check and review of it passed. A check that is only `consistent` does not count.
+- No run is left. A withdrawn run of an earlier revision delays the message until its end is confirmed.
+- There was no stop, no problem and no unknown outcome, and no decision is open.
+- The host resolves exactly the same plan again, including the definition of every check.
+
+The rest is the same as for a follow-up. The text is joined in the same way, the revision goes up by one, the completed change is the seed and one attempt starts. `queued` leaves the row in that step, so no repeated report and no restart can send the message again. It needs no open window and no voice connection.
+
+### When it is held
+
+In every other case `held` becomes `true` and the message stays. That covers a stop, a failed or interrupted attempt, an unknown outcome, a check that failed, was limited or gave no result, and a changed plan. Nothing sets `held` back, not even a late report that everything ended well. A person removes the message and then sends what they want now.
+
+Two cases hold a message although the work itself is complete.
+
+- The next attempt cannot be recorded, for example because the outbox is full. The report is then recorded alone and the host logs a fault.
+- A host that has just started records a stored result before it has read its repositories and models again, so it finds no plan.
+
+### Refusals of `task.queue`
+
+A refusal changes nothing. The first cause in this order is named.
+
+| Code | Cause |
+|---|---|
+| `stale_subject` | The task has another revision |
+| `queue_pending` | A message already waits |
+| `outcome_unknown` | A run ended in an unknown way |
+| `stopped` | The task was stopped |
+| `nothing_running` | The work ended before the message came, or it never ran. Ask whether to send it as a follow-up |
+| `busy` | The branch is being created |
+| `proof_failed` | A check or review of this change has already failed |
+| `proof_missing` | A check of this change was already limited, or ended without a result |
+| `plan_mismatch` | The route is not the one of the task, or the plan changed since the task started |
+| `invalid_payload` | The same causes as for `task.followup`. The message is judged with the request that it will join |
+
+A client must not turn `nothing_running` into a follow-up by itself, because the person has not seen the finished change.
+
+`task.unqueue` is refused with `stale_subject` when the revision or the ticket is not the current one. That includes a message that has just gone out. An old screen can therefore never remove a newer message.
+
+### Who may send and read it
+
+A person, or a frame whose grant names the action. `queue` and `unqueue` are two permissions. No other grant includes either, also not the one for follow-ups.
+
+The words of a waiting message are for the person. An agent may learn the `id` and `held` and nothing else about it. The words are in no log and no refusal. The model and the [request history](HISTORY.md) get them only when the message goes out as part of the next revision.

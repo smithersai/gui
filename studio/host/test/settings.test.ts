@@ -92,12 +92,25 @@ test("every problem names its field and never repeats the value", () => {
     [settings({ port: 80 }), "settings.port must be a whole number from 1024 to 65535"],
     [agent({ repository: "other" }), "settings.agents[0].repository is not listed in repositories"],
     [agent({ model: "judge" }), "settings.agents[0].model is not a build or ui model in models"],
-    [agent({ may: ["start", "approve"] }), "settings.agents[0].may[1] must be one of text, start, revise, followup, stop, recheck, propose"],
+    [agent({ may: ["start", "approve"] }), "settings.agents[0].may[1] must be one of text, start, revise, followup, queue, unqueue, stop, recheck, propose"],
     [agent({ may: ["start", "start"] }), "settings.agents[0].may must not repeat an entry"],
     [agent({ hours: 0.5 }), "settings.agents[0].hours must be a whole number from 1 to 168"]
   ]
   for (const [value, message] of cases) expect(problem(value)).toBe(message)
   expect(problem(agent({}))).toBe("accepted")
+})
+
+test("an agent gets exactly the listed permissions, so no older list includes the queue", () => {
+  const lists = [
+    [], ["followup"], ["text", "start", "revise", "followup", "stop", "recheck", "propose"], ["queue"], ["unqueue"],
+    ["start", "followup", "queue", "unqueue", "stop"]
+  ]
+  for (const may of lists) {
+    const agents = [{ id: "helper", name: "Helper", repository: "orchard", model: "opus", may }]
+    expect(parseSettings(settings({ agents })).agents).toEqual([
+      { id: "helper", name: "Helper", repository: "orchard", model: "opus", may, hours: 8 } as never
+    ])
+  }
 })
 
 test("no folder or file setting can leave the repository", () => {

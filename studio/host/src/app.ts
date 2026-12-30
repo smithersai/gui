@@ -26,6 +26,8 @@
  * - `kill -9` at any point loses no accepted command. The next host reports work that was cut off as
  *   unknown and then looks for evidence. An Apply is settled by its branch. An attempt or a review is
  *   settled once no process of its workspace is left. Nothing is ever sent twice.
+ * - A follow-up that waits for the current work survives a restart. It goes out by itself only when that work
+ *   completes cleanly. Work that was cut off holds it until a person removes it. See protocol/FOLLOWUP.md.
  * - A check that runs on Cloudflare can outlive every process here. When its end is not confirmed it stays
  *   unknown, also after a restart, and its task creates no branch.
  */
@@ -41,7 +43,7 @@ import { createServer, type Server, type Socket } from "node:net"
 import { isAbsolute, join } from "node:path"
 import { openApps } from "./apps.ts"
 import { openAttachment, scopedTasks } from "./attachment.ts"
-import { FOLLOWUP_CAPABILITY, type FrameCredential } from "./catalog.ts"
+import { FOLLOWUP_CAPABILITY, type FrameCredential, QUEUE_CAPABILITY } from "./catalog.ts"
 import { commandSpec } from "./checks.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
 import type { Launch } from "./domain.ts"
@@ -592,7 +594,7 @@ async function assemble(
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
     // The server announces the capability of its reader. The history and the apps answer through the same one.
-    capabilities: [FOLLOWUP_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])]
+    capabilities: [FOLLOWUP_CAPABILITY, QUEUE_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])]
       .map((id) => ({ id, state: "proven" as const })),
     reader: {
       capability: source.capability,

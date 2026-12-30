@@ -485,7 +485,12 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "For up to one hour, local Codex tasks in ChatGPT can check status, start work, and follow up on or stop any matching task. Only you can approve a branch in Studio."
             }));
-            access = access.child(note("ChatGPT receives task status and branch names. Running tasks continue after you disconnect."));
+            if model.supports_queue() {
+                access = access.child(note("ChatGPT can queue or remove a follow-up. Disconnecting leaves running and queued work in place."));
+            } else {
+                access = access.child(note("Running tasks continue after you disconnect."));
+            }
+            access = access.child(note("ChatGPT receives task status and branch names."));
         }
         if matches!(self.chatgpt.state, State::Unknown) {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));

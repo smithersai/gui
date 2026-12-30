@@ -23,7 +23,7 @@ After the commit, execute each launch with `run` as its execution ID. A `request
 | `door` | `person`, `frame`, `worker` or `host`, taken from the authenticated connection |
 | `actor` | Who is acting. For a worker this is the run ID its connection was issued for |
 | `ids` | Fresh identifiers that were never used before. Eight are always enough |
-| `plan` | Resolved plan for `start` and `revise`, otherwise `null` |
+| `plan` | Resolved plan for `start`, `revise`, `followup`, `queue` and a report that may release a queued message. Otherwise `null` |
 | `subject` | Recomputed digest for `propose` and `press`, otherwise `null` |
 
 `start` uses the first ID for the task and the second for the attempt. Other steps take IDs in launch order. `propose` uses the first for the decision.
@@ -38,12 +38,15 @@ A person or a delegated frame such as MCP, speech or a subapp may submit these. 
 |---|---|---|
 | `task.start` | `text` `repo` `base` `route` `branch` | Creates revision 1 and launches an attempt |
 | `task.revise` | `text` `route` | Creates the next revision, withdraws all live runs and launches a new attempt |
+| `task.followup` | `text` `route` | Add to the request and start the next revision immediately |
+| `task.queue` | `text` `route` | Keep one message for the end of active work |
+| `task.unqueue` | `ticket` | Remove the matching message while leaving the work alone |
 | `task.stop` | none | Withdraws all live runs. It works even when `revision` is old |
 | `task.recheck` | `candidate` | Launches the required checks and reviews that failed or have no verdict |
 | `task.propose` | `candidate` `branch` | Opens the one decision to create that local branch |
 | `task.deny` | `decision` | Closes the decision |
 
-`text` is the full replacement scope, up to 16 KiB. `branch` holds up to 200 ASCII characters under rules stricter than Git's.
+For start and revise, `text` is the full scope. A [follow-up](FOLLOWUP.md) carries only the additional words. The combined request must fit in 16 KiB. `branch` holds up to 200 ASCII characters under rules stricter than Git's.
 
 The host names every branch `smithers/<words>-<id>-r<revision>`: words of the request, the start of the task id and the revision. `task.start` sends `smithers/auto`. `task.propose` sends the task's `branch`, or `smithers/auto` for the same name.
 
@@ -108,7 +111,7 @@ Every launch has `flow` `run` `task` `revision` `repo` `base`.
 
 ## Row
 
-`taskRow(task)` is the row of table `task`, and `task.rev` is its wire `rev`. Every field is always present.
+`taskRow(task)` is the row of table `task`, and `task.rev` is its wire `rev`. Only `queued` may be absent.
 
 | Field | Type and meaning |
 |---|---|
@@ -125,6 +128,7 @@ Every launch has `flow` `run` `task` `revision` `repo` `base`.
 | `applied` | `{ revision, candidate, branch, commit, decision }` or `null` |
 | `phase` | `starting` `working` `checking` `review` `deciding` `applying` `applied` `stopping` `stopped` `failed` `unknown` |
 | `blocked` | Refusal code that prevents Apply now, or `null` |
+| `queued` | Optional `{ id, text, held }` for the waiting follow-up. Held messages never start automatically |
 | `workersUpdated` | `updated` equals `revision` |
 | `evidence` | Counts for the current candidate |
 
@@ -144,6 +148,7 @@ In `evidence`, `checks` is the number required, while `passed` and `consistent` 
 | `not_found` `task_exists` | The input names another task, or the task already exists |
 | `stale_subject` | The revision, candidate or approved subject has changed |
 | `plan_mismatch` | The host did not resolve the named repository, base and route |
+| `queue_pending` | Remove the waiting follow-up before editing the task, rerunning checks or proposing a branch |
 | `outcome_unknown` | A run's outcome is unknown, so new work and Apply wait for evidence |
 | `busy` | Live runs must end first. This includes withdrawn workers |
 | `over_limit` | Too many withdrawn runs have not ended |

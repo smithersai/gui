@@ -4,6 +4,8 @@ One query lets a person read what they asked for in an earlier revision of a tas
 
 A host that answers it lists the capability `task.history` as `proven` in `welcome`. An older host lists nothing and refuses the query with `unknown_tag`. Only an authenticated person session has `read` frames. Agents, MCP clients and models get nothing new.
 
+Queuing a [follow-up](FOLLOWUP.md) leaves the current revision alone. The message becomes part of the request only when the next attempt starts. Removing a waiting message creates no history entry.
+
 ## Query
 
 | Field | Value |
