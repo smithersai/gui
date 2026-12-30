@@ -36,7 +36,11 @@ const check = (id: string, spec = hex("a")): Requirement => ({ kind: "check", id
 const SCAN = check("merge-markers", MERGE_MARKERS.spec);
 const SCAN_ONLY = "The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
   "the result.";
-const FAILED = "A required check failed or has no result, so no branch is possible yet.";
+const NO_CAUSE = "Only the log in Studio can say why something failed, so do not name a test or cause.";
+const NO_RESULT = "No result is neither a pass nor a failure.";
+const WHY_MISSING = "The problem says why a result is missing.";
+const FAILED = `A required check failed, so no branch is possible yet. ${NO_CAUSE}`;
+const MISSING = `A required check has no result, so no branch is possible yet. ${NO_RESULT}`;
 const WEAKER = "At least one required check passed but proves less, because the change edits its definition or it did not " +
   "get every changed file. Tell the person to inspect every changed test or check definition and the check log in Studio";
 /** What a harness that may discard a held message is told about it. */
@@ -1427,9 +1431,10 @@ test("the next step offers the queue only where the host takes a message and onl
     expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${both}`);
     expect(await nextStep(["queue", "unqueue"], { ...checking(verdict), queued })).toBe(`${checked} ${waits} ${discard} ${REPLACE}`);
   }
-  for (const verdict of ["failed", "consistent"] as const) {
-    expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${add}`);
-    expect(await nextStep(["queue"], checking(verdict))).toBe(checked);
+  const spoiled = `The change is being checked. A required check already failed. ${NO_CAUSE} Call task__wait.`;
+  for (const [verdict, said] of [["failed", spoiled], ["consistent", checked]] as const) {
+    expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${said} ${add}`);
+    expect(await nextStep(["queue"], checking(verdict))).toBe(said);
   }
   // So does one that ended without any result. The row then still has a problem while the other check runs.
   const stalled: Partial<Task> = { ...checking(null), problem: "worker_failed" };
@@ -1470,7 +1475,7 @@ test("a finished change says what really holds it back, and a wait goes on only 
     // A failed or missing result comes first, also when `blocked` names something else
     [[[unit, "failed"], [types, "consistent"]], { queued }, "proof_failed", `${FAILED} ${HELD}`],
     [[[unit, "failed"]], { queued, runs }, "busy", `${FAILED} ${HELD}`],
-    [[[unit, null]], { queued, problem: "worker_failed" }, "proof_missing", `${FAILED} ${HELD}`],
+    [[[unit, null]], { queued, problem: "worker_failed" }, "proof_missing", `${MISSING} ${WHY_MISSING} ${HELD}`],
     [[[unit, "failed"]], { runs }, "busy", `${FAILED} Call task__followup to say what to correct.`],
     // A step that did not finish keeps its own explanation
     [[[unit, "passed"]], { queued, problem: "host_lost" }, "queue_pending", `${kept} ${HELD}`],
@@ -1502,6 +1507,171 @@ test("a finished change says what really holds it back, and a wait goes on only 
     expect(hasWaited).toBe(nextStep.includes("Call task__wait"));
     expect(JSON.stringify(answer)).not.toContain(queued.text);
   }
+});
+
+test("a failure, a missing result, a check and a review are never mistaken for each other", async () => {
+  const app = await open();
+  await app.person("start", "task.start", { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const [task] = app.tasks();
+  if (task === undefined) throw new Error("expected a task");
+  const review = (id: string): Requirement => ({ kind: "review", id, spec: hex("f"), route: { id: "other", provider: "anthropic" } });
+  /** Ids that only the person may see. */
+  const [unit, types, lint] = [check("secret-unit"), check("secret-types"), check("secret-lint")];
+  const [style, design] = [review("secret-style"), review("secret-design")];
+  const run = (flow: "attempt" | "check", status: "requested" | "unknown", withdrawn = false): Task["runs"] => [{
+    id: "run-1", flow, revision: 1, candidate: flow === "attempt" ? null : CANDIDATE.digest,
+    ref: flow === "attempt" ? null : "secret-types", status, withdrawn, at: NOW,
+  }];
+  const queued = { id: "ticket-1", text: "Private words", held: true };
+  const branch = "so no branch is possible yet.";
+  const correct = "Call task__followup to say what to correct.";
+  const add = "To add something to the request, call task__followup.";
+  const known = `A required check already failed. ${NO_CAUSE}`;
+
+  /** `failures` stands only where it differs from the current verdict. */
+  type Judged = readonly [requirement: Requirement, verdict: Proof["verdict"], failures?: number];
+  type Case = readonly [
+    phase: Phase, blocked: TaskRow["blocked"], judged: readonly Judged[], changes: Partial<Task>, nextStep: string,
+  ];
+  const cases: readonly Case[] = [
+    // One kind of result
+    ["review", "proof_failed", [[unit, "failed"]], {}, `${FAILED} ${correct}`],
+    ["review", "proof_failed", [[unit, "passed"], [style, "failed"]], {}, `A required review failed, ${branch} ${NO_CAUSE} ${correct}`],
+    ["review", "proof_failed", [[unit, "failed"], [types, "failed"], [style, "failed"]], {},
+      `2 required checks and a required review failed, ${branch} ${NO_CAUSE} ${correct}`],
+    ["review", "proof_missing", [[unit, null]], {}, `${MISSING} ${add}`],
+    ["review", "proof_missing", [[unit, "passed"], [style, null]], {}, `A required review has no result, ${branch} ${NO_RESULT} ${add}`],
+    ["review", "proof_missing", [[unit, null], [style, null], [design, null]], {},
+      `A required check and 2 required reviews have no result, ${branch} ${NO_RESULT} ${add}`],
+    // Both at once, where `blocked` names only the failure
+    ["review", "proof_failed", [[unit, "failed"], [types, null]], {},
+      `A required check failed, and another required check has no result, ${branch} ${NO_CAUSE} ${NO_RESULT} ${correct}`],
+    ["review", "proof_failed", [[unit, null], [style, "failed"]], {},
+      `A required review failed, and a required check has no result, ${branch} ${NO_CAUSE} ${NO_RESULT} ${correct}`],
+    ["review", "proof_failed", [[unit, "failed"], [types, null], [lint, null], [style, null]], { queued, problem: "worker_failed" },
+      `A required check failed, and 2 other required checks and a required review have no result, ${branch} ${NO_CAUSE} ` +
+      `${NO_RESULT} ${WHY_MISSING} ${HELD}`],
+    // A code that sounds like a verdict, and a count that is left from before a repeated check
+    ["review", "proof_missing", [[unit, null]], { problem: "worker_failed" }, `${MISSING} ${WHY_MISSING} ${add}`],
+    ["review", "proof_missing", [[unit, null, 1]], { problem: "cancelled" },
+      `${MISSING} ${WHY_MISSING} failures also counts an earlier run. ${add}`],
+    // The built-in scan is judged like every other check, and a failed or missing one never sounds like a passed scan
+    ["review", "proof_failed", [[SCAN, "failed"]], {}, `${FAILED} ${correct}`],
+    ["review", "proof_missing", [[SCAN, null]], {}, `${MISSING} ${add}`],
+    ["review", "proof_failed", [[SCAN, "passed"], [unit, "failed"]], {}, `${FAILED} ${correct}`],
+    // `blocked` names something else, and the verdicts still count
+    ["review", "busy", [[unit, null]], { runs: run("attempt", "requested", true) }, `${MISSING} ${add}`],
+    ["review", "busy", [[unit, "failed"], [types, null]], { queued, runs: run("attempt", "requested", true) },
+      `A required check failed, and another required check has no result, ${branch} ${NO_CAUSE} ${NO_RESULT} ${HELD}`],
+    ["checking", "busy", [[unit, "failed"], [types, null]], { queued, runs: run("check", "requested") },
+      `The change is being checked. ${known} Call task__wait. ${HELD}`],
+    ["unknown", "outcome_unknown", [[unit, "failed"], [types, null]], { queued, problem: "check_unknown", runs: run("check", "unknown") },
+      `Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio. ${known} ${HELD}`],
+    ["stopped", "stopped", [[unit, "failed"], [types, null]], { queued, stopRequested: true }, `The task was stopped. ${known} ${HELD}`],
+    // Without a verdict nothing is called a failure there. That also holds for a check that failed before and runs again.
+    ["checking", "busy", [[unit, "passed"], [types, null, 1]], { queued, runs: run("check", "requested") },
+      `The change is being checked. Call task__wait. ${HELD}`],
+    ["unknown", "outcome_unknown", [[unit, "passed"], [types, null]], { problem: "check_unknown", runs: run("check", "unknown") },
+      "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio."],
+    ["stopped", "stopped", [[unit, null]], { queued, stopRequested: true }, `The task was stopped. ${HELD}`],
+  ];
+  for (const [phase, blocked, judged, changes, nextStep] of cases) {
+    // An impossible task is dropped before it is read and fails the test.
+    const row = taskRow({
+      ...task,
+      plan: { ...task.plan, requirements: judged.map(([requirement]) => requirement) },
+      candidate: CANDIDATE,
+      proofs: judged.map(([{ id, kind }, verdict, failures = verdict === "failed" ? 1 : 0]): Proof => ({
+        id, kind, independent: false, verdict, log: verdict === null ? null : hex("e"), failures,
+      })),
+      runs: [],
+      ...changes,
+    });
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row }] }), GRANT);
+    const link = await attach(app, { may: [...PERMISSIONS] }, { tasks, waitMs: 50 });
+    const answer = await link.call("task__status", { task: `${task.id}@1` });
+    expect(answer.tasks).toMatchObject([{ phase, blocked, nextStep, problem: row.problem, failures: row.evidence.failures }]);
+    expect(await link.call("task__wait", { task: `${task.id}@1` })).toEqual(answer);
+
+    // The two words appear only with a verdict or a gap behind them. The notes on how to read them are no claims.
+    const claims = nextStep.replace(NO_CAUSE, "").replace(NO_RESULT, "");
+    expect(claims.includes("failed")).toBe(judged.some(([, verdict]) => verdict === "failed"));
+    if (phase === "review") expect(claims.includes("no result")).toBe(judged.some(([, verdict]) => verdict === null));
+    expect(claims).not.toMatch(/failed or|tests? failed|merge marker/);
+    // No id, no digest of a log and no words of a message
+    for (const secret of ["secret-", "Private words", hex("e"), hex("f")]) expect(JSON.stringify(answer)).not.toContain(secret);
+  }
+
+  // Less access changes only what can be done next, never what is known.
+  const row = taskRow({
+    ...task, plan: { ...task.plan, requirements: [unit] }, candidate: CANDIDATE, runs: [],
+    proofs: [{ id: unit.id, kind: "check", independent: false, verdict: null, log: null, failures: 0 }],
+  });
+  const tasks = scopedTasks(() => ({ rows: [{ table: "task", row }] }), GRANT);
+  const callers: ReadonlyArray<readonly [may: Grant["may"], then: string]> = [
+    [[], "The person can change the request in Studio."],
+    [["queue"], "The person can change the request in Studio."],
+    [["revise"], "Call task__revise to try again."],
+    [["followup"], add],
+  ];
+  for (const [may, then] of callers) {
+    const link = await attach(app, { may }, { tasks });
+    expect((await link.call("task__status")).tasks[0].nextStep).toBe(`${MISSING} ${then}`);
+  }
+});
+
+test("a stored failure stays certain next to a check that broke off, and a repeated check without a result takes it back", async () => {
+  /** How each check ends. Null means that it breaks off without a verdict. */
+  const ends: Record<string, Verdict | null> = { unit: "failed", types: null };
+  const { asked, enact, finish } = paced(async (launch, ...rest) => {
+    if (launch.flow === "check" && ends[launch.requirement] === null) {
+      return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "worker_failed" };
+    }
+    return work((requirement) => ends[requirement] ?? "passed")(launch, ...rest);
+  });
+  const app = await open(enact, [check("unit"), check("types")]);
+  app.start();
+  const link = await attach(app, { may: ["start", "followup", "queue", "unqueue", "recheck", "stop"] });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Rename the slug helper" });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const accepted = { outcome: "accepted", task };
+  expect(await link.call("task__queue", { key: "queue-0001", task, text: "Document it" })).toEqual(accepted);
+  finish();
+  /** Status and wait give the same answer once nothing runs. */
+  const read = async (): Promise<any> => {
+    await app.idle();
+    const [found] = (await link.call("task__status", { task })).tasks;
+    expect((await link.call("task__wait", { task })).tasks).toEqual([found]);
+    return found;
+  };
+
+  const mixed = await read();
+  expect(app.tasks()[0]?.proofs).toMatchObject([{ id: "unit", verdict: "failed" }, { id: "types", verdict: null }]);
+  expect(mixed).toMatchObject({
+    phase: "review", blocked: "proof_failed", problem: "worker_failed", checks: { required: 2, passed: 0 }, failures: 1,
+    queued: { held: true },
+    nextStep: "A required check failed, and another required check has no result, so no branch is possible yet. " +
+      `${NO_CAUSE} ${NO_RESULT} ${WHY_MISSING} ${HELD}`,
+  });
+  expect(await link.call("task__unqueue", { key: "unqueue-01", task, ticket: mixed.queued.id })).toEqual(accepted);
+
+  // Now the failed check breaks off instead. Its old failure is still counted and is no verdict any more.
+  Object.assign(ends, { unit: null, types: "passed" });
+  const candidate = CANDIDATE.digest;
+  expect(await link.call("task__recheck", { key: "recheck-01", task, candidate })).toEqual(accepted);
+  expect(await read()).toMatchObject({
+    phase: "review", blocked: "proof_missing", problem: "worker_failed", checks: { required: 2, passed: 1 }, failures: 1,
+    nextStep: `${MISSING} ${WHY_MISSING} failures also counts an earlier run. To add something to the request, call task__followup.`,
+  });
+
+  // A verdict makes it certain again, and nothing speaks of a missing result.
+  ends.unit = "failed";
+  expect(await link.call("task__recheck", { key: "recheck-02", task, candidate })).toEqual(accepted);
+  expect(await read()).toMatchObject({
+    blocked: "proof_failed", problem: null, checks: { required: 2, passed: 1 }, failures: 2,
+    nextStep: `${FAILED} Call task__followup to say what to correct.`,
+  });
+  expect(asked).toEqual(["Rename the slug helper"]);
 });
 
 test("a harness can ask for a branch and only the person can confirm it", async () => {
@@ -1797,9 +1967,7 @@ test("the next step names only what this harness may do", async () => {
   const starter = await attach(app, { may: ["start"] });
   const { task } = await starter.call("task__start", { key: "start-0001", text: "Make slugs unique" });
   const next = async (link: typeof starter): Promise<string> => (await link.call("task__wait", { task })).tasks[0].nextStep;
-  expect(await next(starter)).toBe(
-    "A required check failed or has no result, so no branch is possible yet. The person can change the request in Studio.",
-  );
+  expect(await next(starter)).toBe(`${FAILED} The person can change the request in Studio.`);
   expect(await next(await attach(app))).toEndWith("Call task__revise to try again.");
   expect(await next(await attach(app, { may: ["followup"] }))).toEndWith("Call task__followup to say what to correct.");
 });
@@ -1827,7 +1995,7 @@ test("a change that edits its own checks sends the person to Studio before any a
   const { task } = await voice.call("task__start", { key: "start-0001", text: "Make slugs unique" });
   expect(await settled(voice, task)).toMatchObject({
     phase: "review", blocked: "proof_failed", checks: { required: 2, passed: 0, definitionsChanged: 1 }, failures: 1,
-    nextStep: "A required check failed or has no result, so no branch is possible yet. Call task__followup to say what to correct.",
+    nextStep: `${FAILED} Call task__followup to say what to correct.`,
   });
 
   // The weaker pass has its own count, and no wait is suggested once everything has ended.
@@ -2106,7 +2274,7 @@ test("the default check of a real host is reported as a scan and not as a test r
   expect(tasks).toHaveLength(2);
   expect(tasks.find(({ task }) => task !== passed.task)).toMatchObject({
     phase: "review", blocked: "proof_failed", checks: { required: 1, passed: 0 },
-    nextStep: "A required check failed or has no result, so no branch is possible yet. Call task__revise to try again.",
+    nextStep: `${FAILED} Call task__revise to try again.`,
   });
 });
 

@@ -503,6 +503,47 @@ function isScanOnly({ plan, proofs }: TaskRow): boolean {
     proofs.some(({ id, verdict }) => id === check.id && verdict === "passed");
 }
 
+/** A verdict alone does not name a cause. A check can also fail at a time limit, and many run no project tests. */
+const NO_CAUSE = " Only the log in Studio can say why something failed, so do not name a test or cause.";
+
+/**
+ * Names the required checks and reviews that failed or, with null, have no result, and gives "" when there are none.
+ * It reads every proof, because `blocked` names only one reason and running or unproven work hides all others. It
+ * gives kinds and numbers only, since people choose the ids.
+ */
+function requiredWith(verdict: "failed" | null, { proofs }: TaskRow): string {
+  const count = (kind: "check" | "review", wanted: "failed" | null): number =>
+    proofs.filter((proof) => proof.kind === kind && proof.verdict === wanted).length;
+  return (["check", "review"] as const).flatMap((kind) => {
+    const found = count(kind, verdict);
+    if (found === 0) return [];
+    // Failures are named first, so what follows them must not sound like the same check.
+    const isOther = verdict === null && count(kind, "failed") > 0;
+    return found === 1
+      ? `${isOther ? "another" : "a"} required ${kind}`
+      : `${found} ${isOther ? "other " : ""}required ${kind}s`;
+  }).join(" and ");
+}
+
+const capitalized = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** Says what a finished change lacks. A failure and a missing result each get their own words, also when both occur. */
+function unproven(row: TaskRow): string {
+  const failed = requiredWith("failed", row);
+  const open = row.proofs.filter(({ verdict }) => verdict === null);
+  const facts = failed === "" ? [] : [`${failed} failed`];
+  if (open.length > 0) facts.push(`${requiredWith(null, row)} ${open.length === 1 ? "has" : "have"} no result`);
+  let notes = failed === "" ? "" : NO_CAUSE;
+  if (open.length > 0) {
+    notes += " No result is neither a pass nor a failure.";
+    // Only a run without a verdict leaves a problem here, and a code such as worker_failed sounds like a verdict.
+    if (row.problem !== null) notes += " The problem says why a result is missing.";
+    // A repeated check loses its verdict at once and keeps its count.
+    if (open.some(({ failures }) => failures > 0)) notes += " failures also counts an earlier run.";
+  }
+  return `${capitalized(facts.join(", and "))}, so no branch is possible yet.${notes}`;
+}
+
 /** What a queued message means for the next call. Only the person decides about one that is held. */
 function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permission[]): string {
   const discards = may.includes("unqueue");
@@ -547,19 +588,23 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
   // The host replaces a message only while the work that it waits for still runs, and `steer` stands only there.
   const swap = queued?.held === false && canReplace(may) ? REPLACE_STEP : "";
   const steer = canQueue ? `${replace} To add something after this work, call task__queue.` : `${add}${pending}${swap}`;
+  // A verdict is final for its run, so work that still runs, was stopped or cannot be proven does not hide it.
+  const failed = requiredWith("failed", row);
+  const known = failed === "" ? "" : ` ${capitalized(failed)} already failed.${NO_CAUSE}`;
   switch (phase) {
     case "starting":
     case "working":
       return `The model is working. Call task__wait.${steer}`;
     case "checking":
-      return `The change is being checked. Call task__wait.${steer}`;
+      return `The change is being checked.${known} Call task__wait.${steer}`;
     case "applying":
       return `Studio is creating the branch. Call task__wait.${pending}`;
     case "stopping":
       return `The work is stopping. Call task__wait.${pending}`;
     case "review": {
       // `blocked` names only one reason. Older work can hide a failed check, and a queued message is no failure.
-      if (!hasPassed(row)) return `A required check failed or has no result, so no branch is possible yet. ${correct}`;
+      // Only a failure needs a correction. Without one, the same tool is offered in words that blame nothing.
+      if (!hasPassed(row)) return `${unproven(row)}${failed === "" && canFollowUp ? add : ` ${correct}`}`;
       if (isEnding(row)) {
         return `The change is finished, and older work that it replaced is still ending. Call task__wait.${add}${pending}`;
       }
@@ -591,11 +636,12 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
     case "applied":
       return `The branch exists. ${queue ?? "Nothing is left to do."}${scan}`;
     case "stopped":
-      return `The task was stopped. ${revise}`;
+      return `The task was stopped.${known} ${revise}`;
     case "failed":
       return `There is no change. The problem says why. ${correct}`;
     case "unknown":
-      return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio." + pending;
+      return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio." +
+        `${known}${pending}`;
   }
 }
 
