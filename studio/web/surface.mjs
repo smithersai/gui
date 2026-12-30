@@ -1863,8 +1863,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (pending(current)) return { kind: "pending" }
     if (current.id != null) {
       const task = tasks.get(current.id)
-      return task ? { kind: "task", phase: task.phase, blocked: task.blocked,
-        queue: task.queued ? task.queued.held ? "held" : "queued" : undefined } : { kind: "missing" }
+      return task ? spoken.taskStatus(task) : { kind: "missing" }
     }
     let attention = 0
     let running = 0

@@ -1,10 +1,27 @@
+import type { TaskRow } from "../host/src/domain.ts";
+
 // Status output is separate from microphone permission and dictation. Only
 // phrases from this vocabulary and validated counts may reach the browser.
 type Status =
   | { kind: "unpaired" | "connecting" | "offline" | "missing" | "pending" }
   | { kind: "overview"; total: number; attention: number; running: number }
   | { kind: "recap"; counts: { files: number; added: number; removed: number } | null }
-  | { kind: "task"; phase: string; blocked: string | null; queue?: "queued" | "held" };
+  | { kind: "task"; phase: string; blocked: string | null; queue?: "queued" | "held"; passedMarkersOnly?: boolean };
+
+export function taskStatus(task: Pick<TaskRow, "phase" | "blocked" | "candidate" | "proofs" | "evidence" | "queued">): Status {
+  const { phase, blocked, candidate, proofs, evidence, queued } = task;
+  const [proof] = proofs;
+  const passedMarkersOnly = (phase === "review" || phase === "deciding") && candidate != null &&
+    proofs.length === 1 && proof?.kind === "check" && proof.id === "merge-markers" &&
+    proof.verdict === "passed" && evidence.label === "verified" &&
+    evidence.checks === 1 && evidence.passed === 1 && evidence.consistent === 0 &&
+    evidence.reviews === 0 && evidence.independent === 0 &&
+    // A successful recheck retains failures from earlier attempts.
+    Number.isSafeInteger(proof.failures) && proof.failures >= 0 && evidence.failures === proof.failures;
+  const status: Status = { kind: "task", phase, blocked, passedMarkersOnly };
+  if (queued) status.queue = queued.held ? "held" : "queued";
+  return status;
+}
 
 const UNAVAILABLE = "Current status is unavailable.";
 const NO_RECAP = "No change summary is ready.";
@@ -34,13 +51,18 @@ export function spokenStatus(status: Status): string {
       const active = !running ? "" : running === 1 ? " One task is in progress." : ` ${running} tasks are in progress.`;
       return `${needs} your attention.${active}`;
     }
-    case "task":
+    case "task": {
       if (status.queue === "queued" || status.queue === "held") {
-        const phase = spokenStatus({ kind: "task", phase: status.phase, blocked: status.blocked });
+        const { queue, ...task } = status;
+        // Announce the queue separately. Its block leaves the review result intact.
+        if (task.phase === "review" && task.blocked === "queue_pending") task.blocked = null;
+        const phase = spokenStatus(task);
         if (phase === UNAVAILABLE) return phase;
-        return phase + (status.queue === "held" ? " A follow-up is on hold and needs your attention." :
+        return phase + (queue === "held" ? " A follow-up is on hold and needs your attention." :
           " A follow-up is queued.");
       }
+      const coverage = status.blocked === null && status.passedMarkersOnly === true ?
+        " No new merge markers. No project tests ran." : "";
       switch (status.phase) {
         case "starting": return "This task is starting.";
         case "working": return "This task is in progress.";
@@ -49,8 +71,8 @@ export function spokenStatus(status: Status): string {
           if (status.blocked === "proof_failed") return "Required evidence failed.";
           if (status.blocked === "proof_missing") return "Required evidence is incomplete.";
           if (status.blocked === "busy") return "Earlier work is still running.";
-          return "This task needs review.";
-        case "deciding": return "This task needs your decision.";
+          return "This task needs review." + coverage;
+        case "deciding": return "This task needs your decision." + coverage;
         case "applying": return "Creating a local branch.";
         case "applied": return "A local branch was created.";
         case "stopping": return "Waiting for this task to stop.";
@@ -58,6 +80,7 @@ export function spokenStatus(status: Status): string {
         case "failed": return "This task was interrupted.";
         case "unknown": return "The outcome of this task is unknown.";
       }
+    }
   }
   return UNAVAILABLE;
 }
