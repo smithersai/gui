@@ -397,6 +397,7 @@ export const App = Def.make({
           const number = index + 1
           const stepIndex = byLine.get(number) ?? -1
           const called = current.steps[stepIndex]
+          const selected = step?.line === number
           const inFlow = current.source.line !== null && current.source.endLine !== null && number >= current.source.line && number <= current.source.endLine
           const row = h.div
             .key(String(number))
@@ -406,15 +407,23 @@ export const App = Def.make({
               "line",
               inFlow && "in-flow",
               called !== undefined && `has-step is-${called.status}`,
-              step !== undefined && step.line === number && "is-current",
-              step !== undefined && step.handlerLine === number && "is-handler"
+              selected && "is-current",
+              step?.handlerLine === number && "is-handler"
             )
           const cells = [
-            h.span.class("gutter").children(called === undefined ? "" : called.kind === "child" ? "▸" : "●"),
+            h.span.class("gutter").attr("aria-hidden", "true").children(called === undefined ? "" : called.kind === "child" ? "▸" : "●"),
             h.span.class("number").children(String(number)),
             h.span.class("text").children(text === "" ? " " : text)
           ] as const
-          return stepIndex === -1 ? row.children(...cells) : row.on("click", Message.SelectedStep({ index: stepIndex })).children(...cells)
+          if (called === undefined) return row.children(...cells)
+          return row.children(
+            h.button
+              .attr("type", "button")
+              .attr("aria-label", `Line ${number}, ${called.tag}, ${called.status}: ${text.trim()}`)
+              .attr("aria-current", selected ? "step" : undefined)
+              .on("click", Message.SelectedStep({ index: stepIndex }))
+              .children(...cells)
+          )
         })
       )
     }

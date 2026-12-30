@@ -55,12 +55,14 @@ button.row:hover { background: var(--hover); }
 .banner.is-failed { background: var(--danger-soft); color: var(--danger); border-bottom: 1px solid var(--danger-border); }
 
 .code { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; background: var(--code-bg); color: var(--code-text); font: 12px/1.55 var(--font-mono); }
-.line { display: grid; grid-template-columns: 18px 36px minmax(0, 1fr); color: var(--text-muted); }
+.line { color: var(--text-muted); }
+.line:not(.has-step), .line > button { display: grid; grid-template-columns: 18px 36px minmax(0, 1fr); width: 100%; }
+.line > button:focus-visible { outline-color: var(--brand); }
 .line.in-flow { color: var(--code-text); }
 .line .gutter { text-align: center; font-size: 9px; line-height: 18px; color: var(--text-faint); }
 .line .number { padding-right: 10px; text-align: right; color: var(--text-faint); user-select: none; }
 .line .text { white-space: pre; padding-right: 16px; }
-.line.has-step { cursor: pointer; color: var(--code-text); }
+.line.has-step { color: var(--code-text); }
 .line.has-step.is-completed { background: var(--success-soft); }
 .line.has-step.is-completed .gutter { color: var(--success); }
 .line.has-step.is-failed { background: var(--danger-soft); }

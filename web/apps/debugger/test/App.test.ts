@@ -262,11 +262,12 @@ describe("App", () => {
       s.expect(Locator.text("No runs yet")).toHaveCount(2)
     }))
 
-  it.effect("leaves Enter to the focused control", () =>
+  it.effect("leaves Enter and Space to the focused control", () =>
     Effect.gen(function*() {
       const s = yield* HtmlScene.make(App, {})
       arrive(s.resolve(LoadLists, lists), root)
       s.fireDocument("keydown", { key: "Enter" }).expectIgnored()
+      s.fireDocument("keydown", { key: " " }).expectIgnored()
       s.expect(HtmlLocator.role("button", { name: "↑ Out" })).toBeDisabled()
     }))
 
@@ -372,14 +373,47 @@ describe("App", () => {
         .resolve(LoadView, Message.FailedView({ runId: "demo-7", message: "Unavailable" }))
     }))
 
-  it.effect("marks a shared line as failed and selects its failed step when clicked", () =>
+  it.effect("offers a button only for lines with calls and moves the current marker on selection", () =>
+    Effect.gen(function*() {
+      const s = yield* HtmlScene.make(App, {})
+      const compile = { ...child.steps[0]!, nodeId: "compile", handlerLine: 1 }
+      const again = { ...compile, nodeId: "again", tag: "Another compile" }
+      arrive(s.resolve(LoadLists, lists), { ...root, steps: [compile, again, ...root.steps] })
+      const code = HtmlLocator.role("list", { name: "Source of demo revision 2" })
+      const rows = s.all(Locator.inside(code, HtmlLocator.role("listitem")))
+      assert.lengthOf(rows, 6)
+      assert.include(rows[0]?.attrs?.class, "is-handler")
+      const calls = Locator.inside(code, HtmlLocator.role("button"))
+      const current = Locator.inside(code, Locator.attr("aria-current", "step"))
+      const build = HtmlLocator.role("button", { name: "Line 5, demo/build, completed: body: () => Build.child({})" })
+      s.expect(calls).toHaveCount(2)
+        .expect(build).toExist()
+        .expect(current).toHaveCount(1)
+      assert.throws(() => s.click(Locator.text("export default Flow.make(\"demo\", {")), /nothing handles "click"/)
+      assert.strictEqual(s.all(current)[0]?.attrs?.["aria-label"], "Line 2, demo/compile, completed: body: () => Compile.call({})")
+      s.click(build)
+        .expectExact(HtmlCommand.ScrollIntoView)
+        .resolve(HtmlCommand.ScrollIntoView, { found: true })
+        .expect(current).toHaveCount(1)
+        .expect(Locator.inside(current, Locator.text("  body: () => Build.child({})"))).toExist()
+        .expectNone()
+    }))
+
+  it.effect("marks a shared line as failed and selects its first failed step when clicked", () =>
     Effect.gen(function*() {
       const s = yield* HtmlScene.make(App, {})
       const first = root.steps[0]!
       const failed = { ...first, nodeId: "second", tag: "Second call", status: "failed" }
-      arrive(s.resolve(LoadLists, lists), { ...root, status: "failed", steps: [first, failed] })
+      const later = { ...failed, nodeId: "third", tag: "Third call" }
+      arrive(s.resolve(LoadLists, lists), { ...root, status: "failed", steps: [first, failed, later] })
       const lines = s.all(Locator.inside(Locator.attr("aria-label", "Source of demo revision 2"), Locator.attr("role", "listitem")))
       assert.include(lines[4]?.attrs?.class, "is-failed")
+      const call = HtmlLocator.role("button", { name: "Line 5, Second call, failed: body: () => Build.child({})" })
+      s.expect(call).toHaveCount(1)
+      const [button] = s.all(call)
+      assert.strictEqual(button?.tag, "button")
+      assert.strictEqual(button?.attrs?.type, "button")
+      assert.strictEqual(button?.attrs?.["aria-current"], "step")
       s.fireDocument("keydown", { key: "k" })
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
         .click(Locator.text("  body: () => Build.child({})"))
