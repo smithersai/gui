@@ -11,7 +11,7 @@ import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
 import { openStudio, type Studio } from "../src/app.ts"
 import type { FrameClient, SubmitFrame } from "../src/catalog.ts"
-import { type Task, taskRow } from "../src/domain.ts"
+import { type Task, type TaskRow, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
 import { askVoice, registration } from "../src/voice-client.ts"
 import {
@@ -356,6 +356,7 @@ test("a focus reaches one task through all its revisions while another on the sa
   for (const [name, more] of [
     ["status", {}], ["wait", {}], ["followup", { key: "voice-key-2", text: REQUEST }], ["stop", { key: "voice-key-3" }],
     ["queue", { key: "voice-key-8", text: REQUEST }], ["unqueue", { key: "voice-key-9", ticket: "ticket-1" }],
+    ["queue", { key: "voice-key-11", text: REQUEST, ticket: "ticket-1" }],
     ["suggest_view", { key: "voice-key-10", blocks: "proofs,changes" }]
   ] as const) {
     const answer = await client.tool(`task__${name}`, { task: `${other}@1`, ...more })
@@ -460,6 +461,87 @@ test("a queued message outlives the conversation that sent it, and its words nev
   expect(done).not.toHaveProperty("queued")
   for (const { heard } of [first, second, third]) expect(heard()).not.toContain("later = 1")
   expect(readFileSync(join(f.home, "logs/host.jsonl"), "utf8")).not.toContain("later = 1")
+})
+
+test("ChatGPT replaces the next step in one call through both kinds of access, and only the last words are built", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const builder = f.model("builder")
+  const gate = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  const scope = ["orchard", "builder", f.base]
+  const line = (name: string): string => `append src/slug.ts export const ${name} = 1`
+  type Client = Awaited<ReturnType<typeof attach>>
+  /** Seven tools as before. Only the two of the queue know a ticket, and only the discard needs one. */
+  const offers = async (client: Client): Promise<void> => {
+    const tools: any[] = (await client.ask("tools/list")).tools
+    expect(tools).toHaveLength(7)
+    const ticketed = tools.filter(({ inputSchema }) => Object.hasOwn(inputSchema.properties, "ticket"))
+    expect(ticketed.map(({ inputSchema, name }) => [name, inputSchema.required]))
+      .toEqual([["task__queue", ["key", "task", "text"]], ["task__unqueue", ["key", "task", "ticket"]]])
+  }
+
+  await askVoice(f.home, "open", ...scope)
+  const wide = await attach(f.home)
+  await offers(wide)
+  const { task } = await wide.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  await until(() => builder.prompts.length === 1)
+  const [id = ""] = String(task).split("@")
+  const accepted = { outcome: "accepted", task }
+  const seen = async (client: Client) => (await client.tool("task__status", { task })).tasks[0]
+  expect(await wide.tool("task__queue", { key: "voice-key-2", task, text: line("dropped") })).toEqual(accepted)
+  const before = await seen(wide)
+  expect(before.nextStep).toContain("explicitly asks to replace it, call task__queue with queued.id as ticket")
+
+  // "Actually, replace that next step." The model still works on the first turn and notices nothing.
+  const change = { key: "voice-key-3", task, text: line("swapped"), ticket: before.queued.id }
+  for (let call = 0; call < 2; call += 1) expect(await wide.tool("task__queue", change)).toEqual(accepted)
+  const after = await seen(wide)
+  const ticket = after.queued.id
+  expect(ticket).toBeString()
+  expect(["", change.ticket]).not.toContain(ticket)
+  expect(after).toEqual({ ...before, queued: { id: ticket, held: false } })
+  expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { id: ticket, text: change.text, held: false } })
+
+  // Without a ticket a second message is refused as before. With one that is too long, the old message stays as well.
+  expect(await wide.tool("task__queue", { key: "voice-key-4", task, text: line("extra") }))
+    .toMatchObject({ code: "queue_pending", operation: "queue", outcome: "refused" })
+  expect(await wide.tool("task__queue", { key: "voice-key-5", task, text: "x".repeat(16_380), ticket }))
+    .toMatchObject({ code: "invalid_payload", operation: "queue", outcome: "refused" })
+  expect(await seen(wide)).toEqual(after)
+  await askVoice(f.home, "close")
+  await until(wide.isClosed)
+
+  // New access knows no key from before, so only the old ticket keeps the same call from acting a second time.
+  await askVoice(f.home, "focus", ...scope, id, "1")
+  const focused = await attach(f.home)
+  await offers(focused)
+  expect(await focused.tool("task__queue", change)).toMatchObject({ code: "stale_subject", operation: "queue", outcome: "refused" })
+  expect(await seen(focused)).toEqual(after)
+  expect(await focused.tool("task__queue", { key: "voice-key-6", task, text: line("chosen"), ticket })).toEqual(accepted)
+  expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { text: line("chosen"), held: false } })
+  expect(builder.prompts).toHaveLength(1)
+
+  // The person hangs up, and the work goes on with exactly the last message.
+  await askVoice(f.home, "close")
+  await until(focused.isClosed)
+  gate.resolve()
+  await studio.idle()
+  const done = rowOf(studio, id) as unknown as TaskRow
+  expect(done).toMatchObject({
+    revision: 2, phase: "review", blocked: null, text: `${REQUEST}\n\nFollow-up:\n${line("chosen")}`
+  })
+  expect(done).not.toHaveProperty("queued")
+  expect(builder.prompts).toHaveLength(2)
+  const source = git(f.project, "cat-file", "blob", `${done.candidate?.tree}:src/slug.ts`)
+  expect(source).toEndWith("export const limit = 40\nexport const chosen = 1")
+
+  const told = [wide.heard(), focused.heard(), readFileSync(join(f.home, "logs/host.jsonl"), "utf8")]
+  for (const text of [...told, ...builder.prompts, source]) expect(text).not.toMatch(/const (?:dropped|swapped|extra) = 1/)
+  for (const text of told) expect(text).not.toContain("const chosen")
 })
 
 test("a focus opens only on the task exactly as it is now and never on the whole repository instead", async () => {

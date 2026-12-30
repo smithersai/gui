@@ -37,6 +37,8 @@ const A = sealOf("a")
 const B = sealOf("b")
 const ONE = "Make slugs unique"
 const NEXT = "Then document it"
+/** What the person wants in place of the message that waits. */
+const INSTEAD = "Then add a test"
 /** The same text as between two immediate turns. */
 const TURN = "\n\nFollow-up:\n"
 type Verdict = "passed" | "consistent" | "failed"
@@ -69,9 +71,14 @@ const START: Input = { t: "start", text: ONE, repo: "orchard", base: BASE, route
 function inputsFor(task: Task): Input[] {
   const at = { task: task.id, revision: task.revision }
   const candidate = task.candidate?.digest ?? A.digest
+  const ticket = task.queued?.id ?? "none"
   const found: Input[] = [
     { t: "queue", ...at, text: NEXT, route: "opus" },
-    { t: "unqueue", ...at, ticket: task.queued?.id ?? "none" },
+    { t: "replace_queued", ...at, text: INSTEAD, route: "opus", ticket },
+    { t: "replace_queued", ...at, text: INSTEAD, route: "opus", ticket: "another" },
+    { t: "replace_queued", ...at, text: INSTEAD, route: "astra", ticket },
+    { t: "replace_queued", task: task.id, revision: task.revision + 1, text: INSTEAD, route: "opus", ticket },
+    { t: "unqueue", ...at, ticket },
     { t: "unqueue", ...at, ticket: "another" },
     { t: "stop", ...at },
     { t: "followup", ...at, text: "More", route: "opus" },
@@ -104,6 +111,19 @@ function keyOf(task: Task): string {
 }
 const apart = ({ at: _at, queued: _queued, rev: _rev, ...rest }: Task): string => canonical(rest)
 
+/**
+ * The one right answer to a replacement, from the contract and without the production helpers. A message that is not
+ * held waits only for clean work, so no stop, failure or unknown end can be the reason.
+ */
+function rulingOf(task: Task, input: Extract<Input, { t: "replace_queued" }>, plan: Plan | null): string {
+  const { queued } = task
+  if (input.revision !== task.revision || queued === undefined || queued.id !== input.ticket || queued.held) return "stale_subject"
+  // This revision is complete, and only an earlier run that has not ended keeps the message back.
+  if (task.runs.every(({ withdrawn }) => withdrawn)) return "nothing_running"
+  const isSame = plan !== null && canonical(plan) === canonical(task.plan) && input.route === task.plan.route.id
+  return isSame ? "accepted" : "plan_mismatch"
+}
+
 /** States the rules again without calling the production helpers. */
 function audit(before: Task, input: Input, plan: Plan | null, { halts, launches, task: after }: Extract<Step, { ok: true }>): string[] {
   const { queued } = before
@@ -130,14 +150,18 @@ function audit(before: Task, input: Input, plan: Plan | null, { halts, launches,
     "it leaves only by its ticket or by going out": queued === undefined || after.queued !== undefined || isOut ||
       (input.t === "unqueue" && input.ticket === queued.id),
     "a held one stays held": queued?.held !== true || after.queued === undefined || after.queued.held,
-    "it never changes while it waits": queued === undefined || after.queued === undefined ||
-      (after.queued.id === queued.id && after.queued.text === queued.text),
+    "only a replacement changes it while it waits": queued === undefined || after.queued === undefined ||
+      input.t === "replace_queued" || (after.queued.id === queued.id && after.queued.text === queued.text),
+    "a replacement holds only the new words under a ticket that never named anything": input.t !== "replace_queued" || (
+      queued !== undefined && !queued.held && queued.id === input.ticket && after.queued !== undefined &&
+      canonical(after.queued) === canonical({ id: after.queued.id, text: input.text, held: false }) &&
+      ![queued.id, before.id, ...before.runs.map(({ id }) => id)].includes(after.queued.id)),
     "it waits only for clean work that still runs": after.queued?.held !== false || (
       after.runs.length > 0 && !after.stopRequested && after.problem === null &&
       after.runs.every(({ status }) => status !== "unknown") &&
       after.proofs.every(({ verdict }) => verdict === null || verdict === "passed")),
     "only its own command makes one wait": after.queued === undefined || queued !== undefined || input.t === "queue",
-    "queueing and removing touch nothing else": (input.t !== "queue" && input.t !== "unqueue") || (
+    "queueing, replacing and removing touch nothing else": !["queue", "replace_queued", "unqueue"].includes(input.t) || (
       apart(after) === apart(before) && launches.length === 0 && halts.length === 0),
     "nothing replaces the request while one waits": queued === undefined || !CLOSED.has(input.t),
     "each step counts once": after.rev === before.rev + 1,
@@ -155,8 +179,13 @@ test("every state reachable within the bounds sends a waiting message once or ho
   for (const task of states) {
     for (const input of inputsFor(task)) {
       const isDue = "run" in input && task.queued?.held === false
-      for (const plan of isDue ? [SMALL, CHANGED, null] : [SMALL]) {
+      for (const plan of isDue || input.t === "replace_queued" ? [SMALL, CHANGED, null] : [SMALL]) {
         const result = tell(task, input, plan)
+        if (input.t === "replace_queued") {
+          const [wanted, given] = [rulingOf(task, input, plan), result.ok ? "accepted" : result.code]
+          if (given !== wanted) broken.push(`a replacement gave ${given} and not ${wanted}`)
+          met.add(`replacement ${given}`)
+        }
         if (!result.ok) {
           const isClosed = task.queued !== undefined && CLOSED.has(input.t)
           if (isClosed !== (result.code === "queue_pending")) broken.push(`${input.t} refused as ${result.code}`)
@@ -164,7 +193,7 @@ test("every state reachable within the bounds sends a waiting message once or ho
         }
         broken.push(...audit(task, input, plan, result))
         const next = result.task
-        if (task.queued !== undefined && next.revision > task.revision) met.add("sent")
+        if (task.queued !== undefined && next.revision > task.revision) met.add(task.queued.text === NEXT ? "sent" : "sent instead")
         if (next.queued?.held === true) met.add("held")
         if (next.queued?.held === false && next.runs.every(({ withdrawn }) => withdrawn)) met.add("waits for an earlier run")
         if (next.revision > 2 || next.runs.length > 2 || next.proofs.some(({ failures }) => failures > 1)) continue
@@ -177,8 +206,30 @@ test("every state reachable within the bounds sends a waiting message once or ho
     if (broken.length > 0) break
   }
   expect(broken).toEqual([])
-  expect([...met].sort()).toEqual(["held", "sent", "waits for an earlier run"])
+  expect([...met].sort()).toEqual([
+    "held", "replacement accepted", "replacement nothing_running", "replacement plan_mismatch", "replacement stale_subject",
+    "sent", "sent instead", "waits for an earlier run"
+  ])
 }, 60_000)
+
+test("a host that has no new ticket to give cannot replace a message", () => {
+  const { task } = taken(null, START)
+  const at = { task: task.id, revision: 1 }
+  const waiting = taken(task, { t: "queue", ...at, text: NEXT, route: "opus" }).task
+  const ticket = waiting.queued?.id ?? ""
+  const input: Input = { t: "replace_queued", ...at, text: INSTEAD, route: "opus", ticket }
+  const context = { at: 1, door: "person" as const, actor: "p1", plan: SMALL, subject: null }
+  // The old ticket must name nothing afterwards, so it cannot come back as the new one.
+  for (const ids of [[], [ticket], [task.runs[0]?.id ?? ""]]) {
+    expect(step(waiting, input, { ...context, ids })).toEqual({ ok: false, code: "bad_context" })
+  }
+  expect(step(waiting, input, { ...context, ids: ["x9-0"] })).toEqual({
+    ok: true, launches: [], halts: [],
+    task: { ...waiting, rev: waiting.rev + 1, at: 1, queued: { id: "x9-0", text: INSTEAD, held: false } }
+  })
+  // The step does not touch the task that it was given.
+  expect(waiting.queued).toEqual({ id: ticket, text: NEXT, held: false })
+})
 
 test("without required proof the sealed change itself sends the message", () => {
   const plan: Plan = { ...SMALL, requirements: [] }
@@ -207,7 +258,7 @@ test("the documented frames are accepted", async () => {
     const frame = decodeClient(line)
     return frame.t === "submit" ? readCommand(frame.tag, frame.payload, frame.expect)?.t : undefined
   })
-  expect(names).toEqual(["followup", "queue", "unqueue"])
+  expect(names).toEqual(["followup", "queue", "unqueue", "replace_queued"])
 })
 
 // The durable command
@@ -256,6 +307,9 @@ const later = (req: string, seen: Seen, text = NEXT, more: JsonObject = {}): Sub
   submit(req, "queue", { text, route: "opus", ...more }, seen)
 const remove = (req: string, seen: TaskRow, ticket = seen.queued?.id ?? "none"): SubmitFrame =>
   submit(req, "unqueue", { ticket }, seen)
+/** Names the message that `seen` shows, unless `more` says otherwise. */
+const swap = (req: string, seen: TaskRow, text = INSTEAD, more: JsonObject = {}): SubmitFrame =>
+  submit(req, "replace_queued", { text, route: "opus", ticket: seen.queued?.id ?? "none", ...more }, seen)
 const say = (req: string, seen: Seen, text: string): SubmitFrame => submit(req, "followup", { text, route: "opus" }, seen)
 
 const code = (reply: Reply | Outcome): string => {
@@ -384,7 +438,7 @@ test("a message waits for the work in progress and goes out once, in the commit 
   expect(attempts(again)).toHaveLength(3)
 })
 
-test("while a message waits, only a stop and its removal are accepted", async () => {
+test("while a message waits, no command that ignores it changes the request or its work", async () => {
   const app = await begin()
   await wait(app)
   const task = only(app)
@@ -455,6 +509,232 @@ test("a removal and the last result that arrive together have one winner", async
     expect(Object.hasOwn(only(app), "queued")).toBe(false)
     expect(attempts(app)).toHaveLength(isRemoved ? 1 : 2)
   }
+})
+
+test("a replacement takes the place of the message in one commit, and only the new words ever go out", async () => {
+  const base = scratch()
+  const app = await begin(ONE, await open(base))
+  await wait(app)
+  const first = only(app)
+  const launched = app.store.outbox()
+  const { seq } = app.store.cursor()
+  const asked = swap("s1", first)
+  const replies = await Promise.all(Array.from({ length: 4 }, () => app.frame.submit(asked)))
+  // Four copies of one request are one journal entry with one answer, and that answer holds no words and no ticket.
+  for (const reply of replies) expect(reply).toEqual({ t: "accepted", req: "s1", run: first.id, seq: seq + 1 })
+  expect(app.store.cursor().seq).toBe(seq + 1)
+  const second = only(app)
+  expect(second).toEqual({
+    ...first, rev: first.rev + 1, at: expect.any(Number), queued: { id: expect.any(String), text: INSTEAD, held: false }
+  })
+  expect(second.queued?.id).not.toBe(first.queued?.id)
+  expect(app.store.outbox()).toEqual(launched)
+
+  // The first ticket names nothing any more, and a plain message still does not push this one out.
+  const waiting = state(app)
+  const late: Array<[refusal: string, frame: SubmitFrame]> = [
+    ["stale_subject", swap("x1", first, "Something else")],
+    ["stale_subject", remove("x2", first)],
+    ["queue_pending", later("x3", second, "Something else")]
+  ]
+  for (const [refusal, frame] of late) {
+    for (const client of [app.person, app.frame]) {
+      expect([frame.tag, code(await client.submit(frame))]).toEqual([frame.tag, refusal])
+    }
+  }
+  expect(state(app)).toEqual(waiting)
+
+  await finish(app, A)
+  const two = `${ONE}${TURN}${INSTEAD}`
+  expect(only(app)).toMatchObject({
+    revision: 2, phase: "starting", text: two, seed: A.digest, branch: taskBranch(first.id, 2, two)
+  })
+  expect(Object.hasOwn(only(app), "queued")).toBe(false)
+  expect(attempts(app)).toMatchObject([{ revision: 1, text: ONE, seed: null }, { revision: 2, text: two, seed: A.digest }])
+  const before = state(app)
+  expect(JSON.stringify(before)).not.toContain(NEXT)
+  app.store.close()
+
+  // Suppose that the answer was lost. The repeat still gets it, long after the message has gone out, and does nothing.
+  const again = await open(base)
+  expect(await again.frame.submit(asked)).toEqual(replies[0]!)
+  const others = [
+    swap("s1", first, "Something else"), swap("s1", first, INSTEAD, { ticket: "another" }), later("s1", first, INSTEAD)
+  ]
+  for (const frame of others) expect(code(await again.frame.submit(frame))).toBe("identity_conflict")
+  expect(code(await again.frame.submit(swap("s2", first)))).toBe("stale_subject")
+  expect(state(again)).toEqual(before)
+  expect([...app.faults, ...again.faults]).toEqual([])
+})
+
+test("a replacement that is damaged, too long or meant for something else keeps the message", async () => {
+  const app = await begin(ONE, await open(scratch(), { resolve }))
+  const room = LIMITS.textBytes - Buffer.byteLength(ONE + TURN)
+  // This one fills the request. Its size must not count against the words that take its place.
+  await wait(app, "b".repeat(room))
+  const task = only(app)
+  const before = state(app)
+  const texts = [
+    "", " \n\t", "\ud800", "a".repeat(room + 1), "\u00e9".repeat(Math.floor(room / 2) + 1),
+    `Look at [Source src/slug.ts:1 · orchard@${BASE}]`, "Look at [Source src/other.ts"
+  ]
+  const cases: Array<[refusal: string, frame: SubmitFrame]> = [
+    ...texts.map((text): [string, SubmitFrame] => ["invalid_payload", swap("x", task, text)]),
+    ["invalid_payload", submit("x", "replace_queued", { text: INSTEAD, route: "opus" }, task)],
+    ["invalid_payload", submit("x", "replace_queued", { text: INSTEAD, ticket: task.queued?.id ?? "" }, task)],
+    ["invalid_payload", swap("x", task, INSTEAD, { ticket: "" })],
+    ["invalid_payload", swap("x", task, INSTEAD, { ticket: null })],
+    ["invalid_payload", swap("x", task, INSTEAD, { held: false })],
+    ["plan_mismatch", swap("x", task, INSTEAD, { route: "astra" })],
+    ["stale_subject", swap("x", task, INSTEAD, { ticket: "another" })],
+    ["stale_subject", swap("x", { ...task, revision: 2 })],
+    ["not_found", swap("x", { ...task, id: "missing" })]
+  ]
+  for (const [refusal, frame] of cases) {
+    for (const client of [app.person, app.frame]) {
+      const reply = await client.submit(frame)
+      expect([frame, code(reply)]).toEqual([frame, refusal])
+      expect(JSON.stringify(reply)).not.toContain(INSTEAD)
+    }
+  }
+  for (const changed of [() => null, planWith(hex("8"))]) {
+    app.plans.resolve = changed
+    expect(code(await app.person.submit(swap("x", task)))).toBe("plan_mismatch")
+  }
+  app.plans.resolve = resolve
+  expect(state(app)).toEqual(before)
+  expect(app.faults).toEqual([])
+
+  // No refusal used up the name of its request. The largest message that fits also goes out whole.
+  expect(code(await app.frame.submit(swap("x", task, "a".repeat(room))))).toBe("accepted")
+  await finish(app, A)
+  expect(only(app)).toMatchObject({ revision: 2, text: `${ONE}${TURN}${"a".repeat(room)}` })
+})
+
+test("a message that is held, gone or already out is never replaced or brought back", async () => {
+  const discard = async (app: App): Promise<void> => {
+    expect(code(await app.person.submit(remove("r1", only(app))))).toBe("accepted")
+  }
+  const cases: Array<[why: string, held: boolean | undefined, reach: (app: App) => Promise<void>]> = [
+    ["removed", undefined, discard],
+    ["removed, and another one waits", false, async (app) => {
+      await discard(app)
+      await wait(app, "And add a page")
+    }],
+    ["out", undefined, (app) => finish(app, A)],
+    ["out, and another one waits", false, async (app) => {
+      await finish(app, A)
+      await wait(app, "And add a page")
+    }],
+    ["held by a stop", true, stop],
+    ["held by a failure", true, (app) => settle(app, live(app), "ended")],
+    ["held by an unknown end", true, (app) => settle(app, live(app), "unknown")],
+    ["held by a failed check", true, (app) => finish(app, A, "failed")],
+    ["held by a limited check", true, (app) => finish(app, A, "consistent")],
+    ["held by another plan that is gone again", true, async (app) => {
+      app.plans.resolve = planWith(hex("8"))
+      await finish(app, A)
+      app.plans.resolve = resolve
+    }]
+  ]
+  for (const [why, held, reach] of cases) {
+    const app = await begin(ONE, await open(scratch(), { resolve }))
+    await wait(app)
+    const seen = only(app)
+    await reach(app)
+    expect([why, only(app).queued?.held]).toEqual([why, held])
+    const before = state(app)
+    // An old screen names the old revision, and a client that looked again names the current one.
+    for (const revision of new Set([seen.revision, only(app).revision])) {
+      for (const client of [app.person, app.frame]) {
+        expect([why, code(await client.submit(swap("x", { ...seen, revision })))]).toEqual([why, "stale_subject"])
+      }
+    }
+    expect(state(app)).toEqual(before)
+  }
+})
+
+test("a message that only an earlier run keeps back is not replaced and still goes out once", async () => {
+  const app = await begin()
+  const old = live(app)
+  expect(code(await app.person.submit(say("r2", only(app), "Per tenant")))).toBe("accepted")
+  await wait(app)
+  // While this revision still runs, the earlier run is no obstacle.
+  expect(code(await app.person.submit(swap("s1", only(app))))).toBe("accepted")
+  await finish(app, A)
+  expect(only(app)).toMatchObject({ revision: 2, phase: "review", queued: { text: INSTEAD, held: false } })
+  const before = state(app)
+  expect(code(await app.person.submit(swap("s2", only(app), "Too late")))).toBe("nothing_running")
+  expect(state(app)).toEqual(before)
+
+  await settle(app, old, "ended")
+  expect(only(app)).toMatchObject({ revision: 3, text: `${ONE}${TURN}Per tenant${TURN}${INSTEAD}` })
+  expect(attempts(app)).toHaveLength(3)
+})
+
+test("a replacement and whatever meets it have one winner, and never both messages or neither", async () => {
+  const OTHER = "Something else"
+  for (const rival of ["result", "removal", "stop", "replacement"] as const) {
+    for (const isFirst of [true, false]) {
+      const app = await begin()
+      await wait(app)
+      await seal(app, A)
+      await prove(app, "unit")
+      const task = only(app)
+      const mine = () => app.frame.submit(swap("s1", task))
+      const theirs = (): Promise<Reply | Outcome> => {
+        switch (rival) {
+          case "result": return app.workers.fromHost("last", resultOf(app, "lint"))
+          case "removal": return app.person.submit(remove("r1", task))
+          case "stop": return app.person.submit(submit("stop", "stop", {}, task))
+          case "replacement": return app.person.submit(swap("s1", task, OTHER))
+        }
+      }
+      // Both are on their way before either is answered.
+      const early = isFirst ? mine() : null
+      const their = theirs()
+      const [given, answer] = (await Promise.all([early ?? mine(), their])).map(code)
+
+      const isMine = given === "accepted"
+      if (!isMine) expect([rival, given]).toEqual([rival, "stale_subject"])
+      const words = isMine ? INSTEAD : rival === "replacement" ? OTHER : NEXT
+      const once = isMine ? "stale_subject" : "accepted"
+      // The answer to the rival, the revision, the request and what still waits.
+      const wanted: Record<typeof rival, unknown[]> = {
+        result: ["accepted", 2, `${ONE}${TURN}${words}`, null],
+        removal: [once, 1, ONE, isMine ? [words, false] : null],
+        stop: ["accepted", 1, ONE, [words, true]],
+        replacement: [once, 1, ONE, [words, false]]
+      }
+      const { queued, revision, text } = only(app)
+      const found: unknown[] = [answer, revision, text, queued === undefined ? null : [queued.text, queued.held]]
+      expect([rival, isFirst, ...found]).toEqual([rival, isFirst, ...wanted[rival]])
+      expect(attempts(app)).toHaveLength(revision)
+      expect(app.faults).toEqual([])
+    }
+  }
+})
+
+test("a replacement that cannot be recorded keeps the message, and its repeat replaces it once", async () => {
+  const app = await begin()
+  await wait(app)
+  const before = state(app)
+  const asked = swap("s1", only(app))
+  // The task is written after the request and its reply, so all three have to be undone.
+  app.store.db.run("CREATE TEMP TRIGGER broken BEFORE UPDATE ON studio_row BEGIN SELECT RAISE(ABORT, 'injected'); END")
+  expect(code(await app.frame.submit(asked))).toBe("unavailable")
+  expect(state(app)).toEqual(before)
+  expect(app.faults).toEqual(["task/replace_queued store_failed"])
+  app.store.db.run("DROP TRIGGER broken")
+
+  const done = await app.frame.submit(asked)
+  expect(code(done)).toBe("accepted")
+  const after = state(app)
+  expect(only(app).queued).toMatchObject({ text: INSTEAD, held: false })
+  expect(await app.frame.submit(asked)).toEqual(done)
+  expect(state(app)).toEqual(after)
+  await finish(app, A)
+  expect(attempts(app)).toMatchObject([{ text: ONE }, { text: `${ONE}${TURN}${INSTEAD}` }])
 })
 
 test("anything but a clean end holds the message, and nothing sends it later", async () => {

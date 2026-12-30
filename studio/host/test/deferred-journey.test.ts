@@ -1,6 +1,7 @@
 /**
  * A message that waits for the work in progress, on real stores, real flows, a real repository and hosts that
- * die. The rules come from the contract of `task.queue` and `task.unqueue`. No test asks the product how it decides.
+ * die. The rules come from the contract of `task.queue`, `task.unqueue` and `task.replace_queued`. No test asks the
+ * product how it decides.
  */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { execFileSync } from "node:child_process"
@@ -18,8 +19,8 @@ import { VOICE_SOCKET } from "../src/voice-session.ts"
 import type { JsonObject } from "../src/wire.ts"
 import {
   type Action, type Answer, attachMcp, BASE, begun, choose, type Command, command, decide, type Desk, followup, type Model,
-  nameOf, type Offer, openDesk, planOf, propose, queue, queuedOf, random, read, recheck, report, revise, sealOf, SECOND,
-  start, stop, TURN, UNIT, unqueue, usual
+  nameOf, type Offer, openDesk, planOf, propose, queue, queuedOf, random, read, recheck, report, revise, type Ruling,
+  sealOf, SECOND, start, stop, TURN, UNIT, unqueue, usual
 } from "./support/deferred.ts"
 import { launch as boot, makePlace } from "./support/hosts.ts"
 import {
@@ -31,6 +32,10 @@ setDefaultTimeout(120_000)
 const ONE = "Make slugs unique"
 const TWO = "After that, document it"
 const BOTH = `${ONE}${TURN}${TWO}`
+/** What the person wants in place of the second message. */
+const THREE = "After that, add a test"
+const replace = (seen: { readonly id: string; readonly revision: number }, ticket: string, text = THREE): Command =>
+  command("replace_queued", { text, route: "opus", ticket }, seen)
 /** Codes that would hide a missing or broken command behind a refusal. */
 const FAULTS: readonly string[] = ["unavailable", "unknown_tag", "invalid_payload"]
 
@@ -291,7 +296,7 @@ test("a message can wait only for work that is running and still good", async ()
   }
 })
 
-test("while a message waits, running or held, only a stop and its own discard get through", async () => {
+test("while a message waits, running or held, only a stop and what names its ticket get through", async () => {
   const proofs = (unit: "consistent" | "failed") => async (desk: Desk, id: string): Promise<void> => {
     await desk.seal(id)
     await desk.end(id, "unit", unit)
@@ -318,6 +323,8 @@ test("while a message waits, running or held, only a stop and its own discard ge
     for (const sent of [queue(task, "Another"), followup(task, "Now"), revise(task, "Only this"), recheck(task), propose(task)]) {
       await refuse(desk, id, sent, "queue_pending")
     }
+    // Only the person decides about a held one, so not even its own ticket replaces it.
+    await refuse(desk, id, replace(task, held ? ticket : "none"), "stale_subject")
 
     const launched = desk.launched.length
     const running = [...desk.jobs.values()].filter(({ launch }) => launch.task === id).map(({ signal }) => signal.aborted)
@@ -360,6 +367,134 @@ test("an old ticket never discards a newer message", async () => {
   await desk.workspace.idle()
   expect(desk.task(id)).toMatchObject({ revision: 1, phase: "review", text: ONE })
   expect(desk.attempts(id)).toHaveLength(1)
+})
+
+test("a replacement changes only what comes next and leaves the running work alone", async () => {
+  const desk = await open()
+  for (const moment of ["starting", "working", "checking"] as const) {
+    const id = moment === "starting" ? await begin(desk) : await work(desk)
+    if (moment === "checking") await desk.seal(id)
+    const ticket = await enqueue(desk, id)
+    await desk.rest()
+    const before = desk.task(id)
+    expect(before.phase).toBe(moment)
+    const launched = desk.launched.length
+
+    const sent = replace(before, ticket)
+    const seq = desk.seq()
+    const answer = await accept(desk, sent)
+    // One journal entry holds the end of the old message and the new one.
+    expect(answer).toEqual({ ok: true, run: id, seq: seq + 1 })
+    expect(desk.seq()).toBe(seq + 1)
+    const after = desk.task(id)
+    const next = queuedOf(after)
+    expect(next).toStrictEqual({ id: expect.any(String), text: THREE, held: false })
+    expect(next?.id).not.toBe(ticket)
+    const { queued: _new, ...rest } = after
+    const { queued: _old, ...same } = before
+    expect(rest).toEqual({ ...same, at: after.at, rev: before.rev + 1 })
+    expect([...desk.jobs.values()].some(({ signal }) => signal.aborted)).toBe(false)
+    await desk.rest()
+    expect(desk.launched.length).toBe(launched)
+
+    // The person can change their mind again, and only with the ticket that they see now.
+    await refuse(desk, id, replace(after, ticket, TWO), "stale_subject")
+    await refuse(desk, id, unqueue(after, ticket), "stale_subject")
+    await accept(desk, replace(after, next?.id ?? "", "After that, stop"))
+    if (moment !== "checking") await desk.seal(id)
+    await desk.end(id, "unit", "passed")
+    await desk.end(id, "second", "passed")
+    await desk.rest()
+    const text = `${ONE}${TURN}After that, stop`
+    expect(desk.task(id)).toMatchObject({ revision: 2, phase: "starting", text, branch: taskBranch(id, 2, text) })
+    expect(queuedOf(desk.task(id))).toBeUndefined()
+    expect(desk.attempts(id)).toMatchObject([{ revision: 1, text: ONE }, { revision: 2, text, seed: sealOf(1).digest }])
+    expect(await desk.person(sent)).toEqual(answer)
+    await desk.complete(id)
+  }
+  await desk.workspace.idle()
+  expect(desk.store.outbox().items).toEqual([])
+  expect(desk.faults).toEqual([])
+})
+
+test("a replacement that meets the last proof starts exactly one of the two messages", async () => {
+  const desk = await open()
+  // The pauses move the command around the commit of the proof. Every order has to be fine.
+  for (const pause of [null, 0, 1, 2, 4, 8]) {
+    const id = await work(desk)
+    const ticket = await enqueue(desk, id)
+    await desk.seal(id)
+    await desk.end(id, "unit", "passed")
+    const proof = await desk.job(id, "second")
+    const sent = replace(desk.task(id), ticket)
+
+    proof.end("passed")
+    if (pause !== null) await Bun.sleep(pause)
+    const answer = await desk.person(sent)
+    await desk.rest()
+    if (!answer.ok) expect([pause, answer.code]).toEqual([pause, "stale_subject"])
+    const text = `${ONE}${TURN}${answer.ok ? THREE : TWO}`
+    expect(desk.task(id)).toMatchObject({ revision: 2, phase: "starting", text, seed: sealOf(1).digest })
+    expect(queuedOf(desk.task(id))).toBeUndefined()
+    expect(desk.attempts(id)).toMatchObject([{ revision: 1, text: ONE }, { revision: 2, text }])
+    // The same request again gets the same answer, although the message is out by now.
+    expect(await desk.person(sent)).toEqual(answer)
+    await desk.rest()
+    expect(desk.attempts(id)).toHaveLength(2)
+    for (const [run, { launch }] of [...desk.jobs]) if (launch.task === id) await desk.finish(run, "ended")
+  }
+  expect(faultsOf(desk)).toEqual([])
+})
+
+test("a host that dies around a replacement keeps one message and starts it once", async () => {
+  const copyOf = (directory: string): string => {
+    const base = scratch()
+    execFileSync("/bin/cp", ["-Rp", directory, join(base, "state")])
+    return base
+  }
+  // With one slot neither proof has begun when the change commits, so the copy holds no half started work.
+  const desk = await open(undefined, undefined, 1)
+  const id = await work(desk)
+  const ticket = await enqueue(desk, id)
+  const copies: string[] = []
+  const quit = desk.workspace.onCommit(() => copies.push(copyOf(desk.directory)))
+  await desk.seal(id)
+  quit()
+  const [sealed] = copies
+  if (sealed === undefined) throw new Error("the change was not committed")
+  const before = copyOf(join(sealed, "state"))
+
+  // This host records the replacement and dies before it starts any work or anybody hears its answer.
+  const lossy = await openDesk(sealed, undefined, 1)
+  cleanups.push(lossy.shut)
+  const sent = replace(lossy.task(id), ticket)
+  const answer = await accept(lossy, sent)
+  const after = copyOf(lossy.directory)
+
+  for (const [when, base, waits] of [["before", before, TWO], ["after", after, THREE]] as const) {
+    const next = await openDesk(base, undefined, 1)
+    cleanups.push(next.shut)
+    expect([when, queuedOf(next.task(id))]).toEqual([when, { id: expect.any(String), text: waits, held: false }])
+    // Nobody knows which of the two happened. The same request is right in both and counts once.
+    expect([when, await next.person(sent)]).toEqual([when, answer])
+    expect([when, next.seq()]).toEqual([when, lossy.seq()])
+    expect(queuedOf(next.task(id))?.text).toBe(THREE)
+
+    next.workspace.start()
+    await next.end(id, "unit", "passed")
+    await next.end(id, "second", "passed")
+    await next.job(id, "attempt")
+    expect(await next.person(sent)).toEqual(answer)
+    expect(next.attempts(id)).toMatchObject([{ revision: 2, text: `${ONE}${TURN}${THREE}`, seed: sealOf(1).digest }])
+    await next.complete(id)
+    await next.workspace.idle()
+    expect(next.task(id)).toMatchObject({ revision: 2, phase: "review", blocked: null })
+    expect(queuedOf(next.task(id))).toBeUndefined()
+    expect(next.attempts(id)).toHaveLength(1)
+    expect(next.store.outbox().items).toEqual([])
+    expect(faultsOf(next)).toEqual([])
+    expect(await next.shut()).toBe(true)
+  }
 })
 
 test("a message is held after anything but a clean end, and no restart starts it", async () => {
@@ -570,10 +705,18 @@ function commandOf(desk: Desk, id: string, action: Action): Command {
   }
 }
 
+/** A replacement follows the rules of a first message, but only for the exact message that still waits by itself. */
+function decideReplacement(model: Model, isRight: boolean, text: string, isOffered: boolean): Ruling {
+  if (model.queued === null || model.queued.held || !isRight) return { accepted: null, refused: "stale_subject" }
+  return decide({ ...model, queued: null }, { t: "queue", text }, isOffered)
+}
+
 test("random traces of commands, results, plans and restarts follow the rules written a second time", async () => {
-  const reached = { started: 0, held: 0, discarded: 0, pending: 0, restarted: 0 }
+  const reached = { started: 0, startedInstead: 0, held: 0, discarded: 0, replaced: 0, stale: 0, pending: 0, restarted: 0 }
   for (let seed = 1; seed <= TRACES; seed++) {
     const pick = random(seed)
+    // Replacements come between the moves and have numbers of their own, so they never change which moves a seed gives.
+    const another = random(seed + 1_000)
     const base = scratch()
     let isOffered = true
     const offer: Offer = { plan: (request: PlanRequest) => (isOffered ? planOf(request, UNIT, SECOND) : null) }
@@ -670,9 +813,36 @@ test("random traces of commands, results, plans and restarts follow the rules wr
       if (found.revision > before.revision) {
         texts.push(found.text)
         if (before.queued !== null) reached.started += 1
+        if (before.queued?.text.startsWith("Instead") === true) reached.startedInstead += 1
       }
       if (found.queued?.held === true && before.queued?.held === false) reached.held += 1
       model = found
+
+      if (another(3) !== 0) continue
+      const isRight = another(4) !== 0
+      const door = another(2) === 0 ? "person" : "frame"
+      const ticket = queuedOf(row)?.id ?? "none"
+      const text = `Instead ${at}`
+      trace.push(JSON.stringify({ t: "replace", isRight, door }))
+      const { accepted, refused } = decideReplacement(model, isRight, text, isOffered)
+      const quiet = desk.seq()
+      const next = replace(row, isRight ? ticket : "not-this-one", text)
+      const answer = await desk[door](next)
+      await desk.rest()
+      const now = desk.task(id)
+      if (answer.ok) {
+        check(accepted !== null, { answer, refused })
+        check(queuedOf(now)?.id !== ticket, "a ticket that came back")
+        sent.push({ door, command: next, answer })
+        reached.replaced += 1
+      } else {
+        check(refused === answer.code || (refused === "any" && !FAULTS.includes(answer.code)), { answer, refused })
+        if (answer.code === "stale_subject") reached.stale += 1
+      }
+      const wanted = answer.ok ? accepted : model
+      check(Bun.deepEquals(wanted, read(now), true), { found: read(now), wanted })
+      check(desk.seq() - quiet === (answer.ok ? 1 : 0), { added: desk.seq() - quiet })
+      model = read(now)
     }
 
     // Over all hosts of this task, every revision reached a model exactly once and with exactly its words.
@@ -853,6 +1023,63 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   expect(calls()).toEqual(called)
   expect(focused.heard()).not.toContain(blocks)
   focused.close()
+})
+
+test("a person replaces the next step on a real repository, across a lost answer and a restart", async () => {
+  const f = house()
+  const before = fingerprint(f.project)
+  const studio = await f.start()
+  const builder = hold(f.model("builder"))
+  const page = await Peer.web(studio.url, studio.tokens.web)
+  // The capabilities mean what they meant before, so none of them speaks of the new command.
+  expect(page.welcome).toMatchObject({ capabilities: expect.arrayContaining([{ id: "task.queue", state: "proven" }]) })
+  expect(JSON.stringify(page.welcome)).not.toContain("replace")
+  const id = await page.start(L1, f.base)
+  await page.until(() => builder.waiting() === 1)
+  expect(await page.ask(say("queue", id, 1, { text: L2, route: "builder" }))).toMatchObject({ t: "accepted", run: id })
+  await page.until(() => queuedOf(page.task(id)) !== undefined)
+  const ticket = queuedOf(page.task(id))?.id ?? ""
+  const sent = say("replace_queued", id, 1, { text: L3, route: "builder", ticket }, { req: "instead" })
+  const answer = await page.ask(sent)
+  expect(answer).toMatchObject({ t: "accepted", run: id })
+
+  // The window closes. It opens again without that answer and sends the same request.
+  page.close()
+  const back = await Peer.web(studio.url, studio.tokens.web)
+  expect(await back.ask(sent)).toEqual(answer)
+  const next = queuedOf(back.task(id))
+  expect(next).toStrictEqual({ id: expect.any(String), text: L3, held: false })
+  expect(next?.id).not.toBe(ticket)
+  for (const late of [
+    say("replace_queued", id, 1, { text: L4, route: "builder", ticket }), say("unqueue", id, 1, { ticket })
+  ]) expect(await back.ask(late)).toMatchObject({ t: "refused", code: "stale_subject" })
+
+  builder.release()
+  await back.until(() => back.task(id).revision === 2 && builder.waiting() === 1)
+  builder.release()
+  await back.until(() => back.task(id).phase === "review" && back.task(id).runs.length === 0)
+  await studio.idle()
+  const task = back.task(id)
+  expect(task).toMatchObject({ revision: 2, text: `${L1}${TURN}${L3}`, blocked: null, evidence: { label: "verified" } })
+  expect(queuedOf(task)).toBeUndefined()
+  // The old words reached no model, no file and no log.
+  const { prompts } = f.model("builder")
+  expect(prompts.map((prompt) => [L2, L3].map((line) => prompt.includes(line)))).toEqual([[false, false], [false, true]])
+  expect(git(f.project, "cat-file", "blob", `${task.candidate?.tree}:src/slug.ts`))
+    .toEndWith("export const one = 1\nexport const three = 3")
+  expect(git(f.project, "for-each-ref", "--format=%(refname:short)", "refs/heads")).toBe("main")
+  expect(fingerprint(f.project)).toEqual(before)
+  const log = readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
+  expect(log).toContain("command.task.replace_queued")
+  expect(log).not.toContain("export const")
+  expect(await studio.close()).toBe(true)
+
+  const again = await f.start()
+  const last = await Peer.web(again.url, again.tokens.web)
+  expect(await last.ask(sent)).toEqual(answer)
+  await again.idle()
+  expect(last.task(id)).toEqual(task)
+  expect(prompts).toHaveLength(2)
 })
 
 test("a commit by the person holds the message instead of building it on old source", async () => {

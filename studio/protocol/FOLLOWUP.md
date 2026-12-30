@@ -67,12 +67,13 @@ A [reference](../host/CONTEXT.md) decides which files the model receives, so a f
 
 ## A message that waits
 
-`task.queue` leaves the current work alone and stores one message for the time after it. `task.unqueue` removes that message. A host that takes both lists the one capability `task.queue` as `proven`.
+`task.queue` leaves the current work alone and stores one message for the time after it. `task.unqueue` removes that message. A host that takes both lists the one capability `task.queue` as `proven`. `task.replace_queued` puts a new message in the place of the waiting one. No capability speaks of it, and [Replacing it](#replacing-it) says what that means for a client.
 
 | Command | Payload | `expect` |
 |---|---|---|
 | `task.queue` | `text` and `route`, as for `task.followup` | The task and the revision that the sender saw |
 | `task.unqueue` | `ticket`, the `id` of the waiting message | The same |
+| `task.replace_queued` | `text` and `route` of the new message, and `ticket` of the one that it replaces | The same |
 
 ```submit
 {"expect":{"revision":1,"task":"t1"},"payload":{"route":"opus","text":"Then document it"},"req":"r3","t":"submit","tag":"task.queue"}
@@ -82,7 +83,11 @@ A [reference](../host/CONTEXT.md) decides which files the model receives, so a f
 {"expect":{"revision":1,"task":"t1"},"payload":{"ticket":"q1"},"req":"r4","t":"submit","tag":"task.unqueue"}
 ```
 
-Neither command changes the request, the revision, the branch name or any run. A repeat with the same `req` and content returns the first answer.
+```submit
+{"expect":{"revision":1,"task":"t1"},"payload":{"route":"opus","text":"Then add a test","ticket":"q1"},"req":"r5","t":"submit","tag":"task.replace_queued"}
+```
+
+None of them changes the request, the revision, the branch name or any run. A repeat with the same `req` and content returns the first answer.
 
 ### The row
 
@@ -90,11 +95,25 @@ While a message waits, the task and its row have one more field. Without one the
 
 | Field of `queued` | Value |
 |---|---|
-| `id` | The ticket. The host makes a new one for each message |
+| `id` | The ticket. The host makes a new one for each message, also for one that replaces another |
 | `text` | Only the waiting message |
 | `held` | `false` while it goes out by itself, `true` once only a person can decide about it |
 
 A task holds at most one. Until it is gone, a second `task.queue`, `task.followup`, `task.revise`, `task.recheck`, `task.propose` and a manual edit are refused with `queue_pending`. `task.stop` works as always. When nothing else prevents Apply, `blocked` is `queue_pending`.
+
+### Replacing it
+
+Send `task.replace_queued` only when a person asks to replace exactly this message. `text` is the complete new message. The host never joins it with the old one, and a client must not guess how to.
+
+One transaction takes the old message out and puts the new one in, with a new ticket and `held` as `false`. The task counts one more step and nothing else about it changes. A removal followed by a second `task.queue` can lose the old message without keeping the new one. This command cannot. After a refusal, a failed write or a host that died, either the old message waits or the new one does.
+
+- It works only while `held` is `false`. A held message stays until a person removes it.
+- The old ticket names nothing afterwards. No old screen can remove or replace the new message.
+- When it meets the last result, exactly one of the two messages goes out. If the old one was faster, the answer is `stale_subject`.
+- After a lost reply, send the same `req` and content again. That gives the first answer, also when the new message has gone out since.
+- After `stale_subject`, read the task and tell the person what waits now, if anything. Do not send the replacement again with the new ticket by yourself, because nobody asked to replace that message. Do not remove it either.
+
+A host from before this command refuses it with `unknown_tag` and keeps the old message, although it lists `task.queue`. Do not remove the message then to queue another one. An agent sees the support of its host in the input schema of its tools.
 
 ### When it goes out
 
@@ -135,10 +154,23 @@ A refusal changes nothing. The first cause in this order is named.
 
 A client must not turn `nothing_running` into a follow-up by itself, because the person has not seen the finished change.
 
+### Refusals of `task.replace_queued`
+
+The rules and their order are those of `task.queue`, with `stale_subject` in the place of `queue_pending`. A refusal changes nothing, so the old message waits as before. A message that is not held waits only for clean work, which leaves these causes.
+
+| Code | Cause |
+|---|---|
+| `stale_subject` | The task has another revision, no message waits, the ticket is not the current one, or the message is held |
+| `nothing_running` | This revision is complete, and only a withdrawn run of an earlier one has not ended. The old message still goes out by itself after that. To prevent it, remove it |
+| `plan_mismatch` | The same causes as for `task.queue`. The old message is held if the plan is still another one when the work ends |
+| `invalid_payload` | The same causes as for `task.queue`, or `ticket` is missing or is not an identifier. The size of the old message does not count |
+
+### Refusals of `task.unqueue`
+
 `task.unqueue` is refused with `stale_subject` when the revision or the ticket is not the current one. That includes a message that has just gone out. An old screen can therefore never remove a newer message.
 
 ### Who may send and read it
 
-A person, or a frame whose grant names the action. `queue` and `unqueue` are two permissions. No other grant includes either, also not the one for follow-ups.
+A person, or a frame whose grant names the action. `queue` and `unqueue` are two permissions. No other grant includes either, also not the one for follow-ups. A replacement takes one message away and lets another one wait, so it needs both. It has no permission of its own.
 
-The words of a waiting message are for the person. An agent may learn the `id` and `held` and nothing else about it. The words are in no log and no refusal. The model and the [request history](HISTORY.md) get them only when the message goes out as part of the next revision.
+The words of a waiting message are for the person. An agent may learn the `id` and `held` and nothing else about it. The words are in no log and no refusal. The model and the [request history](HISTORY.md) get them only when the message goes out as part of the next revision. Words that were replaced leave the row and never reach either.

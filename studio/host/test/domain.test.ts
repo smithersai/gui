@@ -252,6 +252,7 @@ const samples: Input[] = [
   { t: "revise", ...S, text: "Unique per tenant", route: "opus" },
   { t: "followup", ...S, text: "Also per tenant", route: "opus" },
   { t: "queue", ...S, text: "Then document it", route: "opus" },
+  { t: "replace_queued", ...S, text: "Then test it", route: "opus", ticket: "q1" },
   { t: "unqueue", ...S, ticket: "q1" },
   { t: "stop", ...S },
   { t: "recheck", ...S, candidate: A.digest },
@@ -268,8 +269,8 @@ const samples: Input[] = [
 ];
 const asking: Door[] = ["person", "frame"];
 const allowed: Record<Input["t"], Door[]> = {
-  start: asking, revise: asking, followup: asking, queue: asking, unqueue: asking, stop: asking, recheck: asking,
-  propose: asking, deny: asking,
+  start: asking, revise: asking, followup: asking, queue: asking, replace_queued: asking, unqueue: asking, stop: asking,
+  recheck: asking, propose: asking, deny: asking,
   press: ["person"],
   acknowledge: ["worker"], progress: ["worker"],
   candidate: ["host"], edited: ["host"], proved: ["host"], applied: ["host"], settled: ["host"],
@@ -305,7 +306,7 @@ test("validators accept exact shapes only", () => {
       expect(isInput(Object.fromEntries(Object.entries(sample).filter(([name]) => name !== key)))).toBe(false);
     }
   }
-  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(9);
+  expect(samples.filter((sample) => isCommand(sample))).toHaveLength(10);
   expect(samples.filter((sample) => isReport(sample))).toHaveLength(7);
 
   const branches = (names: string[]) => names.map((branch) => isCommand({ ...start, branch }));
@@ -319,6 +320,23 @@ test("validators accept exact shapes only", () => {
   expect(readCommand("task.stop", { task: "x0-0" }, S)).toBeNull();
   expect(readCommand("task.press", { decision: "d1", subject: A.digest }, S)).toBeNull();
   expect(readCommand("task.applied", { run: "x0-1", commit: COMMIT }, S)).toBeNull();
+
+  // A replacement always names its message. A missing or damaged ticket never turns it into a plain queue, and a
+  // plain queue never takes a ticket, not even an undefined one.
+  const next = { text: "Then test it", route: "opus" };
+  const named = { ...next, ticket: "q1" };
+  expect(readCommand("task.replace_queued", named, S)).toEqual({ t: "replace_queued", ...S, ...named });
+  expect(readCommand("task.replace_queued", named)).toBeNull();
+  expect(readCommand("task.replace_queued", next, S)).toBeNull();
+  expect(readCommand("task.queue", named, S)).toBeNull();
+  const tickets: unknown[] = [
+    undefined, null, "", " ", "q 1", "-q1", "q1\n", hex("q", LIMITS.idLength + 1), 1, true, ["q1"], { id: "q1" },
+  ];
+  for (const ticket of tickets) {
+    for (const tag of ["task.replace_queued", "task.queue"]) {
+      expect([tag, ticket, readCommand(tag, { ...next, ticket }, S)]).toEqual([tag, ticket, null]);
+    }
+  }
 
   const task = working(checked);
   const decision = { id: "d1", subject: A.digest, by: "p1", at: 1 };

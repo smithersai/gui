@@ -454,7 +454,7 @@ fn opening_chatgpt_only_passes_the_fixed_draft_to_the_desktop_bundle() {
     // Inspect the invocation without starting Launch Services or opening a real app.
     let command = desktop_command();
     assert_eq!(command.get_program().to_str(), Some("/usr/bin/open"));
-    let draft = "Use only Smithers Studio to check task status. Tell me what needs my attention. Do not change anything.";
+    let draft = "Use only Smithers Studio to check task status. In 30 words or fewer, name the project and what needs attention. Skip IDs. Change nothing.";
     let link = format!("codex://threads/new?prompt={}", draft.replace(' ', "%20"));
     assert_eq!(
         command

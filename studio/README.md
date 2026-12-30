@@ -30,7 +30,7 @@ Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** t
 
 To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Choose **Open ChatGPT**. Studio asks the desktop app to [start a new local chat](https://learn.chatgpt.com/docs/app/commands) with a draft that asks for task status. You decide when to send it or [use Voice](https://learn.chatgpt.com/docs/features/voice).
 
-Return to Studio and choose **Refresh** to see whether Studio handled a status check since you allowed access. Check the repository and task in the answer before you send work. If you disconnect and allow access again, open a fresh chat. [What Studio can confirm](host/CHATGPT.md#see-whether-a-status-check-reached-studio)
+Leave this sheet open and switch back to Studio. It checks once whether a status request reached Studio during this session. You can also choose **Refresh**. Check the repository and task in the answer before you send work. If you disconnect and allow access again, open a fresh chat. [What Studio can confirm](host/CHATGPT.md#see-whether-a-status-check-reached-studio)
 
 Try “Use Smithers Studio to start a task. Count the JavaScript files in the bundle report.” While it runs, tell ChatGPT what to do next.
 
@@ -38,13 +38,14 @@ Try “Use Smithers Studio to start a task. Count the JavaScript files in the bu
 |---|---|---|
 | “After that, add the CSS count.” | **After this** (⌘⇧↵) | Keep the current work. One message waits for the result and all required checks, then continues from the finished change. |
 | “Actually, count CSS files instead. Change it now.” | **Send now** (⌘↵) | Interrupt the current work. The next attempt gets the conversation and the last finished change. Unfinished edits are lost. |
+| “Replace the queued message with a request to test the CSS count.” | In ChatGPT | Replace the entire waiting instruction in one step. A failed replacement leaves it untouched. |
 | “Remove the queued message.” | **Remove** | Drop only that message. The current work continues. |
 
-While a message waits, remove it before changing direction. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
+To correct a message while it waits, give ChatGPT the full replacement. It cannot see the old wording. To change the work in progress, remove the queued message first. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
 
 Ask “What passed?” The default check looks for merge markers. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
 
-This repository grant lets any local client using the connection start work, see status and steer or stop matching tasks. It ends after one hour at most. Disconnecting leaves running work and accepted follow-ups in place. Remove a queued message separately if you no longer want it. Closing a conversation in ChatGPT does not revoke access in Studio.
+This repository grant lets any local client using the connection start work, see status, steer or stop matching tasks and manage their queued messages. It ends after one hour at most. Disconnecting leaves running work and accepted follow-ups in place. Remove a queued message separately if you no longer want it. Closing a conversation in ChatGPT does not revoke access in Studio.
 
 To [limit access to one task](host/CHATGPT.md#limit-access-to-one-task), open the task in the Mac app, choose **ChatGPT Voice**, check its title and choose **Allow this task for 1 hour**. ChatGPT then follows that task through its revisions, cannot see the others and cannot start new work. Close that access before you choose another task.
 
@@ -206,7 +207,7 @@ Open that address, choose **Connect host**, and enter the code. Keep the code pr
 
 ## Tasks
 
-The host accepts `task.start`, `task.revise`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. The [task rules](protocol/TASKS.md) define every payload and refusal.
+The host accepts `task.start`, `task.revise`, `task.followup`, `task.queue`, `task.replace_queued`, `task.unqueue`, `task.stop`, `task.recheck`, `task.propose` and `task.deny`. See the [task rules](protocol/TASKS.md) and [follow-up rules](protocol/FOLLOWUP.md). An older host may support queuing without replacement. Check the offered tool schema before sending a ticket.
 
 - After `task.start`, each command names the revision it applies to. Outdated commands are refused, except `task.stop`.
 - Repeating an identical request never acts twice, even after a restart.

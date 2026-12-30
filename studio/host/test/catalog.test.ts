@@ -323,6 +323,7 @@ test("a superseded host recovers when the request is repeated", async () => {
 
 test("clients send allowed input and see only task rows", async () => {
   const app = await open(scratch());
+  const replacement = { text: "More", route: "opus", ticket: "q1" };
   const refused: [SubmitFrame, string][] = [
     [submit("x", "erase", {}), "unknown_tag"],
     [submit("x", "settled", {}), "unknown_tag"],
@@ -335,6 +336,12 @@ test("clients send allowed input and see only task rows", async () => {
     [submit("x", "stop", {}, { id: "missing", revision: 1 }), "not_found"],
     [submit("x", "queue", { text: "More", route: "opus" }, { id: "missing", revision: 1 }), "not_found"],
     [submit("x", "queue", { text: "More", route: "opus" }), "invalid_payload"],
+    [submit("x", "replace_queued", replacement, { id: "missing", revision: 1 }), "not_found"],
+    [submit("x", "replace_queued", replacement), "invalid_payload"],
+    [submit("x", "replace_queued", { text: "More", route: "opus" }, { id: "missing", revision: 1 }), "invalid_payload"],
+    // Only the exact name is a command. A host from before `task.replace_queued` gives the same answer to it.
+    [submit("x", "replace", replacement, { id: "missing", revision: 1 }), "unknown_tag"],
+    [submit("x", "replace-queued", replacement, { id: "missing", revision: 1 }), "unknown_tag"],
     [submit("x", "unqueue", {}, { id: "missing", revision: 1 }), "invalid_payload"],
     [submit("x", "unqueue", { ticket: "q1" }, { id: "missing", revision: 1 }), "not_found"],
   ];

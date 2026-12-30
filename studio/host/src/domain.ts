@@ -147,6 +147,7 @@ export const isCommand = anyOf(
   record({ t: oneOf("revise"), ...subject, text: words, route: id }),
   record({ t: oneOf("followup"), ...subject, text: words, route: id }),
   record({ t: oneOf("queue"), ...subject, text: words, route: id }),
+  record({ t: oneOf("replace_queued"), ...subject, text: words, route: id, ticket: id }),
   record({ t: oneOf("unqueue"), ...subject, ticket: id }),
   record({ t: oneOf("stop"), ...subject }),
   record({ t: oneOf("recheck"), ...subject, candidate: digest }),
@@ -207,6 +208,7 @@ const DOORS: Record<Input["t"], readonly Door[]> = {
   revise: ["person", "frame"],
   followup: ["person", "frame"],
   queue: ["person", "frame"],
+  replace_queued: ["person", "frame"],
   unqueue: ["person", "frame"],
   stop: ["person", "frame"],
   recheck: ["person", "frame"],
@@ -221,7 +223,7 @@ const DOORS: Record<Input["t"], readonly Door[]> = {
   applied: ["host"],
   settled: ["host"],
 };
-/** All that would change the request or its work. While a message waits, only Stop and its removal may. */
+/** All that would change the request or its work. A waiting message gives way only to Stop and to its own ticket. */
 const CLOSED_BY_QUEUE: ReadonlySet<Input["t"]> =
   new Set<Input["t"]>(["revise", "followup", "queue", "recheck", "propose", "edited"]);
 
@@ -459,6 +461,18 @@ function advance(task: Task, text: string, route: string, context: Context): Ste
 const isSamePlan = (plan: Plan | null, other: Plan): boolean =>
   plan !== null && canonical(plan) === canonical(other);
 
+/** Lets a message wait under a new ticket, in place of any other. The work and the request must be able to take it. */
+function defer(task: Task, { route, text }: { route: string; text: string }, context: Context): Step {
+  const blocked = queueBlock(task);
+  if (blocked !== null) return refuse(blocked);
+  if (route !== task.plan.route.id || !isSamePlan(context.plan, task.plan)) return refuse("plan_mismatch");
+  if (!words(continued(task.text, text))) return refuse("invalid_payload");
+  const [ticket] = context.ids;
+  // A reused ticket would let an old screen remove or replace words that it never showed.
+  if (ticket === undefined || ticket === task.queued?.id) return refuse("bad_context");
+  return accept({ ...task, queued: { id: ticket, text, held: false } }, context);
+}
+
 /**
  * Decides after each accepted step what becomes of a message that waits. It goes on waiting while the work is
  * clean, also for earlier runs that have not ended. Once nothing runs and everything passed under the same plan,
@@ -509,14 +523,13 @@ function decide(task: Task | null, input: Input, context: Context): Step {
       const text = continued(task.text, input.text);
       return words(text) ? advance(task, text, input.route, context) : refuse("invalid_payload");
     }
-    case "queue": {
-      const blocked = queueBlock(task);
-      if (blocked !== null) return refuse(blocked);
-      if (input.route !== task.plan.route.id || !isSamePlan(context.plan, task.plan)) return refuse("plan_mismatch");
-      if (!words(continued(task.text, input.text))) return refuse("invalid_payload");
-      const [ticket] = context.ids;
-      if (ticket === undefined) return refuse("bad_context");
-      return accept({ ...task, queued: { id: ticket, text: input.text, held: false } }, context);
+    case "queue":
+      return defer(task, input, context);
+    case "replace_queued": {
+      // One step, so no failure can lose the old words without the new ones. A held message is never released here.
+      const { queued } = task;
+      if (queued === undefined || queued.held || queued.id !== input.ticket) return refuse("stale_subject");
+      return defer(task, input, context);
     }
     case "unqueue": {
       // The ticket names one message, so an old screen cannot remove the one that came after it.

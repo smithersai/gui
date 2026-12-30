@@ -83,9 +83,11 @@ Open the task in Studio and choose **ChatGPT Voice**. If access is already activ
 
 Then choose **Open ChatGPT**. On a Mac it opens a new local chat with this draft.
 
-> Use only Smithers Studio to check task status. Tell me what needs my attention. Do not change anything.
+> Use only Smithers Studio to check task status. In 30 words or fewer, name the project and what needs attention. Skip IDs. Change nothing.
 
-Studio neither sends the draft nor turns on the microphone. Send it yourself, or start voice chat there and ask in your own words.
+You choose when to send the draft or use Voice. Studio leaves your microphone alone.
+
+Switch back to Studio with the sheet open. Studio checks once for a [status request during the current grant](#see-whether-a-status-check-reached-studio). You can also choose **Refresh**. Match the answer to the project and task you selected. If you opened the sheet before the model was ready, select the ready model in **New work** and reopen the sheet.
 
 To let ChatGPT start other tasks, disconnect first and open **ChatGPT Voice** from **New work**.
 
@@ -97,7 +99,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 
 - `TASK` is the task id alone, without `@`. `REVISION` is its current revision as a plain number. Once a model has finished with that revision, its [model request](MONITORING.md) in the host log names both.
 - Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
-- ChatGPT can read, wait for, follow up and stop this task, and queue one message for it. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
+- ChatGPT can read, wait for, follow up and stop this task. It can queue one message for it, and replace or discard that message. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
@@ -109,7 +111,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 | `task__wait` | Wait up to 25 seconds until a task needs somebody. Studio answers every other tool meanwhile |
 | `task__start` | Start a task from a complete description. Missing while access is limited to one task |
 | `task__followup` | Add a message to the same task on the same model at once |
-| `task__queue` | Keep one message until the running work is done |
+| `task__queue` | Keep one message until the running work is done, or [replace the one that waits](#now-or-after-that) |
 | `task__unqueue` | Discard the queued message |
 | `task__stop` | Stop a task |
 | `task__suggest_view` | Suggest which parts of the task you see first. Only there while access is limited to one task |
@@ -126,18 +128,21 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 
 ### Now or after that
 
-While a model works on a task, say which of the two you mean.
+While a model works on a task, say which of these you mean.
 
 | You say | ChatGPT uses | Running work |
 |---|---|---|
 | “No, keep the old links working.” | `task__followup` | Replaced at once |
 | “After that, add a test.” | `task__queue` | Goes on. The message starts when it is done |
+| “Instead of the queued test, update the changelog after this.” | `task__queue` with a `ticket` | Goes on. The new message takes the place of the queued one |
 | “Forget the test.” | `task__unqueue` | Goes on. The queued message is discarded |
 
 - You can say any of these while ChatGPT waits for the task. Studio acts on the call as soon as ChatGPT sends it. If ChatGPT cancels its wait to listen to you, only the wait ends and the work goes on. [More about waits](VOICE-ATTACHMENT.md#limits)
 - A queued message starts by itself only if the running work ends with a change and every required check and review has passed. It builds on that change, and the task gets its next revision.
 - After anything else, Studio holds the message and never starts it by itself. That covers a failure, a stop, a check that [proves less](#what-chatgpt-can-do), an outcome that Studio cannot prove, a new commit in your repository and a model that is no longer offered. ChatGPT is told to tell you. Decide whether to discard the message, then say what should happen next.
 - One task holds one queued message. Until it has started or been discarded, Studio refuses a second one, a follow-up, a changed request, a repeated check and a request for a branch. You can always stop the work.
+- To replace the queued message, ask for exactly that and say the whole new message. ChatGPT cannot read the old one, so it cannot add to it. Studio swaps the two in one step. If it refuses, the old message stays as it was.
+- ChatGPT names the message to replace by its ticket from the status. If that message has started, is held, is gone or was already replaced, nothing changes. ChatGPT is told to tell you, and not to try the newer message or discard anything by itself.
 - If the work ended just before your message arrived, nothing is queued. ChatGPT reads the status and can send the message as a follow-up instead.
 - If the message has already started, it can no longer be discarded. Stop the task or correct it.
 - A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.

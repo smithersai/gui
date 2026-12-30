@@ -43,6 +43,14 @@ const WEAKER = "At least one required check passed but proves less, because the 
 const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. Tell " +
   "the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow " +
   "its nextStep.";
+/** What a harness that may queue and discard is told besides, while the message still waits for running work. */
+const REPLACE = "Only if the person explicitly asks to replace it, call task__queue with queued.id as ticket and the complete " +
+  "new message as text, then read the status again. If that is refused, tell the person and try neither another ticket nor " +
+  "a discard.";
+/** What the same harness is told when a queued message refuses its call. Everyone else gets the words of the host. */
+const KEEP = "A message already waits on this task and stays there. Read the status and follow its nextStep. Never discard " +
+  "the message on your own. Replace it only if the person explicitly asks for that and nextStep offers it.";
+const REMOVE = "A follow-up already waits on this task. Remove it before you change anything else.";
 /** How a finished change begins when only the queued message holds it back. */
 const FINISHED = "The change is finished, but no branch is possible while a message is queued.";
 const UNEXPLAINED = "The queued message did not start although no required check failed, for example because the repository " +
@@ -228,6 +236,17 @@ const attach = async (...options: Parameters<typeof connect>) => {
   return link;
 };
 
+/** A client of the real host that also keeps every frame on its way there. */
+const recording = (app: Pick<App, "frame">, sent: SubmitFrame[]): AttachmentOptions["client"] => {
+  const real = app.frame(FRAME, GRANT.id);
+  return {
+    submit: (frame) => {
+      sent.push(frame);
+      return real.submit(frame);
+    },
+  };
+};
+
 /** Serves a connection on a real local socket, as the host does. `order` lists the answered ids as they arrived. */
 const dial = async ({ attachment }: ReturnType<typeof connect>) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-stream-")));
@@ -261,7 +280,7 @@ const dial = async ({ attachment }: ReturnType<typeof connect>) => {
 
 /** A conversation about one task that works until it is stopped. Id 2 has started it. */
 const converse = async (more: (app: App) => Partial<AttachmentOptions> = () => ({})) => {
-  const { asked, enact } = paced();
+  const { asked, enact, finish } = paced();
   const app = await open(enact);
   app.start();
   const link = connect(app, { may: ["start", "followup", "queue", "unqueue", "stop"] }, { waitMs: ENDLESS, ...more(app) });
@@ -269,7 +288,7 @@ const converse = async (more: (app: App) => Partial<AttachmentOptions> = () => (
   voice.say(toolCall(2, "task__start", { key: "start-0001", text: "Make slugs unique" }));
   const { task } = await voice.answer(2);
   await until(() => app.tasks()[0]?.phase === "working");
-  return { ...voice, app, asked, id: app.tasks()[0]?.id ?? "", link, task };
+  return { ...voice, app, asked, finish, id: app.tasks()[0]?.id ?? "", link, task };
 };
 
 const collect = async (stream: Readable): Promise<RpcReply[]> => {
@@ -704,6 +723,452 @@ test("a lost reply never queues a message twice and never discards a newer one",
   expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
 });
 
+test("a ticket replaces exactly the queued message in one call, while the work and an open wait go on", async () => {
+  const sent: SubmitFrame[] = [];
+  const { answer, app, asked, finish, id, order, say, task } = await converse((app) => ({ client: recording(app, sent) }));
+  const accepted = { outcome: "accepted", task };
+  const [second, third] = ["Then rename the private field", "Then document the private field"];
+  say(
+    toolCall(3, "task__wait", { task }),
+    toolCall(4, "task__queue", { key: "queue-0001", task, text: second }),
+    toolCall(5, "task__status", { task }),
+  );
+  expect(await answer(4)).toEqual(accepted);
+  const [waiting] = (await answer(5)).tasks;
+  const ticket: string = waiting.queued.id;
+  expect(waiting.nextStep).toEndWith(REPLACE);
+  const [before] = app.tasks();
+  if (before === undefined) throw new Error("expected a task");
+  expect(before.queued).toEqual({ id: ticket, text: second, held: false });
+
+  // Both copies are with the host before it answers the first one. The second only gets that answer again.
+  const replace = { key: "queue-0002", task, text: third, ticket };
+  say(toolCall(6, "task__queue", replace), toolCall(7, "task__queue", replace), toolCall(8, "task__status", { task }));
+  expect(await answer(6)).toEqual(accepted);
+  expect(await answer(7)).toEqual(accepted);
+  const [swapped] = (await answer(8)).tasks;
+  const fresh: string = swapped.queued.id;
+  expect(fresh).toBeString();
+  expect(["", ticket]).not.toContain(fresh);
+  // One write changed the message and its ticket, and nothing else about the task or its status.
+  expect(swapped).toEqual({ ...waiting, queued: { id: fresh, held: false } });
+  expect(app.tasks()).toEqual([{ ...before, rev: before.rev + 1, queued: { id: fresh, text: third, held: false } }]);
+  expect(app.flows).toEqual(["attempt"]);
+  expect(order()).toEqual([1, 2, 4, 5, 6, 7, 8]);
+
+  // It is one command that carries the ticket. Nothing was discarded first.
+  expect(sent.map(({ tag }) => tag)).toEqual(["task.start", "task.queue", "task.replace_queued", "task.replace_queued"]);
+  const req = sent[2]?.req ?? "";
+  expect(req).toMatch(/^mcp-[0-9a-f]{64}$/);
+  const frame: SubmitFrame = {
+    t: "submit", req, tag: "task.replace_queued", payload: { text: third, route: "opus", ticket },
+    expect: { task: id, revision: 1 },
+  };
+  expect(sent.slice(2)).toEqual([frame, frame]);
+
+  // Only the new message starts, once, and the wait from before goes on into its work.
+  finish();
+  await until(() => asked.length === 2 && app.tasks()[0]?.phase === "working");
+  finish();
+  expect(await answer(3)).toMatchObject({ tasks: [{ task: `${id}@2`, phase: "review", blocked: null }] });
+
+  // The repeat still gets its first answer. New calls find a task that has moved on and then no message at all.
+  say(
+    toolCall(9, "task__queue", replace),
+    toolCall(10, "task__queue", { ...replace, key: "queue-0003", ticket: fresh }),
+    toolCall(11, "task__queue", { ...replace, key: "queue-0004", ticket: fresh, task: `${id}@2` }),
+  );
+  expect(await answer(9)).toEqual(accepted);
+  for (const late of [10, 11]) {
+    expect(await answer(late)).toMatchObject({ code: "stale_subject", operation: "queue", outcome: "refused" });
+  }
+  await app.idle();
+  expect(asked).toEqual(["Make slugs unique", `Make slugs unique\n\nFollow-up:\n${third}`]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+  const heard = await Promise.all([3, 4, 5, 6, 7, 8, 9, 10, 11].map((call) => answer(call)));
+  expect(JSON.stringify(heard)).not.toContain("private field");
+});
+
+test("a refused replacement keeps the old message, its ticket and the running work", async () => {
+  const { asked, enact, finish } = paced();
+  const requirements = [check("unit")];
+  const app = await open(enact, requirements);
+  app.start();
+  const sent: SubmitFrame[] = [];
+  const link = await attach(app, { may: ["start", "queue", "unqueue"] }, { client: recording(app, sent) });
+  const request = "Make slugs unique";
+  const { task } = await link.call("task__start", { key: "start-0001", text: request });
+  const id = app.tasks()[0]?.id ?? "";
+  await until(() => app.tasks()[0]?.phase === "working");
+  const first = { key: "queue-0001", task, text: "Rename the private field" };
+  expect(await link.call("task__queue", first)).toEqual({ outcome: "accepted", task });
+  const before = app.tasks();
+  const ticket = before[0]?.queued?.id ?? "";
+  expect(ticket).not.toBe("");
+
+  const isRefused = async (args: object, code: string): Promise<void> => {
+    const answer = await link.call("task__queue", args);
+    expect([args, answer]).toMatchObject([args, { code, operation: "queue", outcome: "refused" }]);
+    expect(Object.keys(answer).sort()).toEqual(["code", "detail", "operation", "outcome"]);
+    expect(JSON.stringify(answer)).not.toContain("private field");
+    expect(app.tasks()).toEqual(before);
+  };
+
+  // A damaged ticket never counts as none. These calls are refused before the host sees any of them.
+  const change = { key: "queue-0002", task, text: "Document it", ticket };
+  const seen = sent.length;
+  for (const damaged of [
+    "", " ", "two words", ` ${ticket}`, `${ticket}\n`, `${ticket}@1`, "x".repeat(129), null, 7, true, [ticket], { id: ticket },
+  ]) await isRefused({ ...change, ticket: damaged }, "invalid_payload");
+  for (const text of ["", " ", "x".repeat(16_385), null]) await isRefused({ ...change, text }, "invalid_payload");
+  for (const more of [{ key: "short" }, { route: "other" }, { held: "false" }, { revision: "1" }]) {
+    await isRefused({ ...change, ...more }, "invalid_payload");
+  }
+  for (const name of [id, "elsewhere@1"]) await isRefused({ ...change, task: name }, "not_found");
+  expect(sent).toHaveLength(seen);
+
+  // The host judges the rest, and it gets exactly one command for each call.
+  const { ticket: _ticket, ...plain } = change;
+  const cases: ReadonlyArray<readonly [args: object, code: string]> = [
+    [{ ...change, key: "queue-0003", ticket: "another" }, "stale_subject"],
+    [{ ...change, key: "queue-0004", task: `${id}@2` }, "stale_subject"],
+    // Short enough alone and too long together with the request
+    [{ ...change, key: "queue-0005", text: "x".repeat(16_384) }, "invalid_payload"],
+    [{ ...change, key: "queue-0006", text: `Look at [Source src/other.ts:1 · orchard@${BASE}]` }, "invalid_payload"],
+    [{ ...change, key: first.key }, "identity_conflict"],
+    [{ ...plain, key: "queue-0007" }, "queue_pending"],
+  ];
+  for (const [args, code] of cases) await isRefused(args, code);
+  // The person approves another check while the work goes on.
+  requirements[0] = check("unit", hex("9"));
+  await isRefused({ ...change, key: "queue-0008" }, "plan_mismatch");
+  requirements[0] = check("unit");
+  const replaced = "task.replace_queued";
+  expect(sent.slice(seen).map(({ tag }) => tag)).toEqual([replaced, replaced, replaced, replaced, replaced, "task.queue", replaced]);
+
+  // The old message was never lost, so it starts by itself with its own words.
+  finish();
+  await until(() => asked.length === 2);
+  finish();
+  await app.idle();
+  expect(asked).toEqual([request, `${request}\n\nFollow-up:\n${first.text}`]);
+  expect(app.tasks()).toMatchObject([{ revision: 2, phase: "review" }]);
+});
+
+test("a ticket reaches nothing once its message was replaced, discarded or held, and no other call is made for it", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  const sent: SubmitFrame[] = [];
+  const link = await attach(app, { may: ["start", "queue", "unqueue", "stop"] }, { client: recording(app, sent) });
+  const other = await attach(app, { id: "grant-2", may: ["queue", "unqueue"] });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const accepted = { outcome: "accepted", task };
+  const queued = () => app.tasks()[0]?.queued;
+  const isTooLate = async (key: string, ticket: string): Promise<void> => {
+    const before = app.tasks();
+    const seen = sent.length;
+    expect(await link.call("task__queue", { key, task, text: "Too late", ticket }))
+      .toMatchObject({ code: "stale_subject", operation: "queue", outcome: "refused" });
+    expect(app.tasks()).toEqual(before);
+    // It neither tries the newer ticket nor falls back to a discard or a second message.
+    expect(sent.slice(seen).map(({ tag }) => tag)).toEqual(["task.replace_queued"]);
+  };
+
+  // Another client replaces it first.
+  expect(await link.call("task__queue", { key: "queue-0001", task, text: "Rename it" })).toEqual(accepted);
+  const first = queued()?.id ?? "";
+  expect(await other.call("task__queue", { key: "queue-0001", task, text: "Document it", ticket: first })).toEqual(accepted);
+  const second = queued()?.id ?? "";
+  expect(["", first]).not.toContain(second);
+  await isTooLate("queue-0002", first);
+  expect(queued()).toEqual({ id: second, text: "Document it", held: false });
+
+  // It is discarded, and the replacement does not become a message of its own.
+  expect(await other.call("task__unqueue", { key: "unqueue-01", task, ticket: second })).toEqual(accepted);
+  await isTooLate("queue-0003", second);
+  expect(app.tasks()[0]).not.toHaveProperty("queued");
+
+  // It is held after a stop. A replacement does not set it free.
+  expect(await link.call("task__queue", { key: "queue-0004", task, text: "Add a test" })).toEqual(accepted);
+  const third = queued()?.id ?? "";
+  expect(["", first, second]).not.toContain(third);
+  expect(await link.call("task__stop", { key: "stop-0001", task })).toEqual(accepted);
+  await app.idle();
+  await isTooLate("queue-0005", third);
+  expect(queued()).toEqual({ id: third, text: "Add a test", held: true });
+  expect((await link.call("task__status", { task })).tasks[0].nextStep).toBe(`The task was stopped. ${HELD}`);
+  expect(app.flows).toEqual(["attempt"]);
+});
+
+test("a lost replacement leaves one message, never acts twice and never undoes a newer one", async () => {
+  const { asked, enact, finish } = paced();
+  const app = await open(enact);
+  app.start();
+  const may: Grant["may"] = ["start", "queue", "unqueue"];
+  const link = await attach(app, { may });
+  const real = app.frame(FRAME, GRANT.id);
+  /** Loses the call on its way to the host, or only the answer on its way back. */
+  const lossy = (isRecorded: boolean) => attach(app, { may }, {
+    client: {
+      submit: async (frame) => {
+        if (isRecorded) await real.submit(frame);
+        throw new Error("lost at /private/place");
+      },
+    },
+  });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const queued = () => app.tasks()[0]?.queued;
+  const accepted = { outcome: "accepted", task };
+  const original = { key: "queue-0001", task, text: "Rename it" };
+  expect(await link.call("task__queue", original)).toEqual(accepted);
+  const first = queued()?.id ?? "";
+
+  // Whichever way it is lost, there is exactly one message and never none.
+  const change = { key: "queue-0002", task, text: "Document it", ticket: first };
+  const ask = async (isRecorded: boolean): Promise<void> => {
+    const lost = await (await lossy(isRecorded)).call("task__queue", change);
+    expect(lost).toMatchObject({ code: "unavailable", operation: "queue", outcome: "unknown" });
+    expect(JSON.stringify(lost)).not.toContain("private");
+  };
+  await ask(false);
+  expect(queued()).toEqual({ id: first, text: original.text, held: false });
+  await ask(true);
+  const second = queued()?.id ?? "";
+  expect(["", first]).not.toContain(second);
+  const documented = { id: second, text: change.text, held: false };
+  expect(queued()).toEqual(documented);
+  expect(await link.call("task__queue", change)).toEqual(accepted);
+  expect(queued()).toEqual(documented);
+
+  // The key covers the ticket as well, so no repeat can move on to the newer message or lose its ticket.
+  const { ticket: _ticket, ...plain } = change;
+  for (const args of [
+    { ...change, ticket: second }, { ...change, text: "Something else" }, plain, { ...original, ticket: second },
+  ]) {
+    expect(await link.call("task__queue", args)).toMatchObject({ code: "identity_conflict", operation: "queue", outcome: "refused" });
+  }
+  expect(await link.call("task__unqueue", { key: change.key, task, ticket: second })).toMatchObject({ code: "identity_conflict" });
+  expect(queued()).toEqual(documented);
+
+  // The person changes their mind again. A late repeat of the earlier call does not bring its message back.
+  expect(await link.call("task__queue", { ...change, key: "queue-0003", text: "Add a test", ticket: second })).toEqual(accepted);
+  const third = queued()?.id ?? "";
+  expect(["", first, second]).not.toContain(third);
+  expect(await link.call("task__queue", change)).toEqual(accepted);
+  // New access knows no old key, and there the old ticket keeps the message safe.
+  const renewed = await attach(app, { id: "grant-2", may });
+  expect(await renewed.call("task__queue", change)).toMatchObject({ code: "stale_subject", outcome: "refused" });
+  expect(queued()).toEqual({ id: third, text: "Add a test", held: false });
+
+  finish();
+  await until(() => asked.length === 2);
+  expect(await link.call("task__queue", change)).toEqual(accepted);
+  finish();
+  await app.idle();
+  expect(asked).toEqual(["Make slugs unique", "Make slugs unique\n\nFollow-up:\nAdd a test"]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+});
+
+test("only who may both queue and discard can pass a ticket, and it is no tool of its own", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const id = app.tasks()[0]?.id ?? "";
+  await app.person("queue", "task.queue", { text: "Private words", route: "opus" }, { task: id, revision: 1 });
+  const before = app.tasks();
+  const ticket = before[0]?.queued?.id ?? "";
+  const task = `${id}@1`;
+  const change = { key: "queue-0001", task, text: "Document it", ticket };
+  const connected = async (may: Grant["may"]) => {
+    const sent: SubmitFrame[] = [];
+    const link = await attach(app, { may }, { client: recording(app, sent) });
+    const tools: any[] = (await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
+    return { link, sent, tools, toolOf: (name: string) => tools.find((tool) => tool.name === name) };
+  };
+  const words = { type: "string", minLength: 1 };
+  const schema = {
+    type: "object", properties: { key: { type: "string", minLength: 8 }, task: words, text: words },
+    required: ["key", "task", "text"], additionalProperties: false,
+  };
+
+  // Without `unqueue` the tool is the one from before. The id in the status opens nothing.
+  for (const may of [["queue"], PERMISSIONS.filter((name) => name !== "unqueue")] satisfies Array<Grant["may"]>) {
+    const { link, sent, toolOf } = await connected(may);
+    const queue = toolOf("task__queue");
+    expect(queue.inputSchema).toEqual(schema);
+    // It cannot discard a message, so the text never sends it to that tool and leaves the first message to the person.
+    expect(queue.description).not.toMatch(/ticket|unqueue/);
+    expect(queue.description).toContain(
+      "a second is refused as queue_pending and the first one stays. Tell the person, who can discard it in Studio.",
+    );
+    const [found] = (await link.call("task__status", { task })).tasks;
+    expect(found.queued).toEqual({ id: ticket, held: false });
+    expect(found.nextStep).not.toMatch(/ticket|task__queue/);
+    expect(await link.call("task__queue", change)).toMatchObject({ code: "invalid_payload", operation: "queue", outcome: "refused" });
+    expect(sent).toEqual([]);
+  }
+  // Without `queue` there is no such tool at all.
+  for (const may of [["unqueue"], PERMISSIONS.filter((name) => name !== "queue")] satisfies Array<Grant["may"]>) {
+    const { link, sent, toolOf } = await connected(may);
+    expect(toolOf("task__queue")).toBeUndefined();
+    expect(await link.code(toolCall(5, "task__queue", change))).toBe(-32602);
+    expect((await link.call("task__status", { task })).tasks[0].nextStep).not.toContain("task__queue");
+    expect(sent).toEqual([]);
+  }
+  expect(app.tasks()).toEqual(before);
+
+  // Both together add one optional argument to one tool. Everything else stays as it is with one of them.
+  const { link, sent, toolOf, tools } = await connected(["queue", "unqueue"]);
+  expect(tools.map(({ name }) => name)).toEqual(["task__status", "task__wait", "task__queue", "task__unqueue"]);
+  expect(toolOf("task__queue").inputSchema).toEqual({ ...schema, properties: { ...schema.properties, ticket: words } });
+  const [alone, discarding] = [await connected(["queue"]), await connected(["unqueue"])];
+  for (const name of ["task__status", "task__wait"]) expect(toolOf(name)).toEqual(alone.toolOf(name));
+  expect(toolOf("task__unqueue")).toEqual(discarding.toolOf("task__unqueue"));
+  // A model has only this text to learn when a replacement is right and what to do after a refusal.
+  for (const rule of [
+    "only when the person explicitly asks for that", "send queued.id as ticket and the complete message", "in one step",
+    "never discard the old one for this", "never guess or merge its words", "ask the person first", "Read the status first",
+    "Read the status again afterwards", "A refusal leaves the old message as it was", "is held, is gone or was already replaced",
+    "Never send the call again with a newer id", "never discard a message instead", "a second without ticket is refused as queue_pending",
+    "A repeat after a lost reply keeps the old ticket",
+  ]) expect(toolOf("task__queue").description).toContain(rule);
+  for (const name of ["task__replace_queued", "task__replace", "task.replace_queued", "replace_queued"]) {
+    expect(await link.code(toolCall(5, name, change))).toBe(-32602);
+  }
+  expect(await link.call("task__unqueue", { ...change, key: "unqueue-01" }))
+    .toMatchObject({ code: "invalid_payload", operation: "unqueue", outcome: "refused" });
+  expect(sent).toEqual([]);
+  expect(app.tasks()).toEqual(before);
+
+  // The person queued this message in Studio, and its words never come back with any answer.
+  const answers = [await link.call("task__queue", change), await link.call("task__status", { task })];
+  expect(answers[0]).toEqual({ outcome: "accepted", task });
+  expect(app.tasks()).toMatchObject([{ revision: 1, phase: "working", queued: { text: change.text, held: false } }]);
+  expect(JSON.stringify(answers)).not.toMatch(/Private words|Document it/);
+});
+
+test("the host alone judges a ticket, and its answers look the same as for a queued message", async () => {
+  const app = await open();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const task = `${row.id}@1`;
+  let queued: Task["queued"];
+  let respond = ({ req }: SubmitFrame): Reply => ({ t: "accepted", req, run: row.id, seq: 1 });
+  const sent: SubmitFrame[] = [];
+  const faults: string[] = [];
+  const link = await attach(app, { may: ["queue", "unqueue"] }, {
+    client: {
+      submit: async (frame) => {
+        sent.push(frame);
+        return respond(frame);
+      },
+    },
+    // Without a message the field is absent. A task with an empty one would not be valid.
+    tasks: scopedTasks(
+      () => ({ rows: [{ table: "task", row: taskRow(queued === undefined ? row : { ...row, queued }) }] }), GRANT,
+    ),
+    onFault: (where) => faults.push(where),
+  });
+  const plain = { key: "queue-0001", task, text: "Document it" };
+  const change = { ...plain, ticket: "ticket-1" };
+
+  // The message waits, is held, is another one or is gone. The call can be a repeat, so it goes out unchanged each time.
+  const waiting = { id: change.ticket, text: "Private words", held: false };
+  for (const found of [waiting, { ...waiting, held: true }, { ...waiting, id: "ticket-2" }, undefined]) {
+    queued = found;
+    expect((await link.call("task__status", { task })).tasks[0].queued)
+      .toEqual(found === undefined ? undefined : { id: found.id, held: found.held });
+    expect(await link.call("task__queue", change)).toEqual({ outcome: "accepted", task });
+  }
+  const req = sent[0]?.req ?? "";
+  const frame: SubmitFrame = {
+    t: "submit", req, tag: "task.replace_queued", payload: { text: change.text, route: "opus", ticket: change.ticket },
+    expect: { task: row.id, revision: 1 },
+  };
+  expect(sent).toEqual([frame, frame, frame, frame]);
+
+  // The key alone names the request, with a ticket or without one. So the host can tell that one key had two meanings.
+  sent.length = 0;
+  expect(await link.call("task__queue", plain)).toEqual({ outcome: "accepted", task });
+  expect(sent).toEqual([{ ...frame, tag: "task.queue", payload: { text: change.text, route: "opus" } }]);
+
+  // A host from before this command answers `unknown_tag`, and nothing else is tried there.
+  const detail = "What the host says.";
+  for (const [code, outcome] of [
+    ["stale_subject", "refused"], ["queue_pending", "refused"], ["nothing_running", "refused"], ["plan_mismatch", "refused"],
+    ["identity_conflict", "refused"], ["forbidden", "refused"], ["unknown_tag", "refused"], ["unavailable", "unknown"],
+    ["reply_expired", "accepted"],
+  ] as const) {
+    respond = ({ req }) => ({ t: "refused", req, code, detail });
+    sent.length = 0;
+    // Only the words for a message that waits are the attachment's own.
+    const answer = { code, operation: "queue", outcome, detail: code === "queue_pending" ? KEEP : detail };
+    expect([await link.call("task__queue", plain), await link.call("task__queue", change)]).toEqual([answer, answer]);
+    expect(sent.map(({ tag }) => tag)).toEqual(["task.queue", "task.replace_queued"]);
+  }
+  expect(faults).toEqual([]);
+  respond = () => {
+    throw new Error("lost at /private/place");
+  };
+  const lost = await link.call("task__queue", change);
+  expect(lost).toMatchObject({ code: "unavailable", operation: "queue", outcome: "unknown" });
+  expect(JSON.stringify(lost)).not.toContain("private");
+  expect(faults).toEqual(["attachment/submit"]);
+  expect(app.tasks()).toEqual([row]);
+});
+
+test("a call refused for a queued message asks who may replace it to keep it, and tells nobody else anything new", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const expected: Subject = { task: app.tasks()[0]?.id ?? "", revision: 1 };
+  await app.person("queue", "task.queue", { text: "Private words", route: "opus" }, expected);
+  const task = `${expected.task}@1`;
+
+  const [words, candidate] = [{ text: "Document it" }, { candidate: CANDIDATE.digest }];
+  /** Every tool that the host refuses while a message is queued. */
+  const closed = { queue: words, followup: words, revise: words, recheck: candidate, propose: candidate };
+  const callers: ReadonlyArray<readonly [may: Grant["may"], detail: string]> = [
+    [["queue", "unqueue"], KEEP],
+    [PERMISSIONS, KEEP],
+    [["queue"], REMOVE],
+    [["followup", "unqueue"], REMOVE],
+    [PERMISSIONS.filter((name) => name !== "unqueue"), REMOVE],
+    [PERMISSIONS.filter((name) => name !== "queue"), REMOVE],
+  ];
+  const areRefused = async (state: string, step: string): Promise<void> => {
+    const before = app.tasks();
+    for (const [index, [may, detail]] of callers.entries()) {
+      const link = await attach(app, { id: `grant-${index}`, may });
+      for (const [name, args] of Object.entries(closed)) {
+        if (!may.some((allowed) => allowed === name)) continue;
+        // The whole answer is fixed, so it cannot carry the ticket or any words of a message.
+        const body = { code: "queue_pending", operation: name, outcome: "refused", detail };
+        const reply = await link.send(toolCall(7, `task__${name}`, { key: `${state}-${name}`, task, ...args }));
+        expect(reply?.result)
+          .toEqual({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true });
+      }
+      // The refusal leaves it to the status whether a replacement is possible now.
+      if (detail === KEEP) expect((await link.call("task__status", { task })).tasks[0].nextStep).toEndWith(step);
+    }
+    expect(app.tasks()).toEqual(before);
+  };
+
+  await areRefused("waiting", REPLACE);
+  await app.person("stop", "task.stop", {}, expected);
+  await app.idle();
+  expect(app.tasks()).toMatchObject([{ phase: "stopped", queued: { text: "Private words", held: true } }]);
+  // Nobody can replace a held message, and its status offers only what the person agrees to.
+  expect(HELD).not.toContain("task__queue");
+  await areRefused("held", HELD);
+  expect(app.flows).toEqual(["attempt"]);
+});
+
 test("a queued message is held after anything but a clean end, and only a discard makes room again", async () => {
   const settle = (outcome: "ended" | "unknown"): WorkspaceEnact => async ({ run, task }) =>
     ({ t: "settled", task, run, outcome, code: "worker_failed" });
@@ -828,6 +1293,10 @@ test("a wait goes on until replaced work has ended, because the queued message s
       "queued. It starts by itself once this work ends and every required check has passed. Nothing else can be added " +
       "before that. To discard it, call task__unqueue with queued.id as ticket.",
   });
+  // The status offers no replacement here, because the host takes none once the work itself has ended.
+  expect(await link.call("task__queue", { key: "queue-0002", task: steered, text: "Document it", ticket: found.queued.id }))
+    .toMatchObject({ code: "nothing_running", operation: "queue", outcome: "refused" });
+  expect((await link.call("task__status", { task: steered })).tasks).toEqual([found]);
 
   let hasAnswered = false;
   const waited = link.call("task__wait", { task: steered }).finally(() => {
@@ -924,10 +1393,17 @@ test("the next step offers the queue only where the host takes a message and onl
   const queued = { id: "ticket-1", text: "Private words", held: false };
   const waits = "One message is queued. It starts by itself once this work ends and every required check has passed. " +
     "Nothing else can be added before that.";
-  expect(await nextStep([...PERMISSIONS], { queued }))
-    .toBe(`${working} ${waits} To discard it, call task__unqueue with queued.id as ticket.`);
+  const discard = "To discard it, call task__unqueue with queued.id as ticket.";
+  // A replacement takes both permissions of the queue. Each one alone says nothing about it.
+  for (const may of [[...PERMISSIONS], ["queue", "unqueue"]] satisfies Array<Grant["may"]>) {
+    expect(await nextStep(may, { queued })).toBe(`${working} ${waits} ${discard} ${REPLACE}`);
+  }
+  expect(await nextStep(["unqueue"], { queued })).toBe(`${working} ${waits} ${discard}`);
   // An older agent also learns of a message that the person queued, and it has no tool for it.
   expect(await nextStep(["followup", "queue"], { queued })).toBe(`${working} ${waits} The person can discard it in Studio.`);
+  // Nobody can replace a held one.
+  expect(await nextStep([...PERMISSIONS], { queued: { ...queued, held: true }, stopRequested: true, runs: [] }))
+    .toBe(`The task was stopped. ${HELD}`);
   expect(await nextStep(["followup", "revise"], { queued: { ...queued, held: true }, stopRequested: true, runs: [] })).toBe(
     "The task was stopped. The queued message is held. It never starts by itself, and nothing else can be added while it " +
     "is there. Tell the person, who can discard it in Studio.",
@@ -949,6 +1425,7 @@ test("the next step offers the queue only where the host takes a message and onl
   const checked = "The change is being checked. Call task__wait.";
   for (const verdict of [null, "passed"] as const) {
     expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${both}`);
+    expect(await nextStep(["queue", "unqueue"], { ...checking(verdict), queued })).toBe(`${checked} ${waits} ${discard} ${REPLACE}`);
   }
   for (const verdict of ["failed", "consistent"] as const) {
     expect(await nextStep(["followup", "queue"], checking(verdict))).toBe(`${checked} ${add}`);

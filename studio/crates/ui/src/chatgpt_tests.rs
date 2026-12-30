@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{Entity, TestAppContext, VisualTestContext, size};
 use std::cell::Cell;
+use std::task::{Poll, Waker};
 use studio_wire::{HostFrame, Json, Proto, Row};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -72,6 +73,10 @@ fn catalog(door: Door, payer: &str) -> Model {
 }
 
 fn with_task(revision: u64, route: &str, applied: bool) -> Model {
+    task_with_text(revision, route, applied, "Fix the search box")
+}
+
+fn task_with_text(revision: u64, route: &str, applied: bool, text: &str) -> Model {
     let mut live = catalog(Door::Person, "Personal");
     let example = include_str!("../../../protocol/TASKS.md")
         .split_once("```row\n")
@@ -92,7 +97,7 @@ fn with_task(revision: u64, route: &str, applied: bool) -> Model {
     task["plan"]["route"]["id"] = route.into();
     task.insert("revision".into(), revision.into());
     task.insert("updated".into(), revision.into());
-    task.insert("text".into(), "Fix the search box".into());
+    task.insert("text".into(), text.into());
     if applied {
         task["phase"] = "applied".into();
         task["blocked"] = "already_applied".into();
@@ -107,11 +112,38 @@ fn with_task(revision: u64, route: &str, applied: bool) -> Model {
     live
 }
 
+#[derive(Default)]
+struct HeldRead {
+    released: Cell<bool>,
+    wake: RefCell<Option<Waker>>,
+}
+
+impl HeldRead {
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            if self.released.get() {
+                Poll::Ready(())
+            } else {
+                self.wake.replace(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn release(&self) {
+        self.released.set(true);
+        self.wake.take().expect("read in progress").wake();
+    }
+}
+
 struct Fake {
     model: Model,
     calls: RefCell<Vec<Request>>,
     active: RefCell<Option<Target>>,
+    expires: SystemTime,
     checked: Cell<Option<bool>>,
+    hold_read: RefCell<Option<Rc<HeldRead>>>,
     desktop_available: bool,
     launches: Cell<usize>,
     hold_launch: bool,
@@ -130,17 +162,28 @@ impl Access for Fake {
         }
         let grant = self.active.borrow().clone().map(|target| Grant {
             target,
-            expires: SystemTime::now() + Duration::from_secs(3570),
+            expires: self.expires,
             status_checked: match &request {
                 Request::Status => self.checked.get(),
                 _ => None,
             },
         });
+        let hold = if matches!(request, Request::Status) {
+            self.hold_read.take()
+        } else {
+            None
+        };
         self.calls.borrow_mut().push(request);
-        Box::pin(std::future::ready((!self.fail).then_some(Status {
+        let answer = (!self.fail).then_some(Status {
             grant,
             connect: COMMAND.into(),
-        })))
+        });
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
+            answer
+        })
     }
 
     fn desktop(&self) -> Option<&dyn Desktop> {
@@ -209,7 +252,9 @@ impl Fixture {
             model: catalog(door, "Personal"),
             calls: RefCell::default(),
             active: RefCell::default(),
+            expires: SystemTime::now() + Duration::from_secs(3570),
             checked: Cell::new(Some(false)),
+            hold_read: RefCell::default(),
             desktop_available: true,
             launches: Cell::default(),
             hold_launch: false,
@@ -226,7 +271,11 @@ impl Fixture {
     }
 
     fn show_task_voice(&self, cx: &mut VisualTestContext) {
-        self.port.borrow_mut().model = with_task(2, "builder", false);
+        self.show_task_voice_with_text(cx, "Fix the search box");
+    }
+
+    fn show_task_voice_with_text(&self, cx: &mut VisualTestContext, text: &str) {
+        self.port.borrow_mut().model = task_with_text(2, "builder", false, text);
         self.page.update_in(cx, |p, w, cx| {
             p.go(Some("t1".into()), w, cx);
             // Selecting the task independently requests its candidate diff.
@@ -241,6 +290,16 @@ impl Fixture {
             assert!(p.diff.is_some() && p.blob.is_none());
             p.show_chatgpt(w, cx);
         });
+    }
+
+    fn hold_return(&self, cx: &mut VisualTestContext) -> Rc<HeldRead> {
+        let hold = Rc::new(HeldRead::default());
+        self.port.borrow().hold_read.replace(Some(hold.clone()));
+        self.port.borrow().checked.set(Some(true));
+        self.page
+            .update_in(cx, |p, w, cx| p.refresh_chatgpt_on_return(w, cx));
+        cx.run_until_parked();
+        hold
     }
 
     fn calls(&self, expected: &[Request]) {
@@ -418,7 +477,9 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     let active = tree(cx);
     assert!(active.contains("min left") && active.contains("Disconnect"));
     assert!(active.contains("fresh local chat") && active.contains("unsent status draft"));
-    assert!(active.contains("Status check unconfirmed") && active.contains("Refresh here"));
+    assert!(
+        active.contains("Status check unconfirmed") && active.contains("switch back to Studio")
+    );
     assert!(!active.contains(COMMAND) && !active.contains("codex://"));
     assert!(!active.contains("Allow for 1 hour") && active.contains("Open ChatGPT"));
     assert_eq!(f.port.borrow().launches.get(), 0);
@@ -518,6 +579,151 @@ fn reopening_inspects_again_and_older_hosts_never_imply_no_check(cx: &mut TestAp
         Request::Status,
         Request::Status,
     ]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn returning_inspects_once_in_place_without_opening_chatgpt(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let title = "Review the long list of changes to the search box. ".repeat(10);
+    f.port.borrow().active.replace(Some(focused()));
+    f.show_task_voice_with_text(cx, title.trim());
+    cx.simulate_resize(size(px(390.), px(544.)));
+    let before = tree(cx);
+    assert!(before.contains(title.trim()) && before.contains("One task only · t1"));
+    assert!(before.contains("No status check") && before.contains("Personal pays"));
+    let name = cx.debug_bounds("chatgpt-task").unwrap();
+    assert!(name.right() <= px(390.) && name.bottom() - name.top() <= px(25.));
+    let disconnect = cx.debug_bounds("chatgpt-disconnect").unwrap();
+    let hold = f.hold_return(cx);
+    f.page.update_in(cx, |p, w, cx| {
+        p.refresh_chatgpt_on_return(w, cx);
+        p.voice_access(Request::Status, w, cx);
+        p.observe(Event::Updated, w, cx);
+    });
+    let pending = tree(cx);
+    assert!(pending.contains("No status check") && pending.contains("Open ChatGPT"));
+    assert_eq!(cx.debug_bounds("chatgpt-disconnect").unwrap(), disconnect);
+    assert!(cx.debug_bounds("open-chatgpt").unwrap().bottom() <= px(544.));
+    f.calls(&[Request::Status, Request::Status]);
+    hold.release();
+    let after = tree(cx);
+    assert!(after.contains("handled a status check") && after.contains("past activity"));
+    assert!(!after.contains("No status check"));
+    f.page.update_in(cx, |p, w, cx| {
+        p.observe(Event::Updated, w, cx);
+        p.show(None, w, cx);
+        p.refresh_chatgpt_on_return(w, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(f.port.borrow().launches.get(), 0);
+    f.calls(&[Request::Status, Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn disconnect_preempts_a_return_even_if_the_same_target_is_allowed_again(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    let hold = f.hold_return(cx);
+    click(cx, "chatgpt-disconnect");
+    assert!(tree(cx).contains("Access off"));
+    click(cx, "chatgpt-allow");
+    hold.release();
+    let shown = tree(cx);
+    assert!(
+        shown.contains("Status check unconfirmed") && !shown.contains("handled a status check")
+    );
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Close,
+        Request::Open(target()),
+    ]);
+}
+
+#[gpui::test]
+fn reopening_during_a_read_waits_for_a_fresh_inspection(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    let hold = f.hold_return(cx);
+    f.port.borrow().checked.set(Some(false));
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    assert!(!tree(cx).contains("Open ChatGPT"));
+    f.calls(&[Request::Status, Request::Status]);
+    hold.release();
+    let reopened = tree(cx);
+    assert!(reopened.contains("No status check") && !reopened.contains("handled a status check"));
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+}
+
+#[gpui::test]
+fn a_return_cannot_reveal_a_replacement_grant_or_revive_an_expired_one(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(focused()));
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    f.port.borrow().active.replace(Some(target()));
+    f.port.borrow().checked.set(Some(true));
+    f.page
+        .update_in(cx, |p, w, cx| p.refresh_chatgpt_on_return(w, cx));
+    let changed = tree(cx);
+    assert!(changed.contains("Access unknown") && changed.contains("Disconnect"));
+    assert!(!changed.contains("any matching task") && !changed.contains("handled a status check"));
+    f.page.update_in(cx, |p, w, cx| {
+        p.refresh_chatgpt_on_return(w, cx); // Unknown access requires a manual check.
+        p.voice_access(Request::Status, w, cx);
+    });
+    assert!(tree(cx).contains("any matching task"));
+    let hold = f.hold_return(cx);
+    f.page.update(cx, |p, _| {
+        let State::Known(status) = &mut p.chatgpt.state else {
+            panic!("missing grant")
+        };
+        status.grant.as_mut().unwrap().expires = SystemTime::UNIX_EPOCH;
+    });
+    hold.release();
+    let expired = tree(cx);
+    assert!(expired.contains("Access expired") && !expired.contains("Open ChatGPT"));
+    f.page
+        .update_in(cx, |p, w, cx| p.refresh_chatgpt_on_return(w, cx));
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Status,
+        Request::Status,
+    ]);
+}
+
+#[gpui::test]
+fn a_late_read_cannot_outlive_a_host_disconnect_and_resume(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| {
+        p.refresh_chatgpt_on_return(w, cx); // Access is off.
+        p.voice_access(Request::Open(target()), w, cx);
+    });
+    cx.run_until_parked();
+    let hold = f.hold_return(cx);
+    f.port.borrow_mut().model.disconnect();
+    f.page
+        .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    f.port.borrow_mut().model = catalog(Door::Person, "Personal");
+    f.page
+        .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    hold.release();
+    let shown = tree(cx);
+    assert!(shown.contains("Access unknown") && shown.contains("Disconnect"));
+    assert!(!shown.contains("handled a status check") && !shown.contains("Open ChatGPT"));
+    f.calls(&[Request::Status, Request::Open(target()), Request::Status]);
 }
 
 #[cfg(debug_assertions)]

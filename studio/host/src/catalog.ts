@@ -42,7 +42,10 @@ import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 export const AUTO_BRANCH = "smithers/auto";
 /** A host that takes `task.followup` announces it under the same name. See protocol/FOLLOWUP.md. */
 export const FOLLOWUP_CAPABILITY = "task.followup";
-/** A host with this capability takes both `task.queue` and `task.unqueue`. */
+/**
+ * A host with this capability takes both `task.queue` and `task.unqueue`. It says nothing about
+ * `task.replace_queued`, which an older host with the same capability refuses as `unknown_tag`.
+ */
 export const QUEUE_CAPABILITY = "task.queue";
 
 export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
@@ -129,6 +132,7 @@ const COMMANDS: Record<Command["t"], { readonly title: string; readonly fields: 
   revise: { title: "Revise a task", fields: ["task", "revision", "text", "route"] },
   followup: { title: "Add to a task", fields: ["task", "revision", "text", "route"] },
   queue: { title: "Add to a task once its work is done", fields: ["task", "revision", "text", "route"] },
+  replace_queued: { title: "Replace the waiting follow-up", fields: ["task", "revision", "text", "route", "ticket"] },
   unqueue: { title: "Remove the waiting follow-up", fields: ["task", "revision", "ticket"] },
   stop: { title: "Stop a task", fields: ["task", "revision"] },
   recheck: { title: "Run open checks again", fields: ["task", "revision", "candidate"] },
@@ -146,6 +150,11 @@ const LAYOUTS: Record<
   },
   suggest: { title: "Suggest a view of a task", fields: ["task", "revision", "blocks"] },
 };
+
+/** A message that joins the request of its task, at once or when its turn comes. */
+type Message = Extract<Input, { t: "followup" | "queue" | "replace_queued" }>;
+const isMessage = (input: Input): input is Message =>
+  input.t === "followup" || input.t === "queue" || input.t === "replace_queued";
 
 /** Codes from app-core and the store that a client knows by another name. */
 const ALIASES: Readonly<Record<string, string>> = {
@@ -278,7 +287,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
 
   /** The route that this input could start work on, or null when it cannot start any. */
   function routeFor(task: Task, input: Input): string | null {
-    if (input.t === "revise" || input.t === "followup" || input.t === "queue") return input.route;
+    if (input.t === "revise" || isMessage(input)) return input.route;
     // Any report can be the last one that a waiting message needs. Without a plan the message is held.
     const isDue = "run" in input && task.queued?.held === false && !alone.has(input.run);
     return isDue ? task.plan.route.id : null;
@@ -312,8 +321,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     if (!decided.ok) return failed(decided.code);
     if (input.t === "propose" && input.branch !== task?.branch) return failed("stale_subject");
     // A waiting message is judged here with the request that it will join, because nobody is asked again later.
-    if ((input.t === "followup" || input.t === "queue") && task !== null &&
-      !keepsSource(task.text, continued(task.text, input.text))) {
+    if (isMessage(input) && task !== null && !keepsSource(task.text, continued(task.text, input.text))) {
       return failed("invalid_payload");
     }
     if ("run" in input && decided.task.revision !== task?.revision) tried.add(input.run);

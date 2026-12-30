@@ -441,7 +441,9 @@ impl<P: Port> WorkingPage<P> {
         editor.load(&here.draft, window, cx);
         editor.focus(window, cx);
         cx.observe_window_activation(window, |page, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                page.refresh_chatgpt_on_return(window, cx);
+            } else {
                 page.deactivate(window, cx);
             }
         })

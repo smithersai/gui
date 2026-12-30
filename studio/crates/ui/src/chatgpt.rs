@@ -76,11 +76,23 @@ struct Choice {
     route: Route,
 }
 
+// Dropping the reply does not stop the native command. Keep the slot until it
+// finishes, even if the person disconnects or opens the sheet again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    Initial,
+    Refresh,
+    Discard,
+    Reopen,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     state: State,
     epoch: Option<String>,
     choice: Option<Choice>,
+    grant_route: Option<Route>,
+    inspection: Option<Inspection>,
     copied: bool,
     opening: Option<gpui::Task<()>>,
     open_failed: bool,
@@ -104,11 +116,13 @@ impl Panel {
         // Never put a green indicator on a replacement model under the same id.
         let stale = self.grant().is_some_and(|grant| {
             let target = &grant.target;
-            model
-                .repo(&target.repository)
-                .is_none_or(|r| !r.ready || r.base != target.base)
+            self.epoch.is_none()
+                || model
+                    .repo(&target.repository)
+                    .is_none_or(|r| !r.ready || r.base != target.base)
                 || model.route(&target.route).is_none_or(|r| {
                     !runnable(r)
+                        || self.grant_route.as_ref().is_some_and(|seen| seen != r)
                         || self
                             .choice
                             .as_ref()
@@ -124,17 +138,44 @@ impl Panel {
                         })
                 })
         });
-        if (changed || stale) && matches!(self.state, State::Known(_)) {
-            self.state = State::Unknown;
-            self.copied = false;
-            self.timer = None;
-            self.reset_open();
+        if changed || stale {
+            if matches!(
+                self.inspection,
+                Some(Inspection::Initial | Inspection::Refresh)
+            ) {
+                self.inspection = Some(Inspection::Discard);
+                self.replace(State::Unknown);
+            } else if matches!(self.state, State::Known(_)) {
+                self.replace(State::Unknown);
+            }
         }
+    }
+
+    fn replace(&mut self, state: State) {
+        self.state = state;
+        self.grant_route = None;
+        self.copied = false;
+        self.timer = None;
+        self.reset_open();
     }
 
     fn reset_open(&mut self) {
         self.opening = None;
         self.open_failed = false;
+    }
+
+    fn update_check(&mut self, inspected: &Grant) {
+        // Never switch scopes or extend access on return. The person must
+        // explicitly refresh to see a replacement grant.
+        if let State::Known(status) = &mut self.state
+            && let Some(current) = &mut status.grant
+            && current.target == inspected.target
+            && current.expires == inspected.expires
+        {
+            current.status_checked = inspected.status_checked;
+        } else {
+            self.replace(State::Unknown);
+        }
     }
 
     fn active(&self) -> bool {
@@ -212,11 +253,33 @@ impl<P: Port> WorkingPage<P> {
         self.show(Some(Sheet::ChatGpt), w, cx);
         if matches!(self.sheet, Some(Sheet::ChatGpt)) {
             self.chatgpt.choice = self.voice_choice(self.port.borrow().model());
+            if matches!(self.chatgpt.state, State::Pending(_))
+                && self.chatgpt.inspection != Some(Inspection::Initial)
+            {
+                return; // An explicit open or close still owns the result.
+            }
+            if self.chatgpt.inspection.is_some() {
+                self.chatgpt.inspection = Some(Inspection::Reopen);
+                self.chatgpt.replace(State::Unknown);
+                return;
+            }
+            self.chatgpt.replace(State::Idle);
             self.voice_access(Request::Status, w, cx);
         }
     }
 
-    fn voice_access(&mut self, request: Request, w: &Window, cx: &mut Cx<P>) {
+    pub(super) fn refresh_chatgpt_on_return(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if matches!(self.sheet, Some(Sheet::ChatGpt)) && self.chatgpt.active() {
+            self.chatgpt.check_host(self.port.borrow().model());
+            if self.chatgpt.active() {
+                self.voice_access(Request::Status, w, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn voice_access(&mut self, request: Request, w: &mut Window, cx: &mut Cx<P>) {
         if !matches!(self.sheet, Some(Sheet::ChatGpt))
             || matches!(self.chatgpt.state, State::Pending(_))
             || !w.is_window_active()
@@ -232,7 +295,7 @@ impl<P: Port> WorkingPage<P> {
             return;
         };
         let label = match &request {
-            Request::Status => "Checking access…",
+            Request::Status if self.chatgpt.inspection.is_none() => "Checking access…",
             Request::Open(target)
                 if matches!(&self.chatgpt.state, State::Known(s) if s.grant.is_none())
                     && self.reviewed_target(live.model()) == Some(target) =>
@@ -247,25 +310,60 @@ impl<P: Port> WorkingPage<P> {
             }
             _ => return,
         };
-        self.chatgpt.epoch = epoch(live.model()).map(str::to_owned);
-        self.chatgpt.state = State::Pending(label);
-        self.chatgpt.timer = None;
-        self.chatgpt.copied = false;
-        self.chatgpt.reset_open();
         let changing = !matches!(request, Request::Status);
+        if !changing && self.chatgpt.active() {
+            // Preserve the grant, timer, scroll position and Disconnect during
+            // both manual and activation-triggered inspections.
+            self.chatgpt.inspection = Some(Inspection::Refresh);
+        } else {
+            self.chatgpt.inspection = if changing {
+                self.chatgpt.inspection.map(|_| Inspection::Discard)
+            } else {
+                Some(Inspection::Initial)
+            };
+            self.chatgpt.epoch = epoch(live.model()).map(str::to_owned);
+            self.chatgpt.replace(State::Pending(label));
+        }
         let reply = access.request(request);
         cx.notify();
-        cx.spawn(async move |page, cx| {
+        cx.spawn_in(w, async move |page, cx| {
             let answer = reply.await;
-            let _ = page.update(cx, |page, cx| {
-                page.chatgpt.state = answer.map_or(State::Unknown, State::Known);
-                page.chatgpt.check_host(page.port.borrow().model());
-                if changing && matches!(page.sheet, Some(Sheet::ChatGpt)) {
+            let _ = page.update_in(cx, |page, w, cx| {
+                cx.notify();
+                if !changing {
+                    match page.chatgpt.inspection.take() {
+                        Some(Inspection::Discard) | None => return,
+                        _ if !matches!(page.sheet, Some(Sheet::ChatGpt)) => {
+                            page.chatgpt.replace(State::Unknown);
+                            return;
+                        }
+                        Some(Inspection::Reopen) => {
+                            page.voice_access(Request::Status, w, cx);
+                            return;
+                        }
+                        Some(Inspection::Refresh) => {
+                            page.chatgpt.check_host(page.port.borrow().model());
+                            if !page.chatgpt.active() {
+                                return;
+                            }
+                            if let Some(grant) = answer.as_ref().and_then(|s| s.grant.as_ref()) {
+                                page.chatgpt.update_check(grant);
+                                return;
+                            }
+                        }
+                        Some(Inspection::Initial) => {}
+                    }
+                } else if matches!(page.sheet, Some(Sheet::ChatGpt)) {
                     // Bring the new access state into view on a short screen.
                     page.dialog.set_offset(Default::default());
                 }
+                page.chatgpt
+                    .replace(answer.map_or(State::Unknown, State::Known));
+                let live = page.port.borrow();
+                page.chatgpt.check_host(live.model());
                 if let Some(grant) = page.chatgpt.grant() {
                     let expires = grant.expires;
+                    page.chatgpt.grant_route = live.model().route(&grant.target.route).cloned();
                     page.chatgpt.timer = Some(cx.spawn(async move |page, cx| {
                         while let Some((_, delay)) = countdown(expires, SystemTime::now()) {
                             cx.background_executor().timer(delay).await;
@@ -275,7 +373,6 @@ impl<P: Port> WorkingPage<P> {
                         }
                     }));
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -346,6 +443,7 @@ impl<P: Port> WorkingPage<P> {
             || !w.is_visible()
             || epoch(live.model()).is_none()
             || !self.chatgpt.active()
+            || self.chatgpt.inspection.is_some()
             || self.chatgpt.opening.is_some()
         {
             return;
@@ -403,7 +501,7 @@ impl<P: Port> WorkingPage<P> {
                     .child(copy),
             )
             .child(note(
-                "Check “codex mcp list” in Terminal. If smithers-studio is missing, review and run the copied command once. It can replace an existing entry.",
+                "Run “codex mcp list” in Terminal. If smithers-studio is missing, review and run the copied command once. It can overwrite an entry.",
             ))
             .when(self.chatgpt.copied, |s| {
                 s.child(status_line("chatgpt-copy-result", "Command copied", GREEN))
@@ -416,18 +514,19 @@ impl<P: Port> WorkingPage<P> {
         let (check, detail) = match grant.status_checked {
             Some(true) => (
                 "Studio handled a status check after you allowed access",
-                "This is past activity. Studio can’t verify who asked or whether a reply arrived.",
+                "This is past activity. Studio can’t verify who asked, whether a reply arrived or who’s connected.",
             ),
             Some(false) => (
                 "No status check at last refresh",
-                "Send the request, then choose Refresh here. If an older chat stalls, try a fresh one.",
+                "If an older chat stalls, try a fresh one.",
             ),
             None => (
                 "Status check unconfirmed",
-                "Send the request, then choose Refresh here. Older hosts can’t report status checks.",
+                "Older hosts can’t report status checks.",
             ),
         };
-        let mut check = column()
+        let receipt = row()
+            .flex_wrap()
             .gap(px(6.))
             .child(
                 div()
@@ -438,6 +537,7 @@ impl<P: Port> WorkingPage<P> {
                     .child(check),
             )
             .child(note(detail));
+        let mut check = column().gap(px(8.));
         let desktop = self
             .port
             .borrow()
@@ -445,9 +545,18 @@ impl<P: Port> WorkingPage<P> {
             .and_then(Access::desktop)
             .is_some();
         if desktop {
-            let ready = self.chatgpt.opening.is_none();
-            let hint = "Starts a fresh local chat with an unsent status draft. You choose when to send or use Voice.";
-            let label = if ready { "Open ChatGPT" } else { "Opening…" };
+            let opening = self.chatgpt.opening.is_some();
+            let ready = !opening && self.chatgpt.inspection.is_none();
+            let hint = if grant.status_checked == Some(true) {
+                "Opens a fresh local chat with an unsent status draft."
+            } else {
+                "Opens a fresh local chat with an unsent status draft. Send it or use Voice, then switch back to Studio to refresh the status below."
+            };
+            let label = if opening {
+                "Opening…"
+            } else {
+                "Open ChatGPT"
+            };
             let launch = cx.listener(|page, _: &gpui::ClickEvent, w, cx| page.open_chatgpt(w, cx));
             // After a check, leave the current conversation as the natural next step.
             let open = if grant.status_checked == Some(true) {
@@ -476,14 +585,16 @@ impl<P: Port> WorkingPage<P> {
         }
         if !desktop || self.chatgpt.open_failed {
             check = check.child(words(
-                "In a new local chat, ask ChatGPT to check task status with Smithers Studio without making changes.",
+                "In a new local chat, ask ChatGPT to check task status with Smithers Studio without making changes. Then switch back to Studio.",
             ));
         }
-        check.child(words(if grant.target.focus.is_some() {
-            "Match the reply to the task above, then use the same chat for follow-ups."
-        } else {
-            "Check the repository and task in the reply, then use the same chat for follow-ups."
-        }))
+        check
+            .child(receipt)
+            .child(note(if grant.target.focus.is_some() {
+                "Match the reply to the task above before following up in the same chat."
+            } else {
+                "Check the repository and task in the reply before following up in the same chat."
+            }))
     }
 
     pub(super) fn chatgpt_sheet(&self, model: &Model, cx: &Cx<P>) -> Div {
@@ -492,6 +603,9 @@ impl<P: Port> WorkingPage<P> {
         let (status, color) = match &self.chatgpt.state {
             State::Idle => ("Check access".into(), DIM),
             State::Pending(label) => ((*label).to_owned(), DIM),
+            State::Unknown if self.chatgpt.inspection == Some(Inspection::Reopen) => {
+                ("Checking access…".into(), DIM)
+            }
             State::Unknown => ("Access unknown".into(), RED),
             State::Known(_) => match grant {
                 Some(_) => match remaining {
@@ -507,7 +621,8 @@ impl<P: Port> WorkingPage<P> {
                 button(
                     "chatgpt-refresh",
                     "Refresh",
-                    !matches!(self.chatgpt.state, State::Pending(_)),
+                    self.chatgpt.inspection.is_none()
+                        && !matches!(self.chatgpt.state, State::Pending(_)),
                     cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
                 )
                 .debug_selector(|| "chatgpt-refresh".into())
@@ -551,15 +666,21 @@ impl<P: Port> WorkingPage<P> {
                     .task(&focus.task)
                     .and_then(|task| task.text.lines().map(str::trim).find(|s| !s.is_empty()))
                     .unwrap_or("Untitled task");
-                let title =
+                let shown =
                     crate::files::compact_references(title).unwrap_or_else(|| title.to_owned());
                 column()
                     .gap(px(2.))
                     .child(
                         div()
-                            .line_clamp(2)
+                            .id("chatgpt-task")
+                            .debug_selector(|| "chatgpt-task".into())
+                            .role(Aria::Heading)
+                            .aria_level(2)
+                            .aria_label(title.to_owned())
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(words(title)),
+                            .child(shown),
                     )
                     .child(note(format!("One task only · {}", focus.task)))
             });
@@ -592,24 +713,26 @@ impl<P: Port> WorkingPage<P> {
                 });
                 let permissions = permissions
                     .child(words(if target.focus.is_some() {
-                        "A local client can check progress, wait, follow up or stop this task. It can’t start new tasks or access other tasks. Only you can approve a branch in Studio."
+                        "Any local client can see task status and branch names, wait, follow up or stop this task. It can’t start new tasks or access other tasks."
                     } else {
-                        "Local clients can check status, start work, follow up on or stop any matching task. Only you can approve a branch in Studio."
+                        "Any local client can see task status and branch names, start work, wait, follow up on or stop any matching task."
                     }))
-                    .when(target.focus.is_some() && model.supports_layout(), |s| {
-                        s.child(note(
-                            "ChatGPT can suggest a view for this task. Only you can accept it in Studio.",
-                        ))
-                    })
                     .child(note(if model.supports_queue() {
-                        "Clients can see task status and branch names, and queue or remove follow-ups. Running and queued work stays in place after you disconnect."
+                        "Clients can queue or remove follow-ups. On supported hosts, they can also replace a queued message while the task runs. Disconnecting leaves running and queued work in place."
                     } else {
-                        "Clients can see task status and branch names. Running tasks continue after you disconnect."
+                        "Running tasks continue after you disconnect."
+                    }))
+                    .child(note(if target.focus.is_some() && model.supports_layout() {
+                        "ChatGPT can suggest a view for this task. Only you can accept it or approve a branch in Studio."
+                    } else {
+                        "Only you can approve a branch in Studio."
                     }));
                 access = access.child(permissions);
             }
         }
-        if matches!(self.chatgpt.state, State::Unknown) {
+        if matches!(self.chatgpt.state, State::Unknown)
+            && self.chatgpt.inspection != Some(Inspection::Reopen)
+        {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));
         }
         if grant.is_none() && matches!(self.chatgpt.state, State::Known(_)) {
@@ -639,9 +762,9 @@ impl<P: Port> WorkingPage<P> {
                 {
                     "This task already has a branch."
                 } else if self.key.is_some() {
-                    "Check this task’s revision, repository and model, then reopen ChatGPT Voice."
+                    "Check this task’s revision, repository and model. Reopen ChatGPT Voice when the model is ready."
                 } else {
-                    "Choose a current repository and model in New work, then reopen ChatGPT Voice."
+                    "Choose a current repository and a ready model in New work, then reopen ChatGPT Voice."
                 };
                 access = access.child(note(message).text_color(rgb(GOLD)));
             }

@@ -23,10 +23,10 @@ After the commit, execute each launch with `run` as its execution ID. A `request
 | `door` | `person`, `frame`, `worker` or `host`, taken from the authenticated connection |
 | `actor` | Who is acting. For a worker this is the run ID its connection was issued for |
 | `ids` | Fresh identifiers that were never used before. Eight are always enough |
-| `plan` | Resolved plan for `start`, `revise`, `followup`, `queue` and a report that may release a queued message. Otherwise `null` |
+| `plan` | Resolved plan for `start`, `revise`, `followup`, `queue`, `replace_queued` and a report that may release a queued message. Otherwise `null` |
 | `subject` | Recomputed digest for `propose` and `press`, otherwise `null` |
 
-`start` uses the first ID for the task and the second for the attempt. Other steps take IDs in launch order. `propose` uses the first for the decision.
+`start` uses the first ID for the task and the second for the attempt. Other steps take IDs in launch order. `propose` uses the first for the decision. `queue` and `replace_queued` use the first for the ticket.
 
 A plan is `{ repo, base, route, requirements }`. A route is `{ id, provider }`. A requirement is `{ kind: "check", id, spec }` or `{ kind: "review", id, spec, route }`, where `spec` is the digest of the approved definition. A plan holds up to 8 requirements, and an empty list is valid.
 
@@ -40,6 +40,7 @@ A person or a delegated frame such as MCP, speech or a subapp may submit these. 
 | `task.revise` | `text` `route` | Creates the next revision, withdraws all live runs and launches a new attempt |
 | `task.followup` | `text` `route` | Add to the request and start the next revision immediately |
 | `task.queue` | `text` `route` | Keep one message for the end of active work |
+| `task.replace_queued` | `text` `route` `ticket` | Put a new message with a new ticket in the place of the matching one, unless that one is held |
 | `task.unqueue` | `ticket` | Remove the matching message while leaving the work alone |
 | `task.stop` | none | Withdraws all live runs. It works even when `revision` is old |
 | `task.recheck` | `candidate` | Launches the required checks and reviews that failed or have no verdict |
@@ -146,9 +147,9 @@ In `evidence`, `checks` is the number required, while `passed` and `consistent` 
 |---|---|
 | `forbidden` | This door or worker may not send this input |
 | `not_found` `task_exists` | The input names another task, or the task already exists |
-| `stale_subject` | The revision, candidate or approved subject has changed |
+| `stale_subject` | The revision, candidate or approved subject has changed, or the ticket does not name a message that this command may touch |
 | `plan_mismatch` | The host did not resolve the named repository, base and route |
-| `queue_pending` | Remove the waiting follow-up before editing the task, rerunning checks or proposing a branch |
+| `queue_pending` | Remove the waiting follow-up before queuing another, editing the task, rerunning checks or proposing a branch |
 | `outcome_unknown` | A run's outcome is unknown, so new work and Apply wait for evidence |
 | `busy` | Live runs must end first. This includes withdrawn workers |
 | `over_limit` | Too many withdrawn runs have not ended |

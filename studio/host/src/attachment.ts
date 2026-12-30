@@ -37,6 +37,8 @@
  *   new message. The host adds it to the request and never shows the harness what was asked before.
  * - `queue` and `unqueue` are two more, and `followup` includes neither. One message can wait for the running
  *   work of a task. The harness learns its id and whether it is held, and never its words, not even with `text`.
+ * - Who has both of them can also replace that message. `task__queue` then takes its id as `ticket`, and the host swaps
+ *   the two messages in one step or changes nothing. This is no permission of its own and no other tool.
  * - `suggest_view` is no permission. It exists only in a grant with a `focus`, and it only proposes which blocks a
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
@@ -197,6 +199,37 @@ const INSTRUCTIONS = [
 /** A count looks the same for every kind of check, so each tool that returns counts says what they leave open. */
 const COUNTS = "The numbers in checks do not by themselves prove that project tests ran.";
 
+/** The harness never learns the old words, so only the person can say what the whole new message is. */
+const REPLACE_RULES = " ticket is only for replacing the queued message, and only when the person explicitly asks for that. " +
+  "Read the status first. Then send queued.id as ticket and the complete message that they want instead as text. Studio " +
+  "swaps the two in one step, so never discard the old one for this. You cannot read the old message, so never guess or " +
+  "merge its words. If you did not queue it yourself, its id has changed or the new text is not complete, ask the person " +
+  "first. Read the status again afterwards, because the new message has its own id. A refusal leaves the old message as it " +
+  "was. With ticket, stale_subject also means that this message has started, is held, is gone or was already replaced. " +
+  "Tell the person. Never send the call again with a newer id and never discard a message instead, unless they ask for " +
+  "exactly that. A repeat after a lost reply keeps the old ticket.";
+
+/** The one tool that depends on a second permission. Without it, a ticket is an unknown argument. */
+const queueTool = (replaces: boolean): Tool => ({
+  name: "queue",
+  title: "Queue a message for later",
+  description: "Keeps one message until the running work of a task is done, and then continues the task with it. Use " +
+    "it when the person says after that, next or once this is done. To correct the running work now, use " +
+    "task__followup instead if you have it. Send only the new message. Nothing that runs now is changed, and the " +
+    "answer repeats the current task name. The message starts by itself once this work ends and every required " +
+    "check has passed. It then builds on the finished change, and the task gets its next revision. After anything " +
+    "else, such as a failure, a stop, a weaker pass, a new commit in the repository or an outcome that nobody can " +
+    "prove, it is held and never starts by itself. A task holds one queued message, so " +
+    (replaces
+      ? "a second without ticket is refused as queue_pending. "
+      : "a second is refused as queue_pending and the first one stays. Tell the person, who can discard it in Studio. ") +
+    "Any refusal means that nothing was queued. nothing_running says that the work had already ended, and " +
+    `stale_subject that the task changed. Read the status then and follow its nextStep.${replaces ? REPLACE_RULES : ""}`,
+  required: ["key", "task", "text"],
+  optional: replaces ? ["ticket"] : [],
+});
+const REPLACING_QUEUE = queueTool(true);
+
 const TOOLS: readonly Tool[] = [
   {
     name: "status",
@@ -251,21 +284,7 @@ const TOOLS: readonly Tool[] = [
       "person approved one, and as queue_pending while a message is queued.",
     required: ["key", "task", "text"],
   },
-  {
-    name: "queue",
-    title: "Queue a message for later",
-    description: "Keeps one message until the running work of a task is done, and then continues the task with it. Use " +
-      "it when the person says after that, next or once this is done. To correct the running work now, use " +
-      "task__followup instead if you have it. Send only the new message. Nothing that runs now is changed, and the " +
-      "answer repeats the current task name. The message starts by itself once this work ends and every required " +
-      "check has passed. It then builds on the finished change, and the task gets its next revision. After anything " +
-      "else, such as a failure, a stop, a weaker pass, a new commit in the repository or an outcome that nobody can " +
-      "prove, it is held and never starts by itself. A task holds one queued message, so a second is refused as " +
-      "queue_pending. To add to it, ask the person, discard it with task__unqueue if you have it and queue one message " +
-      "with both. Any refusal means that nothing was queued. nothing_running says that the work had already ended, and " +
-      "stale_subject that the task changed. Read the status then and follow its nextStep.",
-    required: ["key", "task", "text"],
-  },
+  queueTool(false),
   {
     name: "unqueue",
     title: "Discard the queued message",
@@ -315,6 +334,12 @@ const TOOLS: readonly Tool[] = [
 ];
 /** Replaces the host's words for `busy`, which speak of work. Work must never be stopped to make room for a view. */
 const SUGGESTION_WAITS = "An earlier suggestion still waits. The person has to choose Use view or Dismiss in Studio first.";
+/**
+ * Replaces the host's words for `queue_pending`, which ask to remove the message, for who may also replace it. It points
+ * to `nextStep`, because that offers a replacement only while the host takes one and so never for a held message.
+ */
+const MESSAGE_WAITS = "A message already waits on this task and stays there. Read the status and follow its nextStep. Never " +
+  "discard the message on your own. Replace it only if the person explicitly asks for that and nextStep offers it.";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -384,6 +409,13 @@ function isOffered({ name }: Tool, { focus, may }: Grant): boolean {
   if (name === "suggest_view") return focus !== undefined;
   return name === "status" || name === "wait" || may.includes(name);
 }
+
+/** A replacement discards one message and queues another, so it takes the permission for each. */
+const canReplace = (may: readonly Permission[]): boolean => may.includes("queue") && may.includes("unqueue");
+
+const toolsFor = (grant: Grant): Tool[] =>
+  TOOLS.filter((tool) => isOffered(tool, grant))
+    .map((tool) => (tool.name === "queue" && canReplace(grant.may) ? REPLACING_QUEUE : tool));
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
   plan.repo === repo && plan.base === base && plan.route.id === route;
@@ -467,6 +499,11 @@ function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permi
       : "Tell the person, who can discard it in Studio.");
 }
 
+/** A status that is read after a refusal shows this as well, so it also says what not to try then. */
+const REPLACE_STEP = " Only if the person explicitly asks to replace it, call task__queue with queued.id as ticket and the " +
+  "complete new message as text, then read the status again. If that is refused, tell the person and try neither another " +
+  "ticket nor a discard.";
+
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
@@ -489,7 +526,9 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
   const canQueue = isOpen && may.includes("queue") && problem === null &&
     proofs.every(({ verdict }) => verdict === null || verdict === "passed");
   const replace = canFollowUp ? " To correct this work now, call task__followup, which replaces it." : "";
-  const steer = canQueue ? `${replace} To add something after this work, call task__queue.` : `${add}${pending}`;
+  // The host replaces a message only while the work that it waits for still runs, and `steer` stands only there.
+  const swap = queued?.held === false && canReplace(may) ? REPLACE_STEP : "";
+  const steer = canQueue ? `${replace} To add something after this work, call task__queue.` : `${add}${pending}${swap}`;
   switch (phase) {
     case "starting":
     case "working":
@@ -570,7 +609,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const grant = checkedGrant(options.grant);
   const { base, focus, repo, route } = grant;
   const waitMs = options.waitMs ?? WAIT_MS;
-  const tools = TOOLS.filter((tool) => isOffered(tool, grant));
+  const tools = toolsFor(grant);
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
@@ -659,10 +698,11 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   /**
    * Submits one command. Everything in it comes from the grant or from the arguments and never from newer
    * state, so a repeat has the same content and the store returns its first answer. For the same reason only
-   * the host judges the phase. A check here would refuse the repeat of a follow-up that was accepted.
+   * the host judges the phase and the ticket. A check here would refuse the repeat of a follow-up or a replacement
+   * that was accepted.
    */
   async function change(name: Change, args: Arguments): Promise<Answer> {
-    const { blocks = "", candidate = "", key = "", task = "", text = "", ticket = "" } = args;
+    const { blocks = "", candidate = "", key = "", task = "", text = "", ticket } = args;
     if (!KEY.test(key)) {
       return refuse(name, "invalid_payload", "key must hold 8 to 64 letters, digits, dots, colons, dashes or underscores.");
     }
@@ -672,8 +712,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       start: { text, repo, base, route, branch: AUTO_BRANCH },
       revise: { text, route },
       followup: { text, route },
-      queue: { text, route },
-      unqueue: { ticket },
+      queue: ticket === undefined ? { text, route } : { text, route, ticket },
+      unqueue: { ticket: ticket ?? "" },
       stop: {},
       recheck: { candidate },
       propose: { candidate, branch: AUTO_BRANCH },
@@ -681,7 +721,11 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     };
     const payload = payloads[name];
     const isSuggestion = name === "suggest_view";
-    const tag = `${TAG_PREFIX}${isSuggestion ? "suggest" : name}`;
+    let command: string = name;
+    if (isSuggestion) command = "suggest";
+    // Only a ticket makes it a replacement, so a call without one never touches a message that waits.
+    if (name === "queue" && ticket !== undefined) command = "replace_queued";
+    const tag = `${TAG_PREFIX}${command}`;
     // A suggestion is no command to a task, so the task rules do not know it.
     if (isSuggestion ? !isBlocks(blocks) : readCommand(tag, payload, expect) === null) {
       return refuse(name, "invalid_payload", isSuggestion
@@ -698,14 +742,18 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       return refuse(name, "unavailable", "The outcome is not known. Repeat this call with the same key.", "unknown");
     }
     if (reply.t === "accepted") {
-      // A queued message changes the revision only when it starts and a suggestion never does, so both keep the name.
+      // A queued message, also one that replaced another, changes the revision only when it starts. A suggestion never
+      // does. So both keep the name.
       const isNewRevision = name === "start" || name === "revise" || name === "followup";
       return succeed({ outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)) });
     }
     let outcome: Outcome = "refused";
     if (reply.code === "unavailable") outcome = "unknown";
     if (reply.code === "reply_expired") outcome = "accepted";
-    return refuse(name, reply.code, isSuggestion && reply.code === "busy" ? SUGGESTION_WAITS : reply.detail, outcome);
+    let { detail } = reply;
+    if (isSuggestion && reply.code === "busy") detail = SUGGESTION_WAITS;
+    if (reply.code === "queue_pending" && canReplace(grant.may)) detail = MESSAGE_WAITS;
+    return refuse(name, reply.code, detail, outcome);
   }
 
   async function run({ name }: Tool, args: Arguments, quit: AbortSignal): Promise<Answer> {

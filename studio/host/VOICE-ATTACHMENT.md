@@ -6,7 +6,7 @@ An agent client that you already use can hand work to Studio and keep steering i
 
 ## Turn it on
 
-`followup`, `queue` and `unqueue` are three permissions of their own. No other permission includes them and none of them includes another, so an agent gets each one only when you add its word.
+`followup`, `queue` and `unqueue` are three permissions of their own. No other permission includes them and none of them includes another, so an agent gets each one only when you add its word. With both `queue` and `unqueue`, an agent can also replace a queued message.
 
 1. Add an agent to `settings.json`. `repository` and `model` are ids from the same file.
 
@@ -37,6 +37,7 @@ Other clients ask for the same command and arguments in their MCP settings. If y
 | `followup` | `task__followup` | Add a message to a request at once |
 | `queue` | `task__queue` | Keep one message until the running work is done |
 | `unqueue` | `task__unqueue` | Discard a queued message, also one from you |
+| `queue` and `unqueue` together | `task__queue` with `ticket` | [Replace a queued message](#replace-a-queued-message) in one step, also one from you |
 | `revise` | `task__revise` | Replace a whole request |
 | `stop` | `task__stop` | Stop running work |
 | `recheck` | `task__recheck` | Repeat failed or missing checks |
@@ -81,7 +82,7 @@ Keep the old links working.
 | In any other way, such as a failure, a stop, a weaker pass or an unknown outcome, or after a new commit in the repository | Is held. It never starts by itself, not even after a restart |
 
 - `queued` is in the status only while a message waits, as `{"id":"<ticket>","held":false}`. No tool returns its words. You see them in Studio.
-- A task holds one queued message. Until it starts or is discarded, a second one and every other change except a stop is refused as `queue_pending`.
+- A task holds one queued message. Until it starts or is discarded, a second one and every other change except a stop is refused as `queue_pending`. Only a client with both permissions can [replace it](#replace-a-queued-message).
 - To discard it, the client calls `task__unqueue` with `queued.id` as `ticket`. The running work goes on. If that message has started, is gone or was replaced, the call is refused as `stale_subject` and nothing is discarded.
 - `task__queue` works only while a model, a check or a review is running and nothing has failed. If the work ended just before, it is refused as `nothing_running`. Studio never turns the message into a follow-up. The client reads the status and decides.
 - The message has the same limits as a follow-up. The joined request may hold 16 KiB, and a message cannot change which source the model receives.
@@ -89,6 +90,22 @@ Keep the old links working.
 - A repeat with the same key gets the first answer, also after the message has started or was discarded.
 
 When a message is held, `nextStep` tells the client to ask you. After the discard, the status says what is possible, for example a follow-up that says what to correct.
+
+### Replace a queued message
+
+With both `queue` and `unqueue`, `task__queue` takes one more argument, `ticket`. It is the `queued.id` from the status. `text` is then the whole new message, and Studio puts it in the place of the old one in one step. Without `ticket`, the call works as before.
+
+```json
+{ "name": "task__queue", "arguments": { "key": "slugs-next-2", "task": "1f0c2a9b@2", "text": "Update the changelog.", "ticket": "7d3b91c4" } }
+```
+
+- The answer is the same as for any queued message. The running work goes on, the task keeps its name, and the new message gets its own id. The client reads the status to learn it.
+- Every rule for a queued message applies to the new one. If Studio refuses it for any reason, the old message, its id and the work stay as they were.
+- If the message has started, is held, is gone or was already replaced, the call is refused as `stale_subject`. A held message can only be discarded.
+- A repeat with the same key and the same old ticket gets the first answer. The same key with another ticket, or without one, is refused as `identity_conflict`.
+- A client with only one of the two permissions does not see `ticket`. If it sends one anyway, the call is refused.
+
+The client is told to replace a message only when you explicitly ask for it, and to ask you if the new text is not complete. It cannot read the old words, so it must not merge anything. After a refusal it tells you, and it neither tries a newer ticket nor discards a message by itself. Studio cannot check what you said. It checks only the ticket, the permissions and the state of the task.
 
 ## When a pass proves less
 
