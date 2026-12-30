@@ -129,6 +129,32 @@ export function redefines(files: readonly { readonly path: string }[], run: read
   })
 }
 
+/** The changed files that a check with this command does not get. */
+export function unsentFiles(
+  changed: readonly { readonly path: string }[],
+  { files, inputs = [] }: Pick<CheckCommand, "files" | "inputs">
+): string[] {
+  const sent = new Set([...files, ...inputs.map(({ path }) => path)])
+  return changed.map(({ path }) => path).filter((path) => !sent.has(path))
+}
+
+/** Why a pass proves less. With neither reason it is a full pass. */
+export interface CheckLimits {
+  /** The check got a changed file that also decides its verdict. */
+  readonly edited: boolean
+  /** The check did not get every changed file. */
+  readonly partial: boolean
+}
+
+/**
+ * The same rule in words that hold for this one check. A changed test that was not sent counts only as left out,
+ * because the check cannot have used it.
+ */
+export function limitsOf(changed: readonly { readonly path: string }[], command: CheckCommand): CheckLimits {
+  const unsent = new Set(unsentFiles(changed, command))
+  return { edited: redefines(changed.filter(({ path }) => !unsent.has(path)), command.run), partial: unsent.size > 0 }
+}
+
 /** Runs the check once. It resolves only when the end of the job is known. */
 export async function runCheck(
   options: CheckOptions

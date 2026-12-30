@@ -9,6 +9,9 @@ import { join } from "node:path"
 import { openStudio, type Studio } from "../src/app.ts"
 import type { TaskRow } from "../src/domain.ts"
 import { readSettings, type Settings } from "../src/settings.ts"
+import { askVoice } from "../src/voice-client.ts"
+import { VOICE_SOCKET } from "../src/voice-session.ts"
+import { attachMcp } from "./support/deferred.ts"
 import { branches } from "./support/hosts.ts"
 import {
   build, fingerprint, git, judge, makeProject, makeSettings, Peer, PRIVATE, type Scripted, scripted, SLUG
@@ -138,7 +141,18 @@ async function desk(files: readonly string[] = LISTED) {
     return { studio, page: await Peer.web(studio.url, studio.tokens.web) }
   }
   const prompts = (id: string): number => models.get(id)?.prompts.length ?? 0
-  return { base, project, home, runner, install, behave, jobs, open, prompts }
+  /** From now on the builder answers only once the returned function was called. */
+  const hold = (): (() => void) => {
+    const builder = models.get("builder")
+    if (builder === undefined) throw new Error("no host has connected the builder")
+    const { promise, resolve } = Promise.withResolvers<void>()
+    builder.reply = async (prompt) => {
+      await promise
+      return build(prompt)
+    }
+    return resolve
+  }
+  return { base, project, home, runner, install, behave, hold, jobs, open, prompts }
 }
 
 const proofOf = ({ proofs }: TaskRow): TaskRow["proofs"][number] => {
@@ -287,6 +301,91 @@ test("a pass never stands for changed files that were not sent, also after appro
     "result failed", "The change also edits how this check works, so a pass proves less.",
     "The check did not get these changed files, so a pass proves less.", "src/other.ts", "Sent to Cloudflare"
   ].join("\n"))
+})
+
+test("voice and an attached agent hear exactly why a pass proves less, also after a reconnect and a restart", async () => {
+  const f = await desk()
+  const { page, studio } = await f.open()
+  const [tested, wide] = ["append src/slug.test.ts // one more case", "append src/other.ts export const more = 1"]
+  const [edited, partial] = [
+    "the change also edits what a check uses to judge the result", "some changed files were left out of a check"
+  ]
+  const because = (reason: string): string => `At least one required check passed but proves less, because ${reason}. ` +
+    "Tell the person to inspect every changed test or check definition and the check log in Studio"
+  const ready = (caution: string): string => `The change is ready and nothing is running. ${caution}`
+  /** What each side hears about one task, without the advice that depends on its permissions. */
+  const cases: Array<[id: string, said: string]> = []
+  for (const [request, reason] of [
+    [tested, edited], [wide, partial], [`${tested}\n${wide}`, `${edited} and ${partial}`], [REQUEST, null]
+  ] as const) {
+    const id = await page.start(request, f.base)
+    await reviewed(page, id)
+    cases.push([id, ready(reason === null ? "" : `${because(reason)} before they approve a branch. `)])
+  }
+
+  type Client = Awaited<ReturnType<typeof attachMcp>>
+  const clients: Client[] = []
+  const dial = async (path: string): Promise<Client> => {
+    const client = await attachMcp(path)
+    clients.push(client)
+    return client
+  }
+  const voiceSocket = join(f.home, "run", VOICE_SOCKET)
+  const scope = ["orchard", "builder", f.base]
+  const mayPropose = "To ask the person for its branch, call task__propose with this candidate."
+  const mayAdd = "The person can create its branch in Studio. To add something to the request, call task__followup."
+  const listen = async (client: Client, advice: string, heard = cases): Promise<void> => {
+    for (const [id, said] of heard) {
+      const task = `${id}@1`
+      const { tasks } = await client.tool("task__status", { task })
+      expect(tasks).toMatchObject([{ task, phase: "review", blocked: null, nextStep: `${said}${advice}` }])
+      expect((await client.tool("task__wait", { task })).tasks).toEqual(tasks)
+    }
+  }
+
+  await listen(await dial(studio.agents.get("helper") ?? ""), mayPropose)
+  await askVoice(f.home, "open", ...scope)
+  const first = await dial(voiceSocket)
+  await listen(first, mayAdd)
+  first.close()
+  await listen(await dial(voiceSocket), mayAdd)
+
+  // Access to one task explains that task and still does not know the others.
+  await askVoice(f.home, "close")
+  const [mine, other] = cases
+  if (mine === undefined || other === undefined) throw new Error("expected tasks")
+  await askVoice(f.home, "focus", ...scope, mine[0], "1")
+  const focused = await dial(voiceSocket)
+  await listen(focused, mayAdd, [mine])
+  expect(await focused.tool("task__status", { task: `${other[0]}@1` })).toMatchObject({ code: "not_found" })
+
+  // The next host has only what the first one stored. Nothing is sent again to find the reason.
+  expect(await studio.close()).toBe(true)
+  const again = await f.open()
+  await listen(await dial(again.studio.agents.get("helper") ?? ""), mayPropose)
+  await askVoice(f.home, "open", ...scope)
+  const voice = await dial(voiceSocket)
+  await listen(voice, mayAdd)
+  expect(f.jobs()).toHaveLength(cases.length)
+
+  // A message that waited for this work is held as before, and the reason comes with it.
+  const release = f.hold()
+  const { task } = await voice.tool("task__start", { key: "voice-key-1", text: tested })
+  expect(await voice.tool("task__queue", { key: "voice-key-2", task, text: REQUEST })).toEqual({ outcome: "accepted", task })
+  release()
+  const { tasks: [held] } = await voice.tool("task__wait", { task })
+  expect(held).toMatchObject({ task, phase: "review", blocked: "queue_pending", queued: { held: true } })
+  expect(held.nextStep).toBe(
+    `The change is finished, but no branch is possible while a message is queued. ${because(edited)}. A weaker pass does ` +
+    "not start a queued message. The queued message is held. It never starts by itself, and nothing else can be added " +
+    "while it is there. Tell the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then " +
+    "read the status and follow its nextStep.")
+
+  // The reasons are fixed words. No file, command, request or output ever comes with them.
+  for (const { heard } of clients) {
+    expect(heard()).not.toMatch(/src\/|slug|other\.ts|cfbox|--no-install|one more case|1 pass|orchard\//)
+  }
+  expect(readFileSync(join(f.home, "logs/host.jsonl"), "utf8")).not.toContain("attachment/evidence")
 })
 
 test("one missing listed file stops the whole upload until a change brings that file", async () => {

@@ -90,6 +90,23 @@ Keep the old links working.
 
 When a message is held, `nextStep` tells the client to ask you. After the discard, the status says what is possible, for example a follow-up that says what to correct.
 
+## When a pass proves less
+
+A check can pass and still prove less than usual. `nextStep` in `task__status` and `task__wait` then says why.
+
+| What happened | `nextStep` says |
+|---|---|
+| A test, a script, config or a file that the command names was changed and sent to the check | “the change also edits what a check uses to judge the result” |
+| The check did not get every changed file | “some changed files were left out of a check” |
+| Both, for one check or for several together | Both, joined by “and” |
+| Studio cannot tell for certain | “the change edits its definition or it did not get every changed file” |
+
+- The client is always told to send you to the changed tests, check definitions and check log in Studio before you approve a branch.
+- Studio works the reason out from the sealed list of changed files and the exact command that you approved. It does not read the log for this, and the answer is the same after a reconnect or a restart.
+- The words are fixed. They never name a file, a check or a command. The check log does.
+- Studio recognises tests, scripts and config by their path, so the first reason does not say which kind of file it was.
+- A changed test that was not sent counts only as left out, because the check cannot have used it. The log mentions both reasons in that case.
+
 ## A short conversation
 
 The words are an example. The answers show the fields that Studio returns.

@@ -100,7 +100,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
 - A queued message leaves the running work alone. See [Now or after that](#now-or-after-that).
 - After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
-- A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`, and ChatGPT is told to send you to the changed tests, check definitions and check log before you approve a branch.
+- A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`. ChatGPT is told [which of the two applies](VOICE-ATTACHMENT.md#when-a-pass-proves-less), or both, and to send you to the changed tests, check definitions and check log before you approve a branch.
 - The built-in check only looks for merge markers. When it is the only check and it passed, ChatGPT is told to say exactly that, and that Studio did not run your project tests. The numbers in `checks` alone never prove that tests ran. To run your own, [add a project check](CHECKS.md).
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.

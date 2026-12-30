@@ -1,15 +1,15 @@
 import { Principal } from "@smthrs/app-core"
 import { Database } from "bun:sqlite"
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { taskBranch } from "../src/branch.ts"
 import { AUTO_BRANCH } from "../src/catalog.ts"
-import { type CheckCommand, CheckError, commandSpec } from "../src/checks.ts"
+import { type CheckCommand, CheckError, type CheckLimits, commandSpec } from "../src/checks.ts"
 import { CodexFailure, type CodexFailureCode } from "../src/codex.ts"
-import type { Candidate, Launch, TaskRow } from "../src/domain.ts"
+import type { Candidate, Launch, Proof, Task, TaskRow } from "../src/domain.ts"
 import {
   type EnactOptions, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec
 } from "../src/enact.ts"
@@ -1011,6 +1011,102 @@ test("a listed command judges only its own repository, under the exact digest th
   for (const item of [{ ...listed("passes", passes), spec: hex("0") }, listed("passes", passes, "nowhere")]) {
     await expect(direct(f, { grant: only(item) })).rejects.toThrow("invalid_grant")
   }
+})
+
+test("the reasons of a weaker pass come from the sealed change and the exact command, or not at all", async () => {
+  const f = await fixture()
+  const commandOf = (...files: string[]): CheckCommand => ({
+    runner: join(f.root, "tools/cfbox"), run: ["bun", "--no-install", "test"], files, minutes: 5,
+    confirmed: "send-listed-files-to-cloudflare"
+  })
+  const commands = {
+    all: commandOf("src/slug.ts", "src/slug.test.ts"), source: commandOf("src/slug.ts"), tests: commandOf("src/slug.test.ts")
+  }
+  type Name = keyof typeof commands
+  const grant: Grant = {
+    ...f.grant,
+    requirements: Object.entries(commands).map(([id, command]): RequirementGrant =>
+      ({ kind: "command", id, repo: "orchard", command, spec: commandSpec(command) }))
+  }
+  const passes: EnactOptions["runCheck"] = async () => ({ verdict: "passed", lines: ["1 pass"] })
+  const { enactment, evidence, run } = await direct(f, { grant, runCheck: passes })
+
+  /** The task as it is once a real attempt was sealed and these checks of it have ended. */
+  const reviewed = async (request: string, ...names: Name[]): Promise<Task> => {
+    const launch = attemptOf(f, { text: request })
+    const { base, repo, revision, route, task, text } = launch
+    const candidate = candidateOf(await run(launch))
+    const requirements = names.map((id) => ({ kind: "check" as const, id, spec: commandSpec(commands[id]) }))
+    const proofs: Proof[] = []
+    for (const { id, spec } of requirements) {
+      const report = await run({
+        flow: "check", run: fresh("run"), task, revision, repo, base, candidate: candidate.digest, tree: candidate.tree,
+        requirement: id, spec
+      })
+      if (report.t !== "proved") throw new Error(`expected a verdict and got ${JSON.stringify(report)}`)
+      proofs.push({ id, kind: "check", independent: false, verdict: report.verdict, log: report.log, failures: 0 })
+    }
+    return {
+      id: task, rev: 1, at: 0, revision, updated: revision, text, branch: "smithers/fixture", seed: null,
+      plan: { repo, base, route: { id: route, provider: "anthropic" }, requirements },
+      stopRequested: false, problem: null, note: null, runs: [], candidate, proofs, decision: null, applied: null
+    }
+  }
+  const TESTED = "append src/slug.test.ts export const tested = true"
+  const [edited, partial] = [{ edited: true, partial: false }, { edited: false, partial: true }]
+  const both = { edited: true, partial: true }
+  const cases: ReadonlyArray<readonly [request: string, names: Name[], limits: CheckLimits]> = [
+    [TESTED, ["all"], edited],
+    [TEXT, ["tests"], partial],
+    [`${TEXT}\n${TESTED}`, ["tests"], both],
+    // The log also speaks of the edited test here. This check never got that test, so only the gap is certain.
+    [TESTED, ["source"], partial],
+    // Two checks, each with a reason of its own. A full pass beside a weaker one adds none.
+    [TESTED, ["all", "source"], both],
+    [TEXT, ["all", "tests"], partial]
+  ]
+  const reads = spyOn(evidence, "read")
+  for (const [request, names, limits] of cases) {
+    const task = await reviewed(request, ...names)
+    reads.mockClear()
+    expect([request, names, enactment.limits(task)]).toEqual([request, names, limits])
+    // One look at the sealed list, however many checks there are. No log and no diff is ever opened.
+    expect(reads.mock.calls).toEqual([[task.candidate?.files ?? ""]])
+  }
+
+  const full = await reviewed(TEXT, "all")
+  expect(full.proofs).toMatchObject([{ verdict: "passed" }])
+  const weaker = await reviewed(TESTED, "all")
+  const { candidate, plan, proofs } = weaker
+  if (candidate === null) throw new Error("expected a candidate")
+  const [proof] = proofs
+  if (proof === undefined) throw new Error("expected a proof")
+  const required = (id: string, spec = hex("0")) => ({ kind: "check" as const, id, spec })
+  reads.mockClear()
+  const unexplained: Task[] = [
+    // Nothing to explain
+    full, { ...weaker, candidate: null, proofs: [] }, { ...weaker, proofs: [{ ...proof, verdict: "failed" }] },
+    // Another definition under the same name, the same definition under another name, and another repository
+    { ...weaker, plan: { ...plan, requirements: [required("all")] } },
+    { ...weaker, plan: { ...plan, requirements: [required("older", commandSpec(commands.all))] }, proofs: [{ ...proof, id: "older" }] },
+    { ...weaker, plan: { ...plan, repo: "meadow" } },
+    // One known reason does not speak for a check that has none
+    { ...weaker, plan: { ...plan, requirements: [...plan.requirements, required("older")] }, proofs: [proof, { ...proof, id: "older" }] }
+  ]
+  for (const task of unexplained) expect(enactment.limits(task)).toBeNull()
+  expect(reads).not.toHaveBeenCalled()
+  // This verdict does not follow from the rule of this host, so an older one must have given it.
+  expect(enactment.limits({ ...full, proofs: [{ ...proof, verdict: "consistent" }] })).toBeNull()
+
+  const broken: ReadonlyArray<readonly [changes: Partial<Task>, code: string]> = [
+    [{ id: "elsewhere" }, "candidate_missing"], [{ candidate: { ...candidate, digest: hex("0") } }, "candidate_missing"],
+    [{ revision: 2 }, "candidate_mismatch"], [{ candidate: { ...candidate, tree: f.base } }, "candidate_mismatch"],
+    [{ candidate: { ...candidate, files: candidate.diff } }, "candidate_mismatch"]
+  ]
+  for (const [changes, code] of broken) expect(() => enactment.limits({ ...weaker, ...changes })).toThrow(code)
+
+  // A host that opens the same state later explains the same pass.
+  expect((await direct(f, { grant, evidence })).enactment.limits(weaker)).toEqual(edited)
 })
 
 test("stop refuses a late answer and holds a lost one as unknown", async () => {

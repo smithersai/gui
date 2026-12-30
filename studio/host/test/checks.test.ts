@@ -10,7 +10,9 @@ import { execFileSync } from "node:child_process"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { type CheckCommand, CheckError, commandSpec, redefines, runCheck } from "../src/checks.ts"
+import {
+  type CheckCommand, CheckError, type CheckLimits, commandSpec, limitsOf, redefines, runCheck, unsentFiles
+} from "../src/checks.ts"
 import { GitWorkspaces } from "../src/git.ts"
 
 setDefaultTimeout(30_000)
@@ -380,6 +382,31 @@ test("a change that also edits what decides the verdict is recognised", () => {
     expect([path, changes(path)]).toEqual([path, false])
   }
   expect(redefines([], run)).toBe(false)
+})
+
+test("a weaker pass always has a reason, and none speaks of a file that the check did not get", () => {
+  const command: CheckCommand = {
+    ...COMMAND, run: ["node", "src/main.ts"], files: ["src/slug.ts", "src/main.ts", "tests/slug.test.ts"],
+    inputs: [{ path: "tsconfig.json", sha256: "0".repeat(64) }]
+  }
+  const [none, edited] = [{ edited: false, partial: false }, { edited: true, partial: false }]
+  const [partial, both] = [{ edited: false, partial: true }, { edited: true, partial: true }]
+  const cases: ReadonlyArray<readonly [paths: readonly string[], limits: CheckLimits]> = [
+    [[], none], [["src/slug.ts"], none],
+    // A test, a file that the command names and an approved build file. All three were sent.
+    [["tests/slug.test.ts"], edited], [["src/slug.ts", "src/main.ts"], edited], [["tsconfig.json"], edited],
+    [["src/other.ts"], partial], [["src/slug.ts", "src/other.ts"], partial],
+    // These look like a test and a config, but this check cannot have used them.
+    [["tests/other.test.ts"], partial], [["src/slug.ts", "bunfig.toml"], partial],
+    [["tests/slug.test.ts", "src/other.ts"], both], [["tests/slug.test.ts", "tests/other.test.ts"], both]
+  ]
+  for (const [paths, limits] of cases) {
+    const changed = paths.map((path) => ({ path }))
+    expect([paths, limitsOf(changed, command)]).toEqual([paths, limits])
+    // The reasons exist exactly when the verdict is the weaker one.
+    const isWeaker = redefines(changed, command.run) || unsentFiles(changed, command).length > 0
+    expect([paths, limits.edited || limits.partial]).toEqual([paths, isWeaker])
+  }
 })
 
 const PUBLIC = {

@@ -58,8 +58,9 @@ import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
+import type { CheckLimits } from "./checks.ts";
 import {
-  isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
+  isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { MERGE_MARKERS } from "./enact.ts";
 import { BLOCKS, isBlocks } from "./layout.ts";
@@ -109,6 +110,11 @@ export interface AttachmentOptions {
   readonly client: FrameClient;
   /** From `scopedTasks`. */
   readonly tasks: () => readonly TaskRow[];
+  /**
+   * From `Enactment.limits`. It is asked only for a task in reach, and only right before an answer that speaks of a
+   * weaker pass. Without it, or when it is not certain or throws, that answer names both possible reasons.
+   */
+  readonly limits?: (task: Task) => CheckLimits | null;
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
@@ -413,10 +419,22 @@ const isEnding = (row: TaskRow): boolean =>
 /** True while Studio goes on by itself. `nextStep` asks for a wait in each of these states, so no wait ends early. */
 const isMoving = (row: TaskRow): boolean => MOVING.has(row.phase) || isEnding(row);
 
-/** Holds for both reasons of a weaker pass. The check log in Studio names the one that applies. */
-const WEAKER = " At least one required check passed but proves less, because the change edits its definition or it did " +
-  "not get every changed file. Tell the person to inspect every changed test or check definition and the check log in " +
-  "Studio";
+/** Fixed words for a weaker pass. They never name a file, a check or a command. */
+const WEAKER = {
+  start: " At least one required check passed but proves less, because ",
+  /** Holds for both reasons, so it stands in when the exact one is not certain. The check log in Studio names it. */
+  either: "the change edits its definition or it did not get every changed file",
+  // Both say "a check", because two checks can prove less for different reasons.
+  edited: "the change also edits what a check uses to judge the result",
+  partial: "some changed files were left out of a check",
+  end: ". Tell the person to inspect every changed test or check definition and the check log in Studio",
+} as const;
+
+function weakerPass(limits: CheckLimits | null): string {
+  const reasons = (["edited", "partial"] as const).filter((name) => limits?.[name] === true).map((name) => WEAKER[name]);
+  return `${WEAKER.start}${reasons.join(" and ") || WEAKER.either}${WEAKER.end}`;
+}
+
 const SCAN_ONLY = " The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
   "the result.";
 
@@ -444,8 +462,10 @@ function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permi
       : "Tell the person, who can discard it in Studio.");
 }
 
+type LimitsOf = (row: TaskRow) => CheckLimits | null;
+
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
-function nextStep(row: TaskRow, may: readonly Permission[]): string {
+function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): string {
   const { applied, candidate, evidence, phase, problem, proofs, queued } = row;
   // Used only where everything required has passed, so it never softens a failed or missing result.
   const scan = isScanOnly(row) ? SCAN_ONLY : "";
@@ -483,7 +503,9 @@ function nextStep(row: TaskRow, may: readonly Permission[]): string {
       }
       const isWeaker = evidence.consistent > 0;
       // Nobody can approve a branch while a message is queued, so only the other case speaks of it.
-      const caution = isWeaker ? `${WEAKER}${queue === null ? " before they approve a branch" : ""}.` : scan;
+      const caution = isWeaker
+        ? `${weakerPass(limitsOf(row))}${queue === null ? " before they approve a branch" : ""}.`
+        : scan;
       if (problem !== null) {
         return "The last step did not finish and the problem says why. The change is kept. The person can look at it in " +
           `Studio.${caution}${pending}`;
@@ -519,12 +541,12 @@ function nextStep(row: TaskRow, may: readonly Permission[]): string {
  * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
  * queued message stay with the person.
  */
-const summary = (row: TaskRow, may: readonly Permission[]): JsonObject => {
+const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): JsonObject => {
   const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
   return {
     task: nameOf(id, revision),
     phase,
-    nextStep: nextStep(row, may),
+    nextStep: nextStep(row, may, limitsOf),
     blocked,
     problem,
     candidate: candidate?.digest ?? null,
@@ -563,6 +585,16 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const visible = (): TaskRow[] =>
     options.tasks().filter((task) => inScope(task, grant) && (focus === undefined || task.id === focus));
 
+  /** The exact reason is only help, so evidence that cannot be read never costs the answer. */
+  const limitsOf: LimitsOf = (row) => {
+    try {
+      return options.limits?.(row) ?? null;
+    } catch {
+      onFault?.("attachment/evidence");
+      return null;
+    }
+  };
+
   /** Finds a task by its name. The revision is what the harness saw and may be old. */
   function locate(name: string): { row: TaskRow; expect: Subject } | null {
     const [, id, revision] = TASK_NAME.exec(name) ?? [];
@@ -576,14 +608,14 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (task !== "") {
       const found = locate(task);
       if (found === null) return missing("status");
-      return succeed({ repo, base, route, tasks: [summary(found.row, grant.may)], next: null });
+      return succeed({ repo, base, route, tasks: [summary(found.row, grant.may, limitsOf)], next: null });
     }
     const rows = visible()
       .filter(({ id, phase }) => phase !== "applied" && id > after)
       .sort((left, right) => (left.id < right.id ? -1 : 1));
     const page = rows.slice(0, PAGE_SIZE);
     const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;
-    return succeed({ repo, base, route, tasks: page.map((row) => summary(row, grant.may)), next });
+    return succeed({ repo, base, route, tasks: page.map((row) => summary(row, grant.may, limitsOf)), next });
   }
 
   /** Answers when the task needs somebody, once `quit` is aborted or after `waitMs`, with the state at that time. */

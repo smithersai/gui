@@ -1386,6 +1386,96 @@ test("a change that edits its own checks sends the person to Studio before any a
   });
 });
 
+test("a weaker pass names its exact reason only where the host is certain, and is looked up once per answer", async () => {
+  const [unit, types] = [check("unit"), check("types")];
+  const app = await open(work((requirement) => (requirement === "unit" ? "consistent" : "passed")), [unit, types]);
+  app.start();
+  await app.person("start", "task.start", { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await app.idle();
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const task = `${row.id}@1`;
+  const because = (reason: string): string =>
+    `At least one required check passed but proves less, because ${reason}. Tell the person to inspect every changed test or ` +
+    "check definition and the check log in Studio";
+  const [edited, partial] = [
+    "the change also edits what a check uses to judge the result", "some changed files were left out of a check",
+  ];
+
+  // Only the sentence changes. The generic one stays for a host that has no reason, is not certain or cannot read it.
+  const [plain] = (await (await attach(app, { may: [] })).call("task__status", { task })).tasks;
+  const ready = (caution: string): string =>
+    `The change is ready and nothing is running. ${caution} before they approve a branch. The person can create its branch in Studio.`;
+  expect(plain.nextStep).toBe(ready(WEAKER));
+  type Limits = NonNullable<AttachmentOptions["limits"]>;
+  const cases: ReadonlyArray<readonly [limits: Limits, caution: string, faults: string[]]> = [
+    [() => ({ edited: true, partial: false }), because(edited), []],
+    [() => ({ edited: false, partial: true }), because(partial), []],
+    [() => ({ edited: true, partial: true }), because(`${edited} and ${partial}`), []],
+    [() => ({ edited: false, partial: false }), WEAKER, []],
+    [() => null, WEAKER, []],
+    [() => { throw new Error("lost at /private/place"); }, WEAKER, ["attachment/evidence"]],
+  ];
+  const queued = { id: "ticket-1", text: "Private words", held: true };
+  for (const [limits, caution, faults] of cases) {
+    const heard: string[] = [];
+    const options = { limits, onFault: (where: string) => void heard.push(where) };
+    for (const name of ["task__status", "task__wait"]) {
+      const link = await attach(app, { may: [] }, options);
+      expect(await link.call(name, { task })).toMatchObject({ tasks: [{ ...plain, nextStep: ready(caution) }] });
+      expect(heard.splice(0)).toEqual(faults);
+    }
+    expect((await (await attach(app, { may: [] }, options)).call("task__status")).tasks).toEqual([{ ...plain, nextStep: ready(caution) }]);
+
+    // The same words with a held message, where nothing can be approved, and after a step that did not finish.
+    const read = async (changes: Partial<Task>): Promise<string> => {
+      const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...changes }) }] }), GRANT);
+      return (await (await attach(app, { may: [...PERMISSIONS] }, { ...options, tasks })).call("task__wait", { task })).tasks[0].nextStep;
+    };
+    expect(await read({ queued })).toBe(`${FINISHED} ${caution}. A weaker pass does not start a queued message. ${HELD}`);
+    expect(await read({ problem: "branch_exists" })).toEndWith(`Studio. ${caution} before they approve a branch.`);
+  }
+
+  // Nobody asks for a reason that no answer needs, nor for a task that is out of reach.
+  const asked: string[] = [];
+  const limits: Limits = ({ id }) => {
+    asked.push(id);
+    return { edited: true, partial: true };
+  };
+  const judged = (verdict: Verdict | null, other: Verdict | null, changes: Partial<Task> = {}): TaskRow => taskRow({
+    ...row, ...changes,
+    proofs: ([["unit", verdict], ["types", other]] as const).map(([id, found]): Proof => ({
+      id, kind: "check", independent: false, verdict: found, log: found === null ? null : hex("e"), failures: found === "failed" ? 1 : 0,
+    })),
+  });
+  const checking = judged("consistent", null, {
+    runs: [{
+      id: "run-1", flow: "check", revision: 1, candidate: CANDIDATE.digest, ref: "types", status: "requested", withdrawn: false, at: NOW,
+    }],
+  });
+  const tell = async (found: TaskRow, changes: Partial<Grant> = {}): Promise<any> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: found }] }), GRANT);
+    return (await attach(app, changes, { limits, tasks })).call("task__status", { task });
+  };
+  for (const found of [
+    judged("passed", "passed"), judged("consistent", "failed"), judged("consistent", null), checking,
+    judged("consistent", "passed", { stopRequested: true }),
+  ]) {
+    expect((await tell(found)).tasks[0].nextStep).not.toMatch(/proves less|judge the result|left out/);
+  }
+  expect(await tell(row, { focus: "elsewhere" })).toMatchObject({ code: "not_found" });
+  expect(await tell(row, { route: "other" })).toMatchObject({ code: "not_found" });
+  expect(asked).toEqual([]);
+
+  // A wait looks at its task many times and at the evidence once.
+  let looks = 0;
+  const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: ++looks < 6 ? checking : row }] }), GRANT);
+  const waited = await (await attach(app, { may: [] }, { limits, tasks })).call("task__wait", { task });
+  expect(waited.tasks[0].nextStep).toBe(ready(because(`${edited} and ${partial}`)));
+  expect(looks).toBeGreaterThanOrEqual(6);
+  expect(asked).toEqual([row.id]);
+});
+
 test("the default check of a real host is reported as a scan and not as a test run", async () => {
   const { base, project, root } = makeProject();
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));

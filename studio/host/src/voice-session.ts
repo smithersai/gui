@@ -22,7 +22,7 @@
 import { randomUUID } from "node:crypto"
 import { chmodSync, lstatSync, unlinkSync } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
-import { openAttachment, type Permission, scopedTasks } from "./attachment.ts"
+import { type AttachmentOptions, openAttachment, type Permission, scopedTasks } from "./attachment.ts"
 import type { FrameClient } from "./catalog.ts"
 import { isCommand, type TaskRow } from "./domain.ts"
 import type { Monitor } from "./monitor.ts"
@@ -100,6 +100,8 @@ export interface VoiceOptions {
   /** A client that acts as VOICE_ACTOR and has no way to press. */
   readonly frame: (grant: string) => FrameClient
   readonly view: () => { readonly rows: readonly Row[] }
+  /** Handed to every attachment as it is. */
+  readonly limits?: AttachmentOptions["limits"]
   /** Tests use a shorter one and the product never does. */
   readonly lifetimeMs?: number
 }
@@ -279,7 +281,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
         submit: async (frame) => holds() ? client.submit(frame)
           : { t: "refused", req: frame.req, code: "forbidden", detail: VOICE_PROBLEMS.ended }
       },
-      tasks: () => (holds() ? tasks() : []),
+      tasks: () => (holds() ? tasks() : []), limits: options.limits,
       signal: revoked.signal, now,
       onFault: (where) => monitor.fault(where, "voice")
     })

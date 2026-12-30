@@ -62,13 +62,15 @@ import { createHash, randomUUID } from "node:crypto"
 import { link, open, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import type { CatalogOptions } from "./catalog.ts"
-import { type CheckCommand, CheckError, type CheckErrorCode, commandSpec, redefines, runCheck } from "./checks.ts"
+import {
+  type CheckCommand, CheckError, type CheckErrorCode, type CheckLimits, commandSpec, limitsOf, redefines, runCheck, unsentFiles
+} from "./checks.ts"
 import {
   CHANGE_LIMITS, ChangeError, type Plan as ChangePlan, isFolder, isSourcePath, isWithin, SourceChange
 } from "./changes.ts"
 import { CodexFailure, type CodexFailureCode } from "./codex.ts"
 import { citedFiles, citedLines, ContextError, type ContextErrorCode, referencesIn } from "./context.ts"
-import { isPlan, type Launch, type Plan } from "./domain.ts"
+import { isPlan, type Launch, type Plan, type Task } from "./domain.ts"
 import problems from "../../protocol/problems.json" with { type: "json" }
 import { type Apply, type Attempt, EvidenceError, type EvidenceStore, type SealedEvidence } from "./evidence.ts"
 import type { TerminalReport } from "./flows.ts"
@@ -149,6 +151,12 @@ export interface Enactment {
   readonly envelope: string
   readonly resolve: CatalogOptions["resolve"]
   readonly enact: WorkspaceEnact
+  /**
+   * Why the weaker passes of a task prove less, taken together, or null when that is not certain. It applies the
+   * rule that gave the verdicts to the sealed list of changed files and reads no log. Without a weaker pass it
+   * reads nothing. It throws when the sealed change is missing or does not match the task.
+   */
+  readonly limits: (task: Task) => CheckLimits | null
 }
 
 export type EnactErrorCode =
@@ -389,7 +397,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     throw new EnactError(why ?? "route_unavailable")
   }
 
-  function repoFor({ repo }: Launch): RepoGrant {
+  function repoFor({ repo }: Pick<Launch, "repo">): RepoGrant {
     const found = grant.repos.find((item) => item.id === repo)
     if (found === undefined) throw new EnactError("not_granted")
     return found
@@ -409,7 +417,9 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
   }
 
   /** Finds a candidate that was sealed under this grant and stays inside its paths. */
-  function sealed(repo: RepoGrant, { base, revision, task }: Launch, digest: string): SealedEvidence {
+  function sealed(
+    repo: RepoGrant, { base, revision, task }: Pick<Launch, "base" | "revision" | "task">, digest: string
+  ): SealedEvidence {
     const found = evidence.find(task, repo.id, base, digest, revision)
     if (found === null) throw new EnactError("candidate_missing")
     const { project, workId } = found.work
@@ -423,12 +433,34 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
   }
 
   /** The sealed candidate that a check, a review or Apply names. */
-  function named(repo: RepoGrant, launch: Check | Review | Apply): SealedEvidence {
+  function named(
+    repo: RepoGrant, launch: Pick<Check | Review | Apply, "base" | "candidate" | "revision" | "task" | "tree">
+  ): SealedEvidence {
     const found = sealed(repo, launch, launch.candidate)
     if (found.revision !== launch.revision || found.candidate.tree !== launch.tree) {
       throw new EnactError("candidate_mismatch")
     }
     return found
+  }
+
+  function limits({ candidate, id, plan, proofs, revision }: Task): CheckLimits | null {
+    const weaker = proofs.filter(({ verdict }) => verdict === "consistent")
+    if (candidate === null || weaker.length === 0) return null
+    // Only the exact definition that gave the verdict can explain it. Commands alone belong to a repository.
+    const commands = weaker.flatMap((proof) => {
+      const spec = plan.requirements.find((item) => item.id === proof.id)?.spec
+      const found = granted.find(({ repo, requirement: item }) =>
+        repo === plan.repo && item.id === proof.id && item.spec === spec)
+      return found === undefined || found.command === null ? [] : [found.command]
+    })
+    if (commands.length < weaker.length) return null
+    const { digest, files, tree } = candidate
+    const found = named(repoFor(plan), { base: plan.base, candidate: digest, revision, task: id, tree })
+    if (found.candidate.files !== files) throw new EnactError("candidate_mismatch")
+    const each = commands.map((command) => limitsOf(found.files, command))
+    // This rule always has a reason for a weaker pass. Without one, another rule gave the verdict.
+    if (each.some(({ edited, partial }) => !edited && !partial)) return null
+    return { edited: each.some(({ edited }) => edited), partial: each.some(({ partial }) => partial) }
   }
 
   function diffOf({ candidate }: SealedEvidence): string {
@@ -523,8 +555,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
       const { lines, verdict } = await send({ command, git, project, tree: launch.tree, stateDir, signal })
       const { files, inputs = [] } = command
       const redefined = redefines(found.files, command.run)
-      const sent = new Set([...files, ...inputs.map(({ path }) => path)])
-      const unsent = found.files.map(({ path }) => path).filter((path) => !sent.has(path))
+      const unsent = unsentFiles(found.files, command)
       // A full pass needs a check that the change left alone and that got every changed file.
       const weaker = verdict === "passed" && (redefined || unsent.length > 0)
       return proved(launch, weaker ? "consistent" : verdict, `Command of ${launch.requirement}`, [
@@ -604,6 +635,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
 
   return {
     envelope,
+    limits,
     resolve: ({ base, repo, route }) => {
       const plan = plans.find((item) => item.repo === repo && item.route.id === route)
       if (plan === undefined || base !== baseOf(repo)) return null
