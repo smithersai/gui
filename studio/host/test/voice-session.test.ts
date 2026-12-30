@@ -176,6 +176,16 @@ const begins = (studio: Studio, base: string, route = "builder", text = REQUEST)
   act(studio, "start", { text, repo: "orchard", base, route, branch: "smithers/auto" })
 const rowOf = (studio: Studio, task: string) =>
   studio.workspace.service.view().rows.find(({ id, table }) => table === "task" && id === task)?.row
+/** Damages one sealed text in the only workspace of this folder. No host may run. */
+function damage(home: string, digest: string): void {
+  const [id = ""] = readdirSync(join(home, "workspaces"))
+  const db = new Database(join(home, "workspaces", id, "state", workspaceFile(id)), { readwrite: true, strict: true })
+  try {
+    expect(db.run("UPDATE evidence_blob SET body = CAST('changed' AS BLOB) WHERE digest = ?", [digest]).changes).toBe(1)
+  } finally {
+    db.close()
+  }
+}
 
 test("the registration keeps Bun out of the current folder and quotes only what a shell would change", () => {
   expect(registration("/opt/bun-1.3/bun", "/app/src/main.ts", "/Users/ada/studio_1")).toBe(
@@ -648,13 +658,7 @@ test("a focus tells how many files the whole change touches, after a restart too
   expect(log()).not.toContain("attachment/evidence")
 
   // The sealed list is damaged while no host runs. The status loses only its count, and the log names no value.
-  const [id = ""] = readdirSync(join(f.home, "workspaces"))
-  const db = new Database(join(f.home, "workspaces", id, "state", workspaceFile(id)), { readwrite: true, strict: true })
-  try {
-    expect(db.run("UPDATE evidence_blob SET body = CAST('changed' AS BLOB) WHERE digest = ?", [files]).changes).toBe(1)
-  } finally {
-    db.close()
-  }
+  damage(f.home, files)
   await f.open()
   await askVoice(f.home, "focus", ...scope, mine, "2")
   const hurt = await dial()
@@ -667,6 +671,119 @@ test("a focus tells how many files the whole change touches, after a restart too
   // Only numbers ever left. No path, no text and no digest of the list came with them.
   for (const text of [...clients.map(({ heard }) => heard()), log()]) expect(text).not.toMatch(/src\/|extra|slug|hidden/)
   for (const { heard } of clients) expect(heard()).not.toContain(files)
+})
+
+test("a focus still tells of the last finished change while later turns fail, run or are cut off, until one has its own", async () => {
+  const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start", "followup"] }
+  const f = await desk("home", Date.now, [agent])
+  let studio = await f.open()
+  const builder = f.model("builder")
+  const id = await begins(studio, f.base, "builder", `${REQUEST}\nappend src/extra.ts export const extra = 1`)
+  const at = (revision: number): string => `${id}@${revision}`
+  const sealed = () => {
+    const { candidate } = rowOf(studio, id) as unknown as TaskRow
+    if (candidate === null) throw new Error("this revision has no change")
+    return candidate
+  }
+  type Client = Awaited<ReturnType<typeof attach>>
+  const clients: Client[] = []
+  /** A new conversation under new access. */
+  const dial = async (kind: "open" | "focus", ...more: string[]): Promise<Client> => {
+    await askVoice(f.home, "close")
+    await askVoice(f.home, kind, "orchard", "builder", f.base, ...more)
+    const client = await attach(f.home)
+    clients.push(client)
+    return client
+  }
+  const follow = async (client: Client, revision: number, text: string): Promise<void> => {
+    const answer = await client.tool("task__followup", { key: `voice-key-${revision}`, task: at(revision), text })
+    expect(answer).toEqual({ outcome: "accepted", task: at(revision + 1) })
+  }
+  /** Waits for the end of the current turn. A status with its name or without one then says the same. */
+  const ended = async (client: Client, revision: number): Promise<Record<string, any>> => {
+    const { tasks: [found] } = await client.tool("task__wait", { task: at(revision) })
+    expect(found.task).toBe(at(revision))
+    for (const args of [{}, { task: at(revision) }]) expect((await client.tool("task__status", args)).tasks).toEqual([found])
+    return found
+  }
+  /** The revision has no change of its own, and the earlier one is told as exactly that. */
+  const keeps = (found: Record<string, any>, priorChange: object): void => {
+    expect(found.priorChange).toEqual(priorChange)
+    expect(found.candidate).toBeNull()
+    expect(found).not.toHaveProperty("changedFiles")
+    expect(found.nextStep).not.toContain("There is no change.")
+  }
+  const fail = () => { throw new WorkerError("timeout", "admitted") }
+
+  const first = sealed()
+  const prior = { revision: 1, changedFiles: { total: 2, added: 1, modified: 1, deleted: 0 } }
+  const live = await dial("focus", id, "1")
+  const ready = await ended(live, 1)
+  expect(ready).toMatchObject({ phase: "review", changedFiles: prior.changedFiles })
+  expect(ready).not.toHaveProperty("priorChange")
+
+  // The follow-up asks for one more file and fails. Everything that revision 1 finished is still there.
+  builder.reply = fail
+  await follow(live, 1, "append src/later.ts export const later = 1")
+  const failed = await ended(live, 2)
+  expect(failed).toMatchObject({ phase: "failed", problem: "timeout" })
+  keeps(failed, prior)
+  // This call still names the revision before.
+  const { tasks: [late] } = await live.tool("task__status", { task: at(1) })
+  expect(late.task).toBe(at(2))
+  expect(late).not.toHaveProperty("priorChange")
+
+  // Wider access and an agent see the same failed task, and neither its status nor any tool speaks of the field.
+  for (const other of [await dial("open"), await attach(f.home, studio.agents.get("helper"))]) {
+    await other.ask("tools/list")
+    const { tasks: [seen] } = await other.tool("task__status", { task: at(2) })
+    expect(seen).toMatchObject({ task: at(2), phase: "failed" })
+    expect(seen.nextStep).not.toContain("There is no change.")
+    expect(other.heard()).not.toContain("priorChange")
+  }
+
+  // The next turn is two revisions ahead of the change, and Studio quits while the model works on it.
+  builder.reply = (_prompt, signal) => new Promise((_, stop) =>
+    signal.addEventListener("abort", () => stop(new WorkerError("cancelled", "admitted"))))
+  const second = await dial("focus", id, "2")
+  await follow(second, 2, "Please try again.")
+  await until(() => builder.prompts.length === 3)
+  const [working] = (await second.tool("task__status")).tasks
+  expect(working.task).toBe(at(3))
+  keeps(working, prior)
+  expect(await studio.close()).toBe(true)
+  studio = await f.open()
+  const back = await dial("focus", id, "3")
+  const cut = await ended(back, 3)
+  expect(cut.phase).toBe("failed")
+  keeps(cut, prior)
+  // One prompt for each message. Neither a failure nor the restart tried again by itself.
+  expect(builder.prompts).toHaveLength(3)
+
+  // This turn ends well. Its change is the first one with the new file beside it, and only that is counted.
+  builder.reply = build
+  await follow(back, 3, "Once more, please.")
+  const done = await ended(back, 4)
+  const last = sealed()
+  expect(done).toMatchObject({ phase: "review", candidate: last.digest })
+  expect(done.changedFiles).toEqual({ total: 3, added: 2, modified: 1, deleted: 0 })
+  expect(done).not.toHaveProperty("priorChange")
+  expect(git(f.project, "diff", "--name-only", first.tree, last.tree)).toBe("src/later.ts")
+
+  // From now on it is the one that a failure keeps. Once its sealed list is damaged, nothing older stands in for it.
+  builder.reply = fail
+  await follow(back, 4, "Now document it.")
+  keeps(await ended(back, 5), { revision: 4, changedFiles: done.changedFiles })
+  expect(await studio.close()).toBe(true)
+  damage(f.home, last.files)
+  studio = await f.open()
+  const hurt = await ended(await dial("focus", id, "5"), 5)
+  expect(hurt).toMatchObject({ phase: "failed", candidate: null })
+  for (const field of ["priorChange", "changedFiles"]) expect(hurt).not.toHaveProperty(field)
+  expect(hurt.nextStep).not.toContain("There is no change.")
+
+  const log = readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
+  for (const text of [...clients.map(({ heard }) => heard()), log]) expect(text).not.toMatch(/src\/|export const/)
 })
 
 test("a focus opens only on the task exactly as it is now and never on the whole repository instead", async () => {

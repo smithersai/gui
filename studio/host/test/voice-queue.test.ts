@@ -338,6 +338,8 @@ test("a held message has not left, and a restart keeps what is known until the p
   // It will never start by itself and still has its place. The last one that left is the one before it.
   expect(stopped.queued).toEqual({ id: second, held: true })
   expect(stopped.lastQueue).toEqual(left(first, "advanced", 1))
+  // The stopped turn has no change of its own. The one that it was building on is kept.
+  expect(stopped.priorChange).toEqual({ revision: 1, changedFiles: { total: 1, added: 0, modified: 1, deleted: 0 } })
 
   // The next host has only the journal, and its answer is the same to the last field.
   await studio.idle()

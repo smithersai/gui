@@ -153,6 +153,13 @@ export interface EnactOptions {
   readonly runCheck?: typeof runCheck
 }
 
+/** A change that an earlier revision sealed. It is a record and proves neither a pass nor that Git still holds every file. */
+export interface PriorChange {
+  /** The revision that sealed it, as the evidence says. Any number of attempts can have come after it. */
+  readonly revision: number
+  readonly changedFiles: FileCounts
+}
+
 export interface Enactment {
   readonly envelope: string
   readonly resolve: CatalogOptions["resolve"]
@@ -169,6 +176,12 @@ export interface Enactment {
    * list is missing or does not match the task.
    */
   readonly fileCounts: (task: Task) => FileCounts | null
+  /**
+   * The earlier change that the current revision of a task starts from, or null when the task has a change of its own or
+   * starts from none. It reads the same list as `fileCounts`, once, and looks at neither the diff nor Git. It throws when
+   * that change is missing, is outside this grant or does not come from an earlier revision.
+   */
+  readonly priorChange: (task: Task) => PriorChange | null
 }
 
 export type EnactErrorCode =
@@ -468,6 +481,15 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
   const fileCounts = (task: Task): FileCounts | null =>
     task.candidate === null ? null : countFiles(shown(task, task.candidate).files)
 
+  function priorChange({ candidate, id, plan, revision, seed }: Task): PriorChange | null {
+    if (candidate !== null || seed === null) return null
+    const found = sealed(repoFor(plan), { base: plan.base, revision, task: id }, seed)
+    // The task shows no change of this revision, so a seal of it is no earlier change.
+    if (found.revision >= revision) throw new EnactError("candidate_mismatch")
+    const changedFiles = countFiles(found.files)
+    return changedFiles === null ? null : { revision: found.revision, changedFiles }
+  }
+
   function limits(task: Task): CheckLimits | null {
     const { candidate, plan, proofs } = task
     const weaker = proofs.filter(({ verdict }) => verdict === "consistent")
@@ -685,6 +707,7 @@ export async function openEnactment(options: EnactOptions): Promise<Enactment> {
     envelope,
     fileCounts,
     limits,
+    priorChange,
     resolve: ({ base, repo, route }) => {
       const plan = plans.find((item) => item.repo === repo && item.route.id === route)
       if (plan === undefined || base !== baseOf(repo)) return null

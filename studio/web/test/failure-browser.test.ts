@@ -208,3 +208,119 @@ test("a real merge-marker failure becomes a draft, and only the approved correct
     for (const action of cleanup.reverse()) await action();
   }
 }, 90_000);
+
+const earlier = "earlier change on record";
+
+/** What the page says about the latest attempt, on screen and to a screen reader. */
+const attempt = (tab: Tab) => tab.read<{ problem: string; next: string; announced: string }>(`(() => {
+  const shown = name => {
+    const line = document.querySelector(".live-run > " + name)
+    return line.checkVisibility() ? line.innerText : ""
+  }
+  return { problem: shown(".error"), next: shown(".meta"),
+    announced: document.querySelector('#studio > .sr[role="status"]').textContent }
+})()`);
+
+// Rows as the host publishes them, all at r2. Each is a task of its own, so opening it announces its status.
+const run = { id: "run", flow: "attempt", revision: 2, status: "acknowledged", withdrawn: false, at: 1 };
+const failed = { phase: "failed", blocked: "no_candidate", problem: "timeout" };
+const stopped = { phase: "stopped", blocked: "stopped", stopRequested: true };
+const retry = "did not answer in time. Send the request again";
+const revise = "Edit the request to start a new revision";
+const endings: Array<[title: string, row: object, mentioned: boolean, guidance: string]> = [
+  ["Failed after a change", failed, true, retry],
+  ["Stopped after a change", stopped, true, revise],
+  ["Failed without a seed", { ...failed, seed: null }, false, retry],
+  ["Stopped without a seed", { ...stopped, seed: null }, false, revise],
+  ["Stopped with a new change", { ...stopped,
+    candidate: { digest: "d".repeat(64), tree: "tree", diff: "diff", files: "files" } }, false, revise],
+  ["Lost its outcome", { phase: "unknown", blocked: "outcome_unknown", problem: "host_lost",
+    runs: [{ ...run, status: "unknown" }] }, false, "no confirmed outcome"],
+  ["Waits for its worker", { ...stopped, phase: "stopping", runs: [{ ...run, withdrawn: true }] },
+    false, "Waiting for the worker to stop"],
+];
+
+async function everyEnding(tab: Tab) {
+  const tasks = endings.map(([text, row], index) => ({
+    id: `ending-${index}`, rev: 1, revision: 2, text, branch: "feature/test", seed: "c".repeat(64),
+    plan: { repo: "sample", base: "a".repeat(40), route: { id: "builder" }, requirements: [] },
+    problem: null, runs: [], proofs: [], candidate: null,
+    evidence: { checks: 0, passed: 0, consistent: 0, reviews: 0, independent: 0, failures: 0 }, ...row,
+  }));
+  await tab.read(`(async () => {
+    const { mount } = await import("/surface.mjs")
+    window.dispatchEvent(new PageTransitionEvent("pagehide"))
+    window.disposeEndings = mount(document.getElementById("studio"), {
+      subscribe(show) {
+        show({ status: "online", repos: [], routes: [], tasks: ${JSON.stringify(tasks)},
+          voice: { state: "off", reason: null, partial: "", seconds: 0 } })
+        return () => {}
+      },
+      blob: () => Promise.resolve("patch"), draft: () => null, save() {}
+    })
+  })()`);
+  for (const [title, , mentioned, guidance] of endings) {
+    await tab.click(title);
+    await tab.until(`${title} is open`, `document.querySelector("h1.scope")?.textContent === ${JSON.stringify(title)}`);
+    const { problem, next, announced } = await attempt(tab);
+    expect({ title, shown: next.includes(earlier), announced: announced.includes(earlier) })
+      .toEqual({ title, shown: mentioned, announced: mentioned });
+    expect(`${problem} ${next}`).toContain(guidance);
+    expect(announced).toContain(guidance);
+  }
+  await tab.read("disposeEndings()");
+}
+
+test("a person who returns to ended work learns of an earlier change only when the host has one on record", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url);
+    await tab.click("Connect host");
+    await tab.type("#pairing-token", host.tokens.web);
+    await tab.click("Connect");
+    await tab.until("paired with Orchard", `
+      !document.querySelector("dialog[open]") && document.querySelector(".online")?.checkVisibility() &&
+      document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
+      document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
+    `);
+    const request = "append src/slug.ts export const kept = 1";
+    await tab.type("#request", request);
+    await tab.click("Start");
+    await peer.until(() => peer.tasks()[0]?.phase === "review");
+    const sealed = peer.tasks()[0]!;
+    await tab.shows("Ready for review");
+    expect(await tab.text()).not.toContain(earlier);
+
+    // The line is already there, so the scripted model has nothing to add and the attempt fails.
+    const revised = await peer.ask({
+      t: "submit", tag: "task.revise", expect: { task: sealed.id, revision: 1 },
+      payload: { text: `Keep it as it is.\n${request}`, route: "builder" },
+    });
+    expect(revised.t).toBe("accepted");
+    await peer.until(() => peer.task(sealed.id).phase === "failed");
+    expect(peer.task(sealed.id)).toMatchObject({
+      revision: 2, problem: "no_change", candidate: null, seed: sealed.candidate!.digest,
+    });
+    await tab.read("window.beforeReload = true");
+    await tab.call("Page.reload");
+    await tab.until("the failed work reopened", `
+      !window.beforeReload && document.querySelector("article .status")?.dataset.phase === "failed"
+    `);
+    const { problem, next, announced } = await attempt(tab);
+    for (const text of [problem, announced]) {
+      expect(text).toContain("would change nothing. Describe what should be different");
+    }
+    for (const text of [next, announced]) expect(text).toContain(earlier);
+    await everyEnding(tab);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);

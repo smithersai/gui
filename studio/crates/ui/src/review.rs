@@ -121,6 +121,21 @@ pub(super) fn problem_text(task: &Task) -> Option<String> {
     }
 }
 
+// A seed records an earlier change, even when its files are no longer available.
+pub(super) fn has_only_earlier_change(task: &Task) -> bool {
+    matches!(task.phase, Phase::Failed | Phase::Stopped)
+        && task.candidate.is_none()
+        && task.seed.is_some()
+}
+
+const EARLIER_CHANGE: &str = "This attempt made no new change. Studio has an earlier change on record for the next revision.";
+
+pub(super) fn task_notices(task: &Task) -> impl Iterator<Item = Div> {
+    let problem = problem_text(task).map(|text| note(text).text_color(rgb(RED)));
+    let earlier = has_only_earlier_change(task).then(|| note(EARLIER_CHANGE));
+    problem.into_iter().chain(earlier)
+}
+
 pub(super) fn markers_only(task: &Task) -> bool {
     matches!(task.proofs.as_slice(), [proof] if proof.id == "merge-markers" && proof.kind == ProofKind::Check)
 }
@@ -352,9 +367,7 @@ pub fn runs(task: &Task) -> Div {
     if let Some(message) = &task.note {
         body = body.child(summary_of_model(message).line_height(px(25.)));
     }
-    if let Some(problem) = problem_text(task) {
-        body = body.child(note(problem).text_color(rgb(RED)));
-    }
+    body = body.children(task_notices(task));
     if let Some(applied) = &task.applied {
         body = body
             .child(

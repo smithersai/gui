@@ -47,7 +47,7 @@ Other clients ask for the same command and arguments in their MCP settings. If y
 - `task__status` with `{}` lists those tasks, 20 at a time. To read the next page, the client passes `next` as `after`. The list leaves out tasks whose branch Studio has created, so the client has to name such a task. With [ChatGPT access to one task](CHATGPT.md#limit-access-to-one-task), `{}` always shows that task.
 - No tool can approve a branch, whatever anyone says in the conversation. You do that in Studio.
 - No word in `may` lets an agent suggest a view of a task. `task__suggest_view` exists only in [ChatGPT access to one task](CHATGPT.md#ask-for-another-view).
-- No word in `may` tells an agent how many files a change touches. That too comes only with [ChatGPT access to one task](CHATGPT.md#ask-how-many-files-changed).
+- No word in `may` tells an agent how many files a change touches. That too comes only with [ChatGPT access to one task](CHATGPT.md#ask-how-many-files-changed). The same holds for `priorChange`, the record of [an earlier change](CHATGPT.md#ask-what-is-on-record-after-a-failed-follow-up).
 - No word in `may` tells an agent what became of a message that left the queue. `ticket` in an accepted answer and `lastQueue` in a status come only with [ChatGPT access](CHATGPT.md#ask-what-became-of-a-queued-message), to one task or to all of them.
 - Give `text` only if the client should read requests back. What a tool returns goes to the provider of your client. Without `text`, that still includes the branch name, which holds words of the request.
 - Access ends `hours` after the host started. To end it sooner, remove the agent and restart the host. Accepted work continues, and you can stop it in Studio.
@@ -65,6 +65,7 @@ Keep the old links working.
 
 - It works while a model is working. That attempt is interrupted, and a new one starts with the longer request. Edits that the interrupted attempt had not finished are lost.
 - It also works when a change is ready for review or a check failed. The new attempt then builds on the last finished change.
+- If the new attempt fails, `nextStep` says “This revision has no change.” That is only about the current revision. It does not say that an earlier change was lost, and it does not confirm one either. Look at the task in Studio. “There is no change.” appears only when no earlier revision had one.
 - It is refused after a stop, while you decide about a branch and after you approved one. Continue in Studio or start another task.
 - It is also refused while a [message is queued](#what-a-queued-message-does). Discard that one first.
 - Repository, commit and model stay the same. A follow-up cannot widen the files that your settings allow.

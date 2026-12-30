@@ -43,6 +43,8 @@
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - A `focus` also brings `changedFiles` to the status of that task. It says how many files the current change adds,
  *   modifies and deletes compared with the base, and never which ones. No permission brings it.
+ * - While the current revision has no change, a `focus` can bring `priorChange` instead. It holds the revision of the
+ *   earlier change that new work starts from and the same counts for it. It is a record and no result of this revision.
  * - `receipts` is no permission either. A host that passes them lets the harness follow its queued message. An accepted
  *   `task__queue` then returns the `ticket` of that message, and a status can hold `lastQueue`, the last message that left
  *   the queue and how. `advanced` says that it made the next revision and not that a model received it.
@@ -71,7 +73,7 @@ import type { CheckLimits } from "./checks.ts";
 import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
-import { MERGE_MARKERS } from "./enact.ts";
+import { MERGE_MARKERS, type PriorChange } from "./enact.ts";
 import type { FileCounts } from "./evidence.ts";
 import { BLOCKS, isBlocks } from "./layout.ts";
 import { DEPARTURES, type QueueReceipts } from "./queue-receipts.ts";
@@ -101,8 +103,8 @@ export interface Grant {
   readonly route: string;
   readonly may: readonly Permission[];
   /**
-   * The id of the only task in reach. It alone brings `suggest_view` and `changedFiles`. Set it only when a person chose
-   * this task.
+   * The id of the only task in reach. It alone brings `suggest_view`, `changedFiles` and `priorChange`. Set it only when
+   * a person chose this task.
    */
   readonly focus?: string;
   /** Host time in milliseconds from which nothing is allowed. */
@@ -134,6 +136,12 @@ export interface AttachmentOptions {
    * answer and never while a wait is open. Without it, or when it gives no plain counts or throws, the answer has none.
    */
   readonly fileCounts?: (task: Task) => FileCounts | null;
+  /**
+   * From `Enactment.priorChange`. It is asked only for the task in `focus` while that has a seed and no candidate, so
+   * never beside `fileCounts`, at most once per answer and never while a wait is open. Without it, or when it gives no
+   * earlier revision with plain counts or throws, the answer names no earlier change.
+   */
+  readonly priorChange?: (task: Task) => PriorChange | null;
   /**
    * From `openQueueReceipts`. It is asked for a ticket only after an accepted `task__queue`, and for a departure only of a
    * task in reach, once per answer and never while a wait is open. Without it, the tools and their answers speak of
@@ -225,6 +233,12 @@ const COUNTS = "The numbers in checks do not by themselves prove that project te
 const FILE_COUNTS = "changedFiles counts the files that the whole change adds, modifies and deletes compared with the base, " +
   "across all revisions and not only the last one. It does not say that the change is correct. It is missing without a " +
   "candidate, after a call that named an older revision, or when Studio is not certain. Then never guess it.";
+/** Added to the same two tools, also only in a focus. A gap here proves as little as the record does, so it says both. */
+const PRIOR_CHANGE = "priorChange can be there only while the current revision has no change of its own. It is the record of an " +
+  "earlier change that new work on this task can build on. Its revision is the one that made that change, and its " +
+  "changedFiles counts the files compared with the base. It is no result of the current revision. It does not say that the " +
+  "earlier change passed its checks, was approved or can still be read in full. When it is missing, you do not know, so " +
+  "never say that an earlier change exists or that one was lost.";
 /** Added to the same two tools for who gets receipts. An id that fits nowhere proves nothing, so it says that as well. */
 const LAST_QUEUE = "lastQueue is the one message that left the queue of a task most recently, with its id, its outcome and its " +
   "revision. queued is something else, the message that is there now, and both can be shown. revision is the one in which " +
@@ -475,7 +489,7 @@ const toolsFor = (grant: Grant, hasReceipts: boolean): Tool[] =>
     }
     if (tool.name !== "status" && tool.name !== "wait") return tool;
     const reader = isFocused && tool.name === "status" ? FOCUSED_STATUS : tool;
-    return explained(reader, ...(isFocused ? [FILE_COUNTS] : []), ...(hasReceipts ? [LAST_QUEUE] : []));
+    return explained(reader, ...(isFocused ? [FILE_COUNTS, PRIOR_CHANGE] : []), ...(hasReceipts ? [LAST_QUEUE] : []));
   });
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
@@ -610,11 +624,45 @@ const REPLACE_STEP = " Only if the person explicitly asks to replace it, call ta
   "complete new message as text, then read the status again. If that is refused, tell the person and try neither another " +
   "ticket nor a discard.";
 
+/**
+ * What to do about `reference_incomplete`. A new message keeps the references of the request, so only an edit of the whole
+ * request helps. It can share more source with the model, so the person makes it, whatever the harness may do.
+ */
+const EDIT_REFERENCES = "The earlier change touches files that the request does not reference, and no message can change that. " +
+  "Tell the person to choose Edit request in Studio and review the full request and its scope. They can reference every file " +
+  "of the earlier change or remove every reference. A file that the earlier change added cannot be referenced, so then only " +
+  "removing them all works. Without references the model can receive all approved source, so leave that choice to the " +
+  "person. Do not send a message or start another attempt for this.";
+/** The host refuses an edited request as well while a message is queued. */
+const EDIT_WAITS = "That edit is possible only once the queued message is gone.";
+
+const onRecord = (revision: number): string => ` An earlier change is on record for revision ${revision}.`;
+
+/**
+ * What a confirmed earlier change adds to the next step. It is only a record, so these words never say that it passed, was
+ * approved or is still there in full. A follow-up is named only in a phase that takes one, which a stopped task does not.
+ * Work that still ends or that nobody can prove gets no advice on what to do next.
+ */
+function priorStep(revision: number, phase: Phase, canFollowUp: boolean): string {
+  let next = "";
+  if (phase === "failed" || phase === "stopped") next = " A new attempt can build on it.";
+  if (canFollowUp && (phase === "starting" || phase === "working" || phase === "failed")) {
+    next = " A new follow-up can build on it.";
+  }
+  // The words for a failure already say that this revision has nothing.
+  const result = phase === "failed" ? "" : " This revision has no confirmed result.";
+  return `${result}${onRecord(revision)}${next}`;
+}
+
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
-/** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
-function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): string {
-  const { applied, candidate, evidence, phase, problem, proofs, queued } = row;
+/**
+ * Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. `prior` is the
+ * revision of a confirmed earlier change, or null when none is confirmed. Then nothing here speaks of one, except after
+ * `reference_incomplete`, because the host gives that problem only when it has read the earlier change.
+ */
+function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): string {
+  const { applied, candidate, evidence, phase, problem, proofs, queued, seed } = row;
   const isWeaker = evidence.consistent > 0;
   /**
    * What the passes of this candidate leave open. An approval does not change that. Used only where everything required
@@ -645,16 +693,17 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
   // A verdict is final for its run, so work that still runs, was stopped or cannot be proven does not hide it.
   const failed = requiredWith("failed", row);
   const known = failed === "" ? "" : ` ${capitalized(failed)} already failed.${NO_CAUSE}`;
+  const earlier = prior === null ? "" : priorStep(prior, phase, canFollowUp);
   switch (phase) {
     case "starting":
     case "working":
-      return `The model is working. Call task__wait.${steer}`;
+      return `The model is working. Call task__wait.${earlier}${steer}`;
     case "checking":
       return `The change is being checked.${known} Call task__wait.${steer}`;
     case "applying":
       return `Studio is creating the branch.${caution(false)} Call task__wait.${pending}`;
     case "stopping":
-      return `The work is stopping. Call task__wait.${pending}`;
+      return `The work is stopping. Call task__wait.${earlier}${pending}`;
     case "review": {
       // `blocked` names only one reason. Older work can hide a failed check, and a queued message is no failure.
       // Only a failure needs a correction. Without one, the same tool is offered in words that blame nothing.
@@ -691,12 +740,21 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
         (`${open}${pending}` || " Nothing is left to do.");
     }
     case "stopped":
-      return `The task was stopped.${known} ${revise}`;
-    case "failed":
-      return `There is no change. The problem says why. ${correct}`;
+      return `The task was stopped.${known}${earlier} ${revise}`;
+    case "failed": {
+      // With a seed, an earlier revision had a change. So only this one may be called empty, whoever asks.
+      const none = seed === null ? "There is no change." : "This revision has no change.";
+      if (problem === "reference_incomplete") {
+        // The record stays without its advice to build on it, because the same request would only fail again.
+        const record = prior === null ? "" : onRecord(prior);
+        const wait = queue === null ? "" : ` ${EDIT_WAITS}${pending}`;
+        return `${none} The problem says why.${record} ${EDIT_REFERENCES}${wait}`;
+      }
+      return `${none} The problem says why.${earlier} ${correct}`;
+    }
     case "unknown":
       return "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio." +
-        `${known}${pending}`;
+        `${known}${earlier}${pending}`;
   }
 }
 
@@ -704,12 +762,12 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
  * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
  * queued message stay with the person.
  */
-const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): JsonObject => {
+const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): JsonObject => {
   const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
   return {
     task: nameOf(id, revision),
     phase,
-    nextStep: nextStep(row, may, limitsOf),
+    nextStep: nextStep(row, may, limitsOf, prior),
     blocked,
     problem,
     candidate: candidate?.digest ?? null,
@@ -720,6 +778,13 @@ const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): 
     ...(queued === undefined ? {} : { queued: { id: queued.id, held: queued.held } }),
   };
 };
+
+/** Copies single numbers and nothing else, so whatever the host hands over beside them stays here. */
+function plainCounts({ added, deleted, modified }: FileCounts): JsonObject | null {
+  const total = added + modified + deleted;
+  const isPlain = total > 0 && [total, added, modified, deleted].every((count) => Number.isSafeInteger(count) && count >= 0);
+  return isPlain ? { total, added, modified, deleted } : null;
+}
 
 /** Opens one connection of an approved grant. Throws when the grant itself is not valid. */
 export function openAttachment(options: AttachmentOptions): Attachment {
@@ -760,16 +825,24 @@ export function openAttachment(options: AttachmentOptions): Attachment {
 
   const limitsOf: LimitsOf = (row) => evidenceOf(() => options.limits?.(row));
 
-  /** Copies single numbers and nothing else, so whatever the host hands over beside them stays here. */
   function countsOf(row: TaskRow): JsonObject | null {
     if (row.id !== focus || row.candidate === null) return null;
     return evidenceOf(() => {
       const found = options.fileCounts?.(row) ?? null;
+      return found === null ? null : plainCounts(found);
+    });
+  }
+
+  /** The earlier change behind a revision that has none of its own. A revision that is not earlier is left out as a whole. */
+  function priorOf(row: TaskRow): { revision: number; changedFiles: JsonObject } | null {
+    if (row.id !== focus || row.candidate !== null || row.seed === null) return null;
+    return evidenceOf(() => {
+      const found = options.priorChange?.(row) ?? null;
       if (found === null) return null;
-      const { added, deleted, modified } = found;
-      const total = added + modified + deleted;
-      const isPlain = total > 0 && [total, added, modified, deleted].every((count) => Number.isSafeInteger(count) && count >= 0);
-      return isPlain ? { total, added, modified, deleted } : null;
+      const { revision } = found;
+      const changedFiles = plainCounts(found.changedFiles);
+      const isEarlier = Number.isSafeInteger(revision) && revision > 0 && revision < row.revision;
+      return isEarlier && changedFiles !== null ? { revision, changedFiles } : null;
     });
   }
 
@@ -807,11 +880,14 @@ export function openAttachment(options: AttachmentOptions): Attachment {
    */
   function describe(row: TaskRow, isCurrent = true): JsonObject {
     const lastQueue = departureOf(row);
+    // Only one of the two is ever asked, because the first needs a candidate and the second needs none.
     const changedFiles = isCurrent ? countsOf(row) : null;
+    const priorChange = isCurrent ? priorOf(row) : null;
     return {
-      ...summary(row, grant.may, limitsOf),
+      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null),
       ...(lastQueue === null ? {} : { lastQueue }),
       ...(changedFiles === null ? {} : { changedFiles }),
+      ...(priorChange === null ? {} : { priorChange }),
     };
   }
 

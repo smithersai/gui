@@ -184,6 +184,10 @@ function problemText(task) {
   return task.blocked === null || task.blocked === "no_candidate" ? `${what} ${next}` : what
 }
 
+function hasOnlyEarlierChange(task) {
+  return ["failed", "stopped"].includes(task.phase) && !task.candidate && Boolean(task.seed)
+}
+
 function blocker(task) {
   // The host blocks branch creation as soon as a stop is requested. Only
   // its phase tells us when the outstanding workers have finished.
@@ -191,18 +195,22 @@ function blocker(task) {
     "Waiting for the worker to stop." : "Waiting for workers to stop."
   if (task.problem === "check_unknown" && task.blocked === "outcome_unknown")
     return "Look for the job in cfbox. Start new work for a new result."
+  const earlier = hasOnlyEarlierChange(task) ?
+    "This attempt made no new change. Studio has an earlier change on record for the next revision." : ""
+  const stopped = `${earlier ? "" : "Work was stopped. "}Edit the request to start a new revision.`
+  const retry = earlier ? "Send the request again." : "The work ended without a change. Send the request again."
   const explanations = {
     outcome_unknown: "A run has no confirmed outcome. Changes to this task are on hold.",
     busy: task.runs.some(run => run.withdrawn) ?
       "Earlier workers have not confirmed they stopped. Branch creation is on hold." : "",
-    stopped: task.phase === "stopped" ? "Work was stopped. Edit the request to start a new revision." : "",
-    no_candidate: task.phase === "failed" && !task.problem ? "The work ended without a change. Send the request again." : "",
+    stopped: task.phase === "stopped" ? stopped : "",
+    no_candidate: task.phase === "failed" && !task.problem ? retry : "",
     proof_failed: "Required evidence failed. Inspect the results and recheck or revise the request.",
     proof_missing: "Required evidence is incomplete. Recheck the missing results.",
     queue_pending: "A follow-up is waiting. Review it in the request editor.",
     already_applied: ""
   }
-  return explanations[task.blocked] ?? (task.blocked || "")
+  return [earlier, explanations[task.blocked] ?? task.blocked].filter(Boolean).join(" ")
 }
 
 const limited = "The check definition changed or the check did not receive every changed file. See the check log."
@@ -1015,13 +1023,18 @@ function taskForView(task) {
 // Installed apps and My view share Studio's own links and read-only task values.
 const viewLinks = { changes: "Show changes", activity: "Show activity", evidence: "Show evidence" }
 
+function missingChange(task, kind) {
+  if (!hasOnlyEarlierChange(task)) return "No sealed change yet."
+  return kind === "evidence" ? "No results for this attempt." : "No new change to review."
+}
+
 function liveLink(kind, inspect) {
   const go = button(viewLinks[kind], event => {
     if (event.isTrusted && !go.disabled && go.isConnected) inspect(kind)
   }, "small", kind === "changes" ? "files" : kind)
   const draw = row => {
     go.disabled = !row || (kind !== "activity" && !row.candidate)
-    go.title = !row ? "Open a task first." : go.disabled ? "No sealed change yet." : ""
+    go.title = !row ? "Open a task first." : go.disabled ? missingChange(row, kind) : ""
   }
   return { go, draw }
 }
@@ -1356,7 +1369,7 @@ function createMyView(article, port, actions, inspect, recap) {
       render.push(live => {
         draw(live)
         if (kind === "activity") return put(detail, phaseName(live))
-        if (!live.candidate) return put(detail, "No sealed change yet.")
+        if (!live.candidate) return put(detail, missingChange(live, kind))
         if (kind === "evidence") return put(detail, reviewResult(live).text)
         const counts = recap(live.candidate.diff)
         put(detail, counts ? `${counted(counts.files, "file")} · +${counts.added} −${counts.removed}` : `Sealed change · r${live.revision}`)
@@ -1947,14 +1960,17 @@ export function createReview(article, port, actions) {
     create.setAttribute("aria-describedby", summary ? `${outcome.firstChild.id} ${actionReason.id}` : actionReason.id)
     message(acknowledgement, summary && task.workersUpdated ? "" : ack)
     renderNote()
-    message(problem, problemText(task))
-    message(blocked, blocker(task))
+    const issue = problemText(task)
+    const reason = blocker(task)
+    message(problem, issue)
+    message(blocked, reason)
     stale.hidden = !flags.stale
-    const stampKey = `${task.id}/${task.revision}/${task.phase}/${task.workersUpdated}/${task.problem}/${task.blocked}/${summary?.text}`
+    const stampKey = JSON.stringify([task.id, task.revision, task.phase, task.workersUpdated,
+      task.problem, task.blocked, reason, summary?.text])
     if (lastStatus !== stampKey && !flags.stale) {
       lastStatus = stampKey
       actions.announce([phaseName(task) + ".", summary ? summary.text + "." : ack && ack + ".",
-        problemText(task), blocker(task)].filter(Boolean).join(" "))
+        issue, reason].filter(Boolean).join(" "))
     }
     renderActivity()
     change.hidden = proofSection.hidden = !task.candidate

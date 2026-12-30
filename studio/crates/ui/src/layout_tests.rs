@@ -543,3 +543,92 @@ fn a_reader_splits_no_request_without_a_proven_follow_up(cx: &mut TestAppContext
     let (_f, cx) = open_reader(cx, followed_up(CapabilityState::Configured, &messages));
     names_request(cx, messages[0], 2);
 }
+
+const EARLIER_CHANGE: &str = "earlier change on record";
+
+/// Revision 2 without a change of its own. Only its seed names the change of an earlier revision.
+fn unchanged(phase: &str, blocked: &str, problem: Option<&str>) -> Row {
+    let mut row = task("a", phase);
+    for (field, value) in [
+        ("revision", 2.into()),
+        ("updated", 2.into()),
+        ("seed", "e".repeat(64).into()),
+        ("stopRequested", (phase == "stopped").into()),
+        ("problem", problem.into()),
+        ("blocked", blocked.into()),
+        ("candidate", Json::Null),
+        ("proofs", Json::Array(vec![])),
+        ("decision", Json::Null),
+    ] {
+        row.row.insert(field.into(), value);
+    }
+    row
+}
+
+/// Opens the task and reads the accessible text of each view that describes its latest attempt.
+fn attempt_views(cx: &mut TestAppContext, row: Row) -> [(&'static str, String); 3] {
+    let (f, cx) = Fixture::mount(cx, host(row, None));
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    let conversation = accessible(cx);
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-block-request").is_some());
+    let personal = accessible(cx);
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Activity, w, cx));
+    let activity = accessible(cx);
+    assert!(activity.contains("Current request · r2"));
+    assert!(f.port.borrow().actions.is_empty());
+    [
+        ("conversation", conversation),
+        ("My view", personal),
+        ("Activity", activity),
+    ]
+}
+
+#[gpui::test]
+fn every_view_of_ended_work_mentions_the_earlier_change(cx: &mut TestAppContext) {
+    // The work list repeats only the first sentence, so the advice must come from the view.
+    let timeout =
+        "The model did not answer in time. Send the request again, or choose another model.";
+    for (row, status) in [
+        (
+            unchanged("failed", "no_candidate", Some("timeout")),
+            timeout,
+        ),
+        // A stop records no problem. The earlier change must not depend on one.
+        (unchanged("stopped", "stopped", None), "Stopped"),
+    ] {
+        for (view, tree) in attempt_views(cx, row) {
+            assert!(tree.contains(status), "{view} lost: {status}");
+            assert!(tree.contains(EARLIER_CHANGE), "{view} of: {status}");
+        }
+    }
+}
+
+#[gpui::test]
+fn no_view_mentions_an_earlier_change_without_a_seed_or_a_known_end(cx: &mut TestAppContext) {
+    // An earlier revision may have sealed nothing, so its number proves no change.
+    let mut unseeded = unchanged("failed", "no_candidate", Some("timeout"));
+    unseeded.row.insert("seed".into(), Json::Null);
+    // Work can stop during its checks, after it sealed a change of its own.
+    let mut sealed = unchanged("stopped", "stopped", None);
+    let current = task("a", "stopped");
+    for field in ["candidate", "proofs"] {
+        sealed.row.insert(field.into(), current.row[field].clone());
+    }
+    for (case, row) in [
+        ("no seed", unseeded),
+        ("current change", sealed),
+        (
+            "unknown outcome",
+            unchanged("unknown", "outcome_unknown", Some("host_lost")),
+        ),
+        ("still working", unchanged("working", "busy", None)),
+    ] {
+        for (view, tree) in attempt_views(cx, row) {
+            assert!(!tree.contains(EARLIER_CHANGE), "{view} with {case}");
+        }
+    }
+}

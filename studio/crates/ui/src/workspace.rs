@@ -774,9 +774,7 @@ impl<P: Port> WorkingPage<P> {
         if let Some(note) = &task.note {
             work = work.child(summary_of_model(note).line_height(px(22.)));
         }
-        if let Some(problem) = review::problem_text(task) {
-            work = work.child(note(problem).text_color(rgb(RED)));
-        }
+        work = work.children(review::task_notices(task));
         if let Some(applied) = &task.applied {
             work = work.child(
                 column()

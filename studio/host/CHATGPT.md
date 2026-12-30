@@ -106,7 +106,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - ChatGPT can read, wait for, follow up and stop this task. It can queue one message for it, and replace or discard that message. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
 - A new chat needs no task name. Its first `task__status` with `{}` shows the task in every state, also after you approved a branch and Studio created it. ChatGPT is then told the name and commit of the branch that Studio created, and that its current Git state is unknown.
-- ChatGPT can say [how many files the change touches](#ask-how-many-files-changed). Only access to one task tells it that.
+- ChatGPT can say [how many files the change touches](#ask-how-many-files-changed). While the current revision has no change, it can name [an earlier one](#ask-what-is-on-record-after-a-failed-follow-up). Only access to one task tells it either.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
 ## What ChatGPT can do
@@ -131,7 +131,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - After `voice-open`, a list of tasks leaves out those whose branch Studio has created. ChatGPT can still read such a task by its name. After `voice-focus`, `task__status` with `{}` always shows the one task.
 - It has no tool that reads the text of a request, a queued message, a diff, a file, a log or your saved view. No tool can ask for a branch, approve one, change your view or change its own access.
-- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. For the last message that left the queue it holds [an id, what happened and a revision number](#ask-what-became-of-a-queued-message). Once Studio has created a branch, it also holds the branch name, which contains words of the request.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed), or the revision number and the counts of [an earlier change](#ask-what-is-on-record-after-a-failed-follow-up). For a queued message it holds only an id and whether the message is held. For the last message that left the queue it holds [an id, what happened and a revision number](#ask-what-became-of-a-queued-message). Once Studio has created a branch, it also holds the branch name, which contains words of the request.
 
 ### Now or after that
 
@@ -198,6 +198,45 @@ With [access to one task](#limit-access-to-one-task), ask “How many files chan
 The counts compare the whole change across all revisions with the starting commit. Studio counts entries in the file list saved with the candidate. The field contains no filenames, paths or code. Open **Changes** in Studio to read the patch and **Evidence** to check the result.
 
 Studio leaves out the counts when there is no finished candidate or its file list is missing or inconsistent. A request naming an older revision also gets no counts. If a queued message started during a wait, ask for the current status again once work finishes. Repository-wide access and agents from `settings.json` never get these counts.
+
+### Ask what is on record after a failed follow-up
+
+A follow-up can fail or be stopped after an earlier revision already made a change. With [access to one task](#limit-access-to-one-task), ask “That failed. What can we build on?” While the current revision has no change of its own, the status and wait tools can return this field.
+
+```json
+{
+  "task": "1f0c2a9b@3",
+  "candidate": null,
+  "priorChange": { "revision": 1, "changedFiles": { "total": 5, "added": 1, "modified": 4, "deleted": 0 } }
+}
+```
+
+Here revision 3 is the current one and has no change. Revision 1 made the change that new work on this task starts from. Its counts compare it with the starting commit. ChatGPT also hears what that means now.
+
+| The current work | What `nextStep` adds |
+|---|---|
+| Failed | This revision has no change, and a new follow-up can build on the earlier one |
+| Failed as `reference_incomplete` | This revision has no change, and you have to [edit the request](#if-the-request-leaves-out-changed-files) |
+| Was stopped | This revision has no confirmed result, and a new attempt can build on the earlier one. A stopped task takes no follow-up, so change the request in Studio |
+| Is starting or running | This revision has no confirmed result. A follow-up would replace this work and can build on the earlier change |
+| Is stopping, or ended in a way that nobody can prove | This revision has no confirmed result, and an earlier change is on record. ChatGPT gets no advice to build on it |
+
+- `priorChange` is a record. It does not say that the earlier change passed its checks, was approved or is in a branch. It says nothing about whether the current work will succeed.
+- Studio reads only the saved list of files for it, not the patch or Git. If Git no longer holds the files themselves, new work can still fail to start from that change.
+- The revision number comes from the saved evidence. Studio never works it out from the current number, and several failed attempts can lie between the two.
+- A missing field does not mean that a change was lost. Studio leaves it out when there was no earlier change, when it cannot confirm one and when the request names an older revision. ChatGPT is told not to guess then.
+- It never appears together with the counts of a current change.
+- Repository-wide access and agents from `settings.json` never get this field. If a follow-up fails there after an earlier change, they hear only that this revision has no change. After `reference_incomplete` they also hear that you have to edit the request.
+
+#### If the request leaves out changed files
+
+A request with [source references](CONTEXT.md#what-a-correction-can-reach) must reference every file of the earlier change. Otherwise the work ends as `reference_incomplete` before a model starts. A follow-up keeps the same references, so ChatGPT is told not to send one and to send you to Studio instead.
+
+1. If a queued message is held, decide about it first. Studio takes no edited request while it is there.
+2. Choose **Edit request** and review the whole request.
+3. Reference every file of the earlier change, or remove every reference. If the earlier change added a file, only removing them all works, because no reference can name that file.
+
+Without references, the model can receive every file that your settings approve. Check that scope before you send the request.
 
 ### Ask for another view
 

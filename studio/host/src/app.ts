@@ -413,7 +413,7 @@ async function assemble(
     kind: "gui", door: "frame", plugin: VOICE_ACTOR, subject: OWNER, session: VOICE_ACTOR, capabilities: []
   }
 
-  const { enact, fileCounts, limits, resolve } = await openEnactment({
+  const { enact, fileCounts, limits, priorChange, resolve } = await openEnactment({
     grant, git, stateDir, evidence, now, onRequest: monitor.request,
     workers: seats.flatMap(({ worker }) => (worker === null ? [] : [worker])),
     baseOf: (repo) => places.find(({ settings: { id } }) => id === repo)?.head ?? null
@@ -682,7 +682,8 @@ async function assemble(
       if (place.head !== base) return "head_moved"
       return voiceSeat(model)?.reason === null ? null : "model_unavailable"
     },
-    frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(), limits, fileCounts, receipts
+    frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(),
+    limits, fileCounts, priorChange, receipts
   })
   undo.push(() => voice.close())
   // Also called when a repository or a model changes, so a connection that says nothing ends as well.

@@ -516,9 +516,7 @@ impl<P: Port> WorkingPage<P> {
                 body = body.child(note("Saving this view will clear the ChatGPT suggestion."));
             }
         }
-        if let Some(problem) = review::problem_text(task) {
-            body = body.child(note(problem).text_color(rgb(RED)));
-        }
+        body = body.children(review::task_notices(task));
         if !order.contains(&Block::Proofs) {
             if task
                 .proofs
@@ -659,6 +657,9 @@ impl<P: Port> WorkingPage<P> {
                             c.added,
                             c.removed
                         ),
+                        None if review::has_only_earlier_change(task) => {
+                            "No new change to review.".into()
+                        }
                         None if task.candidate.is_none() => "No changes yet.".into(),
                         None if self.blob.is_some() => "Loading changes…".into(),
                         None if self.diff.is_none() => {
@@ -670,6 +671,8 @@ impl<P: Port> WorkingPage<P> {
                 }
                 Block::Evidence => section.child(note(if task.candidate.is_some() {
                     review::summary_with_caption(task, no_tests_pinned)
+                } else if review::has_only_earlier_change(task) {
+                    "No results for this attempt.".into()
                 } else {
                     "Results appear when the worker returns a change.".into()
                 })),

@@ -2498,6 +2498,149 @@ test("counts that cannot be read or make no sense are left out, and the status s
   }
 });
 
+test("an earlier change is told only in a focus without a current one, and only when what is known of it makes sense", async () => {
+  const app = await open();
+  app.start();
+  await app.person("start", "task.start", { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await app.idle();
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const focus = row.id;
+  /** Two later turns ended without a change, and the next one would still build on the first. */
+  const failed = taskRow({
+    ...row, revision: 3, updated: 3, seed: CANDIDATE.digest, candidate: null, proofs: [], problem: "worker_failed",
+  });
+
+  type Prior = NonNullable<AttachmentOptions["priorChange"]>;
+  const counts = { added: 1, modified: 2, deleted: 0 };
+  const changedFiles = { total: 3, ...counts };
+  const good = { revision: 1, changedFiles: counts };
+  const read = async (found: TaskRow, priorChange: Prior, changes: Partial<Grant> = {}, args: object = {}): Promise<any> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: found }] }), GRANT);
+    const link = await attach(app, { may: [], focus, ...changes }, { fileCounts: () => counts, priorChange, tasks });
+    return (await link.call("task__status", args)).tasks[0];
+  };
+
+  // The host hands over more than it should, and only the numbers leave.
+  const paths = ["src/private.ts"];
+  const told = await read(failed, () => Object.assign({ ...good, changedFiles: { ...counts, paths } }, { paths }));
+  expect(told).toMatchObject({ task: `${focus}@3`, phase: "failed", candidate: null });
+  expect(told.priorChange).toEqual({ revision: 1, changedFiles });
+  expect(told).not.toHaveProperty("changedFiles");
+
+  const current = await read(taskRow({ ...row, revision: 2, updated: 2, seed: hex("9") }), () => good);
+  expect(current).toMatchObject({ phase: "review", changedFiles });
+  const untold = [
+    current, await read(taskRow({ ...failed, seed: null }), () => good),
+    await read(failed, () => good, {}, { task: `${focus}@1` }),
+    await read(failed, () => good, { may: [...PERMISSIONS], focus: undefined }),
+  ];
+  for (const found of untold) expect(found).not.toHaveProperty("priorChange");
+
+  const problems: readonly Prior[] = [
+    () => null,
+    () => { throw new Error("lost at /private/place"); },
+    // The last two are not earlier than the task.
+    ...[0, -1, 1.5, Number.NaN, 3, 4].map((revision): Prior => () => ({ ...good, revision })),
+    ...[[0, 0], [-1, 2], [0.5, 1]].map(([added = 0, modified = 0]): Prior =>
+      () => ({ revision: 1, changedFiles: { added, modified, deleted: 0 } })),
+    () => JSON.parse('{"revision":"1","changedFiles":{"added":1,"modified":0,"deleted":0}}'),
+    () => JSON.parse('{"revision":1,"changedFiles":{"added":"src/private.ts","modified":1,"deleted":0}}'),
+    () => JSON.parse('{"revision":1}'),
+  ];
+  for (const problem of problems) {
+    const found = await read(failed, problem);
+    expect(found).toMatchObject({ task: `${focus}@3`, phase: "failed", candidate: null });
+    expect(found).not.toHaveProperty("priorChange");
+    // The task still has its seed, so a record that cannot be used is no proof that there is no change.
+    expect(found.nextStep).not.toContain("There is no change.");
+  }
+});
+
+test("references that leave out the earlier change send the person to Edit request, because no message can fix them", async () => {
+  // The first turn makes a change. The host refuses the references of every later one before it asks a model.
+  const { asked, enact, finish } = paced(async (launch, ...rest) => {
+    if (launch.flow === "attempt" && launch.revision > 1) {
+      return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "reference_incomplete" };
+    }
+    return work()(launch, ...rest);
+  });
+  const app = await open(enact);
+  app.start();
+  const isWorkingOn = (attempt: number) => (): boolean =>
+    asked.length === attempt && app.tasks()[0]?.phase === "working";
+  await app.person("start", "task.start", { text: "Report the impact", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(isWorkingOn(1));
+  finish();
+  await app.idle();
+  const focus = app.tasks()[0]?.id ?? "";
+  // The person rewrites the request in Studio and references only one of the two changed files.
+  const path = "test/private.test.js";
+  const text = `Private words [Source ${path}:1 · orchard@${BASE}]`;
+  await app.person("edit", "task.revise", { text, route: "opus" }, { task: focus, revision: 1 });
+  await until(isWorkingOn(2));
+
+  const task = `${focus}@2`;
+  const changedFiles = { added: 0, modified: 2, deleted: 0 };
+  const priorChange = () => Object.assign({ revision: 1, changedFiles }, { paths: [path] });
+  const may: Grant["may"] = ["followup", "revise", "queue", "unqueue", "stop"];
+  const link = await attach(app, { may, focus }, { priorChange });
+  const accepted = { outcome: "accepted", task };
+  expect(await link.call("task__queue", { key: "queue-0001", task, text: "Private words" })).toEqual(accepted);
+  finish();
+  await app.idle();
+
+  const none = "This revision has no change. The problem says why.";
+  const record = "An earlier change is on record for revision 1.";
+  const edit = "The earlier change touches files that the request does not reference, and no message can change that. Tell " +
+    "the person to choose Edit request in Studio and review the full request and its scope. They can reference every file " +
+    "of the earlier change or remove every reference. A file that the earlier change added cannot be referenced, so then " +
+    "only removing them all works. Without references the model can receive all approved source, so leave that choice to " +
+    "the person. Do not send a message or start another attempt for this.";
+  const waiting = await link.call("task__wait", { task });
+  expect(await link.call("task__status")).toEqual(waiting);
+  const [stuck] = waiting.tasks;
+  expect(stuck).toMatchObject({
+    task, phase: "failed", blocked: "no_candidate", problem: "reference_incomplete", candidate: null, queued: { held: true },
+    priorChange: { revision: 1, changedFiles: { total: 2, ...changedFiles } },
+    nextStep: `${none} ${record} ${edit} That edit is possible only once the queued message is gone. ${HELD}`,
+  });
+
+  // Once the message is gone, the same advice stands alone. No permission turns it into another attempt.
+  expect(await link.call("task__unqueue", { key: "unqueue-01", task, ticket: stuck.queued.id })).toEqual(accepted);
+  const heard: unknown[] = [waiting];
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const read = async (changes: Partial<Grant>, state: Partial<Task> = {}): Promise<string> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...state }) }] }), GRANT);
+    const answer = await (await attach(app, changes, { priorChange, tasks })).call("task__status", { task });
+    heard.push(answer);
+    return answer.tasks[0].nextStep;
+  };
+  const callers: ReadonlyArray<Grant["may"]> = [[], ["followup"], ["revise"], may, [...PERMISSIONS]];
+  for (const allowed of callers) {
+    expect(await read({ may: allowed, focus })).toBe(`${none} ${record} ${edit}`);
+    // Wider access has no record of the earlier change and needs the same edit.
+    expect(await read({ may: allowed })).toBe(`${none} ${edit}`);
+  }
+  expect(edit).not.toMatch(/task__|follow-up|can build on it/);
+
+  // Every other failure keeps its advice, and work that nobody can prove still gets none.
+  expect(await read({ may, focus }, { problem: "worker_failed" }))
+    .toBe(`${none} ${record} A new follow-up can build on it. Call task__followup to say what to correct.`);
+  const runs: Task["runs"] = [{
+    id: "run-1", flow: "attempt", revision: 2, candidate: null, ref: null, status: "unknown", withdrawn: false, at: NOW,
+  }];
+  expect(await read({ may, focus }, { runs })).toBe(
+    "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio. This revision has no " +
+    `confirmed result. ${record}`,
+  );
+
+  // Nothing ran again by itself, and neither a path nor any words of the person left.
+  expect(app.flows).toEqual(["attempt", "check", "attempt"]);
+  for (const secret of [path, "Private words"]) expect(JSON.stringify(heard)).not.toContain(secret);
+});
+
 test("the default check of a real host is reported as a scan and not as a test run", async () => {
   const { base, project, root } = makeProject();
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
