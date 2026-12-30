@@ -807,6 +807,23 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-actions { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line) }
 .sheet-body input { width: 100% }
 .sheet-body .prose { max-height: 28dvh; overflow: auto; padding: 12px; background: var(--wash); border-radius: 6px }
+dialog:has(.request-scroll) { scrollbar-gutter: stable }
+.sheet-body:has(> .request-scroll) {
+  grid-template-columns: minmax(0, 1fr);
+  padding-block: 14px;
+  gap: 11px;
+}
+.request-scroll { gap: 0 4px; margin-bottom: -5px }
+.request-scroll .meta { flex-basis: 7em }
+.request-scroll + .prose { max-height: max(6em, 28dvh); overflow-wrap: anywhere }
+/* On a crowded sheet, let the evidence appear before the approval actions. */
+.sheet-body:has(> .request-scroll) + .sheet-actions { position: static }
+@media (min-width: 360px) and (max-width: 760px) {
+  .sheet-body:has(> .request-scroll) > .facts {
+    grid-template-columns: 88px minmax(0, 1fr);
+    column-gap: 12px;
+  }
+}
 .sheet-body section + section { padding-top: 16px; border-top: 1px solid var(--line) }
 .drawer { height: 100dvh; max-height: 100dvh; margin: 0; width: min(360px, 94vw); border-radius: 0; border: 0 }
 .drawer[open] { display: flex; flex-direction: column }

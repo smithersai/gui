@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { Chrome, type Tab } from "../../host/test/support/chrome.ts";
 import { branches, launch, makePlace } from "../../host/test/support/hosts.ts";
-import { git } from "../../host/test/support/scripted.ts";
+import { git, Peer } from "../../host/test/support/scripted.ts";
 
 async function pair(tab: Tab, token: string) {
   await tab.click("Connect host");
@@ -179,6 +179,102 @@ test("open only committed source, reference one line, and close the view when th
     await tab.shows("The source is no longer current.");
     expect(await tab.read<boolean>(`document.querySelector(".source-inspector").hidden`)).toBe(true);
     expect(await tab.read<string>(`document.querySelector("#request").value`)).toBe(correction);
+    expect(branches(place.project)).toEqual(["main"]);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
+const decisionText = 'document.querySelector("dialog[open] .prose")';
+
+async function reviewed(tab: Tab, revision: number) {
+  await tab.until(`r${revision} is ready for review`, `
+    document.querySelector("article .stamp")?.textContent === "r${revision}" &&
+    document.querySelector("article .status")?.dataset.phase === "review" &&
+    document.querySelector(".next .primary")?.disabled === false
+  `);
+}
+
+async function press(tab: Tab, key: string, windowsVirtualKeyCode: number) {
+  for (const type of ["keyDown", "keyUp"]) {
+    await tab.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
+  }
+}
+
+// What the open decision shows of its request once painted. A line counts as
+// seen only when nothing clips or covers it. This never scrolls or focuses.
+const decisionShown = (tab: Tab) => tab.read<{ below: number }>(`(async () => {
+  for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame)
+  const box = ${decisionText}
+  const range = document.createRange()
+  range.selectNodeContents(box)
+  const lines = [...range.getClientRects()]
+  const seen = ({ left, top, height }) => box.contains(document.elementFromPoint(left + 1, top + height / 2))
+  return {
+    text: box.textContent, overflows: box.scrollHeight > box.clientHeight,
+    below: box.scrollHeight - box.clientHeight - box.scrollTop,
+    first: seen(lines[0]), last: seen(lines.at(-1)),
+    onAction: Boolean(document.activeElement.closest(".sheet-actions"))
+  }
+})()`);
+
+async function opensAtNewestWords(tab: Tab, text: string) {
+  await tab.click("Review decision…");
+  const shown = await decisionShown(tab);
+  expect(shown).toMatchObject({ text, overflows: true, first: false, last: true, onAction: false });
+  expect(Math.abs(shown.below)).toBeLessThanOrEqual(1);
+}
+
+test("a branch decision opens at the newest follow-up and stays where the person reads", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url, { width: 1280, height: 820 });
+    await pair(tab, host.tokens.web);
+    // The person typed the host's separator, so it is part of their own words.
+    const rules = Array.from({ length: 16 }, (_, i) => `Rule ${i + 1}. Leave working code alone.`).join("\n");
+    const first = `Don't edit tests.\n\nFollow-up:\nI typed this heading.\n${rules}\nappend src/slug.ts export const first = 1`;
+    const next = "Now add a regression.\nappend src/slug.ts export const second = 2\nRun it before you finish.";
+    const full = `${first}\n\nFollow-up:\n${next}`;
+    await tab.type("#request", first);
+    await tab.click("Start");
+    await reviewed(tab, 1);
+    await tab.type("#followup", next);
+    await tab.click("Send follow-up");
+    await reviewed(tab, 2);
+    await tab.click("Create branch…");
+    await opensAtNewestWords(tab, full);
+
+    // The keyboard alone reaches the request and reads it from the start.
+    const focused = `document.activeElement === ${decisionText}`;
+    for (let i = 0; i < 6 && !(await tab.read<boolean>(focused)); i++) await press(tab, "Tab", 9);
+    expect(await tab.read<boolean>(focused)).toBe(true);
+    await press(tab, "Home", 36);
+    await tab.until("the request is back at its start", `${decisionText}.scrollTop === 0`);
+
+    // Other work redraws the page behind the decision, and approval arms.
+    await peer.start("append src/other.ts export const elsewhere = 3", place.base);
+    await tab.until("other work is ready and this decision can be approved", `
+      document.querySelector('.task-link[data-phase="review"]') &&
+      document.querySelector("dialog[open] .primary")?.disabled === false
+    `);
+    expect(await decisionShown(tab)).toMatchObject({ text: full, first: true, last: false, onAction: false });
+    await tab.click("Cancel");
+
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 });
+    await tab.until("mobile navigation", `document.querySelector(".rail").hidden`);
+    await opensAtNewestWords(tab, full);
+    expect(await tab.read<boolean>("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
+    await tab.click("Cancel");
+    expect(await tab.read<boolean>(`!document.querySelector("dialog[open]")`)).toBe(true);
+    expect(peer.tasks().find(({ text }) => text === full)?.phase).toBe("deciding");
     expect(branches(place.project)).toEqual(["main"]);
     expect(tab.problems).toEqual([]);
   } finally {

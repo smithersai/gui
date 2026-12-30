@@ -686,6 +686,56 @@ function patchScroll(viewport, tools) {
   }
 }
 
+// Navigate the literal request without assuming where any revision begins.
+function requestScroll(request, sheetId, signal) {
+  request.id = `${sheetId}-request`
+  request.setAttribute("role", "region")
+  request.setAttribute("aria-label", "Full request")
+  const position = node("span", "meta grow")
+  position.id = `${request.id}-position`
+  position.setAttribute("aria-live", "polite")
+  request.setAttribute("aria-describedby", position.id)
+  const start = button("Start", () => { request.scrollTop = 0 }, "quiet small", "up")
+  const end = button("End", () => { request.scrollTop = request.scrollHeight }, "quiet small", "down")
+  for (const control of [start, end]) {
+    control.setAttribute("aria-label", `${control.lastChild.textContent} of request`)
+    control.setAttribute("aria-controls", request.id)
+  }
+  const controls = node("div", "row request-scroll", position, start, end)
+  controls.hidden = true
+  request.before(controls)
+
+  function describe() {
+    if (controls.hidden) return
+    const below = request.scrollHeight - request.clientHeight - request.scrollTop > 1
+    put(position, request.scrollTop <= 0 ? "More text below" :
+      below ? "More above and below" : "Earlier text above")
+  }
+
+  // Position once. Subsequent measurements must leave the reader in control.
+  let firstOverflow = true
+  function measure() {
+    controls.hidden = request.scrollHeight <= request.clientHeight
+    if (controls.hidden) {
+      request.removeAttribute("tabindex")
+      put(position, "")
+      return
+    }
+    request.tabIndex = 0
+    if (firstOverflow) {
+      firstOverflow = false
+      request.scrollTop = request.scrollHeight
+    }
+    describe()
+  }
+
+  const sizes = new ResizeObserver(measure)
+  sizes.observe(request)
+  signal.addEventListener("abort", () => sizes.disconnect(), { once: true })
+  request.addEventListener("scroll", describe, { signal })
+  measure()
+}
+
 // A confirmation owns its listeners and its activation history. A press is
 // dispatched synchronously from a trusted event while the exact row is current.
 function confirmation(root, task, repo, valid, press) {
@@ -701,6 +751,8 @@ function confirmation(root, task, repo, valid, press) {
     lifetime.abort()
   })
   const { dialog, body, actions, close } = modal
+  const request = node("div", "prose")
+  request.textContent = task.text
   const guard = node("p", "meta")
   guard.setAttribute("role", "status")
   const approve = button("Create local branch", activate, "primary", "branch")
@@ -718,7 +770,7 @@ function confirmation(root, task, repo, valid, press) {
       ["Branch", task.branch], ["Repository", `${repo.name} · ${repo.where}`], ["Revision", `r${task.revision}`],
       ["Requested by", decision.by]
     ]),
-    node("div", "prose", task.text),
+    request,
     node("p", "", evidenceText(task)),
     exact,
     guard
@@ -823,6 +875,7 @@ function confirmation(root, task, repo, valid, press) {
   listen(window, "pageshow", reset)
   listen(document, "visibilitychange", reset)
   reset()
+  if (task.revision > 1) requestScroll(request, modal.heading.id, signal)
   return { close, valid, dialog }
 }
 
