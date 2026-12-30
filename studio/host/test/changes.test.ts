@@ -224,7 +224,7 @@ test("random line edits in any order match a direct construction", async () => {
         const last = !closed && at === rows.length
         if (random(4) !== 0) expected.push(...taken)
         else {
-          const next = Array.from({ length: last ? 1 : random(4) }, () => `🧵${random(9)}`)
+          const next = Array.from({ length: last ? 1 + random(3) : random(4) }, () => `🧵${random(9)}`)
           expected.push(...next)
           pairs.splice(random(pairs.length + 1), 0, [taken.join("\n"), next.join("\n")])
         }
@@ -569,4 +569,93 @@ test("an earlier change outside the scope, or one that does not fit the checkout
   }
   await writeFile(join(at.workspace.checkout, "src/new.ts"), "mine\n")
   expect(await refusal(async () => SourceChange.open({ ...scope, earlier: await earlierWith(EARLIER) }))).toBe("unsafe_file")
+})
+
+const whole = (content: string): Part => ({ path: "a.ts", kind: "replace", content })
+const swap = (before: string, after: string): Part => ({ path: "a.ts", kind: "edit", pairs: [[before, after]] })
+
+/** What a part makes of a file that an earlier change may have left in another state than the starting commit. */
+async function rewritten(start: string, current: string, part: Part): Promise<string> {
+  const at = await checkoutWith({ "a.ts": start, "b.ts": "b\n" })
+  const earlier = current === start ? undefined : await earlierWith({ "a.ts": ["modified", current] })
+  const change = await SourceChange.open({ ...at, request: "r", files: ["a.ts", "b.ts"], create: [], earlier })
+  // The other file keeps the plan alive when this one gets its starting bytes back.
+  const other: Part = { path: "b.ts", kind: "replace", content: "B\n" }
+  const plan = change.plan(replyTo(change.prompt, [part, other]))
+  expect((await change.apply(plan)).kind).toBe("applied")
+  const text = (await readFile(join(at.workspace.checkout, "a.ts"))).toString()
+  expect(plan.files.some(({ path }) => path === "a.ts")).toBe(text !== start)
+  return text
+}
+
+test("new lines take the line breaks of the file, and its end stays as it was", async () => {
+  const cases: Array<[text: string, part: Part, after: string]> = [
+    // An open last line has no break of its own to copy.
+    ["a\r\nb", swap("b", "b\nc"), "a\r\nb\r\nc"],
+    ["a\r\nb\r\nc", swap("b\nc", "x\ny\nz"), "a\r\nx\r\ny\r\nz"],
+    ["a\nb", swap("b", "b\nc"), "a\nb\nc"],
+    ["b", swap("b", "b\nc"), "b\nc"],
+    // With both kinds in one file, the nearest line decides.
+    ["\ufeffa\r\nb\nc", swap("c", "c\nd"), "\ufeffa\r\nb\nc\nd"],
+    ["a\nb\r\nc", swap("c", "c\nd"), "a\nb\r\nc\r\nd"],
+    ["a\nb\r\nc\n", swap("b", "x\ny"), "a\nx\r\ny\r\nc\n"],
+    // A blank line after an open last line is the way to ask for the missing break.
+    ["a\r\nb", swap("b", "b\n\n"), "a\r\nb\r\n"],
+    ["a\r\nb", swap("b", ""), "a\r\n"],
+    // A whole file has one kind of line break and ends like the file that it replaces.
+    ["a\r\nb", whole("x\ny\n"), "x\r\ny"],
+    ["a\nb", whole("x\n\n\n"), "x"],
+    ["a\r\nb\r\n", whole("x\ny"), "x\r\ny\r\n"],
+    ["a\nb\r\nc\n", whole("x\ny\n"), "x\r\ny\r\n"],
+    ["a\n\n\n", whole("a\n"), "a\n"],
+    ["a", whole(""), ""],
+    // The prompt shows the byte order mark, and a model may copy it or leave it out.
+    ["\ufeffa\r\n", whole("x\ny\n"), "\ufeffx\r\ny\r\n"],
+    ["\ufeffa\r\n", whole("\ufeffx\ny\n"), "\ufeffx\r\ny\r\n"],
+    ["\ufeffa\r\nb", whole(""), "\ufeff"],
+    // A file that starts empty has no style.
+    ["", whole("x\ny"), "x\ny\n"],
+    ["\ufeff", whole("x"), "\ufeffx\n"]
+  ]
+  for (const [text, part, after] of cases) {
+    expect([text, part, await rewritten(text, text, part)]).toEqual([text, part, after])
+  }
+})
+
+test("a later turn still knows the style and the bytes of the starting commit", async () => {
+  const cases: Array<[start: string, current: string, part: Part, after: string]> = [
+    // An emptied file and a single open line do not show the line breaks any more.
+    ["a\r\nb\r\n", "", whole("x\ny\n"), "x\r\ny\r\n"],
+    ["\ufeffa\r\nb", "\ufeff", whole("x\ny\n"), "\ufeffx\r\ny"],
+    ["a\nb\n", "", whole("x\ny\n"), "x\ny\n"],
+    ["a\r\nb", "b", swap("b", "b\nc"), "b\r\nc"],
+    ["a\r\nb", "x", whole("x\ny\n"), "x\r\ny"],
+    // All starting lines are back, and so are the starting bytes.
+    ["a\nb", "x\n", whole("a\nb\n"), "a\nb"],
+    ["\ufeffa\r\nb", "\ufeff", whole("\ufeffa\nb\n"), "\ufeffa\r\nb"],
+    ["a\r\nb\nc", "x\r\n", whole("a\nb\nc\n"), "a\r\nb\nc"],
+    ["a\r\n\n\n", "x\r\n", whole("a\n\n\n"), "a\r\n\n\n"],
+    ["a\nb", "a\nb\n", whole("a\nb\n"), "a\nb"],
+    ["a\nb\r\nc\n", "x\r\nb\r\nc\r\n", swap("x", "a"), "a\nb\r\nc\n"],
+    ["a\r\nb\nc\n", "a\r\nz\n", swap("z", "b\nc"), "a\r\nb\nc\n"],
+    ["a", "a\nb", swap("b", ""), "a"],
+    ["a\nb", "a\n", swap("a", "a\nb"), "a\nb"],
+    // An earlier turn added the last break, and this reply says nothing about the last line.
+    ["a\nb", "x\nb\n", swap("x", "a"), "a\nb\n"],
+    ["a\nb", "a\nb\n", swap("b", "c"), "a\nc\n"]
+  ]
+  for (const [start, current, part, after] of cases) {
+    expect([start, current, part, await rewritten(start, current, part)]).toEqual([start, current, part, after])
+  }
+})
+
+test("an exact copy of the current file is no change, whatever its line breaks are", async () => {
+  const cases: Array<[start: string, current: string, copy: string]> = [
+    ["a\nb", "a\nb", "a\nb\n"],
+    ["\ufeffa\r\nb\n\n", "\ufeffa\r\nb\n\n", "\ufeffa\nb\n\n"],
+    ["z\n", "a\r\nb\n\n", "a\nb\n\n"]
+  ]
+  for (const [start, current, copy] of cases) {
+    expect([start, current, await refusal(() => rewritten(start, current, whole(copy)))]).toEqual([start, current, "no_change"])
+  }
 })

@@ -13,7 +13,10 @@ import { type Part, replyTo } from "./support/reply.ts"
 const TASKS = 10
 const TURNS = 40
 
-/** A file as its rows and the way they are written. It always has a row, and the last one is never blank. */
+/**
+ * A file as its rows and the way they are written. The last row is never blank. No turn changes the way, not even
+ * one that leaves no row, so the next rows of an emptied file are written as those of the starting commit.
+ */
 interface Text {
   readonly bom: string
   readonly eol: string
@@ -35,6 +38,7 @@ const BASE: Tree = new Map<string, Text>([
   ["src/plain.ts", { bom: "", eol: "\n", closed: true, rows: rowsOf("plain") }],
   ["src/windows.ts", { bom: "\ufeff", eol: "\r\n", closed: true, rows: rowsOf("windows") }],
   ["src/open.ts", { bom: "", eol: "\n", closed: false, rows: rowsOf("open") }],
+  ["src/legacy.ts", { bom: "\ufeff", eol: "\r\n", closed: false, rows: rowsOf("legacy") }],
   [DOC, { bom: "", eol: "\n", closed: true, rows: rowsOf("doc") }]
 ])
 /** One new file is approved by name and the other by its folder. */
@@ -42,7 +46,7 @@ const NEW = ["docs/new.md", "src/new.ts"]
 const GRANT = { files: [...BASE.keys()], create: ["docs/new.md"], createIn: ["src/"] }
 
 const textsOf = (tree: Tree): Texts => Object.fromEntries(
-  [...tree].map(([path, { bom, closed, eol, rows }]) => [path, bom + rows.join(eol) + (closed ? eol : "")]))
+  [...tree].map(([path, { bom, closed, eol, rows }]) => [path, bom + rows.join(eol) + (closed && rows.length > 0 ? eol : "")]))
 const START = textsOf(BASE)
 
 /** What Git would list for these files, compared with the starting commit. */
@@ -130,21 +134,25 @@ function passageEnd(rows: readonly string[], at: number, size: number): number |
   return undefined
 }
 
-/** Creates a file, or rewrites it, takes it back or edits several places of it. */
+/** Creates a file, or rewrites it, takes it back, empties it or edits several places of it. */
 function revise(path: string, now: Text | undefined, random: Random): { part: Part; text: Text } {
   const start = BASE.get(path)?.rows ?? []
   if (now === undefined) {
     const rows = [...someRows(random, start), fresh(random)]
     return { part: { path, kind: "create", content: lines(rows) }, text: { bom: "", eol: "\n", closed: true, rows } }
   }
-  const move = random(6)
-  if (move === 0) {
-    const rows = [...now.rows.slice(0, random(now.rows.length + 1)), ...someRows(random, start), fresh(random)]
-    // A file that is sent as a whole always ends in a line break, also when it had none.
-    return { part: { path, kind: "replace", content: lines(rows) }, text: { ...now, closed: true, rows } }
+  /** Sends all rows at once, as a whole file or as one edit. An empty file has no row that an edit could quote. */
+  const sendAll = (rows: readonly string[], asEdit: boolean): { part: Part; text: Text } => {
+    const text = { ...now, rows }
+    if (asEdit && now.rows.length > 0) return { part: { path, kind: "edit", pairs: [[lines(now.rows), lines(rows)]] }, text }
+    // The prompt shows the byte order mark, so a model may copy it.
+    return { part: { path, kind: "replace", content: (random(2) === 0 ? now.bom : "") + lines(rows) }, text }
   }
-  if (move === 1 && start.length > 0) {
-    return { part: { path, kind: "edit", pairs: [[lines(now.rows), lines(start)]] }, text: { ...now, rows: start } }
+  const move = random(now.rows.length === 0 ? 2 : 8)
+  if (move === 1 && start.length > 0) return sendAll(start, random(2) === 0)
+  if (move === 2) return sendAll([], random(2) === 0)
+  if (move === 0 || now.rows.length === 0) {
+    return sendAll([...now.rows.slice(0, random(now.rows.length + 1)), ...someRows(random, start), fresh(random)], false)
   }
 
   const rows: string[] = []
@@ -213,6 +221,7 @@ test("many random turns never lose, double or move a line", async () => {
         if (earlier.files.some(({ path }) => !touched.includes(path))) seen.add("left out and kept")
         if (earlier.files.some(({ path }) => after[path] === START[path])) seen.add("taken back")
         if (parts.some(({ kind, path }) => kind !== "create" && NEW.includes(path))) seen.add("new file changed again")
+        if (parts.some(({ path }) => BASE.has(path) && tree.get(path)?.rows.length === 0)) seen.add("emptied and filled again")
         // The host removes the finished files as soon as they were read.
         await rm(earlier.folder, { recursive: true, force: true })
       }
@@ -226,7 +235,9 @@ test("many random turns never lose, double or move a line", async () => {
       earlier = { folder: checkout, files }
     }
   }
-  expect([...seen].sort()).toEqual(["left out and kept", "new file changed again", "nothing new", "taken back"])
+  expect([...seen].sort()).toEqual([
+    "emptied and filled again", "left out and kept", "new file changed again", "nothing new", "taken back"
+  ])
 }, 60_000)
 
 // Turns that a person would recognise
@@ -259,6 +270,30 @@ test("a person can take back one place, then a file, and never loses the rest", 
   expect(await refusal(() => change.plan(undo))).toBe("no_change")
   const third = await finish([{ path: "docs/new.md", kind: "create", content: "new\n" }], second)
   expect(await onDisk(third.folder)).toEqual({ ...kept, "docs/new.md": "new\n" })
+})
+
+test("files that were emptied, filled and extended keep their style, and taking them back gives the starting bytes", async () => {
+  const whole = (path: string, content: string): Part => ({ path, kind: "replace", content })
+  const [windows, legacy, added] = ["src/windows.ts", "src/legacy.ts", "src/new.ts"] as const
+  const startOf = (path: string): string => lines(BASE.get(path)?.rows ?? [])
+
+  const emptied = await finish([whole(windows, ""), whole(legacy, ""), { path: added, kind: "create", content: "one\ntwo\n" }])
+  expect(await onDisk(emptied.folder)).toEqual({ ...START, [windows]: "\ufeff", [legacy]: "\ufeff", [added]: "one\ntwo\n" })
+
+  const filled = await finish([whole(windows, "x\ny\n"), whole(legacy, "x\ny\n"), whole(added, "")], emptied)
+  expect(await onDisk(filled.folder)).toEqual({ ...START, [windows]: "\ufeffx\r\ny\r\n", [legacy]: "\ufeffx\r\ny", [added]: "" })
+
+  const extended = await finish([edit(windows, ["y", "y\nz"]), edit(legacy, ["y", "y\nz"]), whole(added, "1\n2\n")], filled)
+  const now = { [windows]: "\ufeffx\r\ny\r\nz\r\n", [legacy]: "\ufeffx\r\ny\r\nz", [added]: "1\n2\n" }
+  expect(await onDisk(extended.folder)).toEqual({ ...START, ...now })
+
+  // One file comes back as a whole and the other through an edit. Only the new file is left of the change.
+  const back = await finish([whole(windows, startOf(windows)), edit(legacy, ["x\ny\nz", startOf(legacy)])], extended)
+  expect(back.files).toEqual([{ path: added, change: "added" }])
+  expect(await onDisk(back.folder)).toEqual({ ...START, [added]: "1\n2\n" })
+  // The file without a last line break also comes back when it is sent as a whole.
+  const legacyBack = await finish([whole(legacy, startOf(legacy))], extended)
+  expect(await onDisk(legacyBack.folder)).toEqual({ ...START, ...now, [legacy]: START[legacy] ?? "" })
 })
 
 test("a turn that does not fit its approval or its base is refused and costs nothing", async () => {

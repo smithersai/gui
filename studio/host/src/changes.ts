@@ -38,6 +38,11 @@
  * the plan always holds the whole change from it. What a reply leaves out of the earlier change stays in the
  * plan byte for byte. A file that gets its starting text back is no longer part of it.
  *
+ * A reply holds lines and cannot show how they end, so every file keeps its byte order mark, its kind of line break
+ * and its last line with or without one. A text that no longer shows its style, such as an emptied file, takes that
+ * of the starting commit. A file that gets all of its starting lines back gets its starting bytes back. Only an edit
+ * that puts a blank line after an open last line adds the missing break.
+ *
  * Rules for the host
  * - Keep every other writer out of the checkout from open until seal. All checks run again just
  *   before the first write, and they cannot stop a writer that acts after them.
@@ -346,10 +351,14 @@ export class SourceChange {
     if (edit.kind === "create") {
       const named = isWithin(path, this.#createIn) && isSourcePath(path) && source === undefined
       if (!this.#create.has(path) && !named) throw new ChangeError("out_of_scope")
-      return wholeFile(edit.lines, "")
+      return wholeFile(edit.lines, "", "")
     }
     if (source === undefined) throw new ChangeError("out_of_scope")
-    const text = edit.kind === "replace" ? wholeFile(edit.lines, source.text) : replaceLines(source.text, edit.pairs)
+    // A file that the earlier change created has no starting text, so only its own text shows its style.
+    const start = this.#start.get(path)?.text ?? source.text
+    const text = edit.kind === "replace"
+      ? wholeFile(edit.lines, source.text, start)
+      : replaceLines(source.text, edit.pairs, start)
     if (text === source.text) throw new ChangeError("no_change")
     return text
   }
@@ -463,19 +472,53 @@ function planWrite(path: string, source: Source | null, text: string): Write {
   return { file: Object.freeze(file), content, mode: source?.mode ?? CREATED_MODE }
 }
 
-/** One line break at the end, in the style of the file that this text replaces. */
-function wholeFile(lines: readonly string[], former: string): string {
-  const last = lines.findLastIndex((line) => line.trim() !== "")
-  const mark = former.startsWith(BYTE_ORDER) ? BYTE_ORDER : ""
-  const end = former.includes("\r\n") ? "\r\n" : "\n"
-  return mark + lines.slice(0, last + 1).map((line) => line + end).join("")
+function markOf(text: string): string {
+  return text.startsWith(BYTE_ORDER) ? BYTE_ORDER : ""
 }
 
-/** Matches every old part against the starting file, so the order of the pairs has no effect. */
-function replaceLines(text: string, pairs: readonly Pair[]): string {
-  const mark = text.startsWith(BYTE_ORDER) ? BYTE_ORDER : ""
+/** The lines without their breaks and without the byte order mark. A break at the end does not start another line. */
+function linesOf(text: string): string[] {
+  const lines = text.slice(markOf(text).length).split(/\r?\n/)
+  if (lines.at(-1) === "") lines.pop()
+  return lines
+}
+
+/** One CRLF makes the whole text CRLF. An empty text and a single open line show no line break at all. */
+function breakOf(text: string): string | undefined {
+  if (text.includes("\r\n")) return "\r\n"
+  return text.includes("\n") ? "\n" : undefined
+}
+
+function isEqual(one: readonly string[], two: readonly string[]): boolean {
+  return one.length === two.length && one.every((line, at) => line === two[at])
+}
+
+/** True when the lines give the whole text again. Blank lines may follow, because models leave some before a marker. */
+function isCopy(lines: readonly string[], text: string): boolean {
+  const own = linesOf(text)
+  return isEqual(own, lines.slice(0, own.length)) && lines.slice(own.length).every((line) => line.trim() === "")
+}
+
+/** Writes the lines in the style of the former text. What that text does not show comes from the starting text. */
+function wholeFile(lines: readonly string[], former: string, start: string): string {
+  const mark = markOf(former)
+  const [first = "", ...rest] = lines
+  // The prompt shows the byte order mark, so an exact copy repeats it.
+  const sent = mark !== "" && first.startsWith(mark) ? [first.slice(mark.length), ...rest] : lines
+  const copied = [start, former].find((text) => isCopy(sent, text))
+  if (copied !== undefined) return copied
+  const last = sent.findLastIndex((line) => line.trim() !== "")
+  const end = breakOf(former) ?? breakOf(start) ?? "\n"
+  const model = [former, start].find((text) => linesOf(text).length > 0)
+  const closed = model === undefined || model.endsWith("\n")
+  return mark + sent.slice(0, last + 1).join(end) + (closed && last !== -1 ? end : "")
+}
+
+/** Matches every old part against the text that the model read, so the order of the pairs has no effect. */
+function replaceLines(text: string, pairs: readonly Pair[], start: string): string {
+  const mark = markOf(text)
   const lines = text.slice(mark.length).match(/[^\n]*\n|[^\n]+$/g) ?? []
-  const bare = lines.map((line) => line.replace(/\r?\n$/, ""))
+  const bare = linesOf(text)
   const places = pairs.map(({ after, before }) => {
     const found = bare.flatMap((_, at) => before.every((line, index) => bare[at + index] === line) ? [at] : [])
     const [at] = found
@@ -486,13 +529,20 @@ function replaceLines(text: string, pairs: readonly Pair[]): string {
   let from = 0
   for (const { after, at, end } of places.sort((a, b) => a.at - b.at)) {
     if (at < from) throw badReply("overlapping changes")
-    const [ending = "\n"] = /\r?\n$/.exec(lines[at] ?? "") ?? []
+    // An open last line shows no break, so the line above it does. A single open line leaves that to the starting text.
+    const ending = breakOf(lines[at] ?? "") ?? breakOf(lines[at - 1] ?? "") ?? breakOf(start) ?? "\n"
     // A file without a final line break stays without one.
     const closed = /\n$/.test(lines[end - 1] ?? "")
     result += lines.slice(from, at).join("") + after.join(ending) + (closed && after.length > 0 ? ending : "")
     from = end
   }
-  return result + lines.slice(from).join("")
+  result += lines.slice(from).join("")
+  const goal = linesOf(start)
+  // Without this check no edit could add a missing last break, because the lines stay the same.
+  const returns = !isEqual(bare, goal) && isEqual(linesOf(result), goal)
+  // An earlier turn can have added that break. It stays unless these pairs reach the last line.
+  const endFits = from === lines.length || text.endsWith("\n") === start.endsWith("\n")
+  return returns && endFits ? start : result
 }
 
 interface Pair {
