@@ -8,6 +8,7 @@ import { GitError } from "../src/git.ts"
 import { CONFIRMATIONS, type Settings } from "../src/settings.ts"
 import { StoreError } from "../src/store.ts"
 import { WorkerError } from "../src/worker.ts"
+import { writeProgram } from "./support/program.ts"
 import {
   build, fingerprint, git, judge, makeProject, makeSettings, Peer, PRIVATE, type Scripted, scripted
 } from "./support/scripted.ts"
@@ -293,7 +294,7 @@ const HEALTHY: Plan = {
 }
 
 /** Lists each call beside itself, answers every prompt with one new file and never opens a connection. */
-const CLIENT = `#!${process.execPath}
+const CLIENT = `
 import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 const here = import.meta.dir
@@ -309,7 +310,7 @@ if (args[0] === "debug") {
   writeFileSync(cache + ".new", JSON.stringify(file))
   renameSync(cache + ".new", cache)
   process.stdout.write(JSON.stringify({ models: plan.models }))
-  if (plan.vanishes) rmSync(import.meta.path)
+  if (plan.vanishes) rmSync(join(here, "codex"))
 }
 if (args[0] === "exec") {
   const { replyTo } = await import(${JSON.stringify(join(import.meta.dir, "support/reply.ts"))})
@@ -332,7 +333,7 @@ if (args[0] === "exec") {
 async function codexDesk() {
   const model = (root: string, id: string, family: string, slug: string, effort: string, more: object = {}) => ({
     id, name: id, role: "build", family, model: slug, effort, account: "Fixture",
-    client: { kind: "codex-chatgpt", program: join(root, id, "codex.mjs"), profile: join(root, id, "profile") },
+    client: { kind: "codex-chatgpt", program: join(root, id, "codex"), profile: join(root, id, "profile") },
     confirmed: [...CONFIRMATIONS["codex-chatgpt"]], ...more
   })
   const f = await desk(({ repositories: [orchard] }) => {
@@ -350,8 +351,7 @@ async function codexDesk() {
   /** Puts a working client in place, changes what is asked for and forgets its earlier calls. */
   const install = (id: string, plan: Partial<Plan> = {}): void => {
     mkdirSync(at(id, "profile"), { recursive: true, mode: 0o700 })
-    writeFileSync(at(id, "codex.mjs"), CLIENT)
-    chmodSync(at(id, "codex.mjs"), 0o700)
+    writeProgram(at(id, "codex"), CLIENT)
     writeFileSync(at(id, "plan.json"), JSON.stringify({ ...HEALTHY, ...plan }))
     writeFileSync(at(id, "calls"), "")
   }
@@ -361,7 +361,7 @@ async function codexDesk() {
     .trimEnd().split("\n").map((line): Record<string, unknown> => JSON.parse(line)).filter((line) => line.task === task)
   install("builder")
   install("backup")
-  return { ...f, program: (id: string): string => at(id, "codex.mjs"), install, steps, logged }
+  return { ...f, program: (id: string): string => at(id, "codex"), install, steps, logged }
 }
 
 /** The exact line of one request to the builder. `more` holds its outcome and whatever differs. */

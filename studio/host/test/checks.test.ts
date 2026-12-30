@@ -14,6 +14,7 @@ import {
   type CheckCommand, CheckError, type CheckLimits, commandSpec, limitsOf, redefines, runCheck, unsentFiles
 } from "../src/checks.ts"
 import { GitWorkspaces } from "../src/git.ts"
+import { writeProgram } from "./support/program.ts"
 
 setDefaultTimeout(30_000)
 
@@ -45,7 +46,7 @@ interface Call {
   readonly env: Readonly<Record<string, string>>
 }
 
-const STUB = `#!${process.execPath}
+const STUB = `
 import { appendFileSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 const here = import.meta.dirname
@@ -95,9 +96,10 @@ async function folders() {
 async function fixture(plan: Partial<Plan> = {}, fill = (folder: string): Promise<void> => put(folder, FILES)) {
   const { project, stateDir, tools } = await folders()
   // npm installs a program as a link to a script with another name.
-  const [program, runner] = [join(tools, "client.mjs"), join(tools, "cfbox")]
+  const [program, runner] = [join(tools, "client"), join(tools, "cfbox")]
   const planned: Plan = { code: 0, stop: 0, out: "", err: "", hang: false, stubborn: false, ...plan }
-  await put(tools, { "client.mjs": STUB, "plan.json": JSON.stringify(planned) })
+  await put(tools, { "plan.json": JSON.stringify(planned) })
+  writeProgram(program, STUB)
   await chmod(program, 0o755)
   await symlink(program, runner)
   const stopper = new AbortController()
@@ -146,6 +148,32 @@ async function failure(action: Promise<unknown>): Promise<CheckError> {
 
 const jobOf = (call: Call | undefined): string => call?.args[call.args.indexOf("--job-id") + 1] ?? ""
 const scratch = (stateDir: string): Promise<string[]> => readdir(join(stateDir, "scratch"))
+
+test("a stand-in starts when the paths of Bun and of its script hold spaces and quotes", async () => {
+  const { tools } = await folders()
+  const folder = join(tools, "Smithers Studio's.app")
+  await mkdir(folder)
+  const [bun, program] = [join(folder, "bun"), join(folder, "the client's program")]
+  // This is a copy, because Bun reports the target of a link as its own path.
+  await writeFile(bun, await readFile(process.execPath), { mode: 0o700 })
+  writeProgram(program, `
+const input = await Bun.stdin.text()
+process.stdout.write(JSON.stringify({
+  args: process.argv.slice(2), bun: process.execPath, env: { ...process.env }, input, pid: process.pid
+}))
+process.exitCode = 7
+`, bun)
+
+  const args = ["--version", "two words", "it's", "$(exit 9)", "*"]
+  const child = Bun.spawn([program, ...args], {
+    cwd: tools, env: { HOME: tools, PATH: "/usr/bin:/bin" }, stdin: Buffer.from("a prompt\n"), stdout: "pipe"
+  })
+  const { env, ...told } = JSON.parse(await new Response(child.stdout).text())
+  // The same process id means that a signal reaches the script and not a shell in front of it.
+  expect(told).toEqual({ args, bun, input: "a prompt\n", pid: child.pid })
+  expect(Object.keys(env).filter((name) => !name.startsWith("__")).sort()).toEqual(["HOME", "PATH"])
+  expect(await child.exited).toBe(7)
+})
 
 test("a check sends exactly the listed files of the sealed tree and nothing of this machine", async () => {
   const f = await fixture({ out: "2 tests passed\n", err: "done\n" })
@@ -316,7 +344,8 @@ test("a command outside the rules sends nothing and starts nothing", async () =>
   }
 
   // A program of the project, or one that others can change, could read more than the listed files.
-  await put(f.project, { cfbox: STUB })
+  // It can start, so only the refusal keeps it from running.
+  writeProgram(join(f.project, "cfbox"), STUB)
   await chmod(join(f.project, "cfbox"), 0o755)
   expect((await failure(f.run({ runner: join(f.project, "cfbox") }))).code).toBe("check_unavailable")
   const elsewhere = join(f.tools, "linked")

@@ -10,6 +10,7 @@ import {
   type CodexAttestation, type CodexFailureCode, type CodexLimits, type CodexWorkerConfig,
 } from "../src/codex.ts";
 import type { TextWorker, WorkerRoute } from "../src/worker.ts";
+import { writeProgram } from "./support/program.ts";
 
 setDefaultTimeout(30_000);
 
@@ -43,7 +44,7 @@ const ATTESTED: CodexAttestation = {
  * A private stand-in for the client. It replays plan.json, records each call beside itself and
  * never opens a connection. It fills in the current time so records look live.
  */
-const FAKE = `#!${process.execPath}
+const FAKE = `
 import { spawn } from "node:child_process";
 import { appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -226,11 +227,10 @@ async function rig(plan: Partial<Plan> = {}, limits: Partial<CodexLimits> = {}):
   roots.push(root);
   const profile = join(root, "profile");
   const tool = join(root, "tool");
-  const executable = join(tool, "codex.mjs");
+  const executable = join(tool, "codex");
   await mkdir(profile, { mode: 0o700 });
   await mkdir(tool, { mode: 0o700 });
-  await writeFile(executable, FAKE);
-  await chmod(executable, 0o700);
+  writeProgram(executable, FAKE);
   await writeFile(join(tool, "plan.json"), JSON.stringify({ ...PLAN, ...plan }));
 
   const read = (name: string): string => {
