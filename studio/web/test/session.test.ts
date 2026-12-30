@@ -417,7 +417,7 @@ describe("commands", () => {
     expect(made.view().followup).toBe(false);
   });
 
-  test("one proven person capability covers queue and removal, with no implied permission from follow-up", async () => {
+  test("queue actions require a proven person capability, with no implied permission from follow-up", async () => {
     const subject = { task: "t1", revision: 1 };
     const payload = { text: "Polish the label.", route: START.route };
     const queue: Capability = { id: "task.queue", state: "proven" };
@@ -439,6 +439,8 @@ describe("commands", () => {
       expect(made.view().queue).toBe(false);
       expect((await failure(made.port.submit("task.queue", payload, subject))).code).toBe("unknown_tag");
       expect((await failure(made.port.submit("task.unqueue", { ticket: "first" }, subject))).code).toBe("unknown_tag");
+      expect((await failure(made.port.submit("task.replace_queued", { ...payload, ticket: "first" }, subject))).code)
+        .toBe("unknown_tag");
       expect(made.socket().last("submit")).toBeUndefined();
     }
     const ready = await connect([queue], "person", { ...deciding(), decision: null });
@@ -510,11 +512,69 @@ describe("commands", () => {
     const held = advance(pending, { t: "stop", ...subject }, {});
     made.socket().host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [row(held)] });
     expect(made.view().tasks[0]?.queued).toEqual({ id: "first", text: payload.text, held: true });
+    expect((await failure(port.submit("task.replace_queued", { ...payload, ticket: "first" }, subject))).code)
+      .toBe("stale_subject");
+    expect(made.socket().last("submit")).toBe(sentStop);
     const discard = port.submit("task.unqueue", { ticket: "first" }, subject);
     const removeHeld = made.socket().last("submit");
     expect(removeHeld.tag).toBe("task.unqueue");
     made.socket().host({ t: "accepted", req: removeHeld.req, run: subject.task, seq: 4 });
     expect(await discard).toEqual({ task: subject.task, seq: 4 });
+  });
+
+  test("replace only the original ticket in one submit, even with an older host or a lost reply", async () => {
+    const subject = { task: "t1", revision: 1 };
+    const capabilities: Capability[] = [{ id: "task.queue", state: "proven" }];
+    const active = advance(null, { t: "start", ...START }, {
+      ids: [subject.task, "run1"], plan: { repo: START.repo, base: BASE, route: { id: START.route, provider: "anthropic" }, requirements: [] },
+    });
+    const waiting = advance(active, { t: "queue", ...subject, route: START.route, text: "a".repeat(9000) },
+      { ids: ["first"], plan: active.plan });
+    const made = rig();
+    const { port } = made;
+    const connected = port.connect(TOKEN);
+    const socket = made.socket();
+    serve(socket, [REPO, ROUTE, row(active)], "person", capabilities);
+    await connected;
+    const tag = "task.replace_queued";
+    // Both messages fit separately when joined to the original request.
+    const payload = { route: START.route, ticket: "first", text: "b".repeat(9000) };
+    expect((await failure(port.submit(tag, payload, subject))).code).toBe("stale_subject");
+    socket.host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [row(waiting)] });
+    expect((await failure(port.submit(tag, payload, { ...subject, revision: 2 }))).code).toBe("stale_subject");
+    for (const bad of [
+      { route: START.route, text: "Missing ticket" }, { ...payload, ticket: "another" },
+      { ...payload, route: "other" }, { ...payload, text: " " }, { ...payload, text: "🍏".repeat(4094) },
+      { ...payload, text: "[Source broken" }, { ...payload, text: `· orchard@${BASE}]` },
+    ]) {
+      expect((await failure(port.submit(tag, bad, subject))).uncertain).toBe(false);
+    }
+    expect(socket.last("submit")).toBeUndefined();
+    const refused = failure(port.submit(tag, payload, subject));
+    const first = socket.last("submit");
+    expect(first).toEqual({ t: "submit", req: first.req, tag, expect: subject, payload });
+    socket.host({ t: "refused", req: first.req, code: "unknown_tag", detail: "Unknown command" });
+    expect(await refused).toMatchObject({ code: "unknown_tag", uncertain: false });
+    expect(socket.sent.filter(frame => frame.t === "submit")).toEqual([first]);
+    expect(made.view().tasks[0]?.queued).toEqual(waiting.queued);
+
+    const result = port.submit(tag, payload, subject);
+    const sent = socket.last("submit");
+    socket.host({ t: "accepted", req: sent.req, run: subject.task, seq: 3 });
+    expect(await result).toEqual({ task: subject.task, seq: 3 });
+    expect(made.view().tasks[0]?.queued).toEqual(waiting.queued);
+    const next = advance(waiting, { t: "replace_queued", ...subject, ...payload }, { ids: ["second"], plan: active.plan });
+    socket.host({ t: "delta", epoch: "e1", from: "c2", to: "c3", changes: [row(next)] });
+    expect((await failure(port.submit(tag, payload, subject))).code).toBe("stale_subject");
+    expect(socket.last("submit")).toBe(sent);
+    const lost = failure(port.submit(tag, { ...payload, text: "Another change", ticket: "second" }, subject));
+    socket.onclose();
+    expect((await lost).uncertain).toBe(true);
+    made.time.run(500);
+    serve(made.socket(), [REPO, ROUTE, row(next)], "person", capabilities);
+    expect(made.socket().sent.map(frame => frame.t)).toEqual(["hello", "ack"]);
+    expect(made.view().tasks[0]?.queued).toEqual(next.queued);
+    expect(made.map.size).toBe(0);
   });
 
   test("acceptance, refusal and a lost answer stay distinct, and nothing is resent", async () => {

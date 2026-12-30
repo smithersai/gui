@@ -38,10 +38,12 @@ Try “Use Smithers Studio to start a task. Count the JavaScript files in the bu
 |---|---|---|
 | “After that, add the CSS count.” | **After this** (⌘⇧↵) | Keep the current work. One message waits for the result and all required checks, then continues from the finished change. |
 | “Actually, count CSS files instead. Change it now.” | **Send now** (⌘↵) | Interrupt the current work. The next attempt gets the conversation and the last finished change. Unfinished edits are lost. |
-| “Replace the queued message with a request to test the CSS count.” | In ChatGPT | Replace the entire waiting instruction in one step. A failed replacement leaves it untouched. |
+| “Replace the queued message with a request to test the CSS count.” | **Edit** → **Save change** | Replace the entire waiting instruction in one step. A failed replacement leaves it untouched. |
 | “Remove the queued message.” | **Remove** | Drop only that message. The current work continues. |
 
-To correct a message while it waits, give ChatGPT the full replacement. It cannot see the old wording. To change the work in progress, remove the queued message first. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
+To correct the next step while the agent works, choose **Edit** beside the queued message. **Save change** replaces it without interrupting the current step. **Cancel** leaves it alone. This editor keeps your separate draft intact. If the task advances or someone changes the queued message first, copy any wording you want to keep and check what is waiting now. On Mac, finish the queued edit before dictating into the main draft.
+
+You can also give ChatGPT the full replacement. It cannot see the old wording. To change the work in progress, remove the queued message first. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
 
 Ask “What passed?” The default check looks for merge markers. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
 

@@ -83,7 +83,7 @@ export type View = Readonly<{
   layouts?: readonly LayoutRow[];
   /** Appending a turn is independent of the older, full replacement command. */
   followup?: boolean;
-  /** One capability for both adding and removing a deferred follow-up. */
+  /** An older queue host can still refuse task.replace_queued with unknown_tag. */
   queue?: boolean;
 }>;
 /** revision is the task revision the text edits, and zero under the key "new". */
@@ -914,10 +914,10 @@ export class Session {
     if (command.t === "followup" && !this.#view.followup) {
       return new StudioError("unknown_tag", "This host does not accept follow-ups.");
     }
-    if ((command.t === "queue" || command.t === "unqueue") && !this.#view.queue) {
+    if ((command.t === "queue" || command.t === "unqueue" || command.t === "replace_queued") && !this.#view.queue) {
       return new StudioError("unknown_tag", "This host does not support queued follow-ups.");
     }
-    if (command.t === "start" || command.t === "revise" || command.t === "followup" || command.t === "queue") {
+    if ("route" in command) {
       const route = routes.rows.find((row) => row.id === command.route);
       if (route === undefined || !route.ready || (route.role !== "build" && route.role !== "ui")) {
         return new StudioError("unavailable", "That model is not available for this work. Choose another.");
@@ -933,13 +933,15 @@ export class Session {
     if (command.t === "stop") return null;
     if (command.revision !== task.revision) return changed();
     if (command.t === "unqueue") return task.queued?.id === command.ticket ? null : changed();
-    if (task.queued && command.t !== "deny") {
+    if (command.t === "replace_queued") {
+      if (task.queued?.id !== command.ticket || task.queued.held) return changed();
+    } else if (task.queued && command.t !== "deny") {
       return new StudioError("queue_pending", "Remove the queued follow-up first.");
     }
-    if (command.t === "followup" || command.t === "queue") {
+    if (command.t === "followup" || command.t === "queue" || command.t === "replace_queued") {
       if (task.stopRequested || task.phase === "applied" || task.decision || task.phase === "unknown" ||
           task.runs.some(run => run.flow === "apply") || command.route !== task.plan.route.id) return changed();
-      if (command.t === "queue") {
+      if (command.t !== "followup") {
         if (!["starting", "working", "checking"].includes(task.phase)) {
           return new StudioError("nothing_running", "This work has finished. Review it before sending a follow-up.");
         }

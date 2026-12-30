@@ -575,6 +575,12 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
         route: "opus",
         text,
     };
+    let replace = |revision, ticket| Command::ReplaceQueued {
+        expect: bound(revision),
+        ticket,
+        route: "opus",
+        text: "Then check the redirects 🌱",
+    };
     let remove = |revision| Command::Unqueue {
         expect: bound(revision),
         ticket: "q1",
@@ -594,6 +600,7 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
     ] {
         let model = stating(door, "task.queue", state);
         assert_eq!(sent(&model, queue(3)), Err(reason.clone()));
+        assert_eq!(sent(&model, replace(3, "q1")), Err(reason.clone()));
         assert_eq!(sent(&model, remove(3)), Err(reason));
     }
     let mut model = stating(Door::Person, "task.queue", CapabilityState::Proven);
@@ -633,16 +640,18 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
     assert!(!model.allows_queue(&changed));
     assert_eq!(sent(&model, queue(2)), Err(Rejection::Changed));
     assert_eq!(sent(&model, remove(3)), Err(Rejection::Changed));
+    assert_eq!(sent(&model, replace(3, "q1")), Err(Rejection::Changed));
     let limit = MAX_TEXT_BYTES - model.task("t1").unwrap().text.len() - "\n\nFollow-up:\n".len();
     let fits = "x".repeat(limit);
     let over = format!("{}🌱", &fits[..limit - 3]);
-    for (route, text, result) in [
+    let cases = [
         ("opus", fits.as_str(), Ok(())),
         ("opus", over.as_str(), Err(Rejection::TextTooLong)),
         ("opus", "  ", Err(Rejection::TextMissing)),
         ("other", text, Err(Rejection::Changed)),
         ("opus", "[Source src/x:1", Err(Rejection::FollowUpSource)),
-    ] {
+    ];
+    for (route, text, result) in cases.clone() {
         let command = Command::Queue {
             expect: bound(3),
             route,
@@ -657,6 +666,30 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
         send(&mut model, delta("c2", "c3", vec![change])),
         acked("c3")
     );
+    // A replacement names the original ticket. Its text fits in place of the old
+    // message, even when appending both messages would overflow the scope.
+    assert_eq!(
+        sent(&model, replace(3, "q1")),
+        Ok(json!({
+            "t":"submit", "req":"r1", "tag":"task.replace_queued", "expect":{"task":"t1","revision":3},
+            "payload":{"route":"opus", "ticket":"q1", "text":"Then check the redirects 🌱"}
+        }))
+    );
+    for (route, text, result) in cases {
+        let command = Command::ReplaceQueued {
+            expect: bound(3),
+            ticket: "q1",
+            route,
+            text,
+        };
+        assert_eq!(sent(&model, command).map(|_| ()), result);
+    }
+    assert_eq!(sent(&model, replace(2, "q1")), Err(Rejection::Changed));
+    assert_eq!(sent(&model, replace(3, "q2")), Err(Rejection::Changed));
+    let mut finished = model.task("t1").unwrap().clone();
+    assert!(model.allows_replace_queued(&finished));
+    finished.runs[1].withdrawn = true;
+    assert!(!model.allows_replace_queued(&finished));
     assert_eq!(sent(&model, remove(2)), Err(Rejection::Changed));
     assert_eq!(
         sent(&model, remove(3)),
@@ -701,6 +734,8 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
         acked("c4")
     );
     assert_eq!(sent(&model, remove(3)), Err(Rejection::Changed));
+    assert_eq!(sent(&model, replace(3, "q1")), Err(Rejection::Changed));
+    assert_eq!(sent(&model, replace(3, "q2")), Err(Rejection::Changed));
     assert!(
         sent(
             &model,
@@ -724,6 +759,7 @@ fn queue_never_falls_back_to_steering_or_replaces_another_ticket() {
     model.disconnect();
     assert_eq!(sent(&model, queue(3)), Err(Rejection::NotLive));
     assert_eq!(sent(&model, remove(3)), Err(Rejection::NotLive));
+    assert_eq!(sent(&model, replace(3, "q1")), Err(Rejection::NotLive));
 }
 
 #[test]

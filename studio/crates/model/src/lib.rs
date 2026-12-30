@@ -74,7 +74,7 @@ pub const AUTO_BRANCH: &str = "smithers/auto";
 /// The largest task scope in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const FOLLOW_UP_CAPABILITY: &str = "task.followup";
-/// The same capability covers both adding and removing one queued follow-up.
+/// Adding and removing are proven together. Older hosts may still refuse replacement.
 pub const QUEUE_CAPABILITY: &str = "task.queue";
 pub const LAYOUT_CAPABILITY: &str = "task.layout";
 /// The host joins the previous instruction to the new message with these bytes.
@@ -232,6 +232,13 @@ pub enum Command<'a> {
     /// Add one follow-up without interrupting the current work.
     Queue {
         expect: Subject,
+        route: &'a str,
+        text: &'a str,
+    },
+    /// Correct one waiting follow-up atomically, without restarting the active revision.
+    ReplaceQueued {
+        expect: Subject,
+        ticket: &'a str,
         route: &'a str,
         text: &'a str,
     },
@@ -485,9 +492,16 @@ impl Model {
     /// Only an active attempt, check or review can receive a deferred instruction.
     /// The host still verifies the plan and source references in its transaction.
     pub fn allows_queue(&self, task: &Task) -> bool {
+        task.queued.is_none() && self.queue_open(task)
+    }
+
+    pub fn allows_replace_queued(&self, task: &Task) -> bool {
+        task.queued.as_ref().is_some_and(|next| !next.held) && self.queue_open(task)
+    }
+
+    fn queue_open(&self, task: &Task) -> bool {
         self.supports_queue()
             && Self::open_for_message(task)
-            && task.queued.is_none()
             && task.problem.is_none()
             && matches!(task.phase, Phase::Starting | Phase::Working | Phase::Checking)
             // An earlier attempt can still be stopping while its replacement works.
@@ -502,6 +516,33 @@ impl Model {
             && task.proofs.iter().all(|proof| {
                 matches!(proof.verdict, None | Some(Verdict::Passed))
             })
+    }
+
+    /// Validate an edit without building a frame on each keystroke. A different ticket
+    /// in the same revision is a different message, even if the wording is identical.
+    pub fn check_replacement(
+        &self,
+        expect: &Subject,
+        ticket: &str,
+        route: &str,
+        text: &str,
+    ) -> Result<(), Rejection> {
+        if !self.is_live() {
+            return Err(Rejection::NotLive);
+        }
+        self.check_queue_capability()?;
+        let task = self.bound(expect)?;
+        if task
+            .queued
+            .as_ref()
+            .is_none_or(|q| q.id != ticket || q.held)
+        {
+            return Err(Rejection::Changed);
+        }
+        if !self.queue_open(task) {
+            return Err(Rejection::QueueClosed);
+        }
+        self.check_message(task, route, text)
     }
 
     /// Builds the frame for a command, or says why the current rows rule it out.
@@ -572,6 +613,16 @@ impl Model {
                 self.check_message(task, route, text)?;
                 let payload = json!({ "text": text, "route": route });
                 (QUEUE_CAPABILITY, payload, Some(expect))
+            }
+            Command::ReplaceQueued {
+                expect,
+                ticket,
+                route,
+                text,
+            } => {
+                self.check_replacement(&expect, ticket, route, text)?;
+                let payload = json!({ "text": text, "ticket": ticket, "route": route });
+                ("task.replace_queued", payload, Some(expect))
             }
             Command::Unqueue { expect, ticket } => {
                 self.check_queue_capability()?;

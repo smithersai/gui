@@ -136,6 +136,7 @@ enum Action {
     History(String, u64),
     Apps,
     Layout(Subject, u64, String),
+    ReplaceQueued(Subject, String, String, String),
 }
 
 struct Fake {
@@ -151,16 +152,21 @@ impl Port for Fake {
         &self.model
     }
     fn send(&mut self, command: Command<'_>) -> Result<u64, String> {
-        let Command::Layout {
-            ref expect,
-            version,
-            blocks,
-        } = command
-        else {
-            panic!("unexpected coding command")
+        let action = match command {
+            Command::Layout {
+                ref expect,
+                version,
+                blocks,
+            } => Action::Layout(expect.clone(), version, blocks.into()),
+            Command::ReplaceQueued {
+                ref expect,
+                ticket,
+                route,
+                text,
+            } => Action::ReplaceQueued(expect.clone(), ticket.into(), route.into(), text.into()),
+            _ => panic!("unexpected coding command"),
         };
-        let action = Action::Layout(expect.clone(), version, blocks.into());
-        self.model.command("layout", command).unwrap();
+        self.model.command("test", command).unwrap();
         self.actions.push(action);
         Ok(100 + self.actions.len() as u64)
     }

@@ -2,6 +2,10 @@ use super::*;
 use studio_wire::{Capability, CapabilityState, Json};
 
 fn checking(rev: u64, queue: CapabilityState, held: Option<bool>) -> Model {
+    queue_model(checking_row(rev, held), queue)
+}
+
+fn checking_row(rev: u64, held: Option<bool>) -> Row {
     let mut row = task("a", "checking");
     row.rev = rev;
     row.row.insert("rev".into(), rev.into());
@@ -24,6 +28,30 @@ fn checking(rev: u64, queue: CapabilityState, held: Option<bool>) -> Model {
         queued["held"] = held.into();
         row.row.insert("queued".into(), queued);
     }
+    row
+}
+
+fn queue_model(row: Row, queue: CapabilityState) -> Model {
+    let route = Row {
+        id: "opus".into(),
+        rev: 1,
+        table: "route".into(),
+        row: [
+            ("id".into(), "opus".into()),
+            ("name".into(), "Opus".into()),
+            ("provider".into(), "anthropic".into()),
+            ("model".into(), "opus".into()),
+            ("effort".into(), "high".into()),
+            ("account".into(), "Main".into()),
+            ("payer".into(), "Plan".into()),
+            ("destination".into(), "US".into()),
+            ("role".into(), "build".into()),
+            ("ready".into(), true.into()),
+            ("reason".into(), Json::Null),
+        ]
+        .into_iter()
+        .collect(),
+    };
     let mut hello = welcome();
     if let HostFrame::Welcome { capabilities, .. } = &mut hello {
         capabilities.push(Capability {
@@ -35,7 +63,7 @@ fn checking(rev: u64, queue: CapabilityState, held: Option<bool>) -> Model {
             state: queue,
         });
     }
-    projection(hello, vec![row])
+    projection(hello, vec![row, route])
 }
 
 #[gpui::test]
@@ -68,6 +96,7 @@ fn checking_offers_only_proven_actions_and_never_speaks_the_message(cx: &mut Tes
         let tree = accessible(cx);
         assert!(tree.contains("Private next step") && tree.contains("Remove queued follow-up"));
         assert!(tree.contains("Stop work") && !tree.contains("After this"));
+        assert_eq!(tree.contains("Edit queued follow-up"), !held);
         #[cfg(debug_assertions)]
         {
             let remove = cx.debug_bounds("remove-queued").unwrap();
@@ -85,8 +114,8 @@ fn queue_receipts_do_not_clear_new_edits_or_treat_progress_as_a_ticket(cx: &mut 
     cx.run_until_parked();
     cx.simulate_input("Private next step");
     cx.run_until_parked();
-    // The fake port never sends anything. Install an already sent request to
-    // deliver receipt, progress, further typing and projection independently.
+    // Install an already sent request to deliver receipt, progress,
+    // further typing and projection independently.
     f.page.update(cx, |p, _| {
         assert!(p.here.draft.follow_up);
         p.requests.push(Pending {
@@ -116,4 +145,309 @@ fn queue_receipts_do_not_clear_new_edits_or_treat_progress_as_a_ticket(cx: &mut 
         assert_eq!(p.here.draft.text, "Private next step and more");
     });
     assert!(accessible(cx).contains("Your edits are still here."));
+}
+
+#[cfg(debug_assertions)]
+mod editing {
+    use super::*;
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(bounds.left() >= px(0.) && bounds.right() <= px(390.));
+        assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(544.));
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext, Draft) {
+        let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, Some(false)));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        cx.simulate_input("Separate draft 🌱");
+        cx.run_until_parked();
+        press(cx, "left");
+        cx.run_until_parked();
+        let draft = f.page.update(cx, |p, _| p.here.draft.clone());
+        assert_eq!(draft.text, "Separate draft 🌱");
+        click(cx, "edit-queued");
+        assert!(accessible(cx).contains("Save change"));
+        press(cx, "cmd-enter");
+        assert!(f.port.borrow().actions.is_empty());
+        cx.simulate_input(" corrected");
+        cx.run_until_parked();
+        assert!(accessible(cx).contains("Private next step corrected"));
+        (f, cx, draft)
+    }
+
+    fn newer(rev: u64, text: &str) -> Model {
+        let mut row = checking_row(rev, Some(false));
+        let queued = row.row.get_mut("queued").unwrap();
+        queued["id"] = "q2".into();
+        queued["text"] = text.into();
+        queue_model(row, CapabilityState::Proven)
+    }
+
+    fn accepted() -> Event<u64> {
+        Event::Accepted {
+            ticket: 101,
+            task: "a".into(),
+        }
+    }
+
+    #[gpui::test]
+    fn dictation_cannot_redirect_an_edit_to_the_separate_draft(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        let mac = cx.update(|_, cx| cx.platform_info().is_mac());
+        assert!(accessible(cx).contains("Finish editing the queued follow-up before dictating"));
+        press(cx, "f8");
+        press(cx, if mac { "cmd-shift-m" } else { "ctrl-shift-m" });
+        f.page.update_in(cx, |p, w, cx| {
+            // Even a button activation from a previous render cannot capture.
+            p.start_recording(false, w, cx);
+            assert!(p.recording.is_none());
+            assert!(p.here.draft == draft);
+            let field = &p.here.queue_edit.as_ref().unwrap().field;
+            assert!(field.focus_handle(cx).is_focused(w));
+        });
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn escape_is_local_and_closing_search_returns_typing_to_the_edit(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        f.page.update_in(cx, |p, w, cx| p.editor.focus(w, cx));
+        cx.run_until_parked();
+        press(cx, "escape");
+        assert!(accessible(cx).contains("Private next step corrected"));
+        if cx.update(|_, cx| cx.platform_info().is_mac()) {
+            press(cx, "cmd-k");
+        } else {
+            f.page
+                .update_in(cx, |p, w, cx| p.show(Some(Sheet::Work), w, cx));
+        }
+        cx.run_until_parked();
+        assert!(
+            f.page
+                .update(cx, |p, _| matches!(p.sheet, Some(Sheet::Work)))
+        );
+        press(cx, "escape");
+        cx.run_until_parked();
+        cx.simulate_input(" here");
+        assert!(accessible(cx).contains("Private next step corrected here"));
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+        press(cx, "tab");
+        cx.run_until_parked();
+        press(cx, "escape");
+        assert!(!accessible(cx).contains("Save change"));
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn composition_keeps_escape_and_prevents_save_or_navigation(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        let (f, cx, draft) = open(cx);
+        let field = f
+            .page
+            .update(cx, |p, _| p.here.queue_edit.as_ref().unwrap().field.clone());
+        field.update_in(cx, |input, w, cx| {
+            input.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+        });
+        cx.run_until_parked();
+        press(cx, "escape");
+        press(cx, "cmd-enter");
+        f.page.update_in(cx, |p, w, cx| p.go(None, w, cx));
+        assert!(accessible(cx).contains("Private next step corrected仮"));
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+        assert!(f.port.borrow().actions.is_empty());
+        field.update_in(cx, |input, w, cx| input.unmark_text(w, cx));
+        cx.run_until_parked();
+        press(cx, "escape");
+        assert!(!accessible(cx).contains("Save change"));
+    }
+
+    #[gpui::test]
+    fn refused_save_away_from_task_announces_no_private_details(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        click(cx, "save-queued");
+        f.page.update_in(cx, |p, w, cx| p.go(None, w, cx));
+        f.event(
+            cx,
+            Event::Refused {
+                ticket: 101,
+                detail: "Private task detail".into(),
+            },
+        );
+        let away = accessible(cx);
+        assert!(away.contains("Return to that task to review it"));
+        assert!(!away.contains("Private task detail") && !away.contains("Private next step"));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        let here = accessible(cx);
+        assert!(
+            here.contains("Private task detail") && here.contains("Private next step corrected")
+        );
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft && !p.busy()));
+    }
+
+    #[gpui::test]
+    fn a_correction_changes_only_the_named_ticket_and_waits_for_both_signals(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cx, draft) = open(cx);
+        press(cx, "cmd-shift-enter");
+        press(cx, "left");
+        assert!(f.port.borrow().actions.is_empty());
+        click(cx, "save-queued");
+        assert!(accessible(cx).contains("Saving change"));
+        press(cx, "cmd-enter");
+        press(cx, "escape");
+        assert_eq!(
+            f.port.borrow().actions,
+            [Action::ReplaceQueued(
+                Subject {
+                    task: "a".into(),
+                    revision: 1
+                },
+                "q1".into(),
+                "opus".into(),
+                "Private next step corrected".into(),
+            )]
+        );
+        f.event(cx, accepted());
+        // A check progressing on the same ticket isn't a save.
+        f.port.borrow_mut().model = checking(6, CapabilityState::Proven, Some(false));
+        f.event(cx, Event::Updated);
+        assert!(accessible(cx).contains("Saving change"));
+        f.port.borrow_mut().model = newer(7, "Private next step corrected");
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert!(tree.contains("Private next step corrected") && !tree.contains("Save change"));
+        f.page.update_in(cx, |p, w, cx| {
+            assert!(p.here.draft == draft && !p.busy());
+            assert!(p.editor.focused(w, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn stale_ticket_preserves_both_editors_and_never_retargets(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        // Change the host before the rendered click is delivered.
+        f.port.borrow_mut().model = newer(6, "From another client");
+        click(cx, "save-queued");
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert!(tree.contains("The queue changed"));
+        assert!(
+            tree.contains("From another client") && tree.contains("Private next step corrected")
+        );
+        press(cx, "cmd-enter");
+        f.page.update_in(cx, |p, w, cx| p.go(None, w, cx));
+        assert!(!accessible(cx).contains("Private next step corrected"));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        assert!(accessible(cx).contains("Private next step corrected"));
+        press(cx, "escape");
+        assert!(!accessible(cx).contains("Save change"));
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn refusal_disconnect_and_advancing_work_leave_recoverable_words(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        press(cx, "cmd-enter");
+        cx.run_until_parked();
+        f.event(
+            cx,
+            Event::Refused {
+                ticket: 101,
+                detail: "This host does not support that request.".into(),
+            },
+        );
+        assert!(accessible(cx).contains("This host does not support that request."));
+        cx.simulate_input(" again");
+        cx.run_until_parked();
+        press(cx, "cmd-enter");
+        cx.run_until_parked();
+        f.port.borrow_mut().model.disconnect();
+        f.event(cx, Event::Unknown(102));
+        f.event(cx, Event::Updated);
+        press(cx, "cmd-enter");
+        assert!(accessible(cx).contains("Private next step corrected again"));
+        let mut row = checking_row(7, None);
+        row.row.insert("revision".into(), 2.into());
+        row.row.insert("updated".into(), 2.into());
+        row.row.get_mut("runs").unwrap()[0]["revision"] = 2.into();
+        f.port.borrow_mut().model = queue_model(row, CapabilityState::Proven);
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert!(
+            tree.contains("Work advanced") && tree.contains("Private next step corrected again")
+        );
+        press(cx, "cmd-enter");
+        click(cx, "cancel-queued");
+        assert_eq!(f.port.borrow().actions.len(), 2);
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+    }
+
+    #[gpui::test]
+    fn a_hold_allows_copy_and_cancel_but_no_change(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        f.port.borrow_mut().model = checking(6, CapabilityState::Proven, Some(true));
+        f.event(cx, Event::Updated);
+        assert!(accessible(cx).contains("Copy your edit before cancelling"));
+        press(cx, "cmd-enter");
+        press(cx, "left");
+        click(cx, "copy-queued-edit");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("Private next step corrected")
+        );
+        click(cx, "cancel-queued");
+        let tree = accessible(cx);
+        assert!(
+            tree.contains("Remove queued follow-up") && !tree.contains("Edit queued follow-up")
+        );
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn edits_after_saving_survive_projection_before_receipt(cx: &mut TestAppContext) {
+        let (f, cx, draft) = open(cx);
+        press(cx, "cmd-enter");
+        cx.run_until_parked();
+        cx.simulate_input(" plus more");
+        cx.run_until_parked();
+        f.port.borrow_mut().model = newer(6, "Private next step corrected");
+        f.event(cx, Event::Updated);
+        assert!(accessible(cx).contains("Saving change"));
+        f.event(cx, accepted());
+        let tree = accessible(cx);
+        assert!(tree.contains("Private next step corrected plus more"));
+        assert!(tree.contains("Earlier change saved") && tree.contains("Choose Copy edit"));
+        press(cx, "cmd-enter");
+        assert_eq!(f.port.borrow().actions.len(), 1);
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft && !p.busy()));
+
+        // Same wording cannot prove who owns q2. Reopen it deliberately.
+        click(cx, "copy-queued-edit");
+        click(cx, "cancel-queued");
+        click(cx, "edit-queued");
+        press(cx, "cmd-a");
+        press(cx, "cmd-v");
+        cx.run_until_parked();
+        click(cx, "save-queued");
+        assert_eq!(f.port.borrow().actions.len(), 2);
+        assert!(matches!(
+            &f.port.borrow().actions[1],
+            Action::ReplaceQueued(_, ticket, _, words)
+                if ticket == "q2" && words == "Private next step corrected plus more"
+        ));
+        assert!(f.page.update(cx, |p, _| p.here.draft == draft));
+    }
 }

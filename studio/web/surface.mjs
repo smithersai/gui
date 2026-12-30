@@ -17,15 +17,24 @@ const roles = {
 const executable = route => route.role === "build" || route.role === "ui"
 const keyFor = id => id == null ? "new" : `task/${id}`
 const turnKey = id => `followup/${id}`
+const suggestionTitle = item => item.queueEdit ? "Unsaved queue edit" : "Transcript to review"
 const dirty = state => state?.editing && (!state.followup || Boolean(state.draft.text))
 const canFollow = task => task && !task.stopRequested && !task.decision &&
   !(task.candidate && task.applied?.candidate === task.candidate.digest) &&
   !["unknown", "applying", "stopping", "stopped", "applied", "deciding"].includes(task.phase) &&
   !task.runs.some(run => run.flow === "apply")
 const running = task => task && ["starting", "working", "checking"].includes(task.phase)
-const canQueue = task => running(task) && canFollow(task) && !task.queued && !task.problem &&
+const canDefer = task => running(task) && canFollow(task) && !task.problem &&
   task.runs.some(run => !run.withdrawn && run.revision === task.revision) &&
   !task.proofs.some(proof => proof.verdict === "failed" || proof.verdict === "consistent")
+const canQueue = task => canDefer(task) && !task.queued
+function followupIssue(task, text) {
+  if (/\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/.test(text))
+    return "Use Edit request to change source references."
+  if (text.length > limit || encoder.encode(task.text + turnSeparator + text).length > limit)
+    return "The full request would exceed 16 KiB. Shorten your follow-up or edit the request."
+  return ""
+}
 const short = text => text.replace(/\s+/gu, " ").trim().slice(0, 100)
 const reason = error => error?.message || "The host could not complete this request."
 const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
@@ -122,6 +131,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   let permissionPending = false
   let connectionPending = false
   let localError = ""
+  let queueNotice = null
   let previouslyFocused = null
   let source = null
   let lookup = null
@@ -317,9 +327,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const queueHeading = node("div", "row", icon("clock"), queueTitle)
   queueHeading.setAttribute("role", "status")
   queueHeading.setAttribute("aria-atomic", "true")
-  const queuePanel = node("section", "queued bracket", queueHeading, queueText, queueHint)
+  const queueActions = node("div", "queue-actions")
+  const queuePanel = node("section", "queued bracket", queueHeading, queueText, queueHint, queueActions)
   queuePanel.setAttribute("aria-label", "Queued follow-up")
-  let removeQueued = null
   let shownQueue = null
   if (speaker) speaker.onChange = failed => {
     paintReader()
@@ -850,7 +860,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         const name = taskTitle(task)
         const duplicate = names.get(name) > 1
         put(item.firstChild, name)
-        const detail = state?.suggestions.length ? "Transcript to review" :
+        const detail = state?.suggestions.length ? suggestionTitle(state.suggestions[0]) :
           dirty(state) ? `Unsent${state.followup ? " follow-up" : ""} · r${state.draft.revision}` :
           task.phase === "stopping" ? phaseName(task) : taskProblem(task)?.what ?? phaseName(task)
         const queued = task.queued?.held ? "Follow-up held · " : task.queued ? "Queued · " : ""
@@ -1466,7 +1476,103 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return null
   }
 
-  // Bind the button itself to one ticket. A same-revision replacement
+  // A separate editor keeps both composer drafts and their undo histories
+  // intact. Never rebase these words onto the ticket from a later projection.
+  function editQueued(task, opener) {
+    const state = current
+    const { id, revision, queued, plan } = task
+    const route = plan.route.id
+    const destination = choiceOf(routes.get(route))
+    const dialog = openSheet("Edit queued follow-up", () => {
+      if (signal.aborted || current !== state || (opener.isConnected && !opener.hidden && !opener.disabled)) return
+      const target = !queuePanel.hidden ? queueText : state.editing ? field : reading
+      target.focus({ preventScroll: true })
+    })
+    const input = node("textarea")
+    input.id = "queued-edit"
+    input.rows = 3
+    input.value = queued.text
+    const original = input.value
+    input.setAttribute("aria-label", "Queued follow-up")
+    input.setAttribute("aria-describedby", "queued-edit-status")
+    input.setAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter")
+    const status = node("p", "meta")
+    status.id = "queued-edit-status"
+    status.setAttribute("role", "status")
+    const otherTitle = node("strong")
+    const otherText = node("p", "literal queued-text")
+    otherText.tabIndex = 0
+    const other = node("div", "stack bracket", otherTitle, otherText)
+    const cancel = button("Cancel", dialog.close)
+    const save = button("Save change", submit, "primary")
+    save.title = commandName + "Enter"
+    dialog.body.append(node("div", "editor", input), status, other)
+    dialog.actions.append(cancel, save)
+    let entering = false
+
+    function refresh() {
+      if (state !== current || !dialog.dialog.open) return dialog.close()
+      const latest = tasks.get(id)
+      const waiting = latest?.queued
+      const op = pending(state, "task.replace_queued")
+      const error = dialog.rejection
+      const online = view.status === "online" && view.queue
+      const stale = !latest || latest.revision !== revision || waiting?.id !== queued.id ||
+        waiting.text !== queued.text || waiting.held || error?.code === "stale_subject"
+      other.hidden = !online || !stale || !waiting || Boolean(op)
+      put(otherTitle, waiting?.held ? "Now held" : "Now queued")
+      put(otherText, other.hidden ? "" : waiting.text)
+      input.readOnly = Boolean(op)
+      put(cancel.lastChild, op ? "Close" : "Cancel")
+      let issue = ""
+      if (!online) issue = "Reconnect to a host with queue support to check this follow-up."
+      else if (op) issue = op.receipt ? "Change accepted. Waiting for the updated follow-up." :
+        "Saving… Closing won’t cancel this change."
+      else if (stale) {
+        issue = !latest ? "This task is no longer available." :
+          latest.revision !== revision ? `Work moved on to r${latest.revision}.` :
+          waiting?.held ? "The follow-up is now held." :
+          !waiting ? "This follow-up is no longer queued." : "The queued follow-up changed."
+        issue += " Copy any edits you want to keep before closing."
+      } else if (error?.code === "unknown_tag") issue = "This host can’t edit queued follow-ups. The original is still queued."
+      else if (error?.uncertain) issue = "Save not confirmed. Check the queued follow-up before editing again."
+      else if (!canDefer(latest) || error?.code === "nothing_running")
+        issue = "This work has finished. The original follow-up is still queued."
+      else if (latest.plan.route.id !== route || latest.plan.repo !== plan.repo || latest.plan.base !== plan.base ||
+          latest.plan.route.provider !== plan.route.provider || changed(routes.get(route), destination) ||
+          !routes.get(route)?.ready || !repos.get(plan.repo)?.ready || repos.get(plan.repo).base !== plan.base)
+        issue = "The original destination changed or is unavailable. Check it before editing again."
+      else if (!input.value.trim()) issue = "Enter a follow-up to save."
+      else issue = followupIssue(latest, input.value)
+      save.disabled = Boolean(issue || entering || pending(state) || input.value === original)
+      put(status, issue || (error ? `Change not saved. ${reason(error)}` :
+        "Only the queued follow-up will change. Current work continues."))
+      status.classList.toggle("error", Boolean(!op && (issue || error)))
+    }
+
+    function submit() {
+      refresh()
+      if (!dialog.dialog.open || save.disabled || signal.aborted || capture || composing) return
+      input.focus({ preventScroll: true })
+      dispatch("task.replace_queued", { ticket: queued.id, route, text: input.value }, tasks.get(id), dialog)
+    }
+
+    dialog.syncQueue = refresh
+    input.oninput = refresh
+    input.addEventListener("compositionstart", () => { entering = true; refresh() })
+    input.addEventListener("compositionend", () => { entering = false; refresh() })
+    input.onkeydown = event => {
+      if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.altKey ||
+          event.isComposing || event.keyCode === 229 || entering) return
+      event.preventDefault()
+      if (!event.shiftKey && !event.repeat) submit()
+    }
+    refresh()
+    input.focus()
+    input.setSelectionRange(original.length, original.length)
+  }
+
+  // Bind the buttons themselves to one ticket. A same-revision replacement
   // between pointerdown and click must never inherit the earlier gesture.
   function drawQueue(task, available) {
     const queued = task?.queued
@@ -1474,8 +1580,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     queuePanel.hidden = !queued
     if (!queued) {
       if (shownQueue) {
-        removeQueued.remove()
-        shownQueue = removeQueued = null
+        queueActions.replaceChildren()
+        shownQueue = null
         put(queueText, "")
       }
       return wasFocused
@@ -1483,29 +1589,40 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const { id, revision } = task
     const ticket = queued.id
     if (shownQueue?.id !== id || shownQueue.revision !== revision || shownQueue.ticket !== ticket) {
-      shownQueue = { id, revision, ticket }
-      removeQueued?.remove()
-      removeQueued = button("Remove", () => {
+      const target = () => {
         const latest = tasks.get(current.id)
         if (latest?.id !== id || latest.revision !== revision || latest.queued?.id !== ticket ||
-            !view.queue || pending(current) || composing || capture) return
+            view.status !== "online" || !view.queue || pending(current) || composing || capture || modal) return
+        return latest
+      }
+      const change = button("Edit", () => {
+        const latest = target()
+        if (canDefer(latest) && !latest.queued.held) editQueued(latest, change)
+      }, "small", "edit")
+      change.setAttribute("aria-label", "Edit queued follow-up")
+      change.setAttribute("aria-haspopup", "dialog")
+      const remove = button("Remove", () => {
+        const latest = target()
+        if (!latest) return
         queueText.focus({ preventScroll: true })
         dispatch("task.unqueue", { ticket }, latest)
       }, "small", "close")
-      removeQueued.setAttribute("aria-label", "Remove queued follow-up")
-      removeQueued.setAttribute("aria-describedby", queueText.id)
-      removeQueued.title = "Remove this follow-up without stopping work"
-      queuePanel.append(removeQueued)
+      remove.setAttribute("aria-label", "Remove queued follow-up")
+      remove.title = "Remove this follow-up without stopping work"
+      for (const action of [change, remove]) action.setAttribute("aria-describedby", queueText.id)
+      shownQueue = { id, revision, ticket, change, remove }
+      queueActions.replaceChildren(change, remove)
       queueText.scrollTop = 0
       if (wasFocused) queueText.focus({ preventScroll: true })
     }
-    removeQueued.disabled = !available || Boolean(pending(current) || capture)
+    shownQueue.change.hidden = queued.held || !canDefer(task)
+    shownQueue.change.disabled = shownQueue.remove.disabled = !available || Boolean(pending(current) || capture)
     queuePanel.classList.toggle("held", queued.held)
     put(queueTitle, queued.held ? "Follow-up held" : "After this · Queued")
     put(queueText, queued.text)
     put(queueHint, !available ? "Last known follow-up. Connect to a host with queue support to manage it." :
       queued.held ? "Won’t run automatically. Copy what you need, then remove it to make a correction." :
-      "Runs after this work and its checks succeed. Removing it won’t stop the current work.")
+      "Runs after this work and its checks succeed. Editing or removing it won’t stop the current work.")
     return false
   }
 
@@ -1541,10 +1658,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (task.plan.route.id !== state.route || route?.provider !== task.plan.route.provider)
         return "The original model route changed. Edit the request to review the destination."
       if (defer && repo?.base !== task.plan.base) return "The repository changed. Review the destination before continuing."
-      if (/\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/.test(state.draft.text))
-        return "Use Edit request to change source references."
-      if (encoder.encode(task.text + turnSeparator + state.draft.text).length > limit)
-        return "The full request would exceed 16 KiB. Shorten your follow-up or edit the request."
+      const issue = followupIssue(task, state.draft.text)
+      if (issue) return issue
     }
     if (lost(state)) return lost(state)
     if (state.id == null && !view.repos.length) return "Add a repository on the host to start work."
@@ -1606,17 +1721,18 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     dispatch("task.stop", {}, task)
   }
 
-  function dispatch(tag, payload, task) {
+  function dispatch(tag, payload, task, queueEdit = null) {
     const state = current
     if (signal.aborted || view.status !== "online" || (task && tasks.get(state.id) !== task)) return
     if (pending(state, tag) || (tag !== "task.stop" && pending(state))) return
     speaker?.stop()
     const op = {
       tag, state, task, version: state.version, navigation: navGeneration,
-      receipt: null, text: state.draft.text
+      receipt: null, text: queueEdit ? payload.text : state.draft.text, queueEdit
     }
     operations.add(op)
-    state.error = ""
+    if (queueEdit) queueEdit.rejection = null
+    else state.error = ""
     let request
     try {
       request = tag === "press" ? port.press(task.decision.id, task.decision.subject) :
@@ -1637,6 +1753,22 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function failed(op, error) {
     if (signal.aborted) return
     operations.delete(op)
+    if (op.queueEdit) {
+      if (op.queueEdit === modal) op.queueEdit.rejection = error
+      else {
+        // Closing a pending save leaves Stop accessible. Keep refused or
+        // unconfirmed words only with the original task, outside both drafts.
+        const status = error?.uncertain ? "Save not confirmed. Check the queue." :
+          error?.code === "stale_subject" ? "The queued follow-up changed." :
+          error?.code === "unknown_tag" ? "This host can’t edit queued follow-ups." : "Change not saved."
+        op.state.suggestions.unshift({ queueEdit: true, text: op.text, origin: `r${op.task.revision} · ${status}` })
+        if (op.state !== current) queueNotice = op.state.id
+        else announce(`${status} Your queue edit is available to copy.`)
+        scheduleList()
+      }
+      draw()
+      return
+    }
     op.state.error = error?.code === "queue_pending" ? "A follow-up is already queued. Review it before sending." :
       op.tag === "task.queue" && error?.code === "nothing_running" ?
         "The work finished before this could be queued. Review the result, then send your draft when ready." :
@@ -1659,6 +1791,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       // The host may coalesce enqueue and consumption or removal. A single
       // progress report at the old revision proves none of those things.
       case "task.queue": return Boolean(row.queued) || row.revision > previous.revision || row.rev > previous.rev + 1
+      case "task.replace_queued":
       case "task.unqueue": return row.queued?.id !== previous.queued.id
       case "task.followup":
       case "task.revise": return row.revision > previous.revision
@@ -1679,7 +1812,16 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (!observed(op, row)) continue
       operations.delete(op)
       const state = op.state
-      if (op.tag === "task.unqueue") {
+      if (op.tag === "task.replace_queued") {
+        const waiting = row.revision === op.task.revision && row.queued?.text === op.text
+        const joined = op.task.text + turnSeparator + op.text
+        if (waiting || row.text === joined || row.text.startsWith(joined + turnSeparator)) {
+          op.queueEdit.close()
+          announce(waiting ? "Queued follow-up updated." : "The updated follow-up has started.")
+        } else {
+          announce("The change was accepted, then the queued follow-up changed again.")
+        }
+      } else if (op.tag === "task.unqueue") {
         announce(row.queued ? "Follow-up removed. Another follow-up is queued." : "Queued follow-up removed.")
       } else if (op.tag === "task.start" || op.tag === "task.revise" ||
                  op.tag === "task.followup" || op.tag === "task.queue") {
@@ -1908,7 +2050,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (count > 3) continue
       const why = task.decision ? `Branch decision ${task.decision.id}` :
         task.queued?.held ? "Follow-up held" :
-        state?.suggestions.length ? "Transcript to review" :
+        state?.suggestions.length ? suggestionTitle(state.suggestions[0]) :
         dirty(state) && !needsAttention(task) ? state.followup ? "Unsent follow-up" : "Unsent correction" : phaseName(task)
       lines.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why}`)
     }
@@ -2021,6 +2163,16 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         scheduleList()
         draw()
       }
+      if (suggestion.queueEdit) {
+        const title = suggestionTitle(suggestion)
+        const text = node("textarea", "literal", suggestion.text)
+        text.readOnly = true
+        text.setAttribute("aria-label", title)
+        return node("section", "suggestion stack",
+          node("div", "row", node("strong", "grow", title), button("Dismiss", remove, "quiet small")),
+          node("div", "meta", suggestion.origin + " Copy any words you want to keep."),
+          node("div", "editor", text))
+      }
       const insert = button(state.editing ? "Insert at caret" : "Insert as text", () => {
         if (current !== state || composing || capture || (!state.editing && pending(state)) ||
             voiceSubject(state) !== suggestion.subject) return
@@ -2033,7 +2185,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       const text = node("div", "literal", suggestion.text)
       text.tabIndex = 0
       return node("section", "suggestion stack",
-        node("strong", "", suggestion.partial ? "Partial transcript" : "Transcript to review"),
+        node("strong", "", suggestion.partial ? "Partial transcript" : suggestionTitle(suggestion)),
         node("div", "meta", suggestion.origin), text,
         node("div", "row", insert, button("Dismiss", remove, "quiet small")),
         node("div", "meta", matching ? "Insertion keeps the selected text." :
@@ -2166,13 +2318,16 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     stop.disabled = !connected || !task || task.stopRequested || Boolean(busyStop)
     put(stop.lastChild, task?.phase === "stopping" ? "Stopping…" :
       task?.stopRequested || busyStop ? "Stop requested" : "Stop work")
+    if (queueNotice === state.id) queueNotice = null
     put(banner, [
       !connected && !fresh ? "Last known work · Updates and actions unavailable until connected." : "",
       view.notice, localError,
+      queueNotice ? `Work ${queueNotice} · Return to this task to review an unsaved queue edit.` : "",
       capture && capture.state !== state ? `Finishing dictation for ${capture.origin}.` : ""
     ].filter(Boolean).join(" "))
     heading.hidden = !fresh
     const queueClosed = drawQueue(known, connected && !missing && view.queue)
+    modal?.syncQueue?.()
     closed.hidden = fresh || state.editing
     edit.disabled = !task || Boolean(op || capture)
     put(correctionHint, known ? `r${known.revision} · ${phaseName(known)}` : "")

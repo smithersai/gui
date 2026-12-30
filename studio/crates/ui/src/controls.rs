@@ -13,7 +13,7 @@ use studio_model::{Problem, Repo, Status};
 mod glyphs;
 pub(super) use glyphs::{Glyph, icon};
 #[path = "queue.rs"]
-mod queue;
+pub(super) mod queue;
 
 const RAIL: u32 = 0xf1f0eb;
 const HOVER: u32 = 0xe8e7e0;
@@ -861,7 +861,7 @@ impl<P: Port> WorkingPage<P> {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
-        if self.editor.marked(cx) || self.search.marked(cx) || self.files_marked(cx) {
+        if self.editing_phrase(cx) {
             return;
         }
         // Both shortcuts are local to the foreground Studio window. A media-key
@@ -882,7 +882,7 @@ impl<P: Port> WorkingPage<P> {
         } else if self.sheet.is_none() && (hold || toggle) && w.is_window_active() {
             if !e.is_held && toggle && self.recording.is_some() {
                 self.stop_recording();
-            } else if !e.is_held && self.recording.is_none() {
+            } else if !e.is_held && self.recording.is_none() && self.here.queue_edit.is_none() {
                 let mic = self.port.borrow().microphone();
                 match mic {
                     Microphone::NeedsPermission => self.show(Some(Sheet::Permission), w, cx),
@@ -1601,7 +1601,8 @@ impl<P: Port> WorkingPage<P> {
         let task = self.current(model);
         let listening = self.recording.is_some();
         let permission = *mic == Microphone::NeedsPermission;
-        let off = matches!(mic, Microphone::Unavailable(_) | Microphone::Denied(_));
+        let off = self.here.queue_edit.is_some()
+            || matches!(mic, Microphone::Unavailable(_) | Microphone::Denied(_));
         let (title, enabled, hint) = if let Some(r) = &self.recording {
             if r.stopping {
                 ("Ending…", false, "Waiting for the microphone to stop.")
@@ -1618,6 +1619,15 @@ impl<P: Port> WorkingPage<P> {
             }
         } else {
             match mic {
+                Microphone::Ready | Microphone::NeedsPermission
+                    if self.here.queue_edit.is_some() =>
+                {
+                    (
+                        "Mic off",
+                        false,
+                        "Finish editing the queued follow-up before dictating.",
+                    )
+                }
                 Microphone::NeedsPermission => (
                     "Turn on microphone",
                     !marked,
@@ -1722,7 +1732,7 @@ impl<P: Port> WorkingPage<P> {
                 if listening {
                     p.stop_recording();
                     cx.notify();
-                } else if permission {
+                } else if permission && p.here.queue_edit.is_none() {
                     p.show(Some(Sheet::Permission), w, cx);
                 } else {
                     p.start_recording(false, w, cx);
@@ -1963,12 +1973,16 @@ impl<P: Port> WorkingPage<P> {
         let task = self.current(model);
         let draft = &self.here.draft;
         let blocked = self.blocked(model, Delivery::Now, cx);
-        let after = task.filter(|t| draft.follow_up && model.allows_queue(t));
+        let after = task
+            .filter(|t| self.here.queue_edit.is_none() && draft.follow_up && model.allows_queue(t));
         let mut body = column().gap(px(5.)).w_full().flex_none();
         if let Some(task) = task
             && let Some(queued) = &task.queued
         {
             body = body.child(self.queued_message(model, task, queued, cx));
+        }
+        if let Some(edit) = &self.here.queue_edit {
+            body = body.child(self.queue_editor(edit, model, cx));
         }
         if draft.oversized() {
             return body
@@ -2275,6 +2289,7 @@ impl<P: Port> WorkingPage<P> {
                         draft.has_edits(t) || matches!(t.phase, Phase::Failed | Phase::Stopped)
                     }));
             if needs_detail
+                && self.here.queue_edit.is_none()
                 && self.recording.is_none()
                 && self.here.transcript.is_none()
                 && self.here.message.as_deref() != Some(reason)

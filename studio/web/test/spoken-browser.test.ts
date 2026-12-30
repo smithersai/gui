@@ -131,14 +131,25 @@ async function delaySubmit(tab: Tab, tag: string) {
       const frame = JSON.parse(data)
       if (frame.t !== "submit" || frame.tag !== ${JSON.stringify(tag)}) return send.call(this, data)
       WebSocket.prototype.send = send
-      window.releaseSubmit = () => { delete window.releaseSubmit; send.call(this, data) }
+      window.releaseSubmit = outcome => {
+        delete window.releaseSubmit
+        if (outcome === "offline") return this.close()
+        if (outcome === "unknown_tag") {
+          const reply = { code: outcome, detail: "Unknown command", req: frame.req, t: "refused" }
+          return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(reply) }))
+        }
+        send.call(this, data)
+      }
     }
   }`);
 }
 
 const turn = 'document.querySelector("#followup")';
 const preview = 'document.querySelector("#queued-text")';
-const queuedButton = 'document.querySelector(".queued button")';
+const queuedButton = 'document.querySelector(\'.queued [aria-label="Remove queued follow-up"]\')';
+const editButton = 'document.querySelector(\'.queued [aria-label="Edit queued follow-up"]\')';
+const replacement = 'document.querySelector("#queued-edit")';
+const saveChange = 'document.querySelector("dialog[open] .primary")';
 const now = 'document.querySelector(".editor-footer button.end")';
 const after = 'document.querySelector(".editor-footer button.after")';
 async function sendShortcut(tab: Tab, shift = false) {
@@ -146,6 +157,215 @@ async function sendShortcut(tab: Tab, shift = false) {
     await tab.call("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", modifiers: shift ? 10 : 2, windowsVirtualKeyCode: 13 });
   }
 }
+
+async function queueKey(tab: Tab, key: "Enter" | "Escape") {
+  for (const type of ["keyDown", "keyUp"]) {
+    await tab.call("Input.dispatchKeyEvent", {
+      type, key, code: key, windowsVirtualKeyCode: key === "Enter" ? 13 : 27,
+      text: type === "keyDown" && key === "Enter" ? "\r" : undefined,
+    });
+  }
+}
+
+async function openQueuedEdit(tab: Tab) {
+  await tab.until("the waiting message is editable", `${editButton}?.checkVisibility() && !${editButton}.disabled`);
+  await tab.read(`${editButton}.focus()`);
+  await queueKey(tab, "Enter");
+  await tab.until("the queued message has its own editor", `${replacement} && document.activeElement === ${replacement}`);
+}
+
+test("editing a queued message changes only the next turn and preserves both drafts", () =>
+  runningTask(async (tab, peer, id, release) => {
+    const first = "Check only the first page.";
+    const corrected = "Check every page.\nKeep <b>this</b> literal.";
+    const followup = "These are separate unsent words.";
+    const correction = "A separate full replacement";
+    await tab.type("#followup", first);
+    await tab.click("After this");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    const original = peer.task(id);
+    await tab.until("the queued message is visible", `${preview}.checkVisibility() && !${turn}.value`);
+    await tab.type("#followup", followup);
+    await tab.click("Edit request");
+    await tab.type("#request", correction);
+    await tab.read('document.querySelector("#request").setSelectionRange(2, 6, "backward")');
+    const before = await draft(tab);
+    await openQueuedEdit(tab);
+    expect(await tab.read(`[${replacement}.value, ${saveChange}.disabled]`)).toEqual([first, true]);
+    await tab.type("#queued-edit", "Discard this edit");
+    await queueKey(tab, "Escape");
+    await tab.until("Escape returns to Edit", `!${replacement} && document.activeElement === ${editButton}`);
+    expect(await draft(tab)).toEqual(before);
+    await openQueuedEdit(tab);
+    expect(await tab.read(`${replacement}.value`)).toBe(first);
+    for (const words of [" ", "[Source broken", "🍏".repeat(4094)]) {
+      await tab.type("#queued-edit", words);
+      expect(await tab.read(`${saveChange}.disabled`)).toBe(true);
+      await sendShortcut(tab);
+    }
+    await tab.type("#queued-edit", corrected);
+    await sendShortcut(tab, true);
+    expect(await tab.read("effects")).toEqual(["submit"]);
+    await delaySubmit(tab, "task.replace_queued");
+    await sendShortcut(tab);
+    await tab.until("one replacement is in flight", "window.releaseSubmit");
+    await sendShortcut(tab);
+    expect(await tab.read(`[${replacement}.readOnly, ${saveChange}.disabled, ${preview}.textContent, effects]`))
+      .toEqual([true, true, first, ["submit"]]);
+    await tab.read("releaseSubmit()");
+    await peer.until(() => peer.task(id).queued?.text === corrected);
+    await tab.until("the new message is confirmed", `!${replacement} && ${preview}.textContent === ${JSON.stringify(corrected)}`);
+    expect(await draft(tab)).toEqual(before);
+    expect(await tab.read(`[${preview}.childElementCount, document.activeElement.id, effects]`))
+      .toEqual([0, "queued-text", ["submit", "submit"]]);
+    const changed = peer.task(id);
+    expect(changed.queued?.id).not.toBe(original.queued!.id);
+    expect([changed.revision, changed.text, changed.runs.map(run => run.id)])
+      .toEqual([original.revision, original.text, original.runs.map(run => run.id)]);
+    await tab.click("Back to follow-up");
+    await tab.click("Discard draft");
+    expect(await tab.read(`${turn}.value`)).toBe(followup);
+    expect(await tab.read("JSON.stringify(localStorage)")).not.toContain(corrected);
+    await openQueuedEdit(tab);
+    const late = "Too late for this turn.";
+    await tab.type("#queued-edit", late);
+    release();
+    await peer.until(() => peer.task(id).revision === 2);
+    await tab.shows("Work moved on to r2.");
+    await sendShortcut(tab);
+    expect(await tab.read(`[${replacement}.value, ${saveChange}.disabled, effects]`))
+      .toEqual([late, true, ["submit", "submit"]]);
+    expect(peer.task(id).text).toBe(original.text + "\n\nFollow-up:\n" + corrected);
+    await tab.click("Cancel");
+    expect(await tab.read(`[document.activeElement.id, ${turn}.value, ${now}.disabled]`)).toEqual(["followup", followup, true]);
+  }), 90_000);
+
+test("a competing replacement on a phone never inherits the open editor or an in-flight save", () =>
+  runningTask(async (tab, peer, id) => {
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, mobile: true, deviceScaleFactor: 2 });
+    const subject = { task: id, revision: 1 };
+    const compete = async (text: string) => {
+      const payload = { text, route: "builder", ticket: peer.task(id).queued!.id };
+      expect((await peer.ask({ t: "submit", tag: "task.replace_queued", expect: subject, payload })).t).toBe("accepted");
+      await peer.until(() => peer.task(id).queued?.text === text);
+      await tab.until("the competing message is shown", `${preview}.textContent === ${JSON.stringify(text)}`);
+    };
+    await tab.type("#followup", "First instruction");
+    await tab.click("After this");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    await openQueuedEdit(tab);
+    const ours = "Keep my own edit.";
+    await tab.type("#queued-edit", ours);
+    const other = "Other <b>words</b> " + "longword".repeat(32);
+    await compete(other);
+    await tab.shows("The queued follow-up changed.");
+    await sendShortcut(tab);
+    expect(await tab.read(`[${replacement}.value, ${saveChange}.disabled,
+      document.querySelector("dialog .queued-text").textContent, effects]`)).toEqual([ours, true, other, ["submit"]]);
+    expect(await tab.read(`[${editButton}, ${saveChange}].every(b => b.offsetWidth >= 44 && b.offsetHeight >= 44) &&
+      document.documentElement.scrollWidth <= innerWidth &&
+      document.querySelector("dialog").scrollWidth <= document.querySelector("dialog").clientWidth`)).toBe(true);
+    await tab.click("Cancel");
+    await openQueuedEdit(tab);
+    expect(await tab.read(`${replacement}.value`)).toBe(other);
+    await tab.type("#queued-edit", ours);
+    await delaySubmit(tab, "task.replace_queued");
+    await tab.click("Save change");
+    await tab.until("the original save is in flight", "window.releaseSubmit");
+    await compete("A third instruction");
+    await tab.read("releaseSubmit()");
+    await tab.shows("The queued follow-up changed.");
+    await sendShortcut(tab);
+    expect(await tab.read(`[${replacement}.value, ${saveChange}.disabled, effects]`))
+      .toEqual([ours, true, ["submit", "submit"]]);
+    expect(peer.task(id).queued?.text).toBe("A third instruction");
+    expect(peer.task(id).revision).toBe(1);
+  }), 90_000);
+
+test("a refused or unconfirmed edit keeps the wording without removing, requeuing or retrying", () =>
+  runningTask(async (tab, peer, id) => {
+    await tab.type("#followup", "Keep this queued.");
+    await tab.click("After this");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    const waiting = peer.task(id).queued;
+    for (const [outcome, message] of [
+      ["unknown_tag", "This host can’t edit queued follow-ups."],
+      ["offline", "Save not confirmed."],
+    ] as const) {
+      await openQueuedEdit(tab);
+      await tab.type("#queued-edit", "Keep this edit.");
+      await delaySubmit(tab, "task.replace_queued");
+      await tab.click("Save change");
+      await tab.until("the edit was submitted", "window.releaseSubmit");
+      await tab.read(`releaseSubmit("${outcome}")`);
+      await tab.shows(message);
+      await sendShortcut(tab);
+      expect(await tab.read(`[${replacement}.value, ${saveChange}.disabled, ${preview}.textContent, effects]`))
+        .toEqual(["Keep this edit.", true, waiting!.text, ["submit"]]);
+      expect(peer.task(id).queued).toEqual(waiting);
+      await tab.click("Cancel");
+    }
+  }), 90_000);
+
+test("closing a pending save leaves Stop available and recovers lost or refused words only in their task", () =>
+  runningTask(async (tab, peer, id, release) => {
+    await tab.type("#followup", "Original instruction");
+    await tab.click("After this");
+    await peer.until(() => Boolean(peer.task(id).queued));
+    await tab.until("the original follow-up is queued", `${preview}.checkVisibility() && !${turn}.value`);
+    const draft = "Different unsent draft";
+    await tab.type("#followup", draft);
+    const closeWhileSaving = async (text: string) => {
+      await openQueuedEdit(tab);
+      await tab.type("#queued-edit", text);
+      await delaySubmit(tab, "task.replace_queued");
+      await tab.click("Save change");
+      await tab.until("save is in flight", "window.releaseSubmit");
+      await queueKey(tab, "Escape");
+      await tab.until("Stop is available before the reply", `!document.querySelector("dialog[open]") &&
+        document.querySelector(".top .danger").checkVisibility() && !document.querySelector(".top .danger").disabled`);
+    };
+    const copy = 'document.querySelector(".suggestion textarea")';
+    const recover = async (text: string, sends: number) => {
+      await tab.until("the submitted words are available to copy", `${copy}?.value === ${JSON.stringify(text)}`);
+      expect(await tab.read(`[${copy}.readOnly, ${copy}.getAttribute("aria-label"),
+        [...document.querySelectorAll(".suggestion button")].map(b => b.textContent)]`))
+        .toEqual([true, "Unsaved queue edit", ["Dismiss"]]);
+      await tab.read(`${copy}.focus(); ${copy}.select()`);
+      await sendShortcut(tab);
+      expect(await tab.read(`[${turn}.value, ${preview}.textContent, effects]`))
+        .toEqual([draft, "Original instruction", Array(sends).fill("submit")]);
+      expect(await tab.read("JSON.stringify(localStorage)")).not.toContain(text);
+      await tab.click("Dismiss");
+      expect(await tab.read(`[${copy}, ${turn}.value]`)).toEqual([null, draft]);
+    };
+
+    const lost = "Private words after a disconnect";
+    await closeWhileSaving(lost);
+    await tab.click("New work");
+    await tab.type("#request", "Leave this other draft alone");
+    await tab.read('releaseSubmit("offline")');
+    await tab.shows("Return to this task to review an unsaved queue edit.");
+    await tab.until("reconnected", 'document.querySelector(".online").checkVisibility()');
+    expect(await tab.read("document.body.textContent")).not.toContain(lost);
+    expect(await tab.read(`[${copy}, document.querySelector("#request").value]`))
+      .toEqual([null, "Leave this other draft alone"]);
+    await tab.click(peer.task(id).text);
+    await tab.shows("Save not confirmed. Check the queue.");
+    expect(await tab.text()).not.toContain("Return to this task to review an unsaved queue edit.");
+    await recover(lost, 1);
+
+    const refused = "Keep these words after Stop";
+    await closeWhileSaving(refused);
+    await tab.click("Stop work");
+    await peer.until(() => peer.task(id).queued?.held === true);
+    await tab.read("releaseSubmit()");
+    await tab.shows("The queued follow-up changed.");
+    await recover(refused, 3);
+    release();
+    await peer.until(() => peer.task(id).phase === "stopped");
+    expect(peer.task(id).queued?.text).toBe("Original instruction");
+  }), 90_000);
 
 test("a queued dictation survives reload and runs on the completed change without replacing a newer draft", () =>
   runningTask(async (tab, peer, id, release) => {
@@ -226,6 +446,7 @@ test("a late removal cannot discard a replacement, and a held follow-up can be r
     await peer.until(() => peer.task(id).phase === "stopped");
     await tab.until("the stop is confirmed", 'document.querySelector("article .status")?.dataset.phase === "stopped"');
     expect(peer.task(id).queued?.held).toBe(true);
+    expect(await tab.read(`${editButton}.checkVisibility()`)).toBe(false);
     expect(await tab.read(`${queuedButton}.offsetHeight >= 44 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
     await tab.click("Remove");
     await peer.until(() => !peer.task(id).queued);

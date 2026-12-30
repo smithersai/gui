@@ -166,6 +166,8 @@ type Cx<'a, P> = Context<'a, WorkingPage<P>>;
 #[derive(Default)]
 struct Place {
     draft: Draft,
+    /// A queue edit has its own undo history and never enters the saved draft.
+    queue_edit: Option<Box<controls::queue::QueueEdit>>,
     /// The instruction that the page filled in by itself.
     given: Draft,
     /// Offer Retry once per failed revision. The person can still choose Follow up.
@@ -367,6 +369,7 @@ enum Delivery {
 enum Intent {
     Submit(Box<Draft>),
     Queue(Box<Draft>),
+    ReplaceQueued { ticket: String, text: String },
     Unqueue(String),
     Stop,
     Recheck,
@@ -666,12 +669,19 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
+    fn editing_phrase(&self, cx: &App) -> bool {
+        self.files_marked(cx)
+            || self.editor.marked(cx)
+            || self.search.marked(cx)
+            || self.here.queue_edit.as_ref().is_some_and(|e| e.marked(cx))
+    }
+
     fn show(&mut self, sheet: Option<Sheet>, window: &mut Window, cx: &mut Cx<P>) {
         if self.local_draft.is_some() && matches!(sheet, Some(Sheet::Repos | Sheet::Models)) {
             self.open_setup(window, cx);
             return;
         }
-        if self.files_marked(cx) || self.editor.marked(cx) || self.search.marked(cx) {
+        if self.editing_phrase(cx) {
             return;
         }
         self.interrupt();
@@ -685,7 +695,13 @@ impl<P: Port> WorkingPage<P> {
         match self.sheet {
             Some(Sheet::Work) => self.search.focus(window, cx),
             Some(_) => window.focus(&self.heading, cx),
-            None => self.editor.focus(window, cx),
+            None => {
+                if let Some(edit) = &self.here.queue_edit {
+                    window.focus(&edit.field.focus_handle(cx), cx);
+                } else {
+                    self.editor.focus(window, cx);
+                }
+            }
         }
         self.filter(cx);
         cx.notify();
@@ -700,7 +716,7 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn go(&mut self, key: Key, window: &mut Window, cx: &mut Cx<P>) {
-        if self.files_marked(cx) || self.editor.marked(cx) || self.search.marked(cx) {
+        if self.editing_phrase(cx) {
             return;
         }
         self.files = None;
@@ -714,11 +730,7 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn travel(&mut self, back: bool, window: &mut Window, cx: &mut Cx<P>) {
-        if self.files_marked(cx)
-            || self.editor.marked(cx)
-            || self.search.marked(cx)
-            || self.sheet.is_some()
-        {
+        if self.editing_phrase(cx) || self.sheet.is_some() {
             return;
         }
         if back && (self.leave_files(window, cx) || self.leave_reader(window, cx)) {
@@ -903,6 +915,9 @@ impl<P: Port> WorkingPage<P> {
         if self.busy() {
             return Some("Waiting for the host…");
         }
+        if self.here.queue_edit.is_some() {
+            return Some("Finish editing the queued follow-up first.");
+        }
         if let Some(queued) = self.current(model).and_then(|task| task.queued.as_ref()) {
             return Some(if queued.held {
                 "Remove the held follow-up before sending another request."
@@ -993,7 +1008,7 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn submit(&mut self, delivery: Delivery, cx: &mut Cx<P>) {
-        if self.sheet.is_some() || self.editor.marked(cx) {
+        if self.sheet.is_some() || self.editor.marked(cx) || self.here.queue_edit.is_some() {
             return;
         }
         self.changed(cx);
@@ -1082,6 +1097,7 @@ impl<P: Port> WorkingPage<P> {
             self.current(model).map(|t| t.rev)
         };
         self.silence();
+        let replacing = matches!(intent, Intent::ReplaceQueued { .. });
         match self.port.borrow_mut().send(command) {
             Ok(ticket) => {
                 self.requests.push(Pending {
@@ -1091,8 +1107,11 @@ impl<P: Port> WorkingPage<P> {
                     rev,
                     accepted: None,
                 });
-                self.here.message = None;
+                if !replacing {
+                    self.here.message = None;
+                }
             }
+            Err(message) if replacing => self.here.queue_error(message),
             Err(message) => self.here.message = Some(message),
         }
         cx.notify();
@@ -1101,6 +1120,18 @@ impl<P: Port> WorkingPage<P> {
     fn failed(&mut self, ticket: P::Ticket, message: String) {
         if let Some(index) = self.requests.iter().position(|p| p.ticket == ticket) {
             let pending = self.requests.remove(index);
+            if matches!(pending.intent, Intent::ReplaceQueued { .. }) {
+                if let Some(place) = self.place_mut(&pending.key) {
+                    place.queue_error(message);
+                }
+                if pending.key != self.key {
+                    self.notice = Some(
+                        "Couldn’t confirm a queued change. Return to that task to review it."
+                            .into(),
+                    );
+                }
+                return;
+            }
             if let Some(place) = self.place_mut(&pending.key) {
                 place.message = Some(message.clone());
             }
@@ -1132,9 +1163,9 @@ impl<P: Port> WorkingPage<P> {
                 Intent::Submit(sent) if sent.revision.is_some_and(|rev| task.revision <= rev) => {
                     continue;
                 }
-                // Removal and queuing advance the row, not the scope. A progress report
+                // A queue change advances the row, not the scope. A progress report
                 // could have arrived before our receipt while the old ticket was still present.
-                Intent::Unqueue(ticket)
+                Intent::Unqueue(ticket) | Intent::ReplaceQueued { ticket, .. }
                     if task.queued.as_ref().is_some_and(|q| q.id == *ticket) =>
                 {
                     continue;
@@ -1152,6 +1183,10 @@ impl<P: Port> WorkingPage<P> {
             }
             let id = id.clone();
             let pending = self.requests.remove(index);
+            if let Intent::ReplaceQueued { text, .. } = &pending.intent {
+                self.finish_queue_edit(&pending.key, text, window, cx);
+                continue;
+            }
             let (Intent::Submit(sent) | Intent::Queue(sent)) = pending.intent else {
                 continue;
             };
@@ -1207,7 +1242,9 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn start_recording(&mut self, held: bool, window: &mut Window, cx: &mut Cx<P>) {
+        // Capture and transcript recovery both belong to the ordinary draft.
         if self.sheet.is_some()
+            || self.here.queue_edit.is_some()
             || self.busy()
             || self.recording.is_some()
             || self.here.transcript.is_some()
