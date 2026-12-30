@@ -43,6 +43,8 @@
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - A `focus` also brings `changedFiles` to the status of that task. It says how many files the current change adds,
  *   modifies and deletes compared with the base, and never which ones. No permission brings it.
+ * - `task__status` without a name leaves out tasks whose branch was created. In a `focus` it does not, so the first call
+ *   of a new conversation needs no arguments to find the one task. `after` pages by task id in both.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
  * What goes on at the same time
@@ -214,6 +216,24 @@ const FILE_COUNTS = "changedFiles counts the files that the whole change adds, m
   "across all revisions and not only the last one. It does not say that the change is correct. It is missing without a " +
   "candidate, after a call that named an older revision, or when Studio is not certain. Then never guess it.";
 
+/** Both kinds of access take the same arguments. A focus holds one task, so there the first answer never leaves it out. */
+const statusTool = (isFocused: boolean): Tool => ({
+  name: "status",
+  title: "Read task status",
+  description: (isFocused
+    ? "Reads the only task that you can reach. Call it with {} if you do not know the name yet. That shows the task in " +
+      "every phase, also after the person approved its branch and Studio created it. next is always null, so you never " +
+      "need after. An empty list for a call with after only means that nothing follows, not that the task is gone. "
+    : "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of next as after to " +
+      "read the next page. A task whose branch was created is only shown when you name it. ") +
+    "definitionsChanged counts checks that passed but prove less, because the change edits their definition or they " +
+    `did not get every changed file. passed does not include them. ${COUNTS} queued is there only while a message ` +
+    "waits. It holds the id of that message and whether it is held, and never its words.",
+  required: [],
+  optional: ["task", "after"],
+});
+const FOCUSED_STATUS = statusTool(true);
+
 /** The harness never learns the old words, so only the person can say what the whole new message is. */
 const REPLACE_RULES = " ticket is only for replacing the queued message, and only when the person explicitly asks for that. " +
   "Read the status first. Then send queued.id as ticket and the complete message that they want instead as text. Studio " +
@@ -246,17 +266,7 @@ const queueTool = (replaces: boolean): Tool => ({
 const REPLACING_QUEUE = queueTool(true);
 
 const TOOLS: readonly Tool[] = [
-  {
-    name: "status",
-    title: "Read task status",
-    description: "Lists the tasks on this repository, base and route. Pass task to read one, or pass the value of " +
-      "next as after to read the next page. A task whose branch exists is only shown when you name it. " +
-      "definitionsChanged counts checks that passed but prove less, because the change edits their definition or they " +
-      `did not get every changed file. passed does not include them. ${COUNTS} queued is there only while a message ` +
-      "waits. It holds the id of that message and whether it is held, and never its words.",
-    required: [],
-    optional: ["task", "after"],
-  },
+  statusTool(false),
   {
     name: "wait",
     title: "Wait for a task",
@@ -431,8 +441,9 @@ const canReplace = (may: readonly Permission[]): boolean => may.includes("queue"
 const toolsFor = (grant: Grant): Tool[] =>
   TOOLS.filter((tool) => isOffered(tool, grant)).map((tool) => {
     if (tool.name === "queue" && canReplace(grant.may)) return REPLACING_QUEUE;
-    const isCounting = grant.focus !== undefined && (tool.name === "status" || tool.name === "wait");
-    return isCounting ? { ...tool, description: `${tool.description} ${FILE_COUNTS}` } : tool;
+    if (grant.focus === undefined || (tool.name !== "status" && tool.name !== "wait")) return tool;
+    const reader = tool.name === "status" ? FOCUSED_STATUS : tool;
+    return { ...reader, description: `${reader.description} ${FILE_COUNTS}` };
   });
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
@@ -527,7 +538,10 @@ function requiredWith(verdict: "failed" | null, { proofs }: TaskRow): string {
 
 const capitalized = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
-/** Says what a finished change lacks. A failure and a missing result each get their own words, also when both occur. */
+/**
+ * Says what a finished change lacks. A failure and a missing result each get their own words, also when both occur.
+ * A later revision can end with the very change that a branch was created from. Its checks then ran again.
+ */
 function unproven(row: TaskRow): string {
   const failed = requiredWith("failed", row);
   const open = row.proofs.filter(({ verdict }) => verdict === null);
@@ -541,7 +555,8 @@ function unproven(row: TaskRow): string {
     // A repeated check loses its verdict at once and keeps its count.
     if (open.some(({ failures }) => failures > 0)) notes += " failures also counts an earlier run.";
   }
-  return `${capitalized(facts.join(", and "))}, so no branch is possible yet.${notes}`;
+  const effect = row.phase === "applied" ? "" : ", so no branch is possible yet";
+  return `${capitalized(facts.join(", and "))}${effect}.${notes}`;
 }
 
 /** What a queued message means for the next call. Only the person decides about one that is held. */
@@ -568,8 +583,15 @@ type LimitsOf = (row: TaskRow) => CheckLimits | null;
 /** Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. */
 function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf): string {
   const { applied, candidate, evidence, phase, problem, proofs, queued } = row;
-  // Used only where everything required has passed, so it never softens a failed or missing result.
-  const scan = isScanOnly(row) ? SCAN_ONLY : "";
+  const isWeaker = evidence.consistent > 0;
+  /**
+   * What the passes of this candidate leave open. An approval does not change that. Used only where everything required
+   * has passed, so it never softens a failed or missing result, and only a weaker pass asks the host for its reason.
+   */
+  const caution = (canApprove: boolean): string => {
+    if (isWeaker) return `${weakerPass(limitsOf(row))}${canApprove ? " before they approve a branch" : ""}.`;
+    return isScanOnly(row) ? SCAN_ONLY : "";
+  };
   // The host refuses every other change while a message is queued, so this replaces the advice to make one.
   const queue = queued === undefined ? null : queueStep(queued, may);
   const pending = queue === null ? "" : ` ${queue}`;
@@ -598,7 +620,7 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
     case "checking":
       return `The change is being checked.${known} Call task__wait.${steer}`;
     case "applying":
-      return `Studio is creating the branch. Call task__wait.${pending}`;
+      return `Studio is creating the branch.${caution(false)} Call task__wait.${pending}`;
     case "stopping":
       return `The work is stopping. Call task__wait.${pending}`;
     case "review": {
@@ -608,14 +630,11 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
       if (isEnding(row)) {
         return `The change is finished, and older work that it replaced is still ending. Call task__wait.${add}${pending}`;
       }
-      const isWeaker = evidence.consistent > 0;
       // Nobody can approve a branch while a message is queued, so only the other case speaks of it.
-      const caution = isWeaker
-        ? `${weakerPass(limitsOf(row))}${queue === null ? " before they approve a branch" : ""}.`
-        : scan;
+      const open = caution(queue === null);
       if (problem !== null) {
         return "The last step did not finish and the problem says why. The change is kept. The person can look at it in " +
-          `Studio.${caution}${pending}`;
+          `Studio.${open}${pending}`;
       }
       if (queue !== null) {
         // The row does not say why the host held it, so without a weaker pass this names only examples.
@@ -623,18 +642,22 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf):
           ? "A weaker pass does not start a queued message."
           : "The queued message did not start although no required check failed, for example because the repository or its " +
             "settings changed.";
-        return `The change is finished, but no branch is possible while a message is queued.${caution} ${reason} ${queue}`;
+        return `The change is finished, but no branch is possible while a message is queued.${open} ${reason} ${queue}`;
       }
       const branch = may.includes("propose")
         ? "To ask the person for its branch, call task__propose with this candidate."
         : "The person can create its branch in Studio.";
-      return `The change is ready and nothing is running.${caution} ${branch}${add}`;
+      return `The change is ready and nothing is running.${open} ${branch}${add}`;
     }
     case "deciding":
       return "The person decides about the branch in Studio. You cannot." +
-        `${scan} Call task__wait only if you need the decision.${pending}`;
-    case "applied":
-      return `The branch exists. ${queue ?? "Nothing is left to do."}${scan}`;
+        `${caution(true)} Call task__wait only if you need the decision.${pending}`;
+    case "applied": {
+      const open = hasPassed(row) ? caution(false) : ` ${unproven(row)}`;
+      // The task records the creation. Nobody looks at the branch again after that.
+      return "Studio created a local branch. Its name and commit are in created. Its current Git state is unknown." +
+        (`${open}${pending}` || " Nothing is left to do.");
+    }
     case "stopped":
       return `The task was stopped.${known} ${revise}`;
     case "failed":
@@ -741,7 +764,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       return succeed({ repo, base, route, tasks: [describe(row, expect.revision === row.revision)], next: null });
     }
     const rows = visible()
-      .filter(({ id, phase }) => phase !== "applied" && id > after)
+      // Without its one task, a focus would look as if there had never been any work.
+      .filter(({ id, phase }) => (focus !== undefined || phase !== "applied") && id > after)
       .sort((left, right) => (left.id < right.id ? -1 : 1));
     const page = rows.slice(0, PAGE_SIZE);
     const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;

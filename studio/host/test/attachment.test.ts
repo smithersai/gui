@@ -41,8 +41,13 @@ const NO_RESULT = "No result is neither a pass nor a failure.";
 const WHY_MISSING = "The problem says why a result is missing.";
 const FAILED = `A required check failed, so no branch is possible yet. ${NO_CAUSE}`;
 const MISSING = `A required check has no result, so no branch is possible yet. ${NO_RESULT}`;
-const WEAKER = "At least one required check passed but proves less, because the change edits its definition or it did not " +
-  "get every changed file. Tell the person to inspect every changed test or check definition and the check log in Studio";
+const because = (reason: string): string =>
+  `At least one required check passed but proves less, because ${reason}. Tell the person to inspect every changed test or ` +
+  "check definition and the check log in Studio";
+const EDITED = "the change also edits what a check uses to judge the result";
+const PARTIAL = "some changed files were left out of a check";
+/** Stands in when the exact reason is not certain. */
+const WEAKER = because("the change edits its definition or it did not get every changed file");
 /** What a harness that may discard a held message is told about it. */
 const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. Tell " +
   "the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow " +
@@ -59,6 +64,8 @@ const REMOVE = "A follow-up already waits on this task. Remove it before you cha
 const FINISHED = "The change is finished, but no branch is possible while a message is queued.";
 const UNEXPLAINED = "The queued message did not start although no required check failed, for example because the repository " +
   "or its settings changed.";
+/** It speaks of the creation alone, because the branch can change in Git without Studio. */
+const CREATED = "Studio created a local branch. Its name and commit are in created. Its current Git state is unknown.";
 /** Every permission from before follow-ups existed. It stays this way, because old grants must gain nothing. */
 const GRANT: Grant = {
   id: "grant-1", caller: "harness-1", repo: "orchard", base: BASE, route: "opus",
@@ -280,6 +287,15 @@ const dial = async ({ attachment }: ReturnType<typeof connect>) => {
   say(INITIALIZE, INITIALIZED);
   await answer(1);
   return { answer, order: () => heard.map(({ id }) => id), say, served, socket };
+};
+
+/** The person approves the one branch that waits for a decision. */
+const approveBranch = async (app: App): Promise<void> => {
+  const decision = app.tasks()[0]?.decision;
+  if (!decision) throw new Error("expected a decision");
+  const { id, subject } = decision;
+  expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: id, subject }))
+    .toMatchObject({ ok: true });
 };
 
 /** A conversation about one task that works until it is stopped. Id 2 has started it. */
@@ -2040,12 +2056,6 @@ test("a weaker pass names its exact reason only where the host is certain, and i
   const [row] = app.tasks();
   if (row === undefined) throw new Error("expected a task");
   const task = `${row.id}@1`;
-  const because = (reason: string): string =>
-    `At least one required check passed but proves less, because ${reason}. Tell the person to inspect every changed test or ` +
-    "check definition and the check log in Studio";
-  const [edited, partial] = [
-    "the change also edits what a check uses to judge the result", "some changed files were left out of a check",
-  ];
 
   // Only the sentence changes. The generic one stays for a host that has no reason, is not certain or cannot read it.
   const [plain] = (await (await attach(app, { may: [] })).call("task__status", { task })).tasks;
@@ -2054,14 +2064,19 @@ test("a weaker pass names its exact reason only where the host is certain, and i
   expect(plain.nextStep).toBe(ready(WEAKER));
   type Limits = NonNullable<AttachmentOptions["limits"]>;
   const cases: ReadonlyArray<readonly [limits: Limits, caution: string, faults: string[]]> = [
-    [() => ({ edited: true, partial: false }), because(edited), []],
-    [() => ({ edited: false, partial: true }), because(partial), []],
-    [() => ({ edited: true, partial: true }), because(`${edited} and ${partial}`), []],
+    [() => ({ edited: true, partial: false }), because(EDITED), []],
+    [() => ({ edited: false, partial: true }), because(PARTIAL), []],
+    [() => ({ edited: true, partial: true }), because(`${EDITED} and ${PARTIAL}`), []],
     [() => ({ edited: false, partial: false }), WEAKER, []],
     [() => null, WEAKER, []],
     [() => { throw new Error("lost at /private/place"); }, WEAKER, ["attachment/evidence"]],
   ];
   const queued = { id: "ticket-1", text: "Private words", held: true };
+  const decision = { id: "decision-1", subject: hex("1"), by: PLUGIN, at: NOW };
+  const creating: Task["runs"] = [{
+    id: "run-1", flow: "apply", revision: 1, candidate: CANDIDATE.digest, ref: decision.id, status: "requested", withdrawn: false, at: NOW,
+  }];
+  const applied = { revision: 1, candidate: CANDIDATE.digest, branch: row.branch, commit: COMMIT, decision: decision.id };
   for (const [limits, caution, faults] of cases) {
     const heard: string[] = [];
     const options = { limits, onFault: (where: string) => void heard.push(where) };
@@ -2073,12 +2088,23 @@ test("a weaker pass names its exact reason only where the host is certain, and i
     expect((await (await attach(app, { may: [] }, options)).call("task__status")).tasks).toEqual([{ ...plain, nextStep: ready(caution) }]);
 
     // The same words with a held message, where nothing can be approved, and after a step that did not finish.
-    const read = async (changes: Partial<Task>): Promise<string> => {
+    const read = async (changes: Partial<Task>, name = "task__wait"): Promise<string> => {
       const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...changes }) }] }), GRANT);
-      return (await (await attach(app, { may: [...PERMISSIONS] }, { ...options, tasks })).call("task__wait", { task })).tasks[0].nextStep;
+      const link = await attach(app, { may: [...PERMISSIONS] }, { ...options, tasks, waitMs: 50 });
+      return (await link.call(name, { task })).tasks[0].nextStep;
     };
     expect(await read({ queued })).toBe(`${FINISHED} ${caution}. A weaker pass does not start a queued message. ${HELD}`);
     expect(await read({ problem: "branch_exists" })).toEndWith(`Studio. ${caution} before they approve a branch.`);
+
+    // An approval proves nothing more, so the reason stays. Only an open decision still speaks of an approval.
+    for (const name of ["task__status", "task__wait"]) {
+      expect(await read({ decision }, name)).toBe(
+        `The person decides about the branch in Studio. You cannot. ${caution} before they approve a branch. ` +
+        "Call task__wait only if you need the decision.",
+      );
+      expect(await read({ runs: creating }, name)).toBe(`Studio is creating the branch. ${caution}. Call task__wait.`);
+      expect(await read({ applied }, name)).toBe(`${CREATED} ${caution}.`);
+    }
   }
 
   // Nobody asks for a reason that no answer needs, nor for a task that is out of reach.
@@ -2116,9 +2142,145 @@ test("a weaker pass names its exact reason only where the host is certain, and i
   let looks = 0;
   const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: ++looks < 6 ? checking : row }] }), GRANT);
   const waited = await (await attach(app, { may: [] }, { limits, tasks })).call("task__wait", { task });
-  expect(waited.tasks[0].nextStep).toBe(ready(because(`${edited} and ${partial}`)));
+  expect(waited.tasks[0].nextStep).toBe(ready(because(`${EDITED} and ${PARTIAL}`)));
   expect(looks).toBeGreaterThanOrEqual(6);
   expect(asked).toEqual([row.id]);
+});
+
+test("a weaker pass keeps its reason while the branch is decided, created and done, on every connection", async () => {
+  let verdict: Verdict = "passed";
+  const created = Promise.withResolvers<void>();
+  const app = await open(async (launch, ...rest) => {
+    if (launch.flow === "apply") await created.promise;
+    return work(() => verdict)(launch, ...rest);
+  });
+  cleanups.push(() => created.resolve());
+  app.start();
+  const asked: string[] = [];
+  const limits = ({ candidate, id, revision }: Task) => {
+    asked.push(`${id}@${revision} ${candidate?.digest}`);
+    return { edited: true, partial: false };
+  };
+  const link = await attach(app, { may: ["start", "followup", "propose"] }, { limits, waitMs: ENDLESS });
+
+  // The first turn passes in full. The second one also edits the tests that judge it.
+  const first = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await app.idle();
+  expect((await link.call("task__status", { task: first.task })).tasks[0].nextStep)
+    .toStartWith("The change is ready and nothing is running. To ask the person for its branch");
+  expect(asked).toEqual([]);
+  verdict = "consistent";
+  const { task } = await link.call("task__followup", { key: "follow-0001", task: first.task, text: "Add a test" });
+  await app.idle();
+  const focus = app.tasks()[0]?.id ?? "";
+  expect(task).toBe(`${focus}@2`);
+
+  const once = [`${task} ${CANDIDATE.digest}`];
+  const scopes: ReadonlyArray<Partial<Grant>> = [{ may: [] }, { may: [], focus }];
+  /** Each call has a connection of its own, as after a reconnect, and asks for the reason of the current change once. */
+  const hear = async (phase: Phase, nextStep: string): Promise<void> => {
+    for (const scope of scopes) {
+      for (const name of ["task__status", "task__wait"]) {
+        const fresh = await attach(app, scope, { limits, waitMs: 50 });
+        expect(await fresh.call(name, { task })).toMatchObject({
+          next: null, tasks: [{ task, phase, nextStep, checks: { required: 1, passed: 0, definitionsChanged: 1 } }],
+        });
+        expect(asked.splice(0)).toEqual(once);
+      }
+    }
+  };
+  const caution = because(EDITED);
+  await hear("review", `The change is ready and nothing is running. ${caution} before they approve a branch. ` +
+    "The person can create its branch in Studio.");
+  expect(await link.call("task__propose", { key: "propose-01", task, candidate: CANDIDATE.digest }))
+    .toEqual({ outcome: "accepted", task });
+  await hear("deciding", `The person decides about the branch in Studio. You cannot. ${caution} before they approve a branch. ` +
+    "Call task__wait only if you need the decision.");
+
+  // One wait stays open from the decision until the branch exists. It asks for the reason only for its answer.
+  const waited = link.call("task__wait", { task });
+  await approveBranch(app);
+  await until(() => app.tasks()[0]?.phase === "applying");
+  await hear("applying", `Studio is creating the branch. ${caution}. Call task__wait.`);
+  created.resolve();
+  const nextStep = `${CREATED} ${caution}.`;
+  expect(await waited).toMatchObject({ tasks: [{ task, phase: "applied", nextStep, created: { commit: COMMIT } }] });
+  expect(asked.splice(0)).toEqual(once);
+  await hear("applied", nextStep);
+
+  // A new conversation knows no name yet, and its first status already carries the warning.
+  const fresh = await attach(app, { may: [], focus }, { limits });
+  expect((await fresh.call("task__status")).tasks).toMatchObject([{ task, phase: "applied", nextStep }]);
+});
+
+test("nothing is left to do only after ordinary passes, and a created branch hides no later result", async () => {
+  /** Null means that the check breaks off without a verdict. */
+  let verdict: Verdict | null = "passed";
+  const { enact, finish } = paced(async (launch, ...rest) => {
+    if (launch.flow === "check" && verdict === null) {
+      return { t: "settled", task: launch.task, run: launch.run, outcome: "ended", code: "worker_failed" };
+    }
+    return work(() => verdict ?? "passed")(launch, ...rest);
+  });
+  const app = await open(enact);
+  app.start();
+  const asked: string[] = [];
+  const limits = ({ id, revision }: Task) => {
+    asked.push(`${id}@${revision}`);
+    return { edited: false, partial: true };
+  };
+  const link = await attach(app, { may: [...PERMISSIONS] }, { limits, waitMs: 50 });
+  const isWorking = (): boolean => app.tasks()[0]?.phase === "working";
+  /** Status and wait give the same answer once nothing runs. */
+  const read = async (task: string): Promise<any> => {
+    await app.idle();
+    const [found] = (await link.call("task__status", { task })).tasks;
+    expect((await link.call("task__wait", { task })).tasks).toEqual([found]);
+    return found;
+  };
+
+  // An ordinary pass gets no new field and no caution, and nobody asks for a reason.
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  await until(isWorking);
+  finish();
+  const reviewed = await read(task);
+  expect(reviewed).toMatchObject({ phase: "review", checks: { required: 1, passed: 1, definitionsChanged: 0 } });
+  expect(await link.call("task__propose", { key: "propose-01", task, candidate: CANDIDATE.digest }))
+    .toEqual({ outcome: "accepted", task });
+  expect(await read(task)).toEqual({
+    ...reviewed, phase: "deciding",
+    nextStep: "The person decides about the branch in Studio. You cannot. Call task__wait only if you need the decision.",
+  });
+  await approveBranch(app);
+  await app.idle();
+  const created = { branch: app.tasks()[0]?.applied?.branch, commit: COMMIT };
+  expect(await read(task)).toEqual({
+    ...reviewed, phase: "applied", blocked: "already_applied", created, nextStep: `${CREATED} Nothing is left to do.`,
+  });
+  expect(asked).toEqual([]);
+
+  // Each later revision ends with the same change, so the branch still belongs to it. Its check runs again every time.
+  const id = app.tasks()[0]?.id ?? "";
+  const cases: ReadonlyArray<readonly [verdict: Verdict | null, said: string, isQueued?: boolean]> = [
+    ["failed", `A required check failed. ${NO_CAUSE}`],
+    [null, `A required check has no result. ${NO_RESULT} ${WHY_MISSING}`],
+    ["consistent", `${because(PARTIAL)}.`],
+    ["passed", "Nothing is left to do."],
+    ["consistent", `${because(PARTIAL)}. ${HELD}`, true],
+  ];
+  for (const [index, [next, said, isQueued = false]] of cases.entries()) {
+    verdict = next;
+    const revised = `${id}@${index + 2}`;
+    const accepted = { outcome: "accepted", task: revised };
+    expect(await link.call("task__revise", { key: `revise-000${index}`, task: `${id}@${index + 1}`, text: `Turn ${index}` }))
+      .toEqual(accepted);
+    await until(isWorking);
+    if (isQueued) expect(await link.call("task__queue", { key: "queue-0001", task: revised, text: "Rename it" })).toEqual(accepted);
+    finish();
+    expect(await read(revised)).toMatchObject({ task: revised, phase: "applied", created, nextStep: `${CREATED} ${said}` });
+  }
+  // Only the two weaker passes needed a reason, once for the status and once for the wait.
+  expect(asked).toEqual([`${id}@4`, `${id}@4`, `${id}@6`, `${id}@6`]);
 });
 
 test("only the task in focus has its files counted, once per answer and only in the revision that was named", async () => {
@@ -2207,6 +2369,101 @@ test("only the task in focus has its files counted, once per answer and only in 
     "compared with the base, across all revisions", "does not say that the change is correct", "never guess it",
   ]) for (const text of [status, wait]) expect(text).toContain(rule);
   for (const text of [...others, ...(await rules(wide))]) expect(text).not.toContain("changedFiles");
+});
+
+test("a new conversation finds the task in focus after its branch was created, and wider access still has to name it", async () => {
+  const app = await open();
+  app.start();
+  const scope = { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH };
+  for (const req of ["mine", "beside"]) await app.person(req, "task.start", scope);
+  await app.idle();
+  const [mine, beside] = app.tasks();
+  if (mine === undefined || beside === undefined) throw new Error("expected two tasks");
+  const focus = mine.id;
+  const [task, other] = [`${focus}@1`, `${beside.id}@1`];
+  const wide = await attach(app);
+  expect(await wide.call("task__propose", { key: "propose-01", task, candidate: CANDIDATE.digest }))
+    .toEqual({ outcome: "accepted", task });
+  const decision = app.tasks().find(({ id }) => id === focus)?.decision;
+  if (!decision) throw new Error("expected a decision");
+  const { id: opened, subject } = decision;
+  expect(await app.service.press({ via: "web", client: "window", req: "press-1", decision: opened, subject }))
+    .toMatchObject({ ok: true });
+  await app.idle();
+  const before = app.tasks();
+  const flows = [...app.flows];
+  const done = before.find(({ id }) => id === focus);
+  if (done === undefined) throw new Error("expected the task in focus");
+
+  // The first call names nothing, because this conversation has not heard of any task.
+  const sent: SubmitFrame[] = [];
+  const may: Grant["may"] = ["followup", "queue", "unqueue", "stop"];
+  const link = await attach(app, { id: "grant-2", may, focus }, { client: recording(app, sent) });
+  const first = await link.call("task__status");
+  expect(first).toMatchObject({
+    next: null,
+    tasks: [{
+      task, phase: "applied", blocked: "already_applied", nextStep: `${CREATED} Nothing is left to do.`,
+      created: { branch: done.branch, commit: COMMIT },
+    }],
+  });
+  // It learns exactly what the name would have told it, also when the name is of another revision.
+  for (const name of [task, `${focus}@2`]) expect(await link.call("task__status", { task: name })).toEqual(first);
+  for (const secret of [scope.text, beside.id]) expect(JSON.stringify(first)).not.toContain(secret);
+  expect(await link.call("task__status", { task: other })).toMatchObject({ code: "not_found" });
+  expect(sent).toEqual([]);
+
+  // Another focus still shows only its own task, and one whose task has left the scope shows none.
+  expect(await (await attach(app, { may, focus: beside.id })).call("task__status"))
+    .toMatchObject({ next: null, tasks: [{ task: other, phase: "review", created: null }] });
+  expect(await (await attach(app, { may, focus, route: "other" })).call("task__status")).toMatchObject({ next: null, tasks: [] });
+
+  // A list of the repository leaves the task out until it is named, and its pages count only what they show.
+  expect(await wide.call("task__status")).toMatchObject({ next: null, tasks: [{ task: other, phase: "review" }] });
+  expect(await wide.call("task__status", { task })).toEqual(first);
+  const rows = Array.from({ length: 2 * PAGE_SIZE + 2 }, (_, index) =>
+    ({ table: "task", row: { ...(index % 2 === 0 ? done : beside), id: `task-${100 + index}` } }));
+  const many = await attach(app, {}, { tasks: scopedTasks(() => ({ rows }), GRANT) });
+  const page = await many.call("task__status");
+  expect(page.tasks).toHaveLength(PAGE_SIZE);
+  const last = await many.call("task__status", { after: page.next });
+  expect(last).toMatchObject({ next: null, tasks: [{ phase: "review" }] });
+  expect([...page.tasks, ...last.tasks].map((found: { task: string }) => found.task))
+    .toEqual(rows.filter((_, index) => index % 2 === 1).map(({ row }) => `${row.id}@1`));
+
+  // To see the task allows nothing new. The host refuses the same calls as before, and nothing has changed.
+  for (const [name, args, code] of [
+    ["followup", { task, text: "One more" }, "already_applied"],
+    ["followup", { task: `${focus}@2`, text: "One more" }, "stale_subject"],
+    ["queue", { task, text: "One more" }, "nothing_running"],
+    ["stop", { task }, "nothing_running"],
+  ] as const) {
+    expect(await link.call(`task__${name}`, { key: `${name}-${code}`, ...args })).toMatchObject({ code, outcome: "refused" });
+  }
+  expect(app.tasks()).toEqual(before);
+  expect(app.flows).toEqual(flows);
+
+  // A model has only this text to learn when it needs a name, so each kind of access tells its own rule and no other.
+  const listed = async (from: typeof link): Promise<any[]> =>
+    (await from.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
+  const [focused, ...others] = await listed(link);
+  expect(others.map(({ name }) => name))
+    .toEqual(["task__wait", "task__followup", "task__queue", "task__unqueue", "task__stop", "task__suggest_view"]);
+  expect(focused).toMatchObject({ name: "task__status", annotations: { readOnlyHint: true } });
+  for (const rule of [
+    "Call it with {} if you do not know the name yet", "in every phase, also after the person approved its branch",
+    "next is always null, so you never need after", "not that the task is gone",
+  ]) expect(focused.description).toContain(rule);
+  expect(focused.description).not.toMatch(/when you name it|next page/);
+  const [listing] = await listed(wide);
+  expect(Object.keys(listing.inputSchema.properties)).toEqual(["task", "after"]);
+  expect(listing.description).toContain("A task whose branch was created is only shown when you name it.");
+
+  // Both take the same arguments, and a cursor means the same in both. It lists only what comes behind it.
+  expect(focused.inputSchema).toEqual(listing.inputSchema);
+  expect(await link.call("task__status", { after: "0" })).toEqual(first);
+  expect(await link.call("task__status", { after: focus })).toEqual({ ...first, tasks: [] });
+  expect(await link.call("task__status", { task, after: "0" })).toMatchObject({ code: "invalid_payload", outcome: "refused" });
 });
 
 test("counts that cannot be read or make no sense are left out, and the status stays as it is", async () => {
@@ -2322,7 +2579,7 @@ test("a scan stays a scan while the person decides, after a failed branch and on
   await approve("second");
   expect(await read()).toMatchObject({
     phase: "applied", created: { commit: COMMIT }, checks: { required: 1, passed: 1 },
-    nextStep: `The branch exists. Nothing is left to do. ${SCAN_ONLY}`,
+    nextStep: `${CREATED} ${SCAN_ONLY}`,
   });
 });
 
@@ -2363,6 +2620,10 @@ test("only a passed built-in scan without any other check is called one", async 
   expect(await read([[SCAN, "passed"], [review, "passed"]])).toMatchObject({
     nextStep: ready, checks: { required: 1, passed: 1 }, reviews: { passed: 1, independent: 0 },
   });
+  // It is said while the branch is created as well, and another check that passed in full needs no such words.
+  const creating = running("apply", "decision-1", "requested");
+  expect((await read([[SCAN, "passed"]], creating)).nextStep).toBe(`Studio is creating the branch. ${SCAN_ONLY} Call task__wait.`);
+  expect((await read([[check("unit"), "passed"]], creating)).nextStep).toBe("Studio is creating the branch. Call task__wait.");
 
   const others: ReadonlyArray<readonly [phase: Phase, judged: readonly Judged[], changes?: Partial<Task>]> = [
     // No check at all, and requirements that only look like the scan

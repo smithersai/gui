@@ -105,6 +105,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
 - ChatGPT can read, wait for, follow up and stop this task. It can queue one message for it, and replace or discard that message. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
+- A new chat needs no task name. Its first `task__status` with `{}` shows the task in every state, also after you approved a branch and Studio created it. ChatGPT is then told the name and commit of the branch that Studio created, and that its current Git state is unknown.
 - ChatGPT can say [how many files the change touches](#ask-how-many-files-changed). Only access to one task tells it that.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
@@ -124,13 +125,13 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
 - A queued message leaves the running work alone. See [Now or after that](#now-or-after-that).
 - After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
-- A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`. ChatGPT is told [which of the two applies](VOICE-ATTACHMENT.md#when-a-pass-proves-less), or both, and to send you to the changed tests, check definitions and check log before you approve a branch.
+- A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`. ChatGPT is told [which of the two applies](VOICE-ATTACHMENT.md#when-a-pass-proves-less), or both, and to send you to the changed tests, check definitions and check log. It hears this before you approve a branch and also afterwards, because an approval proves nothing more.
 - The built-in check only looks for merge markers. When it is the only check and it passed, ChatGPT is told to say exactly that, and that Studio did not run your project tests. The numbers in `checks` alone never prove that tests ran. To run your own, [add a project check](CHECKS.md).
 - A failed check and a check without a result are two different things, and so are checks and reviews. ChatGPT is told which of them it is, also when several apply. It cannot see why something failed, so it is told not to name a test or cause. Read the log in Studio for that. No result, for example after an interruption, is neither a pass nor a failure.
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
-- A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.
+- After `voice-open`, a list of tasks leaves out those whose branch Studio has created. ChatGPT can still read such a task by its name. After `voice-focus`, `task__status` with `{}` always shows the one task.
 - It has no tool that reads the text of a request, a queued message, a diff, a file, a log or your saved view. No tool can ask for a branch, approve one, change your view or change its own access.
-- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. Once a branch exists, it also holds the branch name, which contains words of the request.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. Once Studio has created a branch, it also holds the branch name, which contains words of the request.
 
 ### Now or after that
 

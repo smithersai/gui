@@ -44,6 +44,7 @@ Other clients ask for the same command and arguments in their MCP settings. If y
 | `propose` | `task__propose` | Ask you for a branch |
 
 - Every tool is limited to one repository, its commit at the time of connecting, and one model. This includes tasks that you started there yourself. After you commit, reconnect the client.
+- `task__status` with `{}` lists those tasks, 20 at a time. To read the next page, the client passes `next` as `after`. The list leaves out tasks whose branch Studio has created, so the client has to name such a task. With [ChatGPT access to one task](CHATGPT.md#limit-access-to-one-task), `{}` always shows that task.
 - No tool can approve a branch, whatever anyone says in the conversation. You do that in Studio.
 - No word in `may` lets an agent suggest a view of a task. `task__suggest_view` exists only in [ChatGPT access to one task](CHATGPT.md#ask-for-another-view).
 - No word in `may` tells an agent how many files a change touches. That too comes only with [ChatGPT access to one task](CHATGPT.md#ask-how-many-files-changed).
@@ -119,7 +120,9 @@ A check can pass and still prove less than usual. `nextStep` in `task__status` a
 | Both, for one check or for several together | Both, joined by “and” |
 | Studio cannot tell for certain | “the change edits its definition or it did not get every changed file” |
 
-- The client is always told to send you to the changed tests, check definitions and check log in Studio before you approve a branch.
+- The client is always told to send you to the changed tests, check definitions and check log in Studio. As long as you can still approve a branch, it is told that you should look before you do.
+- An approval does not turn a weaker pass into a full one. The client hears the same reason while you decide, while Studio creates the branch and after that.
+- For a created branch, `nextStep` says “Nothing is left to do” only if every required check and review passed in full, and not if the [built-in check](CHATGPT.md#what-chatgpt-can-do) was the only one. It also says that the current Git state of the branch is unknown, because Studio does not look at it again.
 - Studio works the reason out from the sealed list of changed files and the exact command that you approved. It does not read the log for this, and the answer is the same after a reconnect or a restart.
 - The words are fixed. They never name a file, a check or a command. The check log does.
 - Studio recognises tests, scripts and config by their path, so the first reason does not say which kind of file it was.

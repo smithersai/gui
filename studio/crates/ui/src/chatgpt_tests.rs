@@ -284,7 +284,12 @@ impl Fixture {
     }
 
     fn show_task_voice_with_text(&self, cx: &mut VisualTestContext, id: &str, text: &str) {
-        self.port.borrow_mut().model = task_with_text(id, 2, "builder", false, text);
+        self.select_task(cx, id, task_with_text(id, 2, "builder", false, text));
+        self.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    }
+
+    fn select_task(&self, cx: &mut VisualTestContext, id: &str, model: Model) {
+        self.port.borrow_mut().model = model;
         self.page.update_in(cx, |p, w, cx| {
             p.go(Some(id.into()), w, cx);
             // Selecting the task independently requests its candidate diff.
@@ -297,7 +302,6 @@ impl Fixture {
                 cx,
             );
             assert!(p.diff.is_some() && p.blob.is_none());
-            p.show_chatgpt(w, cx);
         });
     }
 
@@ -358,6 +362,24 @@ fn focused() -> Target {
             revision: 2,
         }),
         ..target()
+    }
+}
+
+/// Holds for an offer and for a live grant. With its branch created, the task
+/// has no work left to steer, and a view suggestion is still possible.
+fn explains_branch(shown: &str) {
+    assert!(shown.contains("Studio created a local branch") && shown.contains("can’t resume"));
+    assert!(shown.contains("One task only · t1") && shown.contains("suggest a view"));
+    let shown = shown.to_lowercase();
+    for wrong in [
+        "follow up",
+        "follow-up",
+        "queue",
+        "give the next step",
+        "any matching task",
+        "read-only",
+    ] {
+        assert!(!shown.contains(wrong), "{wrong}");
     }
 }
 
@@ -459,8 +481,79 @@ fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut Tes
     ]);
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
-fn a_task_with_a_branch_can_disconnect_but_cannot_grant_access(cx: &mut TestAppContext) {
+fn a_finished_task_opened_afresh_grants_only_itself_until_disconnected(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.select_task(cx, "t1", with_task(2, "builder", true));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    f.calls(&[]);
+    click(cx, "chatgpt-voice");
+    let offered = tree(cx);
+    assert!(offered.contains("Access off") && offered.contains("Allow this task for 1 hour"));
+    assert!(offered.contains("Fix the search box") && offered.contains("Personal pays"));
+    assert!(offered.contains("Orchard · main · 0123456789"));
+    explains_branch(&offered);
+
+    // The repository was never on offer. Only the reviewed task can be allowed.
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(target()), w, cx)
+    });
+    cx.run_until_parked();
+    f.calls(&[Request::Status]);
+    click(cx, "chatgpt-allow");
+    let active = tree(cx);
+    assert!(active.contains("Access active") && active.contains("Open ChatGPT"));
+    assert!(!active.contains("for 1 hour"));
+    explains_branch(&active);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+
+    click(cx, "chatgpt-disconnect");
+    let ended = tree(cx);
+    assert!(ended.contains("Access off") && !ended.contains("Access active"));
+    f.calls(&[Request::Status, Request::Open(focused()), Request::Close]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_old_allow_button_cannot_grant_a_finished_task_until_reopened(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    assert!(tree(cx).contains("Allow this task for 1 hour"));
+    // The branch arrives at the same revision, before the sheet is drawn again.
+    f.port.borrow_mut().model = with_task(2, "builder", true);
+    click(cx, "chatgpt-allow");
+    f.calls(&[Request::Status]);
+    f.page
+        .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    assert!(!tree(cx).contains("for 1 hour"));
+
+    // Refresh checks access. It does not review the finished task.
+    click(cx, "chatgpt-refresh");
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Open(focused()), w, cx)
+    });
+    let stale = tree(cx);
+    assert!(stale.contains("Access off") && !stale.contains("for 1 hour"));
+    f.calls(&[Request::Status, Request::Status]);
+
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    explains_branch(&tree(cx));
+    click(cx, "chatgpt-allow");
+    assert!(tree(cx).contains("Access active"));
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Status,
+        Request::Open(focused()),
+    ]);
+}
+
+#[gpui::test]
+fn a_stale_sheet_can_disconnect_a_finished_task_but_cannot_grant_it_again(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, Door::Person);
     f.show_task_voice(cx);
     cx.run_until_parked();
@@ -471,17 +564,25 @@ fn a_task_with_a_branch_can_disconnect_but_cannot_grant_access(cx: &mut TestAppC
     f.port.borrow_mut().model = with_task(2, "builder", true);
     f.page
         .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
-    assert!(tree(cx).contains("Disconnect"));
+    // The grant from before the branch stays, and its permissions catch up.
+    let finished = tree(cx);
+    assert!(finished.contains("Access active") && finished.contains("Disconnect"));
+    explains_branch(&finished);
     f.page.update_in(cx, |p, w, cx| {
         p.voice_access(Request::Close, w, cx);
     });
     let closed = tree(cx);
-    assert!(closed.contains("This task already has a branch."));
+    assert!(closed.contains("Access off") && closed.contains("This task already has a branch."));
+    assert!(closed.to_lowercase().contains("reopen"));
     assert!(!closed.contains("for 1 hour") && !closed.contains("any matching task"));
+    // Permissions without anything to allow would read like access.
+    assert!(!closed.contains("follow up") && !closed.contains("Studio created a local branch"));
     f.page.update_in(cx, |p, w, cx| {
         p.voice_access(Request::Open(focused()), w, cx);
         p.voice_access(Request::Open(target()), w, cx);
     });
+    assert!(tree(cx).contains("Access off"));
+    assert!(f.port.borrow().active.borrow().is_none());
     f.calls(&[Request::Status, Request::Open(focused()), Request::Close]);
 }
 
@@ -500,13 +601,18 @@ fn a_stale_or_rerouted_task_never_offers_repository_access(cx: &mut TestAppConte
         let stale = tree(cx);
         assert!(!stale.contains("for 1 hour") && !stale.contains("any matching task"));
     }
-    f.page.update_in(cx, |p, w, cx| {
-        p.show(None, w, cx);
-        p.here.draft.route = p.port.borrow().model.route("builder").cloned();
-        p.show_chatgpt(w, cx);
-    });
-    assert!(!tree(cx).contains("for 1 hour"));
-    f.calls(&[Request::Status, Request::Status]);
+    // Reopening cannot pair a task with another model, even once it has a branch.
+    for applied in [false, true] {
+        f.port.borrow_mut().model = with_task(3, "other", applied);
+        f.page.update_in(cx, |p, w, cx| {
+            p.observe(Event::Updated, w, cx);
+            p.show(None, w, cx);
+            p.here.draft.route = p.port.borrow().model.route("builder").cloned();
+            p.show_chatgpt(w, cx);
+        });
+        assert!(!tree(cx).contains("for 1 hour"));
+    }
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
 }
 
 #[cfg(debug_assertions)]

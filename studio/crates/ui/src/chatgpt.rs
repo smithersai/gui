@@ -74,6 +74,8 @@ enum State {
 struct Choice {
     target: Target,
     route: Route,
+    // Creating a branch can change permissions without changing the revision.
+    applied: bool,
 }
 
 // Dropping the reply does not stop the native command. Keep the slot until it
@@ -211,20 +213,19 @@ impl<P: Port> WorkingPage<P> {
         }
         let route = draft.chosen(model)?;
         // Only New work can offer a repository grant. Never widen a stale task.
-        let focus = match &self.key {
+        let (focus, applied) = match &self.key {
             Some(id) => {
                 let task = model.task(id)?;
-                if task.phase == Phase::Applied
-                    || !draft.bound_to(task)
+                if !draft.bound_to(task)
                     || task.plan.route.id != route.id
                     || task.plan.route.provider != route.provider
                     || !(1..=studio_wire::MAX_INTEGER).contains(&task.revision)
                 {
                     return None;
                 }
-                Some(task.binding())
+                (Some(task.binding()), task.phase == Phase::Applied)
             }
-            None if draft.revision.is_none() && !draft.follow_up => None,
+            None if draft.revision.is_none() && !draft.follow_up => (None, false),
             None => return None,
         };
         Some(Choice {
@@ -235,10 +236,11 @@ impl<P: Port> WorkingPage<P> {
                 focus,
             },
             route: route.clone(),
+            applied,
         })
     }
 
-    /// Preserve the exact route terms and head shown on entry. A host update
+    /// Preserve the exact route terms, head and branch creation state shown on entry. A host update
     /// cannot silently retarget the button, even when there is only one choice.
     fn reviewed_target(&self, model: &Model) -> Option<&Target> {
         let choice = self.chatgpt.choice.as_ref()?;
@@ -514,7 +516,7 @@ impl<P: Port> WorkingPage<P> {
 
     /// Only the host's latest inspection is evidence. Opening an app or allowing
     /// access says nothing about whether a client has checked status.
-    fn chatgpt_check(&self, grant: &Grant, cx: &Cx<P>) -> Div {
+    fn chatgpt_check(&self, grant: &Grant, applied: bool, cx: &Cx<P>) -> Div {
         let (check, detail) = match grant.status_checked {
             Some(true) => (
                 "Studio handled a status check after you allowed access",
@@ -593,7 +595,9 @@ impl<P: Port> WorkingPage<P> {
             ));
         }
         check
-            .child(words(if grant.target.focus.is_some() {
+            .child(words(if applied {
+                "Match the reply to the task above. Ask “Which branch and commit did Studio record?”"
+            } else if grant.target.focus.is_some() {
                 "Match the reply to the task above. In the same chat, ask “What changed?” or give the next step."
             } else {
                 "Check the repository and task in the reply. Keep using the same chat to start or steer work."
@@ -665,9 +669,13 @@ impl<P: Port> WorkingPage<P> {
                 .and_then(|repo| repo.branch.as_deref())
                 .map(|branch| format!(" · {branch}"))
                 .unwrap_or_default();
+            let focused_task = target
+                .focus
+                .as_ref()
+                .and_then(|focus| model.task(&focus.task));
+            let applied = focused_task.is_some_and(|task| task.phase == Phase::Applied);
             let task = target.focus.as_ref().map(|focus| {
-                let title = model
-                    .task(&focus.task)
+                let title = focused_task
                     .and_then(|task| task.text.lines().map(str::trim).find(|s| !s.is_empty()))
                     .unwrap_or("Untitled task");
                 let shown =
@@ -706,7 +714,7 @@ impl<P: Port> WorkingPage<P> {
                     ))),
             );
             if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
-                access = access.child(self.chatgpt_check(current, cx));
+                access = access.child(self.chatgpt_check(current, applied, cx));
             }
             if grant.is_none() || remaining.is_some() {
                 let permissions = column().gap(px(5.)).when(grant.is_some(), |s| {
@@ -715,29 +723,45 @@ impl<P: Port> WorkingPage<P> {
                         .border_color(rgb(RULE))
                         .pt(px(14.))
                 });
-                let permissions = permissions
-                    .debug_selector(|| "chatgpt-permissions".into())
-                    .child(words(if target.focus.is_some() {
-                        "Any local client can see task status and branch names, wait, follow up or stop this task. It can’t start new tasks or access other tasks."
-                    } else {
-                        "Any local client can see task status and branch names, start work, wait, follow up on or stop any matching task."
-                    }))
-                    .when(target.focus.is_some(), |s| {
-                        s.child(note(
-                            "Status can include file counts for a finished change. It excludes paths and source code from the diff.",
+                let permissions = if applied {
+                    permissions
+                        .child(words(
+                            "Studio created a local branch. Any local client can read the creation record, including the branch name, commit and available file counts.",
                         ))
-                    })
-                    .child(note(if model.supports_queue() {
-                        "Clients can queue or remove follow-ups. Some hosts let them replace one while work runs. Disconnecting leaves running and queued work in place."
-                    } else {
-                        "Running tasks continue after you disconnect."
-                    }))
-                    .child(note(if target.focus.is_some() && model.supports_layout() {
-                        "ChatGPT can suggest a view for this task. Only you can accept it or approve a branch in Studio."
-                    } else {
-                        "Only you can approve a branch in Studio."
-                    }));
-                access = access.child(permissions);
+                        .child(note(
+                            "The record may differ from the current Git state. It excludes paths and source code from the diff.",
+                        ))
+                        .child(note(
+                            "With this access, clients can’t resume this task, start another or access other tasks.",
+                        ))
+                } else {
+                    permissions
+                        .child(words(if target.focus.is_some() {
+                            "Any local client can see task status and branch names, wait, follow up or stop this task. It can’t start new tasks or access other tasks."
+                        } else {
+                            "Any local client can see task status and branch names, start work, wait, follow up on or stop any matching task."
+                        }))
+                        .when(target.focus.is_some(), |s| {
+                            s.child(note(
+                                "Status can include file counts for a finished change. It excludes paths and source code from the diff.",
+                            ))
+                        })
+                        .child(note(if model.supports_queue() {
+                            "Clients can queue or remove follow-ups. Some hosts let them replace one while work runs. Disconnecting leaves running and queued work in place."
+                        } else {
+                            "Running tasks continue after you disconnect."
+                        }))
+                };
+                let approval = if target.focus.is_some() && model.supports_layout() {
+                    "ChatGPT can suggest a view for this task. Only you can accept it or approve a branch in Studio."
+                } else {
+                    "Only you can approve a branch in Studio."
+                };
+                access = access.child(
+                    permissions
+                        .debug_selector(|| "chatgpt-permissions".into())
+                        .child(note(approval)),
+                );
             }
         }
         if matches!(self.chatgpt.state, State::Unknown)
@@ -774,7 +798,7 @@ impl<P: Port> WorkingPage<P> {
                     .current(model)
                     .is_some_and(|t| t.phase == Phase::Applied)
                 {
-                    "This task already has a branch."
+                    "This task already has a branch. Check the repository and model, then reopen ChatGPT Voice."
                 } else if self.key.is_some() {
                     "Check this task’s revision, repository and model. Reopen ChatGPT Voice when the model is ready."
                 } else {
