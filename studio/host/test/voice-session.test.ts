@@ -139,7 +139,8 @@ async function desk(name = "home", now: () => number = Date.now) {
     ]))
   }
   const models = new Map<string, Scripted>()
-  const open = async (): Promise<Studio> => {
+  /** An early one returns as soon as the host has started, while it may still check its models. */
+  const open = async (isEarly = false): Promise<Studio> => {
     const studio = await openStudio({
       home, settings, assets: PAGE, now,
       connect: ({ route }) => {
@@ -149,7 +150,7 @@ async function desk(name = "home", now: () => number = Date.now) {
       }
     })
     cleanups.push(() => studio.close())
-    await studio.idle()
+    if (!isEarly) await studio.idle()
     return studio
   }
   const model = (id: string): Scripted => {
@@ -594,6 +595,103 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
   expect(await raw(control, "x".repeat(MAX_CONTROL_BYTES + 1))).toBe("")
   expect(await askVoice(f.home, "status")).toEqual(opened)
   expect(live.isClosed()).toBe(false)
+})
+
+/** Starts the host of a desk again. The builder's first check ends when the test says so, or with the host. */
+async function restart(f: Awaited<ReturnType<typeof desk>>, running: Studio) {
+  await running.close()
+  const probe = Promise.withResolvers<void>()
+  let checks = 0
+  f.model("builder").inspect = (signal) => {
+    checks += 1
+    signal.addEventListener("abort", () => probe.reject(new WorkerError("cancelled")))
+    return probe.promise
+  }
+  return { checks: () => checks, probe, studio: await f.open(true) }
+}
+/** The host's own answer to one command. A refusal is a value too, so a test can look at it later. */
+const control = async (home: string, ...words: string[]) =>
+  JSON.parse(await raw(join(home, "run", VOICE_CONTROL), `${JSON.stringify(words)}\n`))
+/** True if there is still no answer after far more time than a read of the repository takes. */
+const isWaiting = (answer: Promise<unknown>): Promise<boolean> =>
+  Promise.race([answer.then(() => false), Bun.sleep(500).then(() => true)])
+
+test("access asked for right after the start waits for the first check of its model, and only one attempt opens", async () => {
+  const f = await desk()
+  let studio = await f.open()
+  const task = await begins(studio, f.base)
+  const sent = f.model("builder").prompts.length
+  const scope = ["orchard", "builder", f.base]
+  const shown = { active: true, repository: "orchard", model: "builder", base: f.base }
+  const attempts: Array<[words: string[], state: object]> = [
+    [["open", ...scope], shown], [["focus", ...scope, task, "1"], { ...shown, focus: { task, revision: 1 } }]
+  ]
+  for (const [words, state] of attempts) {
+    const held = await restart(f, studio)
+    studio = held.studio
+    const both = [control(f.home, ...words), control(f.home, ...words)]
+    expect(await isWaiting(Promise.race(both))).toBe(true)
+    expect(await control(f.home, "status")).toEqual({ ok: true, state: CLOSED })
+
+    held.probe.resolve()
+    const answers = await Promise.all(both)
+    const opened = answers.find(({ ok }) => ok)
+    expect(opened).toMatchObject({ state })
+    expect(answers).toContainEqual({ ok: false, code: "already_open" })
+    expect(await control(f.home, "status")).toEqual(opened)
+    expect(held.checks()).toBe(1)
+  }
+  expect(f.model("builder").prompts).toHaveLength(sent)
+})
+
+test("access that waits for a model check is refused after a failed check, a close or a new commit", async () => {
+  const f = await desk()
+  let studio = await f.open()
+  type Held = Awaited<ReturnType<typeof restart>>
+  const endings: Array<[code: string, finish: (held: Held) => unknown]> = [
+    // Its alternate is ready and still does not count.
+    ["model_unavailable", ({ probe }) => probe.reject(new WorkerError("client_unavailable"))],
+    ["unavailable", async ({ probe }) => {
+      expect(await control(f.home, "close")).toEqual({ ok: true, state: CLOSED })
+      probe.resolve()
+    }],
+    // The host gets no chance to notice the commit by itself. Only a read after the check can find it.
+    ["head_moved", ({ probe }) => {
+      git(f.project, "commit", "--quiet", "--message", "mine")
+      probe.resolve()
+    }]
+  ]
+  for (const [code, finish] of endings) {
+    const held = await restart(f, studio)
+    studio = held.studio
+    const waiting = control(f.home, "open", "orchard", "builder", f.base)
+    expect(await isWaiting(waiting)).toBe(true)
+    await finish(held)
+    expect(await waiting).toEqual({ ok: false, code })
+    expect(await control(f.home, "status")).toEqual({ ok: true, state: CLOSED })
+    expect(held.checks()).toBe(1)
+  }
+})
+
+test("a model check that takes too long refuses only the access that needs it, and its late end opens nothing", async () => {
+  const f = await desk()
+  const { checks, probe, studio } = await restart(f, await f.open())
+  const open = (model: string) => control(f.home, "open", "orchard", model, f.base)
+  const slow = open("builder")
+  expect(await isWaiting(slow)).toBe(true)
+  const other = await open("backup")
+  expect(other).toMatchObject({ ok: true, state: { active: true, model: "backup" } })
+  expect(await isWaiting(slow)).toBe(true)
+
+  // The host answers by itself while the check still runs. This takes its whole limit of 15 seconds.
+  expect(await slow).toEqual({ ok: false, code: "unavailable" })
+  expect(await control(f.home, "status")).toEqual(other)
+  await control(f.home, "close")
+  probe.resolve()
+  await studio.idle()
+  expect(await control(f.home, "status")).toEqual({ ok: true, state: CLOSED })
+  expect(await open("builder")).toMatchObject({ ok: true, state: { active: true, model: "builder" } })
+  expect(checks()).toBe(1)
 })
 
 /** The two sockets alone, with a repository that is read only when the test says so. */

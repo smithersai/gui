@@ -338,7 +338,11 @@ async function assemble(
 
   // Models. One that is not confirmed gets no client at all, so nothing can start it by mistake.
   const connect = options.connect ?? connectClient
-  type Seat = { readonly model: ModelSettings; readonly worker: TextWorker | null; reason: string | null; code: string | null }
+  type Seat = {
+    readonly model: ModelSettings; readonly worker: TextWorker | null; reason: string | null; code: string | null
+    /** Resolves when the first inspection ends in any way. Without a worker there is none. */
+    readonly checked: PromiseWithResolvers<void>
+  }
   const seats = settings.models.map((model): Seat => {
     const dir = privateFolder(join(clientDir, model.route.id))
     let reason: string | null = CHECKING
@@ -352,7 +356,7 @@ async function assemble(
         reason = "The client settings are not valid."
       }
     }
-    return { model, worker, reason, code: worker === null ? "route_unavailable" : null }
+    return { model, worker, reason, code: worker === null ? "route_unavailable" : null, checked: Promise.withResolvers<void>() }
   })
 
   /** The alternate that would do the work now. The page promises one only when a run would really ask it. */
@@ -551,6 +555,8 @@ async function assemble(
         monitor.fault(`model/${seat.model.route.id}`, code)
         // The person reads the client's own reason. Only the code that a run would act on can promise an alternate.
         Object.assign(seat, { reason: MODEL_REASONS[code] ?? "This account could not be checked.", code: clientCode(error) })
+      } finally {
+        seat.checked.resolve()
       }
       if (!closed) workspace.configure(rows())
     }))
@@ -671,16 +677,22 @@ async function assemble(
     undo.push(() => listener.close())
   }
 
+  /** The person named exactly this model, so an alternate that stands in for it does not count here. */
+  const voiceSeat = (id: string): Seat | undefined =>
+    seats.find(({ model: { role, route } }) => route.id === id && role !== "review")
   const voice = await openVoice({
     control: clearSocket(join(run, VOICE_CONTROL)), socket: clearSocket(join(run, VOICE_SOCKET)), now, monitor,
-    refresh: readRepositories,
+    refresh: async ({ model }) => {
+      const seat = voiceSeat(model)
+      if (seat?.reason === CHECKING) await seat.checked.promise
+      // Only after that wait, so a commit made during it is seen.
+      if (!closed) await readRepositories()
+    },
     problem: ({ base, model, repository }) => {
       const place = places.find(({ settings: { id } }) => id === repository)
       if (place === undefined || place.head === null || place.reason !== null) return "repository_unavailable"
       if (place.head !== base) return "head_moved"
-      // The person named exactly this model, so an alternate that stands in for it does not count here.
-      const seat = seats.find(({ model: { role, route } }) => route.id === model && role !== "review")
-      return seat === undefined || seat.reason !== null ? "model_unavailable" : null
+      return voiceSeat(model)?.reason === null ? null : "model_unavailable"
     },
     frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view()
   })

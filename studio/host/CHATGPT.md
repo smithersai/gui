@@ -50,6 +50,8 @@ bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app re
 
 Open access before you start the conversation, because the server ends at once when access is closed. `--home PATH` selects another private folder.
 
+Right after the host starts, `voice-open` and `voice-focus` wait up to 15 seconds for its first check of the model that you name.
+
 If the host is not running, `voice-mcp` ends with the next step on standard error. The app's copy tells you to open Smithers Studio, or to choose **Reconnect** if it is already open. A checkout, or a host with another private folder, prints a start command that works from any folder. Then open access, because a new host starts without it.
 
 `voice-status`, `voice-open`, `voice-focus` and `voice-close` print exactly one line of JSON with these fields.

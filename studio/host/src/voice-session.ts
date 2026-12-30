@@ -37,7 +37,7 @@ export const VOICE_MS = 60 * 60_000
 /** One control connection may take this long. The caller gives up after the same time. */
 export const CONTROL_MS = 20_000
 export const MAX_CONTROL_BYTES = 1_024
-/** Shorter than CONTROL_MS, so a slow repository still gets an answer. */
+/** Shorter than CONTROL_MS, so a slow repository or model check still gets an answer. */
 const REFRESH_MS = 15_000
 const MAX_CONNECTIONS = 4
 /** In addition to status and wait. It cannot read task text, change a scope or ask for a branch. */
@@ -93,8 +93,8 @@ export interface VoiceOptions {
   readonly socket: string
   readonly now: () => number
   readonly monitor: Pick<Monitor, "fault" | "record">
-  /** Reads the current commit of every repository again. */
-  readonly refresh: () => Promise<void>
+  /** Waits for the first check of this model if it still runs. Then reads the current commit of every repository again. */
+  readonly refresh: (scope: VoiceScope) => Promise<void>
   /** Why the repository, commit or model cannot be used at this moment, or null. Asked again before every use. */
   readonly problem: (scope: VoiceScope) => VoiceProblem | null
   /** A client that acts as VOICE_ACTOR and has no way to press. */
@@ -213,7 +213,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     if (current() !== null) return refuse("already_open")
     const before = closes
     // The person chose this commit on a screen that can be old.
-    const isFresh = await finishes(options.refresh(), REFRESH_MS)
+    const isFresh = await finishes(options.refresh(scope), REFRESH_MS)
     // A close in the meantime wins, and nobody would learn of access whose caller has left.
     if (!isFresh || closed || closes !== before || peer.destroyed) return refuse("unavailable")
     if (current() !== null) return refuse("already_open")
