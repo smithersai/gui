@@ -37,7 +37,8 @@ jobs:
         # https://www.sqlite.org/wal.html
         system: [xcode-27, ubuntu-latest]
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 15
+    # Exceeds the limits of the two group steps together, so a slow group fails its own step and is still explained.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: studio/host
@@ -52,15 +53,24 @@ jobs:
           bun-version: "1.4.1"
       - name: Install host dependencies
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Check host types and tests
-        env:
-          # Bounds the TypeScript compiler heap.
-          NODE_OPTIONS: "--max-old-space-size=3072"
-        run: bun run check
-      - name: Check the verification workflow
+      - name: Test the verification workflow
+        run: bun test --no-install ./verification
+      # The two groups cover everything in `bun run check` and the browser build. Each suite runs once.
+      - name: Verify web types, tests and bundle
+        timeout-minutes: 5
+        run: bun --no-install verification/run.ts --group web --run ci --state "$RUNNER_TEMP/verification-web"
+      - name: Verify host types and tests
+        timeout-minutes: 20
+        run: bun --no-install verification/run.ts --group host --run ci --state "$RUNNER_TEMP/verification-host"
+      # Program output goes only to private logs. This prints test files, failures, code locations and totals.
+      - name: Explain a verification failure
+        if: failure()
         run: |
-          bun test --no-install ./verification
-          bun --no-install verification/run.ts --group web --run ci --state "$RUNNER_TEMP/verification"
+          for log in "$RUNNER_TEMP"/verification-*/logs/*.log "$RUNNER_TEMP"/verification-*/failure.log; do
+            [ -f "$log" ] || continue
+            echo "== ${log#"$RUNNER_TEMP"/}"
+            grep -aE '^\(fail\)|[Ee]rror( TS[0-9]+)?:|^ +at .*:[0-9]+|\.test\.ts:$|this test timed out|^ *[0-9]+ (pass|skip|todo|fail|errors?)$|^Ran ' "$log" | tail -n 200
+          done
 
   native:
     name: Studio native
