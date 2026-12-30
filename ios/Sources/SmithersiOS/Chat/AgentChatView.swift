@@ -207,9 +207,12 @@ final class AgentChatViewModel: ObservableObject {
         await refreshMessages()
     }
 
-    func send() {
+    /// Append immediately. The task finishes after the first refresh or
+    /// after rolling back this message on failure. It does not own polling.
+    @discardableResult
+    func send() -> Task<Void, Never>? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return nil }
 
         let optimistic = AgentChatMessage(
             id: UUID().uuidString.lowercased(),
@@ -224,7 +227,7 @@ final class AgentChatViewModel: ObservableObject {
         pendingMessages.append(optimistic)
         publishMessages(scrollTo: optimistic.id)
 
-        Task { [weak self] in
+        return Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.client.sendMessage(text: text)

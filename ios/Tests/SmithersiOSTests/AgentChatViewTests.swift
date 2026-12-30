@@ -41,23 +41,21 @@ final class AgentChatViewTests: XCTestCase {
         }
 
         let model = makeModel(session: session)
+        defer { model.stopPolling() }
         model.draft = "  hello from iOS  "
-        model.send()
+        let submission = try XCTUnwrap(model.send())
 
         XCTAssertTrue(
             model.messages.contains(where: { $0.role == "user" && $0.text == "hello from iOS" }),
             "send() should optimistically append the user message"
         )
 
-        let userMessageSettled = await waitUntil {
-            model.messages.contains(where: {
-                $0.role == "user" && $0.text == "hello from iOS" && !$0.isPending
-            })
-        }
-        XCTAssertTrue(userMessageSettled)
-
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        model.stopPolling()
+        await submission.value
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.messages.map(\.id), ["msg-user-1"])
+        XCTAssertEqual(model.messages.first?.text, "hello from iOS")
+        XCTAssertEqual(model.messages.first?.role, "user")
+        XCTAssertEqual(model.messages.first?.isPending, false)
     }
 
     func testPollingMergesAssistantPartsIntoTranscript() async throws {
@@ -106,9 +104,11 @@ final class AgentChatViewTests: XCTestCase {
         }
 
         let model = makeModel(session: session)
+        defer { model.stopPolling() }
         model.draft = "hello from iOS"
-        model.send()
+        let submission = try XCTUnwrap(model.send())
 
+        await submission.value
         let assistantMessageMerged = await waitUntil(timeout: 4) {
             model.messages.contains(where: { $0.role == "assistant" && $0.text == "part one\npart two" })
         }
@@ -116,8 +116,6 @@ final class AgentChatViewTests: XCTestCase {
             assistantMessageMerged,
             "polling should merge assistant parts into a rendered transcript message"
         )
-
-        model.stopPolling()
     }
 
     func testHttpFailureSurfacesErrorMessage() async throws {
@@ -133,14 +131,21 @@ final class AgentChatViewTests: XCTestCase {
         }
 
         let model = makeModel(session: session)
+        defer { model.stopPolling() }
         model.draft = "trigger failure"
-        model.send()
+        let submission = try XCTUnwrap(model.send())
 
-        let surfacedError = await waitUntil {
-            model.errorMessage == "Chat request failed with HTTP 500: backend exploded"
-        }
-        XCTAssertTrue(surfacedError)
+        await submission.value
+        XCTAssertEqual(model.errorMessage, "Chat request failed with HTTP 500: backend exploded")
         XCTAssertEqual(model.messages, [])
+    }
+
+    func testBlankDraftDoesNotStartASubmission() {
+        let model = makeModel(session: makeStubbedSession())
+        model.draft = "  \n\t"
+        XCTAssertNil(model.send())
+        XCTAssertTrue(model.messages.isEmpty)
+        XCTAssertNil(model.errorMessage)
     }
 
     func testEmptySessionUsesStableEmptyStateIdentifier() throws {
