@@ -75,7 +75,22 @@ function between(text: string, from: string, to: string): string {
   return text.slice(start, end)
 }
 
-/** Obeys lines such as `append src/slug.ts export const limit = 40`. */
+/** The lines that the earlier change of the task added to each file, as its diff in the prompt shows them. */
+function earlierLines(prompt: string, brief: string): Map<string, string[]> {
+  const at = prompt.indexOf("\nEARLIER CHANGE\n")
+  if (at === -1) return new Map()
+  const sections = between(prompt.slice(at), `BEGIN ${brief}\n`, `\nEND ${brief}`).split(/^diff --git /m).slice(1)
+  return new Map(sections.map((section) => {
+    const path = between(section, "\n+++ b/", "\n")
+    const lines = section.slice(section.indexOf("\n@@ ")).split("\n")
+    return [path, lines.filter((line) => line.startsWith("+")).map((line) => line.slice(1))]
+  }))
+}
+
+/**
+ * Obeys lines such as `append src/slug.ts export const limit = 40`. Like a careful model it sends only what
+ * the current files still lack, and it takes back an earlier line that the request no longer contains.
+ */
 export function build(prompt: string): string {
   const { brief } = marksOf(prompt)
   const request = between(prompt, `REQUEST\nBEGIN ${brief}\n`, `\nEND ${brief}`)
@@ -83,11 +98,26 @@ export function build(prompt: string): string {
     const [, path = "", text = ""] = /^append (\S+) (.+)$/.exec(line) ?? []
     return path === "" ? [] : [{ path, text }]
   })
-  return replyTo(prompt, [...new Set(lines.map(({ path }) => path))].map((path): Part => {
-    const added = lines.filter((line) => line.path === path).map(({ text }) => `${text}\n`).join("")
+  const earlier = earlierLines(prompt, brief)
+  const paths = new Set([...lines.map(({ path }) => path), ...earlier.keys()])
+  return replyTo(prompt, [...paths].flatMap((path): Part[] => {
+    const wanted = lines.filter((line) => line.path === path).map(({ text }) => text)
     const start = prompt.indexOf(`FILE ${JSON.stringify(path)}\n`)
-    if (start === -1) return { path, kind: "create", content: added }
-    return { path, kind: "replace", content: between(prompt.slice(start), `BEGIN ${brief}\n`, `\nEND ${brief}`) + added }
+    if (start === -1) return [{ path, kind: "create", content: wanted.map((text) => `${text}\n`).join("") }]
+    const kept = between(prompt.slice(start), `BEGIN ${brief}\n`, `\nEND ${brief}`).split("\n")
+    const missing = [...wanted]
+    let taken = 0
+    for (const text of earlier.get(path) ?? []) {
+      const at = missing.indexOf(text)
+      if (at !== -1) missing.splice(at, 1)
+      else {
+        kept.splice(kept.lastIndexOf(text), 1)
+        taken += 1
+      }
+    }
+    // Nobody can delete a file, so one that the earlier change created stays when nothing else would be left of it.
+    if (missing.length === 0 && (taken === 0 || kept.join("") === "")) return []
+    return [{ path, kind: "replace", content: kept.join("\n") + missing.map((text) => `${text}\n`).join("") }]
   }), "I added the lines that you asked for to `src/slug.ts`.")
 }
 

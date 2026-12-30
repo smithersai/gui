@@ -33,6 +33,11 @@
  *   @@@ 1f0c9a7e end
  *   A sentence for the person.
  *
+ * A change can continue an earlier one. `earlier` then names the files of that change, in a private folder of
+ * their own, and the model reads and edits those texts. The checkout still holds the starting commit, and
+ * the plan always holds the whole change from it. What a reply leaves out of the earlier change stays in the
+ * plan byte for byte. A file that gets its starting text back is no longer part of it.
+ *
  * Rules for the host
  * - Keep every other writer out of the checkout from open until seal. All checks run again just
  *   before the first write, and they cannot stop a writer that acts after them.
@@ -69,6 +74,14 @@ export const CHANGE_LIMITS = {
   noteLength: 480
 } as const
 
+/** A finished change that another one continues. */
+export interface EarlierChange {
+  /** Holds the files as they were sealed. The host has verified them, and nobody else writes here until `open` returns. */
+  readonly folder: string
+  /** What that change did to each path, compared with the starting commit. */
+  readonly files: ReadonlyArray<{ readonly change: string; readonly path: string }>
+}
+
 export interface ChangeOptions {
   readonly workspace: Pick<Workspace, "project" | "checkout" | "adminDir">
   readonly stateDir: string
@@ -77,6 +90,8 @@ export interface ChangeOptions {
   readonly create: readonly string[]
   /** Folders such as `src/`, or `./` for all, in which the reply may name its own new source files. */
   readonly createIn?: readonly string[]
+  /** Its paths must lie in the scope above. */
+  readonly earlier?: EarlierChange
 }
 
 export interface PlannedFile {
@@ -176,12 +191,17 @@ interface Write {
 type Place = Pick<ChangeOptions, "workspace" | "stateDir">
 
 export class SourceChange {
-  /** Names this exact request, scope and starting content. The reply must repeat it. */
+  /** Names this exact request, scope and current content. The reply must repeat it. */
   readonly brief: string
   readonly #mark: string
   readonly #prompt: string
   readonly #place: Place
   readonly #identity: string
+  /** What the checkout holds until the plan is applied. */
+  readonly #start: ReadonlyMap<string, Source>
+  /** What an earlier change left in the files that it touched. */
+  readonly #earlier: ReadonlyMap<string, Source>
+  /** What the model reads, which is the start with the earlier change on top. */
   readonly #files: ReadonlyMap<string, Source>
   readonly #create: ReadonlySet<string>
   readonly #createIn: readonly string[]
@@ -192,10 +212,15 @@ export class SourceChange {
     place: Place,
     identity: string,
     request: string,
-    files: readonly Source[],
+    start: readonly Source[],
+    earlier: readonly Source[],
     create: readonly string[],
     createIn: readonly string[]
   ) {
+    this.#start = byPath(start)
+    this.#earlier = byPath(earlier)
+    this.#files = byPath([...new Map([...this.#start, ...this.#earlier]).values()])
+    const files = [...this.#files.values()]
     const scope = files.map(({ path, digest }) => [path, digest])
     this.brief = sha256(JSON.stringify(["smithers-change", CHANGE_VERSION, request, scope, create, createIn]))
     this.#mark = markFor(this.brief, [request, ...files.map(({ text }) => text)])
@@ -203,14 +228,14 @@ export class SourceChange {
     if (Buffer.byteLength(this.#prompt) > CHANGE_LIMITS.promptBytes) throw new ChangeError("too_large", "prompt")
     this.#place = place
     this.#identity = identity
-    this.#files = new Map(files.map((file) => [file.path, file]))
     this.#create = new Set(create)
     this.#createIn = createIn
   }
 
-  /** Checks the checkout and the whole scope, then reads the approved files. */
+  /** Checks the checkout and the whole scope, then reads the approved files and those of an earlier change. */
   static async open(options: ChangeOptions): Promise<SourceChange> {
     const { workspace, stateDir, request } = options
+    const earlier: EarlierChange = options.earlier ?? { folder: "", files: [] }
     if (
       request.trim() === "" || !request.isWellFormed() || request.includes("\0") ||
       Buffer.byteLength(request) > CHANGE_LIMITS.requestBytes
@@ -219,9 +244,11 @@ export class SourceChange {
     }
     // Sorting makes the prompt independent of the order in which paths were approved.
     const files = [...options.files].sort()
-    const create = [...options.create].sort()
+    // The model edits a file that the earlier change created. The checkout does not have that file yet.
+    const made = earlier.files.filter(({ change }) => change === "added").map(({ path }) => path)
+    const create = options.create.filter((path) => !made.includes(path)).sort()
     const createIn = [...options.createIn ?? []].sort()
-    const paths = [...files, ...create]
+    const paths = [...files, ...create, ...made]
     if (paths.length + createIn.length === 0 || paths.length > CHANGE_LIMITS.paths) throw new ChangeError("invalid_input", "path count")
     for (const path of paths) {
       const problem = pathProblem(path)
@@ -229,13 +256,21 @@ export class SourceChange {
     }
     if (!createIn.every(isFolder)) throw new ChangeError("forbidden_path", "folder")
     if (new Set(paths.map(fold)).size !== paths.length) throw new ChangeError("invalid_input", "repeated path")
+    for (const { change, path } of earlier.files) {
+      // A reply can only create and modify files, so nothing else can be continued.
+      const known = change === "added" ? options.create.includes(path) || isWithin(path, createIn)
+        : change === "modified" && files.includes(path)
+      if (!known) throw new ChangeError("out_of_scope")
+    }
 
     const place = { workspace, stateDir }
     const identity = await guard("unsafe_checkout", identify(place))
-    const sources: Source[] = []
-    for (const path of files) sources.push(await guard("unsafe_file", readSource(workspace.checkout, path)))
-    for (const path of create) await guard("unsafe_file", requireAbsent(workspace.checkout, path))
-    return new SourceChange(place, identity, request, sources, create, createIn)
+    const start: Source[] = []
+    for (const path of files) start.push(await guard("unsafe_file", readSource(workspace.checkout, path)))
+    for (const path of [...create, ...made]) await guard("unsafe_file", requireAbsent(workspace.checkout, path))
+    const held: Source[] = []
+    for (const { path } of earlier.files) held.push(await guard("unsafe_file", readSource(earlier.folder, path)))
+    return new SourceChange(place, identity, request, start, held, create, createIn)
   }
 
   /** The model's whole input. It contains the approved source, so it must not be logged. */
@@ -243,17 +278,28 @@ export class SourceChange {
     return this.#prompt
   }
 
-  /** Validates a complete reply against the starting content. It never reads or writes a file. */
+  /**
+   * Validates a complete reply against the current content and adds what it leaves out of an earlier change.
+   * The plan compares everything with the starting content. It never reads or writes a file.
+   */
   plan(reply: string): Plan {
     const { brief, edits, note } = readReply(reply, this.#mark)
     if (brief !== this.brief) throw new ChangeError("stale_base", "brief")
-    const writes = new Map<string, Write>()
+    const edited = new Map<string, string>()
     for (const edit of edits) {
-      if (writes.has(edit.path)) throw badReply("repeated path")
-      writes.set(edit.path, this.#read(edit))
+      if (edited.has(edit.path)) throw badReply("repeated path")
+      edited.set(edit.path, this.#read(edit))
     }
-    if (writes.size === 0) throw new ChangeError("no_change", undefined, note)
-    const ordered = [...writes.values()].sort((a, b) => (a.file.path < b.file.path ? -1 : 1))
+    // Without an edit there is no new change, also when an earlier one could be written again.
+    if (edited.size === 0) throw new ChangeError("no_change", undefined, note)
+    const kept = [...this.#earlier.values()].filter(({ path }) => !edited.has(path))
+    const texts = [...kept.map(({ path, text }) => [path, text] as const), ...edited]
+    const ordered = texts
+      .map(([path, text]) => planWrite(path, this.#start.get(path) ?? null, text))
+      // A file that got its starting text back is not part of the change any more.
+      .filter(({ file }) => file.after !== file.before)
+      .sort((a, b) => (a.file.path < b.file.path ? -1 : 1))
+    if (ordered.length === 0) throw new ChangeError("no_change", undefined, note)
     const plan: Plan = { version: CHANGE_VERSION, brief: this.brief, note, files: ordered.map(({ file }) => file) }
     Object.freeze(plan.files)
     Object.freeze(plan)
@@ -293,16 +339,19 @@ export class SourceChange {
     return { kind: "applied", files: plan.files }
   }
 
-  #read(edit: Edit): Write {
+  /** Returns the new text of one file, made from the text that the model read. */
+  #read(edit: Edit): string {
     const { path } = edit
     const source = this.#files.get(path)
     if (edit.kind === "create") {
       const named = isWithin(path, this.#createIn) && isSourcePath(path) && source === undefined
       if (!this.#create.has(path) && !named) throw new ChangeError("out_of_scope")
-      return planWrite(path, null, wholeFile(edit.lines, ""))
+      return wholeFile(edit.lines, "")
     }
     if (source === undefined) throw new ChangeError("out_of_scope")
-    return planWrite(path, source, edit.kind === "replace" ? wholeFile(edit.lines, source.text) : replaceLines(source.text, edit.pairs))
+    const text = edit.kind === "replace" ? wholeFile(edit.lines, source.text) : replaceLines(source.text, edit.pairs)
+    if (text === source.text) throw new ChangeError("no_change")
+    return text
   }
 
   /** Covers every approved path, because the model also relied on files that it left alone. */
@@ -311,11 +360,12 @@ export class SourceChange {
     if ((await guard("unsafe_checkout", identify(this.#place))) !== this.#identity) {
       throw new ChangeError("unsafe_checkout", "replaced")
     }
-    for (const { path, digest, mode } of this.#files.values()) {
+    for (const { path, digest, mode } of this.#start.values()) {
       const now = await guard("unsafe_file", readSource(checkout, path))
       if (now.digest !== digest || now.mode !== mode) throw new ChangeError("stale_base", "file")
     }
-    for (const path of this.#create) await guard("unsafe_file", requireAbsent(checkout, path))
+    const made = [...this.#earlier.keys()].filter((path) => !this.#start.has(path))
+    for (const path of [...this.#create, ...made]) await guard("unsafe_file", requireAbsent(checkout, path))
   }
 
   async #stage(writes: readonly Write[]): Promise<string> {
@@ -327,6 +377,11 @@ export class SourceChange {
     }
     return staging
   }
+}
+
+/** In the order of the paths, which is also the order of the prompt. */
+function byPath(files: readonly Source[]): ReadonlyMap<string, Source> {
+  return new Map([...files].sort((a, b) => (a.path < b.path ? -1 : 1)).map((file) => [file.path, file]))
 }
 
 /** The shortest start of the brief that no given text contains behind the marker sign. */
@@ -405,7 +460,6 @@ function planWrite(path: string, source: Source | null, text: string): Write {
     after: sha256(content),
     bytes: content.length
   }
-  if (file.after === file.before) throw new ChangeError("no_change")
   return { file: Object.freeze(file), content, mode: source?.mode ?? CREATED_MODE }
 }
 

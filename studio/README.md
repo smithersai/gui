@@ -2,7 +2,7 @@
 
 Speak or type a coding request, inspect the proposed change, and create a local branch when you’re ready. The Mac app uses Zed’s GPUI on Metal. A paired browser sees the same tasks and checks.
 
-**Developer preview.** We tested three successive Opus turns on each of two real repositories, including a host restart, a project check in Cloudflare and local branch creation in a paired browser. We also tested the packaged host with a disposable Codex configuration. We have yet to verify the account setup screens and the complete spoken conversation with a live microphone.
+**Developer preview.** In earlier live tests, we ran three successive Opus turns on each of two real repositories, including a host restart, a project check in Cloudflare and local branch creation in a paired browser. Those tests used older prompts and predate the way follow-ups now build on the last finished change. We also tested the packaged host with a disposable Codex configuration. We have yet to verify the account setup screens and the complete spoken conversation with a live microphone.
 
 | Path | Contents |
 |---|---|
@@ -61,7 +61,7 @@ Long source references shorten while you read. Editing and copying use the full 
 
 ## Review a correction
 
-**Follow up** adds a message to the same task and model. The next revision starts with your earlier instructions and the last available change. Sending while an agent is working supersedes that attempt. Use **Edit request** to rewrite the whole instruction. The [protocol](protocol/FOLLOWUP.md) explains the combined size limit and how older hosts behave.
+**Follow up** adds a message to the same task and model. The next revision starts with your earlier instructions and edits the last finished change. Files that the new turn leaves alone stay exactly as they were, and **Changes** still shows the whole difference from the starting commit. Sending while an agent is working supersedes that attempt. Use **Edit request** to rewrite the whole instruction. The [protocol](protocol/FOLLOWUP.md) explains the combined size limit and how older hosts behave.
 
 Open **Activity** and choose **Earlier requests** to see what you asked for before a correction. The [private history](protocol/HISTORY.md) keeps up to 32 revisions of each task, including the current request. Reopen the same workspace on either client to read them. Older tasks can have gaps. Opening a revision leaves your draft alone.
 
@@ -313,6 +313,8 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 - The [GPUI page for the browser](#build-the-gpui-page-for-the-browser) is opt-in, needs WebGPU or WebGL2 and has no voice input. CI tests its build script and how the host serves it with stand-in compilers. It does not build the real page or open it in a browser.
 - Setup connects one repository. To add others, edit the host settings and restart the host.
 - A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
+- A follow-up needs the Git objects of the last finished change, and no branch protects them before you create one. If `git gc` has removed them from an old task, start new work.
+- A model cannot delete files, including one that an earlier turn of the same task created.
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.

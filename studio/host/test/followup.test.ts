@@ -14,7 +14,7 @@ import { referencesIn } from "../src/context.ts"
 import { type Candidate, isLaunch, LIMITS, type Phase, type Plan, readCommand, type TaskRow } from "../src/domain.ts"
 import { StateStore } from "../src/store.ts"
 import { decodeClient, type JsonObject } from "../src/wire.ts"
-import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
+import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted, SLUG } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
 
@@ -375,9 +375,9 @@ test("a real host carries three turns into one change, across a lost reply and a
   const task = page.task(id)
   expect(task).toMatchObject({ text: lines.join(TURN), seed: sealed, blocked: null, workersUpdated: true, evidence: { label: "verified" } })
   expect(builder.prompts).toHaveLength(3)
-  expect(builder.prompts.map((prompt) => prompt.includes("\nEARLIER ATTEMPT\n"))).toEqual([false, true, true])
+  expect(builder.prompts.map((prompt) => prompt.includes("\nEARLIER CHANGE\n"))).toEqual([false, true, true])
   expect(git(project, "cat-file", "blob", `${task.candidate?.tree}:src/slug.ts`))
-    .toEndWith("export const one = 1\nexport const two = 2\nexport const three = 3")
+    .toBe(`${SLUG}export const one = 1\nexport const two = 2\nexport const three = 3`)
   expect(git(project, "for-each-ref", "--format=%(refname:short)", "refs/heads")).toBe("main")
   await studio.close()
 

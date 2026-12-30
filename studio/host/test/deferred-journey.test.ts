@@ -24,7 +24,7 @@ import {
 } from "./support/deferred.ts"
 import { launch as boot, makePlace } from "./support/hosts.ts"
 import {
-  build, fingerprint, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted
+  build, fingerprint, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted, SLUG
 } from "./support/scripted.ts"
 
 setDefaultTimeout(120_000)
@@ -973,9 +973,9 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   expect(task).toMatchObject({ revision: 4, text: LINES.join(TURN), blocked: null, evidence: { label: "verified" } })
   expect(queuedOf(task)).toBeUndefined()
   const { prompts } = f.model("builder")
-  expect(prompts.map((prompt) => prompt.includes("\nEARLIER ATTEMPT\n"))).toEqual([false, true, true, true])
+  expect(prompts.map((prompt) => prompt.includes("\nEARLIER CHANGE\n"))).toEqual([false, true, true, true])
   expect(git(f.project, "cat-file", "blob", `${task.candidate?.tree}:src/slug.ts`))
-    .toEndWith(["one = 1", "two = 2", "three = 3", "four = 4"].map((rest) => `export const ${rest}`).join("\n"))
+    .toBe(SLUG + ["one = 1", "two = 2", "three = 3", "four = 4"].map((rest) => `export const ${rest}`).join("\n"))
   expect(git(f.project, "for-each-ref", "--format=%(refname:short)", "refs/heads")).toBe("main")
   expect(fingerprint(f.project)).toEqual(before)
 
@@ -1066,7 +1066,7 @@ test("a person replaces the next step on a real repository, across a lost answer
   const { prompts } = f.model("builder")
   expect(prompts.map((prompt) => [L2, L3].map((line) => prompt.includes(line)))).toEqual([[false, false], [false, true]])
   expect(git(f.project, "cat-file", "blob", `${task.candidate?.tree}:src/slug.ts`))
-    .toEndWith("export const one = 1\nexport const three = 3")
+    .toBe(`${SLUG}export const one = 1\nexport const three = 3`)
   expect(git(f.project, "for-each-ref", "--format=%(refname:short)", "refs/heads")).toBe("main")
   expect(fingerprint(f.project)).toEqual(before)
   const log = readFileSync(join(f.home, "logs/host.jsonl"), "utf8")

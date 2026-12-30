@@ -36,6 +36,21 @@ The rest is the same as for `task.revise`, in one transaction.
 - One new attempt starts with the whole joined text. Its seed is the last sealed change. When the interrupted attempt sealed nothing, the seed before it stays.
 - The candidate and its evidence leave the row.
 
+### How it builds on the last change
+
+The seed decides what the model reads as the current files. This holds for `task.followup`, `task.revise` and a message that waited.
+
+- The host writes the sealed Git tree of the seed into a new private folder and checks that the files match it. It never reads the checkout of an earlier attempt.
+- The model edits those files and sends only what is new. The host carries over every other part of the last change byte for byte, including files that an earlier turn created.
+- Checks, reviews and the person still get the whole difference from the starting commit, and so does the branch.
+- The model can edit an earlier change again or put the original text of a file back. A file without a difference leaves the change.
+- When the answer adds nothing, or takes everything back, the attempt ends with `no_change`. The last sealed change stays the seed of the next message.
+- When the sealed tree is missing or damaged, the attempt ends with `workspace_damaged` before any model is asked. The host never continues from the starting commit instead.
+
+A model cannot delete a file. To undo a turn that created one, it can only empty that file.
+
+### Repeats
+
 A repeat with the same `req` and content returns the first answer, also after a restart, and starts nothing. A second message for the same revision is `stale_subject`. Show the new revision and let the person send it again.
 
 ## Who may send it

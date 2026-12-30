@@ -38,20 +38,47 @@ Studio checks these before it starts a model. One bad reference refuses the whol
 ## What the model receives
 
 1. The request as it was written, with its references.
-2. The complete text of each referenced file at the base commit. Local edits are not included.
-3. `REFERENCED LINES` with the text of each line, because the files carry no line numbers. A line over 200 characters is cut there and says so.
-4. On a correction, the earlier sealed diff in full.
+2. `CURRENT FILES` with the complete text of each referenced file. A first attempt gets the text at the base commit. A correction gets the text that the last sealed change left. Local edits are never included.
+3. `REFERENCED LINES` with the text of each line at the base commit, because the files carry no line numbers. A line over 200 characters is cut there and says so.
+4. On a correction, `EARLIER CHANGE` with the full sealed diff from the base commit. `CURRENT FILES` already contain it.
 
-It can edit only the files in step 2. An edit elsewhere or a new file ends the attempt as `out_of_scope`.
+With references, the model can edit only the files in step 2. An edit elsewhere or a new file ends the attempt as `out_of_scope`.
 
 ## Corrections
 
-Each revision starts from the base commit again. The earlier change comes back only through its sealed diff, and that diff still has to pass every check it passed before.
+A correction continues the last sealed change of its task. When the latest attempt sealed nothing, the sealed change before it counts. A task without any sealed change starts from the base commit again.
 
-- It was sealed in this task, for this repository and base, and not in a later revision.
+| | Follow up | Edit request |
+|---|---|---|
+| Request | Your message is added to it | Your text replaces all of it |
+| References | Stay the same | May change |
+| Model | Stays the same | May change |
+| Current files | From the last sealed change | From the last sealed change |
+
+Studio writes the sealed Git tree into a new private folder and checks that the files match it. It never reads the checkout of an earlier attempt. A missing or damaged tree ends the attempt as `workspace_damaged` before any model starts.
+
+The model sends only new edits. Studio carries over the rest of the earlier change byte for byte and writes everything into a new checkout of the base commit. The new sealed diff is the whole difference from the base commit, so the checks, the review and the branch cover every turn.
+
+### What a correction can reach
+
+The sealed change must meet these conditions.
+
+- It was sealed in this task, for this repository and base, in this revision or an earlier one.
 - It was made under the same approved settings and in the same project.
 - Every path in it is still inside the approved scope.
 
-A correction with references adds one check. Every path in the diff must also be referenced, because the model could not repeat the other edits and they would be lost. A file that the earlier change created is not in the base commit and cannot be referenced. Remove every reference to correct such a change.
+Without references, the model receives every approved file, including those that an earlier turn created. It can also create files as the settings allow.
 
-The rest is as before. The seal records the digest of the whole launch, including the text with its references. Before writing, Studio checks each file in the prompt against the bytes that the model saw. The sealed change must contain exactly the planned files. The reviewer receives the request and the sealed diff. References change neither the model for a role nor its alternates.
+With references, every path in the sealed change must also be referenced. Otherwise the attempt ends as `reference_incomplete`, because the model could neither see nor take back the other edits. The base commit lacks a file that an earlier turn created, so no reference can name it. To correct such a change, choose **Edit request** and remove every reference.
+
+A reference always names a line of the base commit, also on a correction. Studio checks the line and quotes its text from that commit. An earlier turn may have moved or changed the line in `CURRENT FILES`, and the prompt tells the model so. To point at newer text, describe it in the request.
+
+### Undoing and changing nothing
+
+- The model can put a file back to its base text. That file then leaves the change.
+- The model cannot delete a file. It can empty one that an earlier turn created, and the empty file stays in the change.
+- An attempt ends as `no_change` when the answer has no edit, when one of its edits leaves the text as it was, or when every file is back at its base text. Nothing is sealed, and the next correction continues from the same sealed change. When the model sends no edit and explains why, the task shows its words.
+
+## Sealing and review
+
+The seal records the digest of the whole launch, including the text with its references. Before writing, Studio checks each starting file in the new checkout against the base text that it read earlier. The sealed change must contain exactly the planned files, including those carried over. The reviewer receives the request and the sealed diff. References change neither the model for a role nor its alternates.

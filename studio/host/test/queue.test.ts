@@ -18,7 +18,7 @@ import {
 import { StateStore } from "../src/store.ts"
 import { canonical, decodeClient, type JsonObject } from "../src/wire.ts"
 import { launch, makePlace } from "./support/hosts.ts"
-import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
+import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted, SLUG } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
 
@@ -1047,9 +1047,9 @@ test("a real host does the next step by itself after everyone has left, and only
   expect(Object.hasOwn(task, "queued")).toBe(false)
   expect(builder.prompts).toHaveLength(2)
   expect(builder.prompts.map((prompt) => prompt.includes(ADDITION))).toEqual([false, true])
-  expect(builder.prompts[1]).toContain("\nEARLIER ATTEMPT\n")
+  expect(builder.prompts[1]).toContain("\nEARLIER CHANGE\n")
   expect(git(project, "cat-file", "blob", `${task.candidate?.tree}:src/slug.ts`))
-    .toEndWith("export const one = 1\nexport const two = 2")
+    .toBe(`${SLUG}export const one = 1\nexport const two = 2`)
   expect(git(project, "for-each-ref", "--format=%(refname:short)", "refs/heads")).toBe("main")
   expect(await other.ask(requestAt(id, 2))).toMatchObject({ t: "rows", rows: [{ row: { revision: 2, text: JOINED } }] })
   await studio.close()

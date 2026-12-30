@@ -7,7 +7,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { CHANGE_LIMITS, ChangeError, SourceChange } from "../src/changes.ts"
-import type { ChangeErrorCode } from "../src/changes.ts"
+import type { ChangeErrorCode, EarlierChange } from "../src/changes.ts"
 import { GitWorkspaces } from "../src/git.ts"
 import { marksOf, type Part, replyTo } from "./support/reply.ts"
 
@@ -460,4 +460,113 @@ test("a folder grant lets the reply name new source files and nothing else", asy
   const missing = third.plan(replyTo(third.prompt, [{ path: "src/deep/c.ts", kind: "create", content: "c\n" }]))
   expect(await refusal(() => third.apply(missing))).toBe("unsafe_file")
   expect(await readFile(join(workspace.checkout, "src/b.ts"), "utf8")).toBe("new\n")
+})
+
+/** Lays out the files of an earlier change in a folder of their own, as an export of its sealed tree does. */
+async function earlierWith(files: Record<string, readonly [change: string, text: string]>): Promise<EarlierChange> {
+  const folder = await mkdtemp(join(root, "earlier-"))
+  for (const [path, [, text]] of Object.entries(files)) {
+    await mkdir(dirname(join(folder, path)), { recursive: true })
+    await writeFile(join(folder, path), text)
+  }
+  return { folder, files: Object.entries(files).map(([path, [change]]) => ({ change, path })) }
+}
+
+const START = { "src/a.ts": "a\n", "src/b.ts": "\ufeffone\r\ntwo", "src/c.ts": "c\n" }
+const EARLIER = {
+  "src/a.ts": ["modified", "a\nmore\n"], "src/b.ts": ["modified", "\ufeffone\r\n2"], "src/new.ts": ["added", "new\n"]
+} as const
+
+test("a change on top of an earlier one edits its text and is planned from the starting content", async () => {
+  const at = await checkoutWith(START)
+  const file = (path: string) => join(at.workspace.checkout, path)
+  await chmod(file("src/a.ts"), 0o755)
+  const scope = { ...at, request: "r", files: Object.keys(START), create: ["src/new.ts", "src/next.ts"] }
+  const earlier = await earlierWith(EARLIER)
+  const change = await SourceChange.open({ ...scope, earlier })
+  // Everything was read above, so nothing depends on this folder any more.
+  await rm(earlier.folder, { recursive: true })
+  const { brief, prompt } = change
+  const current = { ...START, ...Object.fromEntries(Object.entries(EARLIER).map(([path, [, text]]) => [path, text])) }
+  expect(prompt).toContain(Object.entries(current).map(([path, text]) =>
+    `FILE "${path}"\nBEGIN ${brief}\n${text}\nEND ${brief}\n`).join(""))
+  // The earlier change made one of the new files already, so only the other one can still be created.
+  expect(prompt).toContain('\nNEW FILES\n"src/next.ts"\n\nCURRENT FILES\n')
+  expect((await SourceChange.open(scope)).brief).not.toBe(brief)
+
+  const planned = (...parts: Part[]) => change.plan(replyTo(prompt, parts)).files
+    .map(({ after, before, kind, path }) => [path, kind, before, after])
+  const kept = (["src/a.ts", "src/b.ts"] as const).map((path) => [path, "modified", sha256(START[path]), sha256(EARLIER[path][1])])
+  const newer: Part = { path: "src/new.ts", kind: "edit", pairs: [["new", "newer"]] }
+  expect(planned(newer)).toEqual([...kept, ["src/new.ts", "created", null, sha256("newer\n")]])
+  expect(planned({ path: "src/next.ts", kind: "create", content: "next\n" })).toEqual([
+    ...kept, ["src/new.ts", "created", null, sha256("new\n")], ["src/next.ts", "created", null, sha256("next\n")]
+  ])
+  // A file with its starting bytes is no longer part of the change.
+  expect(planned({ path: "src/b.ts", kind: "edit", pairs: [["2", "two"]] }, newer).map(([path]) => path)).toEqual(["src/a.ts", "src/new.ts"])
+
+  expect((await change.apply(change.plan(replyTo(prompt, [newer])))).kind).toBe("applied")
+  const written = { ...current, "src/new.ts": "newer\n" }
+  for (const [path, text] of Object.entries(written)) expect((await readFile(file(path))).equals(Buffer.from(text)), path).toBe(true)
+  expect((await lstat(file("src/a.ts"))).mode & 0o777).toBe(0o755)
+  expect((await lstat(file("src/new.ts"))).mode & 0o777).toBe(0o644)
+  expect(await readdir(join(at.stateDir, "scratch"))).toEqual([])
+})
+
+test("a reply on top of an earlier change has to add something and cannot make its files again", async () => {
+  const at = await checkoutWith(START)
+  const scope = { ...at, request: "r", files: Object.keys(START), create: ["src/new.ts"], createIn: ["src/"] }
+  const change = await SourceChange.open({ ...scope, earlier: await earlierWith(EARLIER) })
+  const cases: Array<[ChangeErrorCode, Part[]]> = [
+    ["no_change", []],
+    ["no_change", [{ path: "src/a.ts", kind: "replace", content: "a\nmore\n" }]],
+    ["out_of_scope", [{ path: "src/new.ts", kind: "create", content: "again\n" }]],
+    ["out_of_scope", [{ path: "docs/a.md", kind: "create", content: "x\n" }]],
+    // This line stood in the starting text, and the earlier change has replaced it.
+    ["bad_reply", [{ path: "src/b.ts", kind: "edit", pairs: [["two", "three"]] }]]
+  ]
+  for (const [code, parts] of cases) {
+    expect([parts, await refusal(() => change.plan(replyTo(change.prompt, parts)))]).toEqual([parts, code])
+  }
+
+  // Taking back everything leaves no change, and the person still reads why.
+  const only = await SourceChange.open({ ...scope, earlier: await earlierWith({ "src/a.ts": EARLIER["src/a.ts"] }) })
+  const undone = replyTo(only.prompt, [{ path: "src/a.ts", kind: "replace", content: "a\n" }], "It is as before.")
+  const error = await Promise.resolve().then(() => only.plan(undone)).catch((thrown) => thrown)
+  expect(error).toMatchObject({ code: "no_change", note: "It is as before." })
+})
+
+test("an earlier change outside the scope, or one that does not fit the checkout, is never continued", async () => {
+  const at = await checkoutWith(START)
+  const scope = { ...at, request: "r", files: Object.keys(START), create: ["src/new.ts"] }
+  const cases: Array<[ChangeErrorCode, Parameters<typeof earlierWith>[0]]> = [
+    ["out_of_scope", { "src/c.ts": ["deleted", ""] }],
+    ["out_of_scope", { "src/c.ts": ["retyped", "x\n"] }],
+    ["out_of_scope", { "src/other.ts": ["added", "x\n"] }],
+    ["out_of_scope", { "src/other.ts": ["modified", "x\n"] }],
+    ["invalid_input", { "src/c.ts": ["added", "x\n"] }],
+    ["forbidden_path", { "src/build.rs": ["added", "x\n"] }],
+    ["unsupported_content", { "src/c.ts": ["modified", "a\0"] }],
+    ["too_large", { "src/c.ts": ["modified", "x".repeat(CHANGE_LIMITS.fileBytes + 1)] }]
+  ]
+  for (const [code, files] of cases) {
+    const earlier = await earlierWith(files)
+    expect([files, await refusal(() => SourceChange.open({ ...scope, earlier }))]).toEqual([files, code])
+  }
+  const lost = await earlierWith(EARLIER)
+  await rm(join(lost.folder, "src/b.ts"))
+  expect(await refusal(() => SourceChange.open({ ...scope, earlier: lost }))).toBe("unsafe_file")
+
+  // The checkout must hold the starting content until the first write, also for files that only the earlier change touched.
+  for (const [code, path] of [["stale_base", "src/b.ts"], ["unsafe_file", "src/new.ts"]] as const) {
+    const moved = await checkoutWith(START)
+    const change = await SourceChange.open({ ...scope, ...moved, earlier: await earlierWith(EARLIER) })
+    const plan = change.plan(replyTo(change.prompt, [{ path: "src/c.ts", kind: "replace", content: "C\n" }]))
+    await writeFile(join(moved.workspace.checkout, path), "mine\n")
+    const before = await contents(moved.workspace.checkout)
+    expect(await refusal(() => change.apply(plan))).toBe(code)
+    expect(await contents(moved.workspace.checkout)).toEqual(before)
+  }
+  await writeFile(join(at.workspace.checkout, "src/new.ts"), "mine\n")
+  expect(await refusal(async () => SourceChange.open({ ...scope, earlier: await earlierWith(EARLIER) }))).toBe("unsafe_file")
 })

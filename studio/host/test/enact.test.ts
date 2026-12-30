@@ -109,17 +109,13 @@ function between(text: string, from: string, to: string): string {
 
 const briefOf = (prompt: string): string => marksOf(prompt).brief
 
-/** Obeys lines such as "append PATH TEXT". After "keep" it repeats what the earlier diff added. */
+/** Obeys lines such as "append PATH TEXT" on the current files, and knows nothing about earlier turns. */
 function build(prompt: string): string {
   const brief = briefOf(prompt)
   const request = between(prompt, `REQUEST\nBEGIN ${brief}\n`, `\nEND ${brief}`)
-  const [, earlier = ""] = prompt.split("\nEARLIER ATTEMPT\n")
-  const kept = request.startsWith("keep\n")
-    ? [...earlier.matchAll(/^\+(?!\+\+ )(.*\n)/gm)].map(([, line]) => line).join("")
-    : ""
   const wanted = new Map<string, string>()
   for (const [, path = "", line] of request.matchAll(/^append (\S+) (.*)$/gm)) {
-    wanted.set(path, `${wanted.get(path) ?? kept}${line}\n`)
+    wanted.set(path, `${wanted.get(path) ?? ""}${line}\n`)
   }
   return replyTo(prompt, [...wanted].map(([path, added]): Part => {
     const start = prompt.indexOf(`FILE ${JSON.stringify(path)}\n`)
@@ -362,13 +358,13 @@ test("a task runs from its request to a proven branch and leaves the dirty check
   expect([f.builder.prompts.length, f.reviewer.prompts.length]).toEqual([1, 1])
 })
 
-test("a revision starts from the base again and carries the earlier verified change", async () => {
+test("a revision edits the earlier sealed change and still shows the whole difference from the base", async () => {
   const f = await fixture()
   const app = await openApp(f)
   await app.service.submit(start(f, "r1", "append src/slug.ts export const first = 1"))
   await app.idle()
   const first = taskAt(app)
-  const text = "keep\nappend src/slug.ts export const second = 2"
+  const text = "append src/slug.ts export const second = 2"
   expect(await app.service.submit(revise("r2", first, text))).toMatchObject({ ok: true })
   await app.idle()
 
@@ -376,7 +372,8 @@ test("a revision starts from the base again and carries the earlier verified cha
   expect(second).toMatchObject({ phase: "review", revision: 2, updated: 2, seed: first.candidate?.digest })
   expect(git(f.project, ["cat-file", "blob", `${second.candidate?.tree}:src/slug.ts`]))
     .toBe(`${SLUG}export const first = 1\nexport const second = 2`)
-  expect(f.builder.prompts.map((prompt) => prompt.includes("\nEARLIER ATTEMPT\n"))).toEqual([false, true])
+  expect(f.builder.prompts.map((prompt) => prompt.includes("\nEARLIER CHANGE\n"))).toEqual([false, true])
+  expect(logOf(app, second, "merge-markers")).toContain("2 added lines read, 0 with a marker")
   expect(checkouts(f)).toHaveLength(2)
   expect(app.faults).toEqual([])
 })
@@ -1125,8 +1122,8 @@ test("the files of a change are counted against its base from the sealed list al
   }
   const TESTED = "append src/slug.test.ts export const tested = true"
   const first = await sealed({ text: TESTED })
-  // This revision says one new thing, and its change still holds the file from before.
-  const second = await sealed({ task: first.id, revision: 2, seed: first.candidate.digest, text: `${TESTED}\n${TEXT}` })
+  // This revision asks for one new thing, and its change still holds the file from before.
+  const second = await sealed({ task: first.id, revision: 2, seed: first.candidate.digest, text: TEXT })
   const reads = spyOn(evidence, "read")
   for (const [task, counts] of [
     [first, { added: 1, modified: 0, deleted: 0 }], [second, { added: 1, modified: 1, deleted: 0 }]

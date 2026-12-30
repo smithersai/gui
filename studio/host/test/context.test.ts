@@ -279,29 +279,40 @@ test("a model cannot leave the referenced files, although the settings allow mor
   }
 })
 
-test("a correction carries the earlier change and never drops a part of it", async () => {
+test("a correction edits the earlier change and never drops a part of it", async () => {
   const f = await fixture()
   const [slug, other] = ["src/slug.ts", "src/other.ts"].map((path) => refer(path, 1, f.base))
   const task = fresh("task")
   f.model.parts = [SLUG_EDIT, OTHER_EDIT]
   const first = candidateOf(await f.run(`Set both to 10 ${slug} ${other}`, { task }))
   expect(f.changed(first)).toBe("M\tsrc/other.ts\nM\tsrc/slug.ts")
-  expect(f.prompts[0]).not.toContain("EARLIER ATTEMPT")
+  expect(f.prompts[0]).not.toContain("EARLIER CHANGE")
 
-  // The model could not repeat the edit of the other file, so its loss is refused and not hidden.
+  // The model would not see the other file, which the earlier change also touches, so this is refused.
   const next = { task, revision: 2, seed: first.digest }
   await f.refused("reference_incomplete", `Set one to 11 ${slug}`, next)
   await f.refused("candidate_missing", `Set one to 11 ${slug} ${other}`, { ...next, seed: "0".repeat(64) })
 
   const diff = new TextDecoder().decode(f.evidence.read(first.diff) ?? undefined)
-  for (const text of [`Set one to 11 ${slug} ${other}`, "Set one to 11"]) {
-    candidateOf(await f.run(text, next))
+  const text = (tree: string, path: string): string => git(f.project, "cat-file", "blob", `${tree}:${path}`)
+  f.model.parts = [edit("src/slug.ts", "export const one = 10", "export const one = 11")]
+  for (const request of [`Set one to 11 ${slug} ${other}`, "Set one to 11"]) {
+    const candidate = candidateOf(await f.run(request, next))
     const prompt = f.prompts.at(-1) ?? ""
     const { brief } = marksOf(prompt)
-    expect(prompt).toContain("\nEARLIER ATTEMPT\n")
+    expect(prompt).toContain("\nEARLIER CHANGE\n")
     expect(prompt).toContain(`\nBEGIN ${brief}\n${diff}\nEND ${brief}\n`)
-    expect(filesIn(prompt)).toEqual(text.includes("[Source ") ? ["src/other.ts", "src/slug.ts"]
-      : ["src/[id].tsx", "src/other.ts", "src/slug.ts"])
+    expect(prompt).toContain(`FILE "src/slug.ts"\nBEGIN ${brief}\n${SLUG.replace("one = 1", "one = 10")}\nEND ${brief}\n`)
+    const cited = request.includes("[Source ")
+    expect(filesIn(prompt)).toEqual(cited ? ["src/other.ts", "src/slug.ts"] : ["src/[id].tsx", "src/other.ts", "src/slug.ts"])
+    // A reference names a line of the starting commit, so the quote shows that line and says where it is from.
+    expect(prompt.includes("at these lines of the starting commit.")).toBe(cited)
+    expect(prompt.includes(`"src/slug.ts" line 1: "export const one = 1"\n"src/other.ts" line 1: "export const other = 1"`)).toBe(cited)
+
+    // The reply names one file. The other one is as it was sealed, and both are in the whole difference.
+    expect(f.changed(candidate)).toBe("M\tsrc/other.ts\nM\tsrc/slug.ts")
+    expect(text(candidate.tree, "src/slug.ts")).toBe(SLUG.replace("one = 1", "one = 11").trimEnd())
+    expect(text(candidate.tree, "src/other.ts")).toBe(OTHER.replace("other = 1", "other = 10").trimEnd())
   }
 })
 
