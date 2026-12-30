@@ -17,6 +17,13 @@
  * outbox. A finished launch returns its stored report. A launch that was never admitted resumes
  * the same execution. A launch that was admitted by a lost host is never enacted again.
  *
+ * When the engine starts
+ * - An engine costs processor time even with nothing to do. In a folder that no engine has ever
+ *   used there is nothing to recover, so it starts with the first launch that needs it.
+ * - In every other case, and whenever the folder is unclear, it starts and recovers in `openFlows`.
+ * - Either way it starts once. If that fails, `openFlows` or every launch that needs the engine
+ *   rejects with "engine_failed". Nothing was granted, so close, open again and offer them again.
+ *
  * What the host does with each result
  * - "reported" is final and stored. Publish it, then acknowledge the outbox.
  * - "withheld" as "withdrawn" is final and nothing ran. Report the run as ended.
@@ -51,7 +58,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime"
 import * as References from "effect/References"
 import * as Schema from "effect/Schema"
 import { createHash } from "node:crypto"
-import { lstatSync, mkdirSync, realpathSync } from "node:fs"
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
 import { isLaunch, isReport, type Launch, type Report } from "./domain.ts"
 import { type Admission, type Claim, type Operation, OperationError, Operations } from "./operations.ts"
@@ -196,8 +203,22 @@ function flowError(error: unknown): FlowError {
   return new FlowError(conflict ? "launch_conflict" : "store_failed", { cause: error })
 }
 
+/**
+ * True only for a real, usable and completely empty folder. A database, a sidecar, a link, an
+ * abandoned first start or a denial all give false, so the engine itself judges them at once.
+ */
+function untouched(path: string): boolean {
+  try {
+    if (!lstatSync(path).isDirectory()) return false
+    accessSync(path, constants.R_OK | constants.W_OK | constants.X_OK)
+    return readdirSync(path).length === 0
+  } catch {
+    return false
+  }
+}
+
 /** Keeps the engine's store and the workspace it guards apart, both inside the private directory. */
-function engineLocation(directory: string): { filename: string; workspaceRoot: string } {
+function engineLocation(directory: string): { filename: string; workspaceRoot: string; unused: boolean } {
   const found = isAbsolute(directory) ? lstatSync(directory, { throwIfNoEntry: false }) : undefined
   if (!found?.isDirectory() || found.uid !== process.getuid?.() || (found.mode & 0o077) !== 0) {
     throw new FlowError("unsafe_directory")
@@ -206,14 +227,17 @@ function engineLocation(directory: string): { filename: string; workspaceRoot: s
   const state = join(root, "flow-state")
   const workspaceRoot = join(root, "flow-workspace")
   for (const path of [state, workspaceRoot]) mkdirSync(path, { recursive: true, mode: 0o700 })
-  return { filename: join(state, "engine.db"), workspaceRoot }
+  return { filename: join(state, "engine.db"), workspaceRoot, unused: untouched(state) && untouched(workspaceRoot) }
 }
 
-/** Opens the engine and lets it recover. Recovered work waits until its launch is offered again. */
+/**
+ * Prepares the engine, and starts it when there may be something to recover. Recovered work waits
+ * until its launch is offered again.
+ */
 export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
   const { db, enact, incarnation, isCurrent } = options
   if (incarnation === "") throw new FlowError("invalid_input")
-  const location = engineLocation(options.directory)
+  const { unused, ...location } = engineLocation(options.directory)
   const operations = new Operations(db)
   const closing = new AbortController()
   const active = new Map<string, Promise<FlowResult>>()
@@ -348,8 +372,10 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
 
   /** One engine call per open execution. A later offer joins the call that is still waiting. */
   const execute = ({ digest, launch: { run } }: Call): Promise<string> => {
-    const execution = runtime
-      .runPromise(Effect.scoped(LaunchV1.execute({ run, launch: digest }, { executionId: run })))
+    const execution = ignite()
+      .then(() =>
+        runtime.runPromise(Effect.scoped(LaunchV1.execute({ run, launch: digest }, { executionId: run })))
+      )
       .catch((error: unknown): never => {
         throw new FlowError("engine_failed", { cause: error })
       })
@@ -426,11 +452,19 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
       Layer.provideMerge(Layer.succeed(References.MinimumLogLevel, "Warn"))
     )
   )
-  try {
-    await runtime.runPromise(Effect.void)
-  } catch (error) {
-    await runtime.dispose()
-    throw new FlowError("engine_failed", { cause: error })
+  let engine: Promise<void> | undefined
+  /** Starts the engine once for all callers. A failed start first releases whatever it had opened. */
+  const ignite = (): Promise<void> =>
+    engine ??= runtime.runPromise(Effect.void).catch(async (error: unknown) => {
+      await runtime.dispose()
+      throw error
+    })
+  if (!unused) {
+    try {
+      await ignite()
+    } catch (error) {
+      throw new FlowError("engine_failed", { cause: error })
+    }
   }
 
   let closed: Promise<void> | undefined

@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -100,6 +102,9 @@ const aborted = (signal: AbortSignal): Promise<void> =>
 
 const codeOf = (work: Promise<unknown>): Promise<string> =>
   work.then(() => "resolved", (error: unknown) => error instanceof FlowError ? error.code : "not a FlowError")
+
+/** A running engine listens for the signals that end a host, and a stopped one no longer does. */
+const listeners = (): number => process.listenerCount("SIGTERM")
 
 const archive = (db: Database) =>
   db.query<{ run: string; report: string; receipt: string }, []>("SELECT * FROM studio_flow_report ORDER BY run").all()
@@ -422,6 +427,143 @@ test("an execution lost before its grant resumes under the same id and acts once
   expect(await flows.run(attempt, live())).toMatchObject({ kind: "reported", report: candidate(attempt) })
   expect(operations.get(attempt.run)).toMatchObject({ state: "succeeded", owner: "host-2" })
   expect(calls).toHaveLength(1)
+})
+
+test("a host that is never used starts no engine, also after a reopen", async () => {
+  const directory = privateDirectory()
+  const { db } = ledgerAt(directory)
+  const before = listeners()
+  for (const incarnation of ["host-1", "host-2"]) {
+    const flows = await start(directory, db, { incarnation })
+    expect(await codeOf(flows.run({ ...attempt, run: "" }, live()))).toBe("invalid_input")
+    expect(await flows.run(attempt, AbortSignal.abort())).toEqual({ kind: "withheld", reason: "cancelled" })
+    expect(listeners()).toBe(before)
+    await flows.close()
+    expect(readdirSync(join(directory, "flow-state"))).toEqual([])
+    expect(await codeOf(flows.run(attempt, live()))).toBe("closed")
+  }
+})
+
+test("the first launches start one engine together, and it stays until close", async () => {
+  const directory = privateDirectory()
+  const { db } = ledgerAt(directory)
+  const { calls, enact } = recorded(async (launch) => candidate(launch))
+  const before = listeners()
+  const flows = await start(directory, db, { enact })
+  expect(listeners()).toBe(before)
+
+  const launches = ["first", "second", "third"].map((run) => ({ ...attempt, run }))
+  const results = await Promise.all(launches.map((launch) => flows.run(launch, live())))
+  expect(results.map((result) => result.kind)).toEqual(["reported", "reported", "reported"])
+  expect(calls.map((launch) => launch.run).sort()).toEqual(["first", "second", "third"])
+  expect(existsSync(join(directory, "flow-state", "engine.db"))).toBe(true)
+  const running = listeners()
+  expect(running).toBeGreaterThan(before)
+  await flows.close()
+  expect(listeners()).toBe(before)
+
+  // The folder now has a database, so the next host starts its engine at once. It is just one again.
+  const reopened = await start(directory, db, { incarnation: "host-2" })
+  expect(listeners()).toBe(running)
+  await reopened.close()
+  expect(listeners()).toBe(before)
+})
+
+test("closing while the engine first starts grants nothing and keeps the launch", async () => {
+  const directory = privateDirectory()
+  const { db, operations } = ledgerAt(directory)
+  const { calls, enact } = recorded(async (launch) => candidate(launch))
+  const before = listeners()
+  const flows = await start(directory, db, { enact })
+  const work = flows.run(attempt, live())
+  await flows.close()
+  expect(await work).toEqual({ kind: "withheld", reason: "cancelled" })
+  expect(listeners()).toBe(before)
+  expect(operations.get(attempt.run)?.state).toBe("prepared")
+  expect(calls).toHaveLength(0)
+
+  const reopened = await start(directory, db, { incarnation: "host-2", enact })
+  expect(await reopened.run(attempt, live())).toMatchObject({ kind: "reported", report: candidate(attempt) })
+  expect(calls).toHaveLength(1)
+})
+
+test("a first start that fails grants nothing, and a reopened host does the work", async () => {
+  const directory = privateDirectory()
+  const { db, operations } = ledgerAt(directory)
+  const { calls, enact } = recorded(async (launch) => candidate(launch))
+  const before = listeners()
+  const flows = await start(directory, db, { enact })
+  const file = join(directory, "flow-state", "engine.db")
+  symlinkSync(join(directory, "missing"), file)
+  const other = { ...attempt, run: "run-attempt-2" }
+  const failed = await Promise.all([attempt, other].map((launch) => codeOf(flows.run(launch, live()))))
+  expect(failed).toEqual(["engine_failed", "engine_failed"])
+  rmSync(file)
+  // The failure is final for this host, so no launch depends on when it was offered.
+  expect(await codeOf(flows.run(attempt, live()))).toBe("engine_failed")
+  expect(listeners()).toBe(before)
+  expect(operations.get(attempt.run)?.state).toBe("prepared")
+  expect(calls).toHaveLength(0)
+  await flows.close()
+
+  const reopened = await start(directory, db, { incarnation: "host-2", enact })
+  expect((await reopened.run(attempt, live())).kind).toBe("reported")
+  expect(calls).toHaveLength(1)
+})
+
+test("an engine with saved work starts before any launch is offered", async () => {
+  const directory = privateDirectory()
+  await crash(directory, attempt, "isCurrent")
+  const { db } = ledgerAt(directory)
+  const { calls, enact } = recorded(async (launch) => candidate(launch))
+  const before = listeners()
+  const flows = await start(directory, db, { incarnation: "host-2", enact })
+  expect(listeners()).toBeGreaterThan(before)
+  expect(calls).toHaveLength(0)
+  expect((await flows.run(attempt, live())).kind).toBe("reported")
+  expect(calls).toHaveLength(1)
+})
+
+test("whatever an earlier engine left behind starts the engine at once", async () => {
+  const leftovers: Array<(state: string) => void> = [
+    (state) => writeFileSync(join(state, "engine.db-wal"), ""),
+    (state) => mkdirSync(join(state, ".engine.db.initializing-lost"))
+  ]
+  for (const leave of leftovers) {
+    const directory = privateDirectory()
+    const { db } = ledgerAt(directory)
+    const state = join(directory, "flow-state")
+    mkdirSync(state, { mode: 0o700 })
+    leave(state)
+    const before = listeners()
+    const flows = await start(directory, db)
+    expect(listeners()).toBeGreaterThan(before)
+    await flows.close()
+  }
+})
+
+test("a damaged or linked engine database still fails the open", async () => {
+  const obstacles: Array<(file: string) => void> = [
+    (file) => writeFileSync(file, "not a database ".repeat(512)),
+    (file) => symlinkSync(`${file}.missing`, file)
+  ]
+  for (const obstruct of obstacles) {
+    const directory = privateDirectory()
+    const { db } = ledgerAt(directory)
+    mkdirSync(join(directory, "flow-state"), { mode: 0o700 })
+    obstruct(join(directory, "flow-state", "engine.db"))
+    const before = listeners()
+    expect(await codeOf(start(directory, db))).toBe("engine_failed")
+    expect(listeners()).toBe(before)
+  }
+})
+
+// The superuser is never denied.
+test.skipIf(process.getuid?.() === 0)("an engine folder that denies writing still fails the open", async () => {
+  const directory = privateDirectory()
+  const { db } = ledgerAt(directory)
+  mkdirSync(join(directory, "flow-state"), { mode: 0o500 })
+  expect(await codeOf(start(directory, db))).toBe("engine_failed")
 })
 
 test("a directory that others can enter is refused", async () => {
