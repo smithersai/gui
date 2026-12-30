@@ -76,6 +76,28 @@ fn accepted(ticket: u64) -> Event<u64> {
 }
 
 #[gpui::test]
+fn marker_warning_stays_in_the_branch_bar_with_or_without_evidence(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, host(marker_only_review(), None));
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    click(cx, "my-view");
+    for (version, blocks) in [(1, "evidence"), (2, "request")] {
+        let saved = layout(version, blocks, None, None);
+        f.port.borrow_mut().model = host(marker_only_review(), Some(saved));
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert_eq!(
+            cx.debug_bounds("layout-block-evidence").is_some(),
+            blocks == "evidence"
+        );
+        assert!(cx.debug_bounds("branch-coverage").is_some());
+        assert!(tree.contains("Merge marker check only"));
+        assert_eq!(tree.matches("No project tests run").count(), 1);
+    }
+}
+
+#[gpui::test]
 fn edit_preview_and_undo_preserve_selection_across_both_receipt_orders(cx: &mut TestAppContext) {
     let (f, cx) = open(cx, None);
     let draft = f.page.update_in(cx, |p, w, cx| {

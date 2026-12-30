@@ -484,6 +484,7 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
         cx.simulate_resize(gpui::size(px(width), px(544.)));
         let tree = accessible(cx);
         assert!(tree.contains("No new merge markers · Model review passed"));
+        assert!(!tree.contains("No project tests run"));
         assert!(!tree.contains("Passed · 1 check") && !tree.contains("Passed 2/2"));
     }
     press(cx, "shift-f8");
@@ -519,20 +520,75 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
     );
 }
 
-#[gpui::test]
-fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
+fn marker_only_review() -> Row {
     let mut row = task("a", "review");
     row.row.insert("decision".into(), Default::default());
     row.row.get_mut("plan").unwrap()["requirements"][0]["id"] = "merge-markers".into();
     row.row.get_mut("proofs").unwrap()[0]["id"] = "merge-markers".into();
+    row
+}
+
+#[test]
+fn only_a_passed_marker_scan_with_a_review_bar_pins_the_warning() {
+    let model = live(vec![marker_only_review()]);
+    let task = model.task("a").unwrap();
+    assert!(review::pinned_no_tests(task));
+    for verdict in [None, Some(Verdict::Failed), Some(Verdict::Consistent)] {
+        let mut other = task.clone();
+        other.proofs[0].verdict = verdict;
+        assert!(!review::pinned_no_tests(&other));
+    }
+    for phase in [
+        Phase::Checking,
+        Phase::Deciding,
+        Phase::Unknown,
+        Phase::Applied,
+    ] {
+        let mut other = task.clone();
+        other.phase = phase;
+        assert!(!review::pinned_no_tests(&other));
+    }
+    let mut other = task.clone();
+    other.blocked = Some("outcome_unknown".into());
+    assert!(!review::pinned_no_tests(&other));
+    let mut other = task.clone();
+    other.candidate = None;
+    assert!(!review::pinned_no_tests(&other));
+}
+
+#[cfg(debug_assertions)]
+fn assert_pinned_warning(f: &Fixture, cx: &mut VisualTestContext, width: f32) {
+    let surface = f.page.update(cx, |p, _| p.here.surface.clone());
+    let warning = cx.debug_bounds("branch-coverage").unwrap();
+    let branch = cx.debug_bounds("create-branch").unwrap();
+    assert!(warning.top() >= surface.bounds().bottom());
+    assert!(warning.left() >= px(0.) && warning.right() <= branch.left());
+    assert!(warning.top() >= branch.top() && warning.bottom() <= branch.bottom());
+    assert!(branch.right() <= px(width) && branch.bottom() <= px(544.));
+    surface.scroll_to_bottom();
+    accessible(cx);
+    assert!(surface.offset().y < px(0.));
+    assert_eq!(cx.debug_bounds("branch-coverage").unwrap(), warning);
+}
+
+#[gpui::test]
+fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
+    let mut row = marker_only_review();
+    row.row
+        .insert("note".into(), "Worker report.\n".repeat(40).into());
     let (f, cx) = Fixture::mount(cx, live(vec![row]));
     f.page
         .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
     for width in [1280., 390.] {
         cx.simulate_resize(gpui::size(px(width), px(544.)));
         let tree = accessible(cx);
-        assert!(tree.contains("No new merge markers · No project tests run"));
+        assert!(tree.contains("Ready for review") && tree.contains("No new merge markers"));
+        assert!(tree.contains("Local branch only"));
+        assert!(tree.contains("Only merge markers were checked."));
+        assert_eq!(tree.matches("No project tests run").count(), 1);
         assert!(!tree.contains("Model review passed") && !tree.contains("Passed 1/1"));
+        #[cfg(debug_assertions)]
+        assert_pinned_warning(&f, cx, width);
     }
     press(cx, "shift-f8");
     let id = f.playing(cx).unwrap();
@@ -546,7 +602,8 @@ fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
     f.page
         .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
     let tree = accessible(cx);
-    assert!(tree.contains("Merge marker check only") && tree.contains("Local check"));
+    assert!(tree.contains("Merge marker check only · No project tests run"));
+    assert!(tree.contains("Local check") && !tree.contains("Local branch only"));
 }
 
 fn limited_check() -> Row {
@@ -602,18 +659,7 @@ fn limited_coverage_stays_beside_the_branch_action_on_long_follow_ups(cx: &mut T
             width > 800.
         );
         #[cfg(debug_assertions)]
-        {
-            let surface = f.page.update(cx, |p, _| p.here.surface.clone());
-            let warning = cx.debug_bounds("branch-coverage").unwrap();
-            let branch = cx.debug_bounds("create-branch").unwrap();
-            assert!(warning.top() >= surface.bounds().bottom());
-            assert!(warning.left() >= px(0.) && warning.right() <= branch.left());
-            assert!(branch.right() <= px(width) && branch.bottom() <= px(544.));
-            surface.scroll_to_bottom();
-            accessible(cx);
-            assert!(surface.offset().y < px(0.));
-            assert_eq!(cx.debug_bounds("branch-coverage").unwrap(), warning);
-        }
+        assert_pinned_warning(&f, cx, width);
     }
     f.port.borrow_mut().model = live(vec![built_in_pair("a")]);
     f.event(cx, Event::Updated);

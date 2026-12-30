@@ -138,6 +138,16 @@ pub(super) fn pinned_coverage(task: &Task) -> bool {
     task.blocked.is_none() && matches!(task.phase, Phase::Review | Phase::Deciding) && limited(task)
 }
 
+/// The marker result stays in Changes. Move only the scope warning to the branch bar.
+pub(super) fn pinned_no_tests(task: &Task) -> bool {
+    task.phase == Phase::Review
+        && task.candidate.is_some()
+        && task.blocked.is_none()
+        && !limited(task)
+        && markers_only(task)
+        && task.proofs[0].verdict == Some(Verdict::Passed)
+}
+
 fn coverage_reason(task: &Task) -> &'static str {
     if task
         .proofs
@@ -184,9 +194,21 @@ pub(super) fn proof_status(task: &Task, proof: &Proof) -> (&'static str, u32) {
 }
 
 pub(super) fn summary(task: &Task) -> String {
+    summary_with_caption(task, false)
+}
+
+pub(super) fn marker_scope(no_tests_pinned: bool) -> &'static str {
+    if no_tests_pinned {
+        "Merge marker check only"
+    } else {
+        "Merge marker check only · No project tests run"
+    }
+}
+
+pub(super) fn summary_with_caption(task: &Task, no_tests_pinned: bool) -> String {
     let e = task.evidence;
     let mut parts = vec![if markers_only(task) {
-        "Merge marker check only · No project tests run".to_owned()
+        marker_scope(no_tests_pinned).to_owned()
     } else if e.checks == 0 {
         "No required checks".to_owned()
     } else {
@@ -548,13 +570,19 @@ impl<P: Port> WorkingPage<P> {
         let local = note(format!("Local branch only · r{}", task.revision))
             .min_w_0()
             .truncate();
-        let caption = if pinned_coverage(task) {
-            let reason = coverage_reason(task);
+        let coverage = if pinned_coverage(task) {
             let warning = if wide {
                 "Limited coverage · The check changed or ran without some changed files."
             } else {
                 "Limited coverage"
             };
+            Some((warning, coverage_reason(task)))
+        } else if pinned_no_tests(task) {
+            Some(("No project tests run", "Only merge markers were checked."))
+        } else {
+            None
+        };
+        let caption = if let Some((warning, reason)) = coverage {
             // Two compact lines fit the height of the existing action buttons.
             column()
                 .gap_0()

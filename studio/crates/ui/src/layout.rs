@@ -536,8 +536,9 @@ impl<P: Port> WorkingPage<P> {
                 note("A run may still be active. Check Activity for details.").text_color(rgb(RED)),
             );
         }
+        let no_tests_pinned = review::pinned_no_tests(task);
         if review::markers_only(task) && !order.contains(&Block::Evidence) {
-            body = body.child(note("Merge marker check only · No project tests run"));
+            body = body.child(note(review::marker_scope(no_tests_pinned)));
         }
         let changing = editing && !saving && !stale;
         if changing && order.len() < Block::ALL.len() {
@@ -660,7 +661,7 @@ impl<P: Port> WorkingPage<P> {
                     section.child(note(detail))
                 }
                 Block::Evidence => section.child(note(if task.candidate.is_some() {
-                    summary(task)
+                    review::summary_with_caption(task, no_tests_pinned)
                 } else {
                     "Results appear when the worker returns a change.".into()
                 })),

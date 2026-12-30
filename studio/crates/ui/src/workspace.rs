@@ -802,6 +802,8 @@ impl<P: Port> WorkingPage<P> {
                 (format!("{failed} failed"), RED)
             } else if review::limited(task) {
                 ("Limited coverage".to_owned(), GOLD)
+            } else if review::pinned_no_tests(task) {
+                ("No new merge markers".to_owned(), DIM)
             } else if markers && passed == 1 {
                 (
                     "No new merge markers · No project tests run".to_owned(),
