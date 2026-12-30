@@ -205,6 +205,65 @@ fn a_compact_voice_suggestion_requires_a_person_to_preview_and_choose(cx: &mut T
 }
 
 #[gpui::test]
+fn a_superseded_save_keeps_the_preview_and_coding_draft_until_reload(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, Some(layout(1, "runs", None, None)));
+    let draft = f.page.update_in(cx, |p, w, cx| {
+        assert!(
+            p.editor
+                .append(&p.editor.token(cx), "Keep this draft.", w, cx)
+        );
+        p.changed(cx);
+        p.here.draft.clone()
+    });
+    click(cx, "my-view");
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    click(cx, "layout-save");
+    f.event(cx, accepted(101));
+    assert!(accessible(cx).contains("Saving view"));
+    // The host coalesced our revision 2 into another client's revision 3.
+    update(&f, cx, layout(3, "activity", Some("runs,branch"), None));
+    assert!(accessible(cx).contains("Your preview is still here"));
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    assert!(cx.debug_bounds("layout-block-activity").is_none());
+    assert!(cx.debug_bounds("layout-save").is_none());
+    assert!(cx.debug_bounds("layout-undo").is_none());
+    click(cx, "layout-reload");
+    assert!(cx.debug_bounds("layout-block-activity").is_some());
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    f.page.update(cx, |p, cx| {
+        assert_eq!(p.editor.text(cx), draft.text);
+        assert!(p.here.draft == draft);
+    });
+    click(cx, "layout-undo");
+    assert_eq!(
+        f.port.borrow().actions,
+        [sent(1, "runs,branch"), sent(3, "runs,branch")]
+    );
+}
+
+#[gpui::test]
+fn a_late_receipt_requires_the_exact_saved_view(cx: &mut TestAppContext) {
+    for incoming in [
+        layout(3, "runs,branch", Some("activity"), None),
+        layout(2, "activity", Some("runs"), None),
+        layout(2, "runs,branch", Some("runs"), Some("activity")),
+    ] {
+        let (f, cx) = open(cx, Some(layout(1, "runs", None, None)));
+        click(cx, "my-view");
+        click(cx, "layout-edit");
+        click(cx, "layout-add-branch");
+        click(cx, "layout-save");
+        update(&f, cx, incoming);
+        assert!(accessible(cx).contains("Saving view"));
+        f.event(cx, accepted(101));
+        assert!(accessible(cx).contains("Your preview is still here"));
+        assert!(cx.debug_bounds("layout-reload").is_some());
+        assert_eq!(f.port.borrow().actions, [sent(1, "runs,branch")]);
+    }
+}
+
+#[gpui::test]
 fn conflicts_keep_the_local_preview_and_coding_draft_until_reload(cx: &mut TestAppContext) {
     let (f, cx) = open(cx, Some(layout(1, "runs", None, None)));
     let draft = f.page.update_in(cx, |p, w, cx| {

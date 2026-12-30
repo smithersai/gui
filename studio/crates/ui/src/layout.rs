@@ -27,6 +27,7 @@ struct Preview {
 struct Save<T> {
     ticket: T,
     version: u64,
+    blocks: String,
     accepted: bool,
 }
 
@@ -133,14 +134,20 @@ impl<T> Workspace<T> {
             }
             _ => return false,
         }
-        // The projection can arrive on either side of the receipt. Only the
-        // host's row supplies the next saved order and Undo destination.
+        // A slow client may skip straight to someone else's update. Keep the
+        // stale preview for Reload unless the host shows this exact save.
         if save.accepted
-            && model
-                .layout(&view.task)
-                .is_some_and(|l| l.rev > save.version)
+            && let Some(layout) = model.layout(&view.task)
+            && layout.rev > save.version
         {
-            view.reset();
+            if layout.rev == save.version + 1
+                && layout.blocks == save.blocks
+                && layout.suggestion.is_none()
+            {
+                view.reset();
+            } else {
+                view.saving = None;
+            }
         }
         !matches!(event, Event::Updated)
     }
@@ -346,6 +353,7 @@ impl<P: Port> WorkingPage<P> {
                         view.saving = Some(Save {
                             ticket,
                             version: version.layout,
+                            blocks: blocks.clone(),
                             accepted: false,
                         })
                     }
