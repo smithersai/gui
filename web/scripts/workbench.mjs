@@ -209,7 +209,13 @@ try {
         await mirror.flush()
       }
     } else if (stage === 'test-host') {
-      await pnpm(['--filter', '@smthrs/workbench-browser', 'exec', 'vitest', 'run', '--coverage.enabled=false', 'src/features/waitlist/waitlist.test.ts'], env)
+      await pnpm([
+        '--filter', '@smthrs/workbench-browser', 'exec', 'vitest', 'run', '--coverage.enabled=false',
+        'src/features/waitlist/waitlist.test.ts',
+        'tests/FlowDraftCard.test.ts',
+        'tests/FlowsPending.test.ts',
+        'tests/NotificationBacklog.test.ts',
+      ], env)
       await pnpm(['--filter', '@smthrs/sh', 'exec', 'vitest', 'run', 'test/RouterAndUi.test.ts', 'test/RepositoryAdmission.test.ts', 'test/RepositorySourceHttp.test.ts', 'test/RepositorySourceBrowser.test.ts', 'test/TerminalInput.test.ts', 'test/' + reconnectSuite], env)
       await run('pnpm', ['--filter', '@smthrs/sh-browser', 'run', 'e2e'], web, {
         ...env,
