@@ -424,13 +424,17 @@ test("a queued message outlives the conversation that sent it, and its words nev
 
   const message = { key: "voice-key-2", task, text: "append src/slug.ts export const later = 1" }
   const accepted = { outcome: "accepted", task }
-  expect(await first.tool("task__queue", message)).toEqual(accepted)
+  const queued = await first.tool("task__queue", message)
   const seen = (await first.tool("task__status", { task })).tasks[0]
   // Plain values only. Bun 1.4.1 writes an `expect.any` into the object it checks, and from there into the live row.
   const ticket = seen.queued.id
   expect(ticket).toBeString()
   expect(ticket).not.toBe("")
+  // The answer names the message, and so does the answer to a repeat.
+  expect(queued).toEqual({ ...accepted, ticket })
+  expect(await first.tool("task__queue", message)).toEqual(queued)
   expect(seen).toMatchObject({ task, queued: { id: ticket, held: false } })
+  expect(seen).not.toHaveProperty("lastQueue")
   await askVoice(f.home, "close")
   await until(first.isClosed)
   expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { id: ticket, text: message.text, held: false } })
@@ -439,11 +443,23 @@ test("a queued message outlives the conversation that sent it, and its words nev
   await askVoice(f.home, "focus", ...scope, id, "1")
   const second = await attach(f.home)
   expect((await second.tool("task__status")).tasks).toMatchObject([{ task, queued: { id: ticket, held: false } }])
-  expect(await second.tool("task__queue", message)).toMatchObject({ code: "queue_pending", outcome: "refused" })
+  const refused = await second.tool("task__queue", message)
+  expect(refused).toMatchObject({ code: "queue_pending", outcome: "refused" })
+  expect(refused).not.toHaveProperty("ticket")
   const discard = { key: "voice-key-3", task, ticket }
+  // A discard queues nothing, so its answer has no ticket.
   expect(await second.tool("task__unqueue", discard)).toEqual(accepted)
-  expect((await second.tool("task__status")).tasks[0]).not.toHaveProperty("queued")
-  expect(await second.tool("task__queue", { ...message, key: "voice-key-4" })).toEqual(accepted)
+  const [cleared] = (await second.tool("task__status")).tasks
+  expect(cleared).not.toHaveProperty("queued")
+  expect(cleared.lastQueue).toEqual({ id: ticket, outcome: "discarded", revision: 1 })
+  const repeated = { ...message, key: "voice-key-4" }
+  const again = await second.tool("task__queue", repeated)
+  const [waiting] = (await second.tool("task__status")).tasks
+  expect(waiting.queued.id).toBeString()
+  expect(waiting.queued.id).not.toBe(ticket)
+  expect(again).toEqual({ ...accepted, ticket: waiting.queued.id })
+  expect(await second.tool("task__queue", repeated)).toEqual(again)
+  expect(waiting.lastQueue).toEqual(cleared.lastQueue)
   expect(await second.tool("task__unqueue", { ...discard, key: "voice-key-5" })).toMatchObject({ code: "stale_subject" })
   expect(builder.prompts).toHaveLength(1)
 
@@ -461,6 +477,8 @@ test("a queued message outlives the conversation that sent it, and its words nev
   const { tasks: [done] } = await third.tool("task__wait", { task })
   expect(done).toMatchObject({ task: `${id}@2`, phase: "review" })
   expect(done).not.toHaveProperty("queued")
+  // This conversation never knew the message and still learns that exactly this one has started.
+  expect(done.lastQueue).toEqual({ id: again.ticket, outcome: "advanced", revision: 1 })
   for (const { heard } of [first, second, third]) expect(heard()).not.toContain("later = 1")
   expect(readFileSync(join(f.home, "logs/host.jsonl"), "utf8")).not.toContain("later = 1")
 })
@@ -494,18 +512,25 @@ test("ChatGPT replaces the next step in one call through both kinds of access, a
   const [id = ""] = String(task).split("@")
   const accepted = { outcome: "accepted", task }
   const seen = async (client: Client) => (await client.tool("task__status", { task })).tasks[0]
-  expect(await wide.tool("task__queue", { key: "voice-key-2", task, text: line("dropped") })).toEqual(accepted)
+  const dropped = await wide.tool("task__queue", { key: "voice-key-2", task, text: line("dropped") })
   const before = await seen(wide)
+  expect(before.queued.id).toBeString()
+  expect(dropped).toEqual({ ...accepted, ticket: before.queued.id })
+  expect(before).not.toHaveProperty("lastQueue")
   expect(before.nextStep).toContain("explicitly asks to replace it, call task__queue with queued.id as ticket")
 
   // "Actually, replace that next step." The model still works on the first turn and notices nothing.
   const change = { key: "voice-key-3", task, text: line("swapped"), ticket: before.queued.id }
-  for (let call = 0; call < 2; call += 1) expect(await wide.tool("task__queue", change)).toEqual(accepted)
+  const swapped = await wide.tool("task__queue", change)
   const after = await seen(wide)
   const ticket = after.queued.id
   expect(ticket).toBeString()
   expect(["", change.ticket]).not.toContain(ticket)
-  expect(after).toEqual({ ...before, queued: { id: ticket, held: false } })
+  // Both answers name the new message and never the one that it replaced.
+  for (const answer of [swapped, await wide.tool("task__queue", change)]) expect(answer).toEqual({ ...accepted, ticket })
+  expect(after).toEqual({
+    ...before, queued: { id: ticket, held: false }, lastQueue: { id: change.ticket, outcome: "replaced", revision: 1 }
+  })
   expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { id: ticket, text: change.text, held: false } })
 
   // Without a ticket a second message is refused as before. With one that is too long, the old message stays as well.
@@ -521,10 +546,18 @@ test("ChatGPT replaces the next step in one call through both kinds of access, a
   await askVoice(f.home, "focus", ...scope, id, "1")
   const focused = await attach(f.home)
   await offers(focused)
-  expect(await focused.tool("task__queue", change)).toMatchObject({ code: "stale_subject", operation: "queue", outcome: "refused" })
+  const stale = await focused.tool("task__queue", change)
+  expect(stale).toMatchObject({ code: "stale_subject", operation: "queue", outcome: "refused" })
+  expect(stale).not.toHaveProperty("ticket")
+  // The status says why. The message that this call wanted to replace was already replaced.
   expect(await seen(focused)).toEqual(after)
-  expect(await focused.tool("task__queue", { key: "voice-key-6", task, text: line("chosen"), ticket })).toEqual(accepted)
-  expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { text: line("chosen"), held: false } })
+  const chosen = await focused.tool("task__queue", { key: "voice-key-6", task, text: line("chosen"), ticket })
+  const last = await seen(focused)
+  expect(last.queued.id).toBeString()
+  expect([change.ticket, ticket]).not.toContain(last.queued.id)
+  expect(chosen).toEqual({ ...accepted, ticket: last.queued.id })
+  expect(last.lastQueue).toEqual({ id: ticket, outcome: "replaced", revision: 1 })
+  expect(rowOf(studio, id)).toMatchObject({ revision: 1, queued: { id: chosen.ticket, text: line("chosen"), held: false } })
   expect(builder.prompts).toHaveLength(1)
 
   // The person hangs up, and the work goes on with exactly the last message.
@@ -1173,6 +1206,24 @@ test("only a focus can suggest a view, and only of its own task as it is now", a
   await until(live.isClosed)
   expect(sent).toHaveLength(before)
   expect(await askVoice(home, "status")).toEqual(CLOSED)
+})
+
+test("access whose host keeps no tickets answers as before and takes none from the message that waits", async () => {
+  const queued = { id: "ticket-1", text: "Private words", held: false }
+  const { gate, home } = await bench(undefined, () => ({
+    rows: [{ table: "task", id: TASK.id, rev: 1, row: taskRow({ ...TASK, queued }) }]
+  }), async ({ req }) => ({ t: "accepted", req, run: TASK.id, seq: 1 }))
+  gate.resolve()
+  await askVoice(home, ...SCOPE)
+  const live = await attach(home)
+  const change = { key: "voice-key-1", task: `${TASK.id}@1`, text: "More private words" }
+  for (const more of [{}, { ticket: queued.id }]) {
+    expect(await live.tool("task__queue", { ...change, ...more })).toEqual({ outcome: "accepted", task: change.task })
+  }
+  const { tasks: [shown] } = await live.tool("task__status")
+  expect(shown.queued).toEqual({ id: queued.id, held: false })
+  expect(shown).not.toHaveProperty("lastQueue")
+  expect(live.heard()).not.toContain("rivate words")
 })
 
 test("an idle connection ends when its time is over", async () => {

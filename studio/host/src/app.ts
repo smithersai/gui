@@ -20,6 +20,8 @@
  *   settings. A person's own commit is no such change.
  * - The journal keeps the last requests of each task for the person alone. See history.ts.
  * - It also keeps how the person wants to see a task, beside the task and never in it. See layout.ts.
+ * - It proves which ticket a queued message got and how the last one left. Only ChatGPT voice is told. See
+ *   queue-receipts.ts.
  * - Access for ChatGPT voice is opened by the person while the host runs and never outlives it. See
  *   voice-session.ts.
  *
@@ -57,6 +59,7 @@ import { findGit } from "./git-program.ts"
 import { openHistory } from "./history.ts"
 import { LAYOUT_CAPABILITY } from "./layout.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
+import { openQueueReceipts } from "./queue-receipts.ts"
 import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
 import { openSource } from "./source.ts"
@@ -316,6 +319,7 @@ async function assemble(
   const store = StateStore.open({ directory, outside: projects, workspace: workspaceId, owner: OWNER })
   undo.push(() => store.close())
   const history = openHistory(store.db)
+  const receipts = openQueueReceipts(store.db)
   const evidence = new EvidenceStore(store.db)
   const program = await findGit()
   const git = await GitWorkspaces.open({ git: program, stateDir })
@@ -678,7 +682,7 @@ async function assemble(
       if (place.head !== base) return "head_moved"
       return voiceSeat(model)?.reason === null ? null : "model_unavailable"
     },
-    frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(), limits, fileCounts
+    frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(), limits, fileCounts, receipts
   })
   undo.push(() => voice.close())
   // Also called when a repository or a model changes, so a connection that says nothing ends as well.

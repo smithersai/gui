@@ -371,10 +371,14 @@ test("voice and an attached agent hear exactly why a pass proves less, also afte
   // A message that waited for this work is held as before, and the reason comes with it.
   const release = f.hold()
   const { task } = await voice.tool("task__start", { key: "voice-key-1", text: tested })
-  expect(await voice.tool("task__queue", { key: "voice-key-2", task, text: REQUEST })).toEqual({ outcome: "accepted", task })
+  const queued = await voice.tool("task__queue", { key: "voice-key-2", task, text: REQUEST })
   release()
   const { tasks: [held] } = await voice.tool("task__wait", { task })
   expect(held).toMatchObject({ task, phase: "review", blocked: "queue_pending", queued: { held: true } })
+  // The answer named the message that is held now. It still has its place, so none has left.
+  expect(held.queued.id).toBeString()
+  expect(queued).toEqual({ outcome: "accepted", task, ticket: held.queued.id })
+  expect(held).not.toHaveProperty("lastQueue")
   expect(held.nextStep).toBe(
     `The change is finished, but no branch is possible while a message is queued. ${because(edited)}. A weaker pass does ` +
     "not start a queued message. The queued message is held. It never starts by itself, and nothing else can be added " +

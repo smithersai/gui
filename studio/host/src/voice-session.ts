@@ -115,6 +115,8 @@ export interface VoiceOptions {
   /** Both are handed to every attachment as they are. Only one with a focus ever asks `fileCounts`. */
   readonly limits?: AttachmentOptions["limits"]
   readonly fileCounts?: AttachmentOptions["fileCounts"]
+  /** Also handed on as it is, for both kinds of access. It lets ChatGPT tell what became of a queued message. */
+  readonly receipts?: AttachmentOptions["receipts"]
   /** Tests use a shorter one and the product never does. */
   readonly lifetimeMs?: number
 }
@@ -297,7 +299,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
           : { t: "refused", req: frame.req, code: "forbidden", detail: VOICE_PROBLEMS.ended }
       },
       tasks: () => (holds() ? tasks() : []), limits: options.limits, fileCounts: options.fileCounts,
-      signal: revoked.signal, now,
+      receipts: options.receipts, signal: revoked.signal, now,
       onFault: (where) => monitor.fault(where, "voice"),
       onStatus: () => { granted.statusChecked = true }
     })

@@ -131,7 +131,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - After `voice-open`, a list of tasks leaves out those whose branch Studio has created. ChatGPT can still read such a task by its name. After `voice-focus`, `task__status` with `{}` always shows the one task.
 - It has no tool that reads the text of a request, a queued message, a diff, a file, a log or your saved view. No tool can ask for a branch, approve one, change your view or change its own access.
-- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. Once Studio has created a branch, it also holds the branch name, which contains words of the request.
+- What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. While access is limited to one task, the counts include [how many files changed](#ask-how-many-files-changed). For a queued message it holds only an id and whether the message is held. For the last message that left the queue it holds [an id, what happened and a revision number](#ask-what-became-of-a-queued-message). Once Studio has created a branch, it also holds the branch name, which contains words of the request.
 
 ### Now or after that
 
@@ -153,6 +153,37 @@ While a model works on a task, say which of these you mean.
 - If the work ended just before your message arrived, nothing is queued. ChatGPT reads the status and can send the message as a follow-up instead.
 - If the message has already started, it can no longer be discarded. Stop the task or correct it.
 - A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.
+
+### Ask what became of a queued message
+
+Ask “Did the message that I queued start?” ChatGPT can compare two answers from Studio. This works with both kinds of access.
+
+When Studio accepts a queued message, the answer holds its ticket. After a replacement, this is the ticket of the new message.
+
+```json
+{ "outcome": "accepted", "task": "1f0c2a9b@2", "ticket": "7d3b91c4" }
+```
+
+Once a message has left the queue, the status and wait tools can return this field for its task.
+
+```json
+{
+  "lastQueue": { "id": "7d3b91c4", "outcome": "advanced", "revision": 2 }
+}
+```
+
+| `outcome` | What happened to that message |
+|---|---|
+| `advanced` | Studio made the next revision from it, which is revision 3 here. This does not prove that the model received it or finished the work |
+| `discarded` | You or ChatGPT removed it. It never ran |
+| `replaced` | Another message took its place. It never ran |
+
+- `revision` is the one in which the message waited, not the one that it made.
+- `queued` shows the message that is there now, and both fields can appear together. A held message has not left, so it stays in `queued`.
+- Studio keeps only the latest departure of each task, also across a restart. If the ticket matches neither `queued.id` nor `lastQueue.id`, nobody can tell from the status what happened. ChatGPT is told to ask you then. It must not conclude from a newer revision that the message ran, and it must not send it again on its own.
+- Studio leaves out what it cannot prove. Messages that left before you installed this version have no record. If an accepted answer has no `ticket`, the message is queued all the same.
+- A repeat with the same key returns the same ticket, even if the message has left since. It does not show that the message still waits.
+- Neither field holds words of the message. Agents from `settings.json` get neither.
 
 ### Ask how many files changed
 

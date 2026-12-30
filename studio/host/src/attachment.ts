@@ -43,6 +43,9 @@
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - A `focus` also brings `changedFiles` to the status of that task. It says how many files the current change adds,
  *   modifies and deletes compared with the base, and never which ones. No permission brings it.
+ * - `receipts` is no permission either. A host that passes them lets the harness follow its queued message. An accepted
+ *   `task__queue` then returns the `ticket` of that message, and a status can hold `lastQueue`, the last message that left
+ *   the queue and how. `advanced` says that it made the next revision and not that a model received it.
  * - `task__status` without a name leaves out tasks whose branch was created. In a `focus` it does not, so the first call
  *   of a new conversation needs no arguments to find the one task. `after` pages by task id in both.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
@@ -71,6 +74,7 @@ import {
 import { MERGE_MARKERS } from "./enact.ts";
 import type { FileCounts } from "./evidence.ts";
 import { BLOCKS, isBlocks } from "./layout.ts";
+import { DEPARTURES, type QueueReceipts } from "./queue-receipts.ts";
 import { StoreError } from "./store.ts";
 import type { JsonObject, Subject } from "./wire.ts";
 
@@ -130,6 +134,12 @@ export interface AttachmentOptions {
    * answer and never while a wait is open. Without it, or when it gives no plain counts or throws, the answer has none.
    */
   readonly fileCounts?: (task: Task) => FileCounts | null;
+  /**
+   * From `openQueueReceipts`. It is asked for a ticket only after an accepted `task__queue`, and for a departure only of a
+   * task in reach, once per answer and never while a wait is open. Without it, the tools and their answers speak of
+   * neither. A receipt that is missing, does not fit the task or throws leaves out its field and changes nothing else.
+   */
+  readonly receipts?: QueueReceipts;
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
@@ -215,6 +225,20 @@ const COUNTS = "The numbers in checks do not by themselves prove that project te
 const FILE_COUNTS = "changedFiles counts the files that the whole change adds, modifies and deletes compared with the base, " +
   "across all revisions and not only the last one. It does not say that the change is correct. It is missing without a " +
   "candidate, after a call that named an older revision, or when Studio is not certain. Then never guess it.";
+/** Added to the same two tools for who gets receipts. An id that fits nowhere proves nothing, so it says that as well. */
+const LAST_QUEUE = "lastQueue is the one message that left the queue of a task most recently, with its id, its outcome and its " +
+  "revision. queued is something else, the message that is there now, and both can be shown. revision is the one in which " +
+  "the message waited. advanced means that Studio made the next revision from exactly this message. It does not prove that " +
+  "a model received it or that its work is done, so read phase for that. discarded and replaced mean that it left and never " +
+  "ran. To learn what became of a message, compare the ticket from task__queue with queued.id and then with lastQueue.id. " +
+  "If neither is the same, you do not know. Studio keeps only the latest one, and only when it can prove it. Then never " +
+  "conclude from a newer revision that your message ran, and never send it again on your own. Tell the person and ask.";
+/** Added to the queue tool for the same callers. The argument and the answer share a name, so it keeps the two apart. */
+const NEW_TICKET = "An accepted answer holds ticket, the id of exactly the message that this call queued. Keep it, because it " +
+  "finds this message in queued or lastQueue of the status later. After a replacement it names the new message and never " +
+  "the old one. A repeat with the same key gives the same ticket, also when the message has left the queue, so it does not " +
+  "show that the message still waits. If ticket is missing, the message was accepted all the same and Studio only cannot " +
+  "prove its id. Then do not queue it again, and do not take queued.id for it, which can be the id of another message.";
 
 /** Both kinds of access take the same arguments. A focus holds one task, so there the first answer never leaves it out. */
 const statusTool = (isFocused: boolean): Tool => ({
@@ -371,6 +395,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isId = (value: unknown): value is Id => typeof value === "string" || Number.isSafeInteger(value);
+const isTicket = (value: unknown): value is string => typeof value === "string" && IDENTIFIER.test(value);
 
 const result = (id: Id | null, value: object): string => JSON.stringify({ jsonrpc: "2.0", id, result: value });
 const failure = (id: Id | null, code: number, message: string): string =>
@@ -438,12 +463,19 @@ function isOffered({ name }: Tool, { focus, may }: Grant): boolean {
 /** A replacement discards one message and queues another, so it takes the permission for each. */
 const canReplace = (may: readonly Permission[]): boolean => may.includes("queue") && may.includes("unqueue");
 
-const toolsFor = (grant: Grant): Tool[] =>
+/** Adds the words that hold only for this kind of access. */
+const explained = (tool: Tool, ...more: readonly string[]): Tool =>
+  ({ ...tool, description: [tool.description, ...more].join(" ") });
+
+const toolsFor = (grant: Grant, hasReceipts: boolean): Tool[] =>
   TOOLS.filter((tool) => isOffered(tool, grant)).map((tool) => {
-    if (tool.name === "queue" && canReplace(grant.may)) return REPLACING_QUEUE;
-    if (grant.focus === undefined || (tool.name !== "status" && tool.name !== "wait")) return tool;
-    const reader = tool.name === "status" ? FOCUSED_STATUS : tool;
-    return { ...reader, description: `${reader.description} ${FILE_COUNTS}` };
+    const isFocused = grant.focus !== undefined;
+    if (tool.name === "queue") {
+      return explained(canReplace(grant.may) ? REPLACING_QUEUE : tool, ...(hasReceipts ? [NEW_TICKET] : []));
+    }
+    if (tool.name !== "status" && tool.name !== "wait") return tool;
+    const reader = isFocused && tool.name === "status" ? FOCUSED_STATUS : tool;
+    return explained(reader, ...(isFocused ? [FILE_COUNTS] : []), ...(hasReceipts ? [LAST_QUEUE] : []));
   });
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
@@ -696,7 +728,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const grant = checkedGrant(options.grant);
   const { base, focus, repo, route } = grant;
   const waitMs = options.waitMs ?? WAIT_MS;
-  const tools = toolsFor(grant);
+  const tools = toolsFor(grant, options.receipts !== undefined);
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
@@ -716,7 +748,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const visible = (): TaskRow[] =>
     options.tasks().filter((task) => inScope(task, grant) && (focus === undefined || task.id === focus));
 
-  /** What the evidence adds to a status is only help, so evidence that cannot be read never costs the answer. */
+  /** What the evidence adds to an answer is only help, so evidence that cannot be read never costs the answer. */
   function evidenceOf<T>(read: () => T | null | undefined): T | null {
     try {
       return read() ?? null;
@@ -741,10 +773,46 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     });
   }
 
-  /** `isCurrent` is false when the call named another revision than the one that the answer is about. */
+  /**
+   * The message that left the queue of this task last. It copies three checked values and nothing beside them. One that
+   * contradicts the row is left out, so a message that still waits is never called gone, and none is called advanced
+   * without a later revision.
+   */
+  function departureOf(row: TaskRow): JsonObject | null {
+    return evidenceOf(() => {
+      const found = options.receipts?.departure(row.id) ?? null;
+      if (found === null) return null;
+      const { id, outcome, revision } = found;
+      const latest = outcome === "advanced" ? row.revision - 1 : row.revision;
+      const holds = isTicket(id) && id !== row.queued?.id && DEPARTURES.includes(outcome) &&
+        Number.isSafeInteger(revision) && revision > 0 && revision <= latest;
+      return holds ? { id, outcome, revision } : null;
+    });
+  }
+
+  /**
+   * The id that one accepted command gave its message. It belongs to that command, so a repeat gets it again after the
+   * message has left. The status is never asked instead, because another message can wait there by now.
+   */
+  function ticketOf(task: string, seq: number, replaced?: string): string | null {
+    return evidenceOf(() => {
+      const found = options.receipts?.ticket(task, seq);
+      return isTicket(found) && found !== replaced ? found : null;
+    });
+  }
+
+  /**
+   * `isCurrent` is false when the call named another revision than the one that the answer is about. Like `queued`, the
+   * last departure belongs to the task and not to one revision, so it is there in both cases.
+   */
   function describe(row: TaskRow, isCurrent = true): JsonObject {
+    const lastQueue = departureOf(row);
     const changedFiles = isCurrent ? countsOf(row) : null;
-    return { ...summary(row, grant.may, limitsOf), ...(changedFiles === null ? {} : { changedFiles }) };
+    return {
+      ...summary(row, grant.may, limitsOf),
+      ...(lastQueue === null ? {} : { lastQueue }),
+      ...(changedFiles === null ? {} : { changedFiles }),
+    };
   }
 
   /** Finds a task by its name. The revision is what the harness saw and may be old. */
@@ -855,7 +923,11 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       // A queued message, also one that replaced another, changes the revision only when it starts. A suggestion never
       // does. So both keep the name.
       const isNewRevision = name === "start" || name === "revise" || name === "followup";
-      return succeed({ outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)) });
+      const assigned = name === "queue" ? ticketOf(reply.run, reply.seq, ticket) : null;
+      return succeed({
+        outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)),
+        ...(assigned === null ? {} : { ticket: assigned }),
+      });
     }
     let outcome: Outcome = "refused";
     if (reply.code === "unavailable") outcome = "unknown";

@@ -930,16 +930,19 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   // "After that" does not touch the turn in progress, and its reply names that turn.
   const second = { key: "voice-key-2", task: first.task, text: L2 }
   const accepted = await voice.tool("task__queue", second)
-  expect(accepted).toEqual({ outcome: "accepted", task: `${id}@1` })
+  const { tasks: [shown] } = await voice.tool("task__status", { task: first.task })
+  // Plain values from here on. Bun can write a matcher into the object that it checks, and then any ticket would do.
+  const ticket = shown.queued.id
+  expect(ticket).toBeString()
+  expect(accepted).toEqual({ outcome: "accepted", task: `${id}@1`, ticket })
   expect(await voice.tool("task__queue", second)).toEqual(accepted)
   expect(await voice.tool("task__queue", { ...second, key: "voice-key-3" })).toMatchObject({ code: "queue_pending", outcome: "refused" })
-  const { tasks: [shown] } = await voice.tool("task__status", { task: first.task })
   // A real attempt counts as read only once its answer proves it, so this turn is still starting.
   expect(shown).toMatchObject({ task: `${id}@1`, phase: "starting" })
   // Voice learns that something waits. Only the person's screen has the words.
-  expect(shown.queued).toStrictEqual({ id: expect.any(String), held: false })
+  expect(shown.queued).toStrictEqual({ id: ticket, held: false })
   await page.until(() => queuedOf(page.task(id)) !== undefined)
-  expect(queuedOf(page.task(id))).toStrictEqual({ id: shown.queued.id, text: L2, held: false })
+  expect(queuedOf(page.task(id))).toStrictEqual({ id: ticket, text: L2, held: false })
 
   // One wait covers both turns, because the task is never shown as ready between them.
   const waited = voice.tool("task__wait", { task: first.task })
@@ -949,16 +952,24 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   const { tasks: [ready] } = await waited
   expect(ready).toMatchObject({ task: `${id}@2`, phase: "review", blocked: null })
   expect(Object.hasOwn(ready, "queued")).toBe(false)
+  expect(ready.lastQueue).toStrictEqual({ id: ticket, outcome: "advanced", revision: 1 })
 
   const third = await voice.tool("task__followup", { key: "voice-key-4", task: `${id}@2`, text: L3 })
   expect(third).toEqual({ outcome: "accepted", task: `${id}@3` })
   await page.until(() => builder.waiting() === 1)
   // A slip of the tongue is taken back before the right words are lined up.
-  await voice.tool("task__queue", { key: "voice-key-5", task: third.task, text: "append src/slug.ts export const wrong = 0" })
+  const wrong = await voice.tool("task__queue", { key: "voice-key-5", task: third.task, text: "append src/slug.ts export const wrong = 0" })
   const { tasks: [slip] } = await voice.tool("task__status", { task: third.task })
+  expect(slip.queued.id).toBeString()
+  expect(wrong).toEqual({ ...third, ticket: slip.queued.id })
   const discard = { task: third.task, ticket: slip.queued.id }
   expect(await voice.tool("task__unqueue", { key: "voice-key-6", ...discard })).toEqual(third)
-  expect(await voice.tool("task__queue", { key: "voice-key-7", task: third.task, text: L4 })).toEqual(third)
+  const right = await voice.tool("task__queue", { key: "voice-key-7", task: third.task, text: L4 })
+  const { tasks: [lined] } = await voice.tool("task__status", { task: third.task })
+  expect(lined.queued.id).toBeString()
+  expect(lined.queued.id).not.toBe(slip.queued.id)
+  expect(right).toEqual({ ...third, ticket: lined.queued.id })
+  expect(lined.lastQueue).toStrictEqual({ id: slip.queued.id, outcome: "discarded", revision: 3 })
   expect(await voice.tool("task__unqueue", { key: "voice-key-8", ...discard })).toMatchObject({ code: "stale_subject" })
 
   // The person hangs up. What was accepted stays accepted.
@@ -994,6 +1005,10 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   const tools = await focused.tools()
   expect(tools).toEqual(expect.arrayContaining(["task__followup", "task__queue", "task__suggest_view", "task__unqueue"]))
   expect(tools).not.toContain("task__start")
+  // Nobody was connected when the last message started, and the new conversation still learns which one it was.
+  const { tasks: [now] } = await focused.tool("task__status")
+  expect(now).toMatchObject({ task: `${id}@4`, phase: "review" })
+  expect(now.lastQueue).toStrictEqual({ id: right.ticket, outcome: "advanced", revision: 3 })
 
   // It can also suggest a view of that task. The suggestion waits, and nothing that the person sees moves.
   const calls = (): number[] => ["builder", "second"].map((name) => f.model(name).prompts.length)

@@ -48,6 +48,7 @@ Other clients ask for the same command and arguments in their MCP settings. If y
 - No tool can approve a branch, whatever anyone says in the conversation. You do that in Studio.
 - No word in `may` lets an agent suggest a view of a task. `task__suggest_view` exists only in [ChatGPT access to one task](CHATGPT.md#ask-for-another-view).
 - No word in `may` tells an agent how many files a change touches. That too comes only with [ChatGPT access to one task](CHATGPT.md#ask-how-many-files-changed).
+- No word in `may` tells an agent what became of a message that left the queue. `ticket` in an accepted answer and `lastQueue` in a status come only with [ChatGPT access](CHATGPT.md#ask-what-became-of-a-queued-message), to one task or to all of them.
 - Give `text` only if the client should read requests back. What a tool returns goes to the provider of your client. Without `text`, that still includes the branch name, which holds words of the request.
 - Access ends `hours` after the host started. To end it sooner, remove the agent and restart the host. Accepted work continues, and you can stop it in Studio.
 
@@ -90,6 +91,7 @@ Keep the old links working.
 - The message has the same limits as a follow-up. The joined request may hold 16 KiB, and a message cannot change which source the model receives.
 - An accepted message stays when the client disconnects or its access ends.
 - A repeat with the same key gets the first answer, also after the message has started or was discarded.
+- For an agent from `settings.json`, a missing `queued` says only that no message waits now. Together with a newer revision it still does not prove that the message started, because you can discard it and change the task yourself. The client should ask you before it sends the message again.
 
 When a message is held, `nextStep` tells the client to ask you. After the discard, the status says what is possible, for example a follow-up that says what to correct.
 
@@ -191,7 +193,7 @@ The words are an example. The answers show the fields that Studio returns.
 
 > **Client:** Queued. It starts by itself if this work passes its checks.
 
-Later, `task__wait` returns `1f0c2a9b@3` without `queued`, so the message has started and that work is done as well.
+Later, `task__wait` returns `1f0c2a9b@3` in the phase `review` and without `queued`. Nobody else changed the task in this example, so the message has started and that work is done as well.
 
 > **You:** Looks good, create the branch.
 >
