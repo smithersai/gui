@@ -50,6 +50,16 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use paint::Surface;
 
+/// GPUI reports Command and Control separately even inside a browser.
+/// Keep these bindings and the working page's key labels in agreement.
+pub fn control_shortcuts(platform: gpui::PlatformInfo) -> bool {
+    platform.target == gpui::PlatformTarget::Web
+        && !matches!(
+            platform.os,
+            gpui::OperatingSystem::Mac | gpui::OperatingSystem::Ios
+        )
+}
+
 /// The opening request reserves three rows. Compact fields start with one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -105,9 +115,10 @@ impl Mode {
 pub enum ComposerEvent {
     /// Content or composition state changed, including a successful load.
     Changed(EditToken),
-    /// Command-Return requests this draft. In Search, Return opens the selected result.
+    /// Command-Return (Ctrl+Enter in non-Apple browsers) requests this draft.
+    /// In Search, Return opens the selected result.
     SubmitRequested(EditToken),
-    /// Shift-Command-Return in a follow-up is a separate request, never a fallback to Submit.
+    /// Adding Shift in a follow-up is a separate request, never a fallback to Submit.
     QueueRequested(EditToken),
     /// An edit was refused without truncating or discarding the draft.
     Rejected(EditError),
@@ -382,8 +393,30 @@ impl Composer {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let key = stroke.key.as_str();
-        let m = &stroke.modifiers;
+        let mut m = stroke.modifiers;
         if !self.focus.is_focused(window) {
+            return;
+        }
+
+        let platform = cx.platform_info();
+        if control_shortcuts(platform) {
+            // Ctrl+K, Ctrl+P and friends belong to the browser. Do not
+            // interpret them as Mac text editing commands or consume AltGr.
+            if m.platform
+                || (m.control && (m.alt || !matches!(key, "enter" | "a" | "c" | "x" | "z")))
+            {
+                return;
+            }
+            m.platform = m.control;
+            m.control = false;
+        }
+        // GPUI Web reads paste from the DOM paste event. Cancelling the
+        // preceding keydown would swallow it. Leave tab search and developer
+        // tools alone as well.
+        if platform.target == gpui::PlatformTarget::Web
+            && m.platform
+            && (key == "v" || (m.shift && matches!(key, "a" | "c" | "x")))
+        {
             return;
         }
 

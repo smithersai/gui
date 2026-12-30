@@ -271,6 +271,41 @@ pub(super) fn terms(route: &Route) -> String {
     )
 }
 
+pub(super) fn browser(cx: &App) -> bool {
+    cx.platform_info().target == gpui::PlatformTarget::Web
+}
+
+// Studio's native navigation bindings overlap the browser's own commands.
+fn navigation_tip(cx: &App, title: &str, shortcut: &str) -> String {
+    if browser(cx) {
+        title.to_owned()
+    } else {
+        format!("{title}   {shortcut}")
+    }
+}
+
+/// Visible label and corresponding ARIA shortcut for the focused composer.
+fn send_key(cx: &App, queue: bool) -> (&'static str, &'static str) {
+    if studio_composer::control_shortcuts(cx.platform_info()) {
+        if queue {
+            ("Ctrl+Shift+Enter", "Control+Shift+Enter")
+        } else {
+            ("Ctrl+Enter", "Control+Enter")
+        }
+    } else if queue {
+        (
+            if browser(cx) {
+                "Cmd+Shift+Enter"
+            } else {
+                "⌘⇧↵"
+            },
+            "Meta+Shift+Enter",
+        )
+    } else {
+        (if browser(cx) { "Cmd+Enter" } else { "⌘↵" }, "Meta+Enter")
+    }
+}
+
 fn dictation_toggle(cx: &App) -> &'static str {
     if cx.platform_info().is_mac() {
         "⌘⇧M"
@@ -486,7 +521,11 @@ impl<P: Port> Render for WorkingPage<P> {
                     ),
             );
         }
-        let mic = live.microphone();
+        let mic = if browser(cx) {
+            Microphone::Unavailable(String::new())
+        } else {
+            live.microphone()
+        };
         let invitation = match (&mic, &self.recording) {
             (_, Some(r)) if r.stopping => "Finishing dictation",
             (_, Some(r)) if r.listening => "Listening",
@@ -589,6 +628,7 @@ impl<P: Port> WorkingPage<P> {
     fn header(&self, model: &Model, width: gpui::Pixels, rail: bool, cx: &Cx<P>) -> Div {
         let narrow = width < px(646.);
         let task = self.current(model);
+        let native = !browser(cx);
         let mut line = row()
             .gap(px(2.))
             .pl(px(if rail { 10. } else { LIGHTS }))
@@ -605,8 +645,8 @@ impl<P: Port> WorkingPage<P> {
                     true,
                     cx.listener(|p, _, w, cx| p.toggle_rail(w, cx)),
                 )
-                .aria_keyshortcuts("Meta+B")
-                .tooltip(tip(format!("{title}   ⌘B"))),
+                .when(native, |s| s.aria_keyshortcuts("Meta+B"))
+                .tooltip(tip(navigation_tip(cx, title, "⌘B"))),
             );
         }
         if !rail {
@@ -618,10 +658,11 @@ impl<P: Port> WorkingPage<P> {
                     true,
                     cx.listener(|p, _, w, cx| p.show(Some(Sheet::Work), w, cx)),
                 )
-                .aria_keyshortcuts("Meta+K")
+                .when(native, |s| s.aria_keyshortcuts("Meta+K"))
                 .aria_description(format!("Needs you · {}", self.waiting))
                 .tooltip(tip(format!(
-                    "Search work   ⌘K · Needs you · {}",
+                    "{} · Needs you · {}",
+                    navigation_tip(cx, "Search work", "⌘K"),
                     self.waiting
                 )))
                 .when(self.waiting > 0, |s| {
@@ -647,9 +688,9 @@ impl<P: Port> WorkingPage<P> {
                         true,
                         cx.listener(|p, _, w, cx| p.show_files(w, cx)),
                     )
-                    .aria_keyshortcuts("Meta+P")
+                    .when(native, |s| s.aria_keyshortcuts("Meta+P"))
                     .when(self.files.is_some(), |s| s.bg(rgb(SELECTED)))
-                    .tooltip(tip("Open files   ⌘P")),
+                    .tooltip(tip(navigation_tip(cx, "Open files", "⌘P"))),
                 );
             }
             if width >= px(390.) {
@@ -661,8 +702,8 @@ impl<P: Port> WorkingPage<P> {
                         true,
                         cx.listener(|p, _, w, cx| p.go(None, w, cx)),
                     )
-                    .aria_keyshortcuts("Meta+N")
-                    .tooltip(tip("New work   ⌘N")),
+                    .when(native, |s| s.aria_keyshortcuts("Meta+N"))
+                    .tooltip(tip(navigation_tip(cx, "New work", "⌘N"))),
                 );
             }
         }
@@ -676,7 +717,7 @@ impl<P: Port> WorkingPage<P> {
                         !self.back.is_empty(),
                         cx.listener(|p, _, w, cx| p.travel(true, w, cx)),
                     )
-                    .tooltip(tip("Back   ⌘[")),
+                    .tooltip(tip(navigation_tip(cx, "Back", "⌘["))),
                 )
                 .child(
                     tool(
@@ -686,7 +727,7 @@ impl<P: Port> WorkingPage<P> {
                         !self.forward.is_empty(),
                         cx.listener(|p, _, w, cx| p.travel(false, w, cx)),
                     )
-                    .tooltip(tip("Forward   ⌘]")),
+                    .tooltip(tip(navigation_tip(cx, "Forward", "⌘]"))),
                 );
         }
         let mut context = row()
@@ -726,7 +767,7 @@ impl<P: Port> WorkingPage<P> {
                 true,
                 cx.listener(|p, _, w, cx| p.show(Some(Sheet::Repos), w, cx)),
             )
-            .when(self.local_draft.is_some(), |s| {
+            .when(native && self.local_draft.is_some(), |s| {
                 s.aria_keyshortcuts(if cx.platform_info().is_mac() {
                     "Meta+O"
                 } else {
@@ -861,7 +902,12 @@ impl<P: Port> WorkingPage<P> {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
-        if self.editing_phrase(cx) {
+        // The focused composer handles submit and editing first. Leave
+        // browser shortcuts to the browser, including in file and diff views.
+        // Shift+F8 for local playback runs during capture above.
+        if self.editing_phrase(cx)
+            || (browser(cx) && (m.platform || m.control || m.alt || key == "f8"))
+        {
             return;
         }
         // Both shortcuts are local to the foreground Studio window. A media-key
@@ -1029,6 +1075,7 @@ impl<P: Port> WorkingPage<P> {
                     )
             })
             .when(sheet, |s| s.child(self.search.element()));
+        let native = !browser(cx);
         let active_new = !sheet && self.key.is_none() && self.files.is_none();
         let active_files = self.files.is_some();
         let mut nav = column().gap(px(2.)).p(px(8.)).flex_none().child(
@@ -1038,7 +1085,7 @@ impl<P: Port> WorkingPage<P> {
                 true,
                 cx.listener(|p, _, w, cx| p.go(None, w, cx)),
             )
-            .aria_keyshortcuts("Meta+N")
+            .when(native, |s| s.aria_keyshortcuts("Meta+N"))
             .justify_start()
             .h(px(34.))
             .gap(px(10.))
@@ -1047,7 +1094,7 @@ impl<P: Port> WorkingPage<P> {
             .child(icon(Glyph::New))
             .child("New work")
             .child(div().flex_1())
-            .child(small().text_size(px(12.)).child("⌘N")),
+            .when(native, |s| s.child(small().text_size(px(12.)).child("⌘N"))),
         );
         if !sheet {
             nav = nav.child(
@@ -1057,7 +1104,7 @@ impl<P: Port> WorkingPage<P> {
                     true,
                     cx.listener(|p, _, w, cx| p.show(Some(Sheet::Work), w, cx)),
                 )
-                .aria_keyshortcuts("Meta+K")
+                .when(native, |s| s.aria_keyshortcuts("Meta+K"))
                 .justify_start()
                 .h(px(34.))
                 .gap(px(10.))
@@ -1065,7 +1112,7 @@ impl<P: Port> WorkingPage<P> {
                 .child(icon(Glyph::Search))
                 .child("Search")
                 .child(div().flex_1())
-                .child(small().text_size(px(12.)).child("⌘K")),
+                .when(native, |s| s.child(small().text_size(px(12.)).child("⌘K"))),
             );
         }
         if !sheet && self.can_show_files(model) {
@@ -1076,7 +1123,7 @@ impl<P: Port> WorkingPage<P> {
                     true,
                     cx.listener(|p, _, w, cx| p.show_files(w, cx)),
                 )
-                .aria_keyshortcuts("Meta+P")
+                .when(native, |s| s.aria_keyshortcuts("Meta+P"))
                 .justify_start()
                 .h(px(34.))
                 .gap(px(10.))
@@ -1085,7 +1132,7 @@ impl<P: Port> WorkingPage<P> {
                 .child(icon(Glyph::File))
                 .child("Open files")
                 .child(div().flex_1())
-                .child(small().text_size(px(12.)).child("⌘P")),
+                .when(native, |s| s.child(small().text_size(px(12.)).child("⌘P"))),
             );
         }
         let filtering = self.needs_you;
@@ -1349,7 +1396,7 @@ impl<P: Port> WorkingPage<P> {
                 .flex_wrap()
                 .child(heading(title).track_focus(&self.heading))
                 .when(matches!(sheet, Sheet::Work), |s| {
-                    s.child(div().flex_1()).children(self.speaker(cx))
+                    s.child(div().flex_1()).children(self.speaker(cx, true))
                 })
                 .child(
                     button(
@@ -1529,7 +1576,7 @@ impl<P: Port> WorkingPage<P> {
 
     /// One adjacent action for playback. Its accessible name, identity and
     /// pointer action all switch together so a delayed stop cannot start audio.
-    fn speaker(&self, cx: &Cx<P>) -> Option<Stateful<Div>> {
+    fn speaker(&self, cx: &Cx<P>, compact: bool) -> Option<Stateful<Div>> {
         let speaking = self.reading.is_some();
         if !speaking && !self.port.borrow().can_speak() {
             return None;
@@ -1568,6 +1615,9 @@ impl<P: Port> WorkingPage<P> {
             )
             .aria_description(hint)
             .tooltip(tip(hint))
+            .when(browser(cx) && !compact, |s| {
+                s.w(gpui::auto()).px(px(7.)).child(label)
+            })
             .when(enabled, |s| {
                 s.track_focus(&self.speaker_focus)
                     .aria_keyshortcuts(if speaking {
@@ -1917,9 +1967,14 @@ impl<P: Port> WorkingPage<P> {
                         .px(px(4.))
                         .text_size(px(12.))
                         .text_color(rgb(DIM))
-                        .aria_keyshortcuts("Meta+L")
-                        .tooltip(tip("Edit the complete instruction   ⌘L"))
-                        .child(keycap("⌘L")),
+                        .tooltip(tip(navigation_tip(
+                            cx,
+                            "Edit the complete instruction",
+                            "⌘L",
+                        )))
+                        .when(!browser(cx), |s| {
+                            s.aria_keyshortcuts("Meta+L").child(keycap("⌘L"))
+                        }),
                     );
                 }
             }
@@ -1930,7 +1985,9 @@ impl<P: Port> WorkingPage<P> {
                     .flex_none()
                     .child(icon(Glyph::Check).size(px(14.)).text_color(rgb(GREEN)))
                     .child(
-                        note(if narrow {
+                        note(if browser(cx) {
+                            "Saved in this tab"
+                        } else if narrow {
                             "Saved"
                         } else {
                             "Saved on this device"
@@ -1990,7 +2047,7 @@ impl<P: Port> WorkingPage<P> {
                     row()
                         .flex_wrap()
                         .child(note("Saved draft exceeds 64 KiB · Read only").text_color(rgb(RED)))
-                        .children(self.speaker(cx))
+                        .children(self.speaker(cx, true))
                         .children(self.chatgpt_button(model, narrow, cx)),
                 )
                 .child(words(&draft.text));
@@ -2085,10 +2142,12 @@ impl<P: Port> WorkingPage<P> {
                 true,
                 cx.listener(|p, _, w, cx| p.open_setup(w, cx)),
             )
-            .aria_keyshortcuts(if mac { "Meta+O" } else { "Control+O" })
+            .when(!browser(cx), |s| {
+                s.aria_keyshortcuts(if mac { "Meta+O" } else { "Control+O" })
+            })
             .aria_description("Choose a repository and model. Your draft stays here.")
             .tooltip(tip("Set up a repository and model"))
-            .when(!narrow, |s| {
+            .when(!browser(cx) && !narrow, |s| {
                 s.child(keycap(if mac { "⌘O" } else { "Ctrl+O" }))
             });
             if draft.text.is_empty()
@@ -2115,14 +2174,15 @@ impl<P: Port> WorkingPage<P> {
                 None => "Start",
             };
             let enabled = blocked.is_none();
+            let (key, aria) = send_key(cx, false);
             let submit = control(
                 "submit",
                 label,
                 enabled,
                 cx.listener(|p, _, _, cx| p.submit(Delivery::Now, cx)),
             )
-            .aria_keyshortcuts("Meta+Enter")
-            .when(!narrow, |s| s.child(keycap("⌘↵")))
+            .aria_keyshortcuts(aria)
+            .when(!narrow, |s| s.child(keycap(key)))
             .when(narrow && task.is_none(), |s| {
                 s.child(icon(Glyph::ArrowUp).text_color(rgb(if enabled { INK } else { DIM })))
             });
@@ -2131,7 +2191,7 @@ impl<P: Port> WorkingPage<P> {
                     .aria_description(reason.to_owned())
                     .tooltip(tip(reason.to_owned()))
             } else {
-                submit.tooltip(tip(format!("{label}   ⌘↵")))
+                submit.tooltip(tip(format!("{label}   {key}")))
             };
             if enabled {
                 primary(submit, true)
@@ -2144,10 +2204,13 @@ impl<P: Port> WorkingPage<P> {
             .flex_wrap()
             .gap(px(4.))
             .px(px(if narrow { 6. } else { 9. }))
-            .child(self.microphone_button(model, &mic, narrow, cx))
-            .children(self.speaker(cx))
+            .when(!browser(cx), |s| {
+                s.child(self.microphone_button(model, &mic, narrow, cx))
+            })
+            .children(self.speaker(cx, narrow && task.is_some()))
             .children(self.chatgpt_button(model, narrow, cx));
-        if !narrow
+        if !browser(cx)
+            && !narrow
             && task.is_none()
             && let Microphone::Denied(reason) | Microphone::Unavailable(reason) = &mic
         {

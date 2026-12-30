@@ -234,6 +234,36 @@ test("serves only the supplied files to its own origin", async () => {
   expect(await status("/ws", { headers: { Origin: server.url } })).toBe(426);
 });
 
+test("the GPUI page follows the rules of the usual page and never gets a microphone", async () => {
+  const types = {
+    "/gpui/index.html": "text/html", "/gpui/style.css": "text/css", "/gpui/boot.mjs": "text/javascript",
+    "/gpui/studio_browser.js": "text/javascript", "/gpui/studio_browser_bg.wasm": "application/wasm",
+  };
+  const page = Object.keys(types).map((path): [string, string] => [path, path]);
+  const { server } = await boot(new Desk(), { assets: new Map([...ASSETS, ...page]) });
+  const headers = async (path: string) => {
+    const { "content-type": type, "permissions-policy": policy, date: _, ...rest } =
+      Object.fromEntries((await fetch(server.url + path)).headers);
+    return { type, policy, rest: { ...rest, "content-length": "" } };
+  };
+  const usual = { "text/html": await headers("/"), other: await headers("/style.css") };
+  expect(usual.other.policy).toBe("microphone=(self), camera=(), display-capture=(), geolocation=()");
+  for (const [path, type] of Object.entries(types)) {
+    const found = await headers(path);
+    expect(found.type).toStartWith(type);
+    expect(found.policy).toBe("microphone=(), camera=(), display-capture=(), geolocation=()");
+    expect(found.rest).toEqual(type === "text/html" ? usual["text/html"].rest : usual.other.rest);
+    expect(await (await fetch(server.url + path)).text()).toBe(path);
+    expect((await fetch(server.url + path, { headers: { Origin: "http://evil.test" } })).status).toBe(403);
+  }
+  for (const path of ["/gpui", "/gpui/", "/gpui/studio_browser.d.ts", "/gpui/ws", "/gpui/main.mjs"]) {
+    expect((await fetch(server.url + path)).status).toBe(404);
+  }
+  // Without the files there is no trace of the page.
+  const plain = await boot();
+  for (const path of Object.keys(types)) expect((await fetch(plain.server.url + path)).status).toBe(404);
+});
+
 for (const via of TRANSPORTS) {
   test(`${via} refuses connections it cannot trust`, async () => {
     const { dial, enter } = await boot();

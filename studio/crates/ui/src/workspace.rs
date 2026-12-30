@@ -845,7 +845,7 @@ impl<P: Port> WorkingPage<P> {
                     })
                     .child(
                         self.inspect_button("evidence", "Evidence", View::Evidence, cx)
-                            .aria_keyshortcuts("Meta+Shift+E"),
+                            .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+Shift+E")),
                     ),
             );
             if show_result && named && !wide {

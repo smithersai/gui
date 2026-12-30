@@ -134,7 +134,12 @@ impl Editor {
             }
         };
         let (mode, hint) = if draft.follow_up {
-            (Mode::FollowUp, "Dictate or type a follow-up…")
+            let hint = if controls::browser(cx) {
+                "Write a follow-up…"
+            } else {
+                "Dictate or type a follow-up…"
+            };
+            (Mode::FollowUp, hint)
         } else if draft.revision.is_some() {
             (Mode::Correction, "Edit the complete instruction")
         } else {

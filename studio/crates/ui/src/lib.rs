@@ -931,7 +931,11 @@ impl<P: Port> WorkingPage<P> {
             .is_empty()
         {
             return Some(if draft.follow_up {
-                "Dictate or type a follow-up."
+                if controls::browser(cx) {
+                    "Write a follow-up."
+                } else {
+                    "Dictate or type a follow-up."
+                }
             } else {
                 "Describe what should change."
             });

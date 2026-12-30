@@ -1,0 +1,3 @@
+# Written by web/build-gpui.sh. An interrupted build can leave the second one behind.
+/web/gpui-dist/
+/web/.gpui-build.*/

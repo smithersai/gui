@@ -2,6 +2,7 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { dirname, isAbsolute, join } from "node:path"
 import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
 
@@ -58,6 +59,9 @@ async function until(holds: () => boolean): Promise<void> {
     await Bun.sleep(10)
   }
 }
+/** What `pair` prints for every host. */
+const pairing = (url: string, code: string): string =>
+  `Open ${url}\nPairing code: ${code}\nGive this code to nobody. Whoever has it can approve work as you.\n`
 function place() {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -143,7 +147,9 @@ test("serve prints one line, serves both surfaces and ends on request", async ()
 
   const paired = await studio(home, "pair")
   const code = /^Pairing code: (\S+)$/m.exec(paired.out)?.[1] ?? ""
-  expect(paired.out).toContain(`Open ${ready.url}`)
+  // This checkout or app may hold a build of the GPUI page, and `pair` has to agree with the host about it.
+  const { ok } = await fetch(new URL("/gpui/index.html", ready.url), { method: "HEAD" })
+  expect(paired).toEqual({ code: 0, out: pairing(ready.url, code) + (ok ? `${ready.url}/gpui/index.html\n` : ""), err: "" })
   const page = await fetch(ready.url)
   expect([page.status, (await page.text()).includes("main.mjs")]).toEqual([200, true])
   expect((await fetch(new URL("/paper/Geist.woff2", ready.url))).status).toBe(200)
@@ -178,6 +184,60 @@ test("serve prints one line, serves both surfaces and ends on request", async ()
   expect(err).toStartWith("Studio is not running. Start it with: ")
   rmSync(join(home, "settings.json"))
   expect(paste(home, err).err).toBe(`There is no settings file at ${join(home, "settings.json")}\n`)
+})
+
+test("pair adds the address of the GPUI page only if the host serves it", async () => {
+  const { home } = place()
+  const [run, code] = [join(home, "run"), "c".repeat(43)]
+  mkdirSync(run, { recursive: true })
+  writeFileSync(join(run, "identity.json"), JSON.stringify({ web: code }))
+  // A stand-in for the host, because a real one serves the page only after a build with Rust.
+  const socket = join(run, "native.sock")
+  const native = createServer((peer) => peer.resume())
+  await new Promise<void>((done) => native.listen(socket, done))
+  cleanups.push(() => native.close())
+  let answer = (): Response | Promise<Response> => new Response("page")
+  const asked: string[] = []
+  const web = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: (request) => {
+      asked.push(`${request.method} ${request.url} ${JSON.stringify([...request.headers])}`)
+      return answer()
+    }
+  })
+  cleanups.push(() => void web.stop(true))
+  const url = `http://127.0.0.1:${web.port}`
+  const pair = (address: string): Promise<Result> => {
+    writeFileSync(join(run, "session.json"), JSON.stringify({ pid: process.pid, url: address, socket }))
+    return studio(home, "pair")
+  }
+
+  expect(await pair(url)).toEqual({ code: 0, out: `${pairing(url, code)}${url}/gpui/index.html\n`, err: "" })
+  expect(asked).toHaveLength(1)
+  expect(asked[0]).toStartWith(`HEAD ${url}/gpui/index.html `)
+  expect(asked[0]).not.toContain(code)
+
+  // No page, a redirect or an answer that comes too late leaves the usual lines as they are.
+  const usual = { code: 0, out: pairing(url, code), err: "" }
+  for (const other of [
+    () => new Response(null, { status: 404 }), () => Response.redirect(`${url}/elsewhere`),
+    () => Bun.sleep(3_000).then(() => new Response("page"))
+  ]) {
+    asked.length = 0
+    answer = other
+    expect(await pair(url)).toEqual(usual)
+    expect(asked).toHaveLength(1)
+  }
+
+  // Only the exact form that the host writes is asked. Each of these would reach the stand-in as well.
+  asked.length = 0
+  answer = () => new Response("page")
+  for (const address of [`http://localhost:${web.port}`, `http://0.0.0.0:${web.port}`, `http://you@127.0.0.1:${web.port}`, `${url}/`]) {
+    expect(await pair(address)).toEqual({ code: 0, out: pairing(address, code), err: "" })
+  }
+  expect(asked).toEqual([])
+  void web.stop(true)
+  expect(await pair(url)).toEqual(usual)
 })
 
 test("without a host, a client that ChatGPT starts in / gets a next step that works in any folder", () => {

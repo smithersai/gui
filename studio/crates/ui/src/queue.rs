@@ -295,6 +295,7 @@ impl<P: Port> WorkingPage<P> {
         let cancel = edit.field.clone();
         let copy = edit.field.clone();
         let id = &edit.target.ticket;
+        let (key, aria) = send_key(cx, false);
         let actions = row()
             .flex_wrap()
             .gap(px(4.))
@@ -346,9 +347,9 @@ impl<P: Port> WorkingPage<P> {
                 )
                 .debug_selector(|| "save-queued".into())
                 .aria_description(status.clone())
-                .aria_keyshortcuts("Meta+Enter")
+                .aria_keyshortcuts(aria)
                 .tooltip(tip(if enabled {
-                    "Save change   ⌘↵".into()
+                    format!("Save change   {key}")
                 } else {
                     status.clone()
                 })),
@@ -406,6 +407,7 @@ impl<P: Port> WorkingPage<P> {
         let expected = task.binding();
         let token = self.editor.token(cx);
         let blocked = self.blocked(model, Delivery::After, cx);
+        let (key, aria) = send_key(cx, true);
         let hint =
             blocked.unwrap_or("Keep work running. Start this follow-up only after a clean result.");
         button(
@@ -425,9 +427,9 @@ impl<P: Port> WorkingPage<P> {
         .flex_none()
         .border_color(rgb(if blocked.is_some() { RULE } else { EDGE }))
         .aria_description(hint.to_owned())
-        .aria_keyshortcuts("Meta+Shift+Enter")
-        .tooltip(tip(format!("{hint}   ⌘⇧↵")))
-        .when(!narrow, |s| s.child(keycap("⌘⇧↵")))
+        .aria_keyshortcuts(aria)
+        .tooltip(tip(format!("{hint}   {key}")))
+        .when(!narrow, |s| s.child(keycap(key)))
     }
 
     pub(super) fn queued_message(

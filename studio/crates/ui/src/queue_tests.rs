@@ -67,6 +67,44 @@ fn queue_model(row: Row, queue: CapabilityState) -> Model {
 }
 
 #[gpui::test]
+fn mac_browser_retains_playback_and_leaves_navigation_to_the_browser(cx: &mut TestAppContext) {
+    cx.set_platform_info(gpui::PlatformInfo {
+        os: gpui::OperatingSystem::Mac,
+        target: gpui::PlatformTarget::Web,
+    });
+    let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, None));
+    cx.simulate_input("Draft");
+    cx.run_until_parked();
+    let sequence = f.page.update(cx, |p, _| p.sequence);
+    f.event(
+        cx,
+        Event::Saved {
+            task: None,
+            sequence,
+            result: Ok(()),
+        },
+    );
+    for width in [1280., 390.] {
+        cx.simulate_resize(gpui::size(px(width), px(544.)));
+        let tree = accessible(cx);
+        assert!(tree.contains("Saved in this tab") && tree.contains("Read status"));
+        assert!(tree.contains("Meta+Enter") && !tree.contains("Meta+N"));
+        assert!(!tree.contains("Dictate") && !tree.contains("Hold F8"));
+    }
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    cx.run_until_parked();
+    for key in ["cmd-k", "cmd-n", "cmd-shift-d", "cmd-shift-m", "f8"] {
+        press(cx, key);
+    }
+    let tree = accessible(cx);
+    assert!(tree.contains("Write a follow-up") && tree.contains("Meta+Shift+Enter"));
+    assert!(f.port.borrow().actions.is_empty());
+    press(cx, "shift-f8");
+    assert!(f.playing(cx).is_some());
+}
+
+#[gpui::test]
 fn checking_offers_only_proven_actions_and_never_speaks_the_message(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Configured, None));
     f.page
@@ -195,6 +233,38 @@ mod editing {
             ticket: 101,
             task: "a".into(),
         }
+    }
+
+    #[gpui::test]
+    fn web_control_enter_keeps_repeat_and_composition_guards(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        cx.set_platform_info(gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Windows,
+            target: gpui::PlatformTarget::Web,
+        });
+        let (f, cx, _) = open(cx);
+        let tree = accessible(cx);
+        assert!(tree.contains("Control+Enter") && !tree.contains("Meta+Enter"));
+        down(cx, "ctrl-enter", true);
+        press(cx, "cmd-enter");
+        press(cx, "ctrl-shift-enter");
+        let field = f
+            .page
+            .update(cx, |p, _| p.here.queue_edit.as_ref().unwrap().field.clone());
+        field.update_in(cx, |input, w, cx| {
+            input.replace_and_mark_text_in_range(None, "x", None, w, cx);
+        });
+        cx.run_until_parked();
+        press(cx, "ctrl-enter");
+        assert!(f.port.borrow().actions.is_empty());
+        field.update_in(cx, |input, w, cx| input.unmark_text(w, cx));
+        cx.run_until_parked();
+        press(cx, "ctrl-enter");
+        assert!(matches!(
+            f.port.borrow().actions.as_slice(),
+            [Action::ReplaceQueued(..)]
+        ));
     }
 
     #[gpui::test]

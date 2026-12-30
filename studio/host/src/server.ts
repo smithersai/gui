@@ -381,7 +381,7 @@ class Peer {
   }
 }
 
-type Asset = { type: string; bytes: Uint8Array<ArrayBuffer> };
+type Asset = { type: string; bytes: Uint8Array<ArrayBuffer>; silent: boolean };
 type WebData = { peer: Peer | undefined };
 
 const HTML = "text/html; charset=utf-8";
@@ -397,6 +397,10 @@ const MIME: Readonly<Record<string, string>> = {
   ".wasm": "application/wasm",
 };
 const ASSET_PATH = /^(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$/;
+/** The GPUI page has no voice input, so the browser refuses it a microphone whatever its code does. */
+const SILENT = "/gpui/";
+const devices = (microphone: "(self)" | "()"): string =>
+  `microphone=${microphone}, camera=(), display-capture=(), geolocation=()`;
 
 function loadAssets(source: ReadonlyMap<string, string | Uint8Array>): Map<string, Asset> {
   const assets = new Map<string, Asset>();
@@ -405,7 +409,8 @@ function loadAssets(source: ReadonlyMap<string, string | Uint8Array>): Map<strin
     if (type === undefined || !ASSET_PATH.test(path)) {
       throw new Error("An asset needs a plain absolute path and a known file type");
     }
-    assets.set(path, { type, bytes: new Uint8Array(typeof body === "string" ? Buffer.from(body) : body) });
+    const bytes = new Uint8Array(typeof body === "string" ? Buffer.from(body) : body);
+    assets.set(path, { type, bytes, silent: path.startsWith(SILENT) });
   }
   return assets;
 }
@@ -426,7 +431,7 @@ function securityHeaders(host: string): Record<string, string> {
     ].join("; "),
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
-    "Permissions-Policy": "microphone=(self), camera=(), display-capture=(), geolocation=()",
+    "Permissions-Policy": devices("(self)"),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
   };
@@ -650,6 +655,7 @@ export class StudioServer {
       status,
       headers: {
         ...this.#headers,
+        ...(asset?.silent ? { "Permissions-Policy": devices("()") } : {}),
         "Cache-Control": cacheable ? "no-cache" : "no-store",
         "Content-Type": asset?.type ?? "text/plain; charset=utf-8",
       },

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Smithers Studio · GPUI</title>
+  <link rel="icon" href="/paper/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="/paper/Geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/gpui/style.css">
+  <script type="module" src="/gpui/boot.mjs"></script>
+</head>
+<body>
+  <main id="gate">
+    <section aria-labelledby="heading">
+      <div class="brand">
+        <img src="/paper/mark.svg" width="30" height="30" alt="">
+        Smithers Studio <span>GPUI</span>
+      </div>
+      <h1 id="heading" tabindex="-1">Opening Studio</h1>
+      <p id="status" role="status">If this screen stays open, enable JavaScript and reload.</p>
+      <div id="pair" hidden>
+        <label for="pairing-token">Pairing code</label>
+        <div class="controls">
+          <input id="pairing-token" type="password" autocomplete="off" autocapitalize="none"
+                 spellcheck="false" enterkeyhint="go" aria-describedby="status warning invalid">
+          <button id="connect" type="button">Connect</button>
+        </div>
+        <p id="invalid" role="alert"></p>
+        <p id="warning">Keep this code private. Anyone with it can approve work as you.</p>
+        <details>
+          <summary>Where do I find my code?</summary>
+          <p>With the host running, open a terminal in <code>studio/host</code> and run <code>bun src/main.ts pair</code>. Check the address above and copy just the code.</p>
+          <p>GPUI asks for the code again after a reload.</p>
+        </details>
+      </div>
+      <a id="retry" href="/gpui/index.html" hidden>Try again</a>
+      <p class="alternative"><a href="/">Open the standard browser view</a> for screen readers or on-device dictation where available.</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -798,7 +798,11 @@ impl<P: Port> WorkingPage<P> {
                 .justify_between()
                 .child(note(summary))
                 .when(wide && count > 0, |s| {
-                    s.child(note("↑ ↓  Select     ↵  Open"))
+                    s.child(note(if browser(cx) {
+                        "Up / Down  Select     Enter  Open"
+                    } else {
+                        "↑ ↓  Select     ↵  Open"
+                    }))
                 }),
         );
         let active_pin = Rc::new(b.pin.clone());
@@ -892,7 +896,7 @@ impl<P: Port> WorkingPage<P> {
                     self.recording.is_none(),
                     cx.listener(|p, _, w, cx| p.show_files(w, cx)),
                 )
-                .aria_keyshortcuts("Meta+P"),
+                .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+P")),
             )
             .child(
                 button(
@@ -903,7 +907,7 @@ impl<P: Port> WorkingPage<P> {
                         p.jump_box(true, w, cx);
                     }),
                 )
-                .aria_keyshortcuts("Meta+G"),
+                .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+G")),
             )
             .when(src.checklist.is_some(), |bar| {
                 bar.child(

@@ -4748,6 +4748,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-browser"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "studio-composer",
+ "studio-link",
+ "studio-model",
+ "studio-ui",
+ "studio-wire",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "studio-composer"
 version = "0.1.0"
 dependencies = [

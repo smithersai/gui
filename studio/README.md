@@ -7,7 +7,7 @@ Speak or type a coding request, inspect the proposed change, and create a local 
 | Path | Contents |
 |---|---|
 | `host/` | The host program and its TypeScript modules for tasks, storage, Git, speech and routing |
-| `web/` | The browser surface that the host serves |
+| `web/` | The browser surface that the host serves, and the [optional GPUI page](#build-the-gpui-page-for-the-browser) |
 | `crates/` | The native app and its Rust libraries, which also compile for `wasm32` |
 | `mac/` | The [dictation helper](mac/README.md) for macOS |
 | `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
@@ -205,7 +205,38 @@ Once you have set up a workspace and its host is running, use Terminal to get th
   Helpers/bun --no-install Resources/studio/host/src/main.js pair)
 ```
 
-Open that address, choose **Connect host**, and enter the code. Keep the code private. Anyone with it can approve a branch as you. If Studio can’t find the host, open the Mac app and check the connection. To inspect the latest host events without printing a pairing code, use the same command with `status` in place of `pair`.
+Open the first address, choose **Connect host**, and enter the code. A second address appears only if this app includes the optional [GPUI page](#build-the-gpui-page-for-the-browser). Keep the code private. Anyone with it can approve a branch as you. If Studio can’t find the host, open the Mac app and check the connection. To inspect the latest host events without printing a pairing code, use the same command with `status` in place of `pair`.
+
+### Build the GPUI page for the browser
+
+The host always serves its HTML interface. You can also build a second page that draws the interface with GPUI in the browser. It is optional, and nothing else needs the tools below. Run this once, with the same Rust version as the rest of Studio.
+
+```sh
+rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
+export RUSTUP_TOOLCHAIN=1.100.0
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+```
+
+Then choose one of these from `studio`. The first is for a host that runs from this checkout. The second puts the page into a new app bundle.
+
+```sh
+bash web/build-gpui.sh
+STUDIO_GPUI_WEB=1 mac/bundle.sh ~/Applications
+```
+
+Restart the host and run `pair`. Below the usual lines it now prints a second address, which ends in `/gpui/index.html`. Open that link and enter the pairing code on the page. Never put the code in the address.
+
+- The page is the Mac app’s GPUI interface, compiled to WebAssembly. It has no voice input, and the host tells the browser to refuse it a microphone. Use the HTML interface or the Mac app for dictation.
+- The page asks for the code again after a reload. Unsent drafts stay in that tab’s `sessionStorage` and return once you pair again in the same tab. Other tabs, the HTML interface and the Mac app don’t see them.
+- If `pair` prints only one address, the page was not built, is incomplete or is older than its source. Build it again and restart the host. The HTML interface works either way.
+- The files go to `web/gpui-dist`, which Git ignores. `CARGO_TARGET_DIR` moves only Cargo's own output. A failed build keeps the page you had.
+- `wasm-bindgen` must have the version in `Cargo.lock`. The script stops and names it if yours differs.
+
+To test the built page in Chrome with a scripted model and no microphone, run this from `studio/host`. Without the variable these tests are skipped.
+
+```sh
+STUDIO_TEST_GPUI=1 bun test --no-install ./test/gpui-browser.test.ts
+```
 
 ## Tasks
 
@@ -278,7 +309,8 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ## Limitations
 
-- The app bundle is not notarized. The browser needs a running host and uses its own HTML interface. It does not run the native GPUI renderer.
+- The app bundle is not notarized. The browser needs a running host and uses its own HTML interface by default.
+- The [GPUI page for the browser](#build-the-gpui-page-for-the-browser) is opt-in, needs WebGPU or WebGL2 and has no voice input. CI tests its build script and how the host serves it with stand-in compilers. It does not build the real page or open it in a browser.
 - Setup connects one repository. To add others, edit the host settings and restart the host.
 - A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).

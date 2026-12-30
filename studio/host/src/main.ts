@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
 import { loadBrowser } from "./assets.ts"
+import { LOOPBACK } from "./server.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
 import { askVoice, bridgeVoice, registration } from "./voice-client.ts"
 import { VoiceError } from "./voice-session.ts"
@@ -72,6 +73,10 @@ ChatGPT voice, explained in CHATGPT.md
   voice-mcp          connect ChatGPT over standard input and output while access is open`
 /** How many words a command takes, including its own name. Every other one stands alone. */
 const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4, "voice-focus": 6 }
+const GPUI_PAGE = "/gpui/index.html"
+const GPUI_SERVED = "HTTP/1.1 200 "
+/** How long `pair` waits for the host to say whether it serves that page. */
+const GPUI_MS = 1_000
 
 /** Carries a message for the person who typed the command. */
 class Stop extends Error {}
@@ -124,12 +129,39 @@ async function serve(home: string): Promise<void> {
   await studio.close()
 }
 
+/**
+ * Whether the host at this address serves the optional GPUI page. The question goes over a plain socket to this
+ * computer alone, so it uses no proxy and follows no redirect. Any doubt counts as no.
+ */
+async function servesGpui(url: string): Promise<boolean> {
+  const port = Number(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(url)?.[1])
+  if (!(port <= 65_535)) return false
+  const socket = connect({ host: LOOPBACK, port })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const served = await new Promise<boolean>((done) => {
+    timer = setTimeout(() => done(false), GPUI_MS)
+    let answer = ""
+    socket.on("connect", () => socket.write(`HEAD ${GPUI_PAGE} HTTP/1.1\r\nHost: ${LOOPBACK}:${port}\r\nConnection: close\r\n\r\n`))
+    socket.on("data", (chunk: Buffer) => {
+      answer += chunk.toString("latin1")
+      if (answer.length >= GPUI_SERVED.length) done(answer.startsWith(GPUI_SERVED))
+    })
+    socket.on("error", () => done(false))
+    socket.on("close", () => done(false))
+  })
+  clearTimeout(timer)
+  socket.destroy()
+  return served
+}
+
 async function pair(home: string): Promise<void> {
   const { url } = await requireSession(home)
   const { web } = JSON.parse(readFileSync(join(home, "run", "identity.json"), "utf8")) as { web: string }
   say(`Open ${url}`)
   say(`Pairing code: ${web}`)
   say("Give this code to nobody. Whoever has it can approve work as you.")
+  // Alone on its line, so a terminal makes it a link. The person enters the code on the page.
+  if (await servesGpui(url)) say(`${url}${GPUI_PAGE}`)
 }
 
 async function mcp(home: string, agent: string): Promise<void> {

@@ -1,0 +1,122 @@
+@font-face {
+  font-family: Geist;
+  src: url("/paper/Geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: GeistMono;
+  src: url("/paper/GeistMono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --paper: #faf9f6;
+  --surface: #fff;
+  --ink: #20211e;
+  --muted: #60625b;
+  --line: #dadbd3;
+  --rule: #85877e;
+  --error: #9d302a;
+  --signal: #ffdc3d;
+  --on-signal: #242032;
+  --mono: GeistMono, ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #171816;
+    --surface: #1e201d;
+    --ink: #f2f1eb;
+    --muted: #b6b8af;
+    --line: #393b35;
+    --error: #ffaaa3;
+  }
+}
+
+/* GPUI places its canvas and text input directly in the body. */
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: var(--paper) }
+#gate[hidden], #gate [hidden] { display: none !important }
+#gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  overflow: auto;
+  display: flex;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 14px/1.5 Geist, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: anywhere;
+  padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+           max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+/* Keep the mark and title in place as the pairing controls give way to progress. */
+section { margin: auto; width: min(100%, 416px); min-width: 0; min-height: min(26rem, 75dvh); padding-bottom: 6vh }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 17px;
+  letter-spacing: -.035em;
+  font-weight: 630;
+  margin-bottom: 32px;
+}
+.brand span { margin-left: auto; color: var(--muted); font: 12px var(--mono); letter-spacing: .06em }
+h1 { margin: 0; font-size: 32px; line-height: 1.2; font-weight: 540; letter-spacing: -.042em }
+p { margin: 8px 0 0; color: var(--muted); text-wrap: pretty }
+#status { min-height: 1.5em }
+#pair, #retry { margin-top: 24px }
+label { font-weight: 560 }
+.controls { display: flex; gap: 8px; margin-top: 6px }
+input, button, #retry {
+  box-sizing: border-box;
+  min-height: 44px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 9px 12px;
+  font: inherit;
+}
+input { min-width: 0; flex: 1; color: var(--ink); background: var(--surface); font-size: 16px }
+button, #retry {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  padding-inline: 20px;
+  background: var(--signal);
+  color: var(--on-signal);
+  border-color: #b19a33;
+  font-weight: 620;
+  text-decoration: none;
+}
+button, summary, a { cursor: pointer; touch-action: manipulation }
+a, summary { color: var(--ink); font-weight: 520; text-underline-offset: 3px }
+summary { padding-block: 10px; width: fit-content }
+details { margin-top: 4px }
+details p { margin: 0 0 8px }
+code, #status.host { font: 13px/1.55 var(--mono) }
+#warning, details, .alternative, #invalid { font-size: 13px }
+#invalid { color: var(--error) }
+#invalid:empty { margin: 0 }
+input[aria-invalid] { border-color: var(--error) }
+.alternative { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line) }
+#gate :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+#gate h1:focus { outline: none }
+#gate ::selection { background: var(--signal); color: var(--on-signal) }
+@media (hover: hover) {
+  button:hover, #retry:hover { background: #ffe667; border-color: var(--on-signal) }
+  summary:hover, a:hover { text-decoration: underline; text-decoration-thickness: 2px }
+}
+@media (max-width: 360px) {
+  .controls { flex-direction: column }
+  h1 { font-size: 28px }
+}
+@media (max-height: 540px) {
+  section { padding-bottom: 0 }
+  .brand { margin-bottom: 16px }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #gate.opening .brand img { animation: breathe 1.5s ease-in-out infinite }
+  @keyframes breathe { 50% { transform: translateY(-3px) } }
+}

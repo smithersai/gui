@@ -206,7 +206,7 @@ impl<P: Port> WorkingPage<P> {
                     cx,
                 )
                 .aria_label("Focus changes")
-                .aria_keyshortcuts("Meta+Shift+D"),
+                .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+Shift+D")),
             );
         }
         tools = tools.child(button(
@@ -266,8 +266,11 @@ impl<P: Port> WorkingPage<P> {
                         .border_color(rgb(RULE))
                         .child(note("Select a line to refer to it"))
                         .when(wide, |s| {
-                            s.child(div().flex_1())
-                                .child(note("← →  File     P / N  Hunk     ↵  Select"))
+                            s.child(div().flex_1()).child(note(if browser(cx) {
+                                "Left / Right  File     P / N  Hunk     Enter  Select"
+                            } else {
+                                "← →  File     P / N  Hunk     ↵  Select"
+                            }))
                         }),
                 )
             })

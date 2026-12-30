@@ -9,6 +9,9 @@
 # The app needs macOS 27, because the SQLite of macOS 26 can lose data. --sqlite copies the library that
 # you name into the app, and that app also runs on macOS 26. The script never looks for one by itself.
 #
+# STUDIO_GPUI_WEB=1 also builds the optional GPUI page for the browser. Only then are the tools that
+# web/build-gpui.sh names needed. The usual page is always in the app.
+#
 # The app is built and signed in a private folder inside OUTPUT_FOLDER. It then gets its name in one step,
 # so there is never a second copy or a half-finished app. An app that is already there is never replaced.
 set -euo pipefail
@@ -33,6 +36,8 @@ while [[ $# -gt 0 ]]; do
   esac
   shift 2
 done
+gpui="${STUDIO_GPUI_WEB:-0}"
+[[ "$gpui" == [01] ]] || fail "STUDIO_GPUI_WEB must be 1 or 0."
 if [[ -n "$sqlite" ]]; then
   # The host runs the code of this file, so it follows the same rule as a client program.
   named="$sqlite"
@@ -127,6 +132,12 @@ fi
 
 # Named here, so a Cargo setting for another folder cannot leave an old program to be copied below.
 target="${CARGO_TARGET_DIR:-$studio/target}"
+if [[ "$gpui" == 1 ]]; then
+  # Before the long build, so a missing tool shows at once. It is always built again and never taken from the
+  # checkout. In the background only because a signal must end it, as below.
+  CARGO_TARGET_DIR="$target" /bin/bash web/build-gpui.sh "$inside/web/gpui-dist" >/dev/null &
+  wait $!
+fi
 cargo build --locked --release -p studio-app --target-dir "$target" &
 native=$!
 # One file each for the host and the browser client. The PostgreSQL driver is optional and unused.

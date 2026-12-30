@@ -89,7 +89,8 @@ test("a log that cannot be written is counted and stops nothing", () => {
 
 test("the browser gets a complete page and nothing from another place", async () => {
   const assets = await loadBrowser(join(import.meta.dir, "../.."))
-  expect([...assets.keys()].sort()).toEqual([
+  // A checkout may also hold the optional GPUI page, which gpui-web.test.ts covers.
+  expect([...assets.keys()].filter((name) => !name.startsWith("/gpui/")).sort()).toEqual([
     "/diff.mjs", "/index.html", "/main.mjs", "/paper/Geist.woff2", "/paper/GeistMono.woff2", "/paper/mark.svg", "/problems.json",
     "/review.mjs", "/style.css", "/surface.mjs"
   ])
