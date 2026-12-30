@@ -21,7 +21,7 @@ const first: Draft = {
   createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
 }
 
-test("a flow draft waits for sync before saying it is missing, then follows the selected draft live", async () => {
+test.each(["empty", "unrelated", "selected"])("the draft card follows selection through sync and edits (initial batch: %s)", async (batch) => {
   const scope = Effect.runSync(Scope.make())
   const container = document.createElement("div")
   const root = createRoot(container)
@@ -63,30 +63,63 @@ test("a flow draft waits for sync before saying it is missing, then follows the 
       } }) }
     })))
     await act(async () => root.render(createElement(FlowsUiProvider, { value: view }, createElement(DraftCard))))
-    expect(container.querySelector('[data-slot="skeleton"]')).not.toBeNull()
-    expect(container.textContent).not.toContain(NO_SUCH_DRAFT)
-    await act(async () => ready())
-    expect(container.textContent).toBe(NO_SUCH_DRAFT)
-    expect(container.querySelector('[data-slot="skeleton"]')).toBeNull()
-
+    const skeleton = () => container.querySelector('[data-slot="skeleton"]')
     const save = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Save")
-    await act(async () => publish("insert", first))
+    const second = { ...first, id: "second", request: "Say goodbye" }
+    expect(skeleton()).not.toBeNull()
+    expect(container.textContent).not.toContain(NO_SUCH_DRAFT)
+    expect(container.querySelector("button")).toBeNull()
+    if (batch !== "empty") {
+      await act(async () => publish("insert", second))
+      expect(skeleton()).not.toBeNull()
+      expect(container.textContent).not.toContain(NO_SUCH_DRAFT)
+      expect(container.textContent).not.toContain(second.request)
+      expect(container.querySelector("button")).toBeNull()
+    }
+    if (batch === "selected") {
+      // A row may be visible while the rest of the initial batch is still loading.
+      await act(async () => publish("insert", first))
+      expect(container.textContent).toContain(first.request)
+      expect(skeleton()).toBeNull()
+      await act(async () => ready())
+    } else {
+      // No row changed. Readiness alone must replace the skeleton with the empty state.
+      await act(async () => ready())
+      expect(container.textContent).toBe(NO_SUCH_DRAFT)
+      expect(skeleton()).toBeNull()
+      expect(container.querySelector("button")).toBeNull()
+      await act(async () => publish("insert", first))
+    }
     expect(container.textContent).toContain(first.request)
+    expect(container.textContent).not.toContain(second.request)
     expect(save()?.disabled).toBe(true)
     await act(async () => publish("update", { ...first, status: "ready", checks: [{ check: "parses", ok: true }] }))
     expect(container.querySelector('[role="status"]')?.textContent).toContain("Ready")
     expect(save()?.disabled).toBe(false)
+    if (batch === "empty") {
+      await act(async () => publish("insert", second))
+      expect(container.textContent).toContain(first.request)
+      expect(container.textContent).not.toContain(second.request)
+      expect(save()?.disabled).toBe(false)
+    }
 
-    const second = { ...first, id: "second", request: "Say goodbye" }
-    await act(async () => publish("insert", second))
-    expect(container.textContent).toContain(first.request)
-    expect(container.textContent).not.toContain(second.request)
+    // A tab can be busy even when its draft has passed all checks.
+    const setBusy = (busy: boolean) => Effect.runPromise(shown.update(SHOWN, (row) => { row.busy = busy }))
+    await act(async () => { await setBusy(true) })
+    expect(save()?.disabled).toBe(true)
+    await act(async () => { await setBusy(false) })
+    expect(save()?.disabled).toBe(false)
+
     await act(async () => { await Effect.runPromise(shown.update(SHOWN, (row) => { row.draftId = second.id })) })
     expect(container.textContent).toContain(second.request)
     expect(container.textContent).not.toContain(first.request)
     expect(save()?.disabled).toBe(true)
+    await act(async () => publish("update", { ...first, request: "Late edit" }))
+    expect(container.textContent).toContain(second.request)
+    expect(container.textContent).not.toContain("Late edit")
     await act(async () => publish("delete", second))
     expect(container.textContent).toBe(NO_SUCH_DRAFT)
+    expect(container.querySelector("button")).toBeNull()
   } finally {
     await act(async () => root.unmount())
     await Effect.runPromise(Scope.close(scope, Exit.void))
