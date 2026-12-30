@@ -8,6 +8,8 @@ const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMAND: &str = "registration command from the native adapter";
 const PATCH: &str = "diff --git a/find b/find\n--- a/find\n+++ b/find\n@@ -1 +1 @@\n-old\n+new\n";
 const PATCH_DIGEST: &str = "5c1eede666746e3d46a75d3c4f55b1dfa25f9d4fca9758a5c5d115bf54861598";
+const WITHOUT_FOLLOW_UP: &[&str] = &["task.layout", "task.queue"];
+const WITH_FOLLOW_UP: &[&str] = &["task.layout", "task.queue", "task.followup"];
 
 fn catalog(door: Door, payer: &str) -> Model {
     catalog_with(door, payer, &["task.layout"])
@@ -84,7 +86,25 @@ fn with_task(revision: u64, route: &str, applied: bool) -> Model {
 }
 
 fn task_with_text(id: &str, revision: u64, route: &str, applied: bool, text: &str) -> Model {
-    let mut live = catalog_with(Door::Person, "Personal", &["task.layout", "task.queue"]);
+    task_on(WITHOUT_FOLLOW_UP, id, revision, route, applied, text)
+}
+
+/// Task t1 after the host accepted each message as its own revision.
+fn followed_up(capabilities: &[&str], messages: &[&str]) -> Model {
+    let revision = messages.len() as u64;
+    let text = messages.join(FOLLOW_UP_SEPARATOR);
+    task_on(capabilities, "t1", revision, "builder", false, &text)
+}
+
+fn task_on(
+    capabilities: &[&str],
+    id: &str,
+    revision: u64,
+    route: &str,
+    applied: bool,
+    text: &str,
+) -> Model {
+    let mut live = catalog_with(Door::Person, "Personal", capabilities);
     let example = include_str!("../../../protocol/TASKS.md")
         .split_once("```row\n")
         .unwrap()
@@ -305,6 +325,33 @@ impl Fixture {
         });
     }
 
+    fn publish(&self, cx: &mut VisualTestContext, model: Model) {
+        self.port.borrow_mut().model = model;
+        self.page
+            .update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+    }
+
+    fn access(&self, cx: &mut VisualTestContext, request: Request) -> String {
+        self.page
+            .update_in(cx, |p, w, cx| p.voice_access(request, w, cx));
+        tree(cx)
+    }
+
+    /// The open sheet replaces Work, so only the sheet can supply this text.
+    #[track_caller]
+    fn names_task(&self, cx: &mut VisualTestContext, title: &str, revision: u64) -> String {
+        let shown = tree(cx);
+        let work = self.page.update(cx, |p, _| {
+            let live = p.port.borrow();
+            let task = live.model.task("t1").unwrap();
+            p.workspace.task_title(task, &live.model).to_owned()
+        });
+        assert_eq!(work, title);
+        assert!(shown.contains(title) && shown.contains("One task only · t1"));
+        assert!(shown.contains(&format!("Revision {revision}")));
+        shown
+    }
+
     fn hold_return(&self, cx: &mut VisualTestContext) -> Rc<HeldRead> {
         let hold = Rc::new(HeldRead::default());
         self.port.borrow().hold_read.replace(Some(hold.clone()));
@@ -365,6 +412,24 @@ fn focused() -> Target {
     }
 }
 
+/// The Refresh button is always there. Only longer text can tell a person to use it.
+fn says_refresh(shown: &str) -> bool {
+    shown.matches("Refresh").count() > shown.matches("\"Refresh\"").count()
+}
+
+/// Allowing access inspects nothing, so it says nothing about the host's age.
+#[track_caller]
+fn just_opened(shown: &str) {
+    assert!(shown.contains("Access active") && !shown.contains("Older hosts"));
+    assert!(shown.contains("Status check unconfirmed") && says_refresh(shown));
+}
+
+#[track_caller]
+fn older_host(shown: &str) {
+    assert!(shown.contains("Older hosts can’t report status checks."));
+    assert!(shown.contains("Status check unconfirmed") && !says_refresh(shown));
+}
+
 /// Holds for an offer and for a live grant. With its branch created, the task
 /// has no work left to steer, and a view suggestion is still possible.
 fn explains_branch(shown: &str) {
@@ -394,6 +459,8 @@ fn review_and_allow_fit_before_setup_with_a_full_task_id(cx: &mut TestAppContext
         cx.simulate_resize(size(px(width), px(height)));
         let offered = tree(cx);
         assert!(offered.contains(title.trim()) && offered.contains(id));
+        assert!(offered.contains(&format!("One task only · {id}")));
+        assert!(offered.contains("Revision 2"));
         assert!(offered.contains("Orchard · main · 0123456789"));
         assert!(offered.contains("Personal pays"));
         assert!(offered.contains("file counts"));
@@ -479,6 +546,62 @@ fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut Tes
         Request::Status,
         Request::Close,
     ]);
+}
+
+#[gpui::test]
+fn voice_names_the_latest_instruction_as_follow_ups_advance_a_grant(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let literal = format!("Keep the shortcuts{FOLLOW_UP_SEPARATOR}Literal example");
+    let source = format!("Check [Source src/find.rs:12 · orchard@{BASE}] on a narrow screen");
+    let messages: [&str; 4] = ["Fix the search box", &literal, &source, "Add tests"];
+    f.select_task(cx, "t1", followed_up(WITH_FOLLOW_UP, &messages[..1]));
+    f.publish(cx, followed_up(WITH_FOLLOW_UP, &messages[..2]));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    let offered = f.names_task(cx, "Keep the shortcuts", 2);
+    assert!(offered.contains("Allow this task for 1 hour"));
+    assert!(!offered.contains("Fix the search box") && !offered.contains("Literal example"));
+
+    // The grant was reviewed at revision 2. The sheet follows the task it allows.
+    f.access(cx, Request::Open(focused()));
+    f.publish(cx, followed_up(WITH_FOLLOW_UP, &messages[..3]));
+    let active = f.names_task(cx, &source, 3);
+    assert!(active.contains("Access active") && !active.contains("Revision 2"));
+    assert!(!active.contains("Keep the shortcuts"));
+
+    // Voice can continue the same task while the person has New work open.
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    f.names_task(cx, &source, 3);
+    f.publish(cx, followed_up(WITH_FOLLOW_UP, &messages));
+    let elsewhere = f.names_task(cx, "Add tests", 4);
+    assert!(elsewhere.contains("Access active") && !elsewhere.contains("Revision 3"));
+    f.calls(&[Request::Status, Request::Open(focused()), Request::Status]);
+}
+
+#[gpui::test]
+fn voice_splits_no_title_without_a_proven_follow_up(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let first = "Fix the search box";
+    let typed = format!("{first}{FOLLOW_UP_SEPARATOR}Literal example");
+    f.select_task(cx, "t1", with_task(1, "builder", false));
+    // A person can type the separator in a first request. A host without the
+    // capability gives no reason to read it as a new instruction.
+    for (capabilities, messages) in [
+        (WITH_FOLLOW_UP, &[typed.as_str()][..]),
+        (WITHOUT_FOLLOW_UP, &[first, "Literal example"][..]),
+    ] {
+        f.publish(cx, followed_up(capabilities, messages));
+        f.page.update_in(cx, |p, w, cx| {
+            p.show(None, w, cx);
+            p.show_chatgpt(w, cx);
+        });
+        let shown = f.names_task(cx, first, messages.len() as u64);
+        assert!(shown.contains("Allow this task for 1 hour"));
+        assert!(!shown.contains("Literal example"));
+    }
+    f.calls(&[Request::Status, Request::Status]);
 }
 
 #[cfg(debug_assertions)]
@@ -643,6 +766,8 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     assert!(!shown.contains("Open ChatGPT"));
     click(cx, "chatgpt-allow");
     let active = tree(cx);
+    // Repository access has no single task to put a revision on.
+    assert!(!shown.contains("Revision") && !active.contains("Revision"));
     assert!(active.contains("min left") && active.contains("Disconnect"));
     assert!(active.contains("same chat") && !active.contains("file counts"));
     assert!(active.contains("fresh local chat") && active.contains("unsent status draft"));
@@ -679,6 +804,7 @@ fn checks_only_change_on_inspection_and_end_with_the_grant(cx: &mut TestAppConte
     let allowed = tree(cx);
     assert!(allowed.contains("Access active") && allowed.contains("Status check unconfirmed"));
     assert!(!allowed.contains("No status check") && !allowed.contains("handled a status check"));
+    just_opened(&allowed);
 
     click(cx, "chatgpt-refresh");
     let unchecked = tree(cx);
@@ -694,6 +820,9 @@ fn checks_only_change_on_inspection_and_end_with_the_grant(cx: &mut TestAppConte
     assert!(checked.contains("past activity") && checked.contains("whether a reply arrived"));
     assert!(checked.contains("repository and task") && checked.contains("Disconnect"));
     assert!(!checked.contains("No status check") && !checked.contains("unconfirmed"));
+    for inspected in [&unchecked, &checked] {
+        assert!(!inspected.contains("Older hosts") && !says_refresh(inspected));
+    }
     assert_eq!(f.port.borrow().launches.get(), 0);
     click(cx, "chatgpt-disconnect");
     let closed = tree(cx);
@@ -702,6 +831,7 @@ fn checks_only_change_on_inspection_and_end_with_the_grant(cx: &mut TestAppConte
 
     click(cx, "chatgpt-allow");
     assert!(tree(cx).contains("Status check unconfirmed"));
+    just_opened(&tree(cx));
     click(cx, "chatgpt-refresh");
     assert!(tree(cx).contains("No status check at last refresh"));
     f.calls(&[
@@ -748,6 +878,65 @@ fn reopening_inspects_again_and_older_hosts_never_imply_no_check(cx: &mut TestAp
         Request::Status,
         Request::Status,
     ]);
+}
+
+#[gpui::test]
+fn a_new_grant_never_inherits_an_older_host_result(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    for _ in 0..2 {
+        just_opened(&f.access(cx, Request::Open(focused())));
+        f.port.borrow().checked.set(None);
+        older_host(&f.access(cx, Request::Status));
+        assert!(f.access(cx, Request::Close).contains("Access off"));
+    }
+    f.calls(&[
+        Request::Status,
+        Request::Open(focused()),
+        Request::Status,
+        Request::Close,
+        Request::Open(focused()),
+        Request::Status,
+        Request::Close,
+    ]);
+}
+
+#[gpui::test]
+fn entry_and_return_can_each_reveal_an_older_host(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(focused()));
+    f.port.borrow().checked.set(None);
+    f.show_task_voice(cx);
+    older_host(&tree(cx));
+
+    f.access(cx, Request::Close);
+    just_opened(&f.access(cx, Request::Open(focused())));
+    f.port.borrow().checked.set(None);
+    f.page
+        .update_in(cx, |p, w, cx| p.refresh_chatgpt_on_return(w, cx));
+    older_host(&tree(cx));
+    f.calls(&[
+        Request::Status,
+        Request::Close,
+        Request::Open(focused()),
+        Request::Status,
+    ]);
+}
+
+#[gpui::test]
+fn a_new_grant_keeps_its_next_step_until_the_return_answers(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    f.access(cx, Request::Open(focused()));
+    let hold = f.hold_return(cx);
+    just_opened(&tree(cx));
+    hold.release();
+    let checked = tree(cx);
+    assert!(checked.contains("handled a status check") && !checked.contains("unconfirmed"));
+    assert!(!checked.contains("Older hosts") && !says_refresh(&checked));
+    f.calls(&[Request::Status, Request::Open(focused()), Request::Status]);
 }
 
 #[cfg(debug_assertions)]
@@ -805,6 +994,7 @@ fn disconnect_preempts_a_return_even_if_the_same_target_is_allowed_again(cx: &mu
     assert!(
         shown.contains("Status check unconfirmed") && !shown.contains("handled a status check")
     );
+    just_opened(&shown);
     f.calls(&[
         Request::Status,
         Request::Status,

@@ -94,6 +94,7 @@ pub(super) struct Panel {
     epoch: Option<String>,
     choice: Option<Choice>,
     grant_route: Option<Route>,
+    grant_inspected: bool,
     inspection: Option<Inspection>,
     copied: bool,
     opening: Option<gpui::Task<()>>,
@@ -156,6 +157,7 @@ impl Panel {
     fn replace(&mut self, state: State) {
         self.state = state;
         self.grant_route = None;
+        self.grant_inspected = false;
         self.copied = false;
         self.timer = None;
         self.reset_open();
@@ -175,6 +177,7 @@ impl Panel {
             && current.expires == inspected.expires
         {
             current.status_checked = inspected.status_checked;
+            self.grant_inspected = true;
         } else {
             self.replace(State::Unknown);
         }
@@ -366,6 +369,7 @@ impl<P: Port> WorkingPage<P> {
                 if let Some(grant) = page.chatgpt.grant() {
                     let expires = grant.expires;
                     page.chatgpt.grant_route = live.model().route(&grant.target.route).cloned();
+                    page.chatgpt.grant_inspected = !changing;
                     page.chatgpt.timer = Some(cx.spawn(async move |page, cx| {
                         while let Some((_, delay)) = countdown(expires, SystemTime::now()) {
                             cx.background_executor().timer(delay).await;
@@ -528,7 +532,11 @@ impl<P: Port> WorkingPage<P> {
             ),
             None => (
                 "Status check unconfirmed",
-                "Older hosts can’t report status checks.",
+                if self.chatgpt.grant_inspected {
+                    "Older hosts can’t report status checks."
+                } else {
+                    "After the reply, return here or choose Refresh."
+                },
             ),
         };
         let receipt = row()
@@ -674,10 +682,8 @@ impl<P: Port> WorkingPage<P> {
                 .as_ref()
                 .and_then(|focus| model.task(&focus.task));
             let applied = focused_task.is_some_and(|task| task.phase == Phase::Applied);
-            let task = target.focus.as_ref().map(|focus| {
-                let title = focused_task
-                    .and_then(|task| task.text.lines().map(str::trim).find(|s| !s.is_empty()))
-                    .unwrap_or("Untitled task");
+            let task = focused_task.map(|task| {
+                let title = self.workspace.task_title(task, model);
                 let shown =
                     crate::files::compact_references(title).unwrap_or_else(|| title.to_owned());
                 column()
@@ -694,7 +700,10 @@ impl<P: Port> WorkingPage<P> {
                             .font_weight(FontWeight::MEDIUM)
                             .child(shown),
                     )
-                    .child(note(format!("One task only · {}", focus.task)))
+                    .child(note(format!(
+                        "Revision {} · One task only · {}",
+                        task.revision, task.id
+                    )))
             });
             access = access.child(
                 column()
