@@ -2,7 +2,8 @@
  * Temporary access for one ChatGPT voice conversation. A person opens it for one repository, one commit and
  * one model. It ends after an hour, on request, with this host, or as soon as one of the three changes.
  * The person can put one task there in focus. Then no other task is in reach and none can be started. Access
- * follows that task through later revisions and ends when the task moves to another model.
+ * follows that task through later revisions and ends when the task moves to another model. Only a focus lets
+ * ChatGPT suggest a view of the task, which changes nothing until the person uses it.
  *
  *   const voice = await openVoice({ control, socket, now, monitor, refresh, problem, frame, view })
  *   workspace.onCommit(voice.check)
@@ -271,7 +272,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     const tasks = tasksIn(scope)
     const attachment = openAttachment({
       grant: {
-        id, caller: VOICE_ACTOR, repo: repository, base, route: model, expiresAt,
+        id, caller: VOICE_ACTOR, repo: repository, base, route: model, expiresAt, focus: focus?.task,
         may: focus === undefined ? MAY : MAY_IN_FOCUS
       },
       client: {

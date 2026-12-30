@@ -1099,3 +1099,180 @@ fn a_choice_of_a_model_outlives_its_status() {
         assert!(!chosen.is_choice(&read(json!({ field: other }))), "{field}");
     }
 }
+
+fn personal(door: Door, state: CapabilityState) -> Model {
+    let mut model = Model::default();
+    let hello = HostFrame::Welcome {
+        proto: Proto,
+        epoch: "e1".into(),
+        door,
+        capabilities: vec![Capability {
+            id: "task.layout".into(),
+            state,
+        }],
+    };
+    send(&mut model, hello).unwrap();
+    let rows = vec![task("t1", 5, json!({})), task("t2", 7, json!({}))];
+    assert_eq!(send(&mut model, snapshot("c1", 0, 1, rows)), acked("c1"));
+    model
+}
+
+fn layout() -> Row {
+    row(
+        "layouts",
+        "t1",
+        3,
+        object(json!({
+            "id": "t1", "rev": 3, "blocks": "activity,runs", "previous": "",
+            "suggestion": "proofs,changes,branch,request,evidence,runs,activity"
+        })),
+    )
+}
+
+fn save_view(version: u64, blocks: &str) -> Command<'_> {
+    Command::Layout {
+        expect: bound(1),
+        version,
+        blocks,
+    }
+}
+
+#[test]
+fn a_view_uses_two_versions_and_never_changes_the_task() {
+    use studio_model::LayoutBlock::*;
+    assert_eq!(
+        studio_model::LayoutBlock::parse(""),
+        Some(vec![Proofs, Changes, Evidence, Runs, Request])
+    );
+    let mut model = personal(Door::Person, CapabilityState::Proven);
+    let task_before = model.task("t1").unwrap().clone();
+    assert!(model.supports_layout());
+    assert_eq!(model.layout("t1"), None);
+    assert_eq!(
+        sent(&model, save_view(0, "proofs,changes")),
+        Ok(json!({
+            "t": "submit", "req": "r1", "tag": "task.layout",
+            "expect": { "task": "t1", "revision": 1 },
+            "payload": { "version": 0, "blocks": "proofs,changes" }
+        }))
+    );
+    assert_eq!(
+        send(&mut model, delta("c1", "c2", vec![put(layout())])),
+        acked("c2")
+    );
+    assert_eq!(model.task("t1"), Some(&task_before));
+    assert_eq!(model.layout("t2"), None);
+    let view = model.layout("t1").unwrap();
+    assert_eq!(
+        serde_json::to_value(view).unwrap(),
+        Value::Object(layout().row)
+    );
+    assert_eq!(
+        sent(&model, save_view(0, "request")),
+        Err(Rejection::Changed)
+    );
+    assert_eq!(
+        sent(&model, save_view(3, "")).unwrap()["payload"],
+        json!({"version": 3, "blocks": ""})
+    );
+    let next = task("t1", 6, json!({"revision":2, "updated":2}));
+    assert_eq!(
+        send(&mut model, delta("c2", "c3", vec![put(next)])),
+        acked("c3")
+    );
+    assert_eq!(model.layout("t1").unwrap().rev, 3);
+    assert_eq!(
+        sent(&model, save_view(3, "branch")),
+        Err(Rejection::Changed)
+    );
+    model.disconnect();
+    assert!(!model.supports_layout());
+    assert_eq!(
+        sent(&model, save_view(3, "request")),
+        Err(Rejection::NotLive)
+    );
+}
+
+#[test]
+fn layouts_require_a_person_and_proof_independent_of_installed_apps() {
+    let delegated = personal(Door::Frame, CapabilityState::Proven);
+    assert!(!delegated.supports_layout());
+    assert_eq!(
+        sent(&delegated, save_view(0, "runs")),
+        Err(Rejection::PersonOnly)
+    );
+    for model in [
+        live(Door::Person),
+        personal(Door::Person, CapabilityState::Configured),
+    ] {
+        assert!(!model.supports_layout());
+        assert_eq!(
+            sent(&model, save_view(0, "runs")),
+            Err(Rejection::LayoutUnavailable)
+        );
+    }
+}
+
+#[test]
+fn unreadable_layout_rows_never_partially_apply() {
+    let mut invalid = Vec::new();
+    for key in ["id", "rev", "blocks", "previous", "suggestion"] {
+        let mut row = layout();
+        row.row.remove(key);
+        invalid.push(row);
+    }
+    for change in [
+        json!({"id":"t2"}),
+        json!({"rev":4}),
+        json!({"blocks":null}),
+        json!({"previous":"request,request"}),
+        json!({"suggestion":""}),
+        json!({"suggestion":"text"}),
+        json!({"extra":"field"}),
+    ] {
+        let mut row = layout();
+        row.row.extend(object(change));
+        invalid.push(row);
+    }
+    let mut zero = layout();
+    zero.rev = 0;
+    zero.row.insert("rev".into(), 0.into());
+    invalid.push(zero);
+    let mut model = personal(Door::Person, CapabilityState::Proven);
+    for bad in [
+        "proofs,",
+        " proofs",
+        "Proofs",
+        "runs, runs",
+        "activity,runs,activity",
+        "text",
+        "branch\n",
+        "<b>",
+    ] {
+        assert_eq!(
+            sent(&model, save_view(0, bad)),
+            Err(Rejection::InvalidLayout)
+        );
+        let mut row = layout();
+        row.row.insert("blocks".into(), bad.into());
+        invalid.push(row);
+    }
+    for row in invalid {
+        assert_eq!(
+            send(&mut model, snapshot("c2", 0, 1, vec![row])),
+            Err(Fault::Row("layouts"))
+        );
+        assert_eq!(model.task("t1").unwrap().rev, 5);
+        assert_eq!(cursor(&model), Some("c1"));
+    }
+    let valid = vec![task("t1", 5, json!({})), layout()];
+    assert_eq!(send(&mut model, snapshot("c2", 0, 1, valid)), acked("c2"));
+    let mut deleted = put(layout());
+    deleted.row = None;
+    assert_eq!(
+        send(&mut model, delta("c2", "c3", vec![gone("t1"), deleted])),
+        Err(Fault::Row("layouts"))
+    );
+    assert_eq!(model.layout("t1").unwrap().rev, 3);
+    assert_eq!(model.task("t1").unwrap().rev, 5);
+}

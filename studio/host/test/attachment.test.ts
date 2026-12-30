@@ -10,7 +10,7 @@ import { openStudio } from "../src/app.ts";
 import {
   type AttachmentOptions, type End, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, PERMISSIONS, scopedTasks,
 } from "../src/attachment.ts";
-import { AUTO_BRANCH, type SubmitFrame } from "../src/catalog.ts";
+import { AUTO_BRANCH, type Reply, type SubmitFrame } from "../src/catalog.ts";
 import { type Candidate, type Phase, type Plan, type Proof, type Task, type TaskRow, taskRow } from "../src/domain.ts";
 import { MERGE_MARKERS } from "../src/enact.ts";
 import { StateStore } from "../src/store.ts";
@@ -1594,7 +1594,7 @@ test("only the approved tools exist", async () => {
   }
   for (const name of [
     "task__text", "task__start", "task__revise", "task__followup", "task__queue", "task__unqueue", "task__stop",
-    "task__recheck", "task__propose",
+    "task__recheck", "task__propose", "task__suggest_view",
   ]) {
     expect(await reader.code(toolCall(5, name, { key: "start-0001", text: "Not allowed" }))).toBe(-32602);
   }
@@ -1654,9 +1654,187 @@ test("only the approved tools exist", async () => {
   expect(tools[2].description).toContain("same key");
   expect(await starter.call("task__start", { key: "start-0001", text: "Allowed" })).toMatchObject({ outcome: "accepted" });
 
-  for (const changes of [{ base: "main" }, { id: "" }, { caller: "two words" }, { expiresAt: Number.NaN }]) {
+  for (const changes of [
+    { base: "main" }, { id: "" }, { caller: "two words" }, { expiresAt: Number.NaN }, { focus: "" }, { focus: "two words" },
+  ]) {
     expect(() => connect(app, changes)).toThrow("invalid_input");
   }
+});
+
+test("a view can be suggested only in a focus, which no permission and no setting stands for", async () => {
+  const app = await open();
+  const listed = async (link: Awaited<ReturnType<typeof attach>>): Promise<any[]> =>
+    (await link.send({ jsonrpc: "2.0", id: 4, method: "tools/list" }))?.result.tools;
+  const suggestion = { key: "suggest-01", task: "elsewhere@1", blocks: "proofs,changes" };
+
+  const everything = await attach(app, { may: [...PERMISSIONS] });
+  expect((await listed(everything)).map(({ name }) => name))
+    .toEqual(["status", "wait", ...PERMISSIONS].map((name) => `task__${name}`));
+  expect(await everything.code(toolCall(5, "task__suggest_view", suggestion))).toBe(-32602);
+
+  // Asked for by its name, it is refused by the grant and by the settings of an agent.
+  const may = JSON.parse('["suggest_view"]');
+  for (const focus of [undefined, "task-1"]) expect(() => connect(app, { may, focus })).toThrow("invalid_input");
+  const { project, root } = makeProject();
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const agent = { id: "voice", name: "Voice", repository: "orchard", model: "builder" };
+  expect(makeSettings(project, { agents: [{ ...agent, may: [...PERMISSIONS] }] }).agents).toHaveLength(1);
+  expect(() => makeSettings(project, { agents: [{ ...agent, may }] })).toThrow("settings.agents[0].may[0] must be one of");
+  expect(() => makeSettings(project, { agents: [{ ...agent, may: ["start"], focus: "task-1" }] }))
+    .toThrow("settings.agents[0].focus is not a known setting");
+
+  // A focus brings this one tool and nothing else.
+  const focused = await attach(app, { may: [], focus: "task-1" });
+  const [status, wait, suggest, ...rest] = await listed(focused);
+  expect([status.name, wait.name, rest]).toEqual(["task__status", "task__wait", []]);
+  expect(suggest).toMatchObject({
+    name: "task__suggest_view", annotations: { readOnlyHint: false },
+    inputSchema: { required: ["key", "task", "blocks"], additionalProperties: false },
+  });
+  // A model has only this text to keep a wish about the screen away from the work.
+  for (const rule of [
+    "It never touches the work", "do not send such a wish with task__followup", "the person sees proofs as Checks",
+    "changes,proofs,evidence,runs,request", "You cannot read a view that the person saved", "choose Use view or Dismiss",
+    "Nothing on the screen has moved", "do not repeat the call before the person has made it", "with the same key",
+  ]) expect(suggest.description).toContain(rule);
+  expect(await focused.call("task__suggest_view", suggestion))
+    .toMatchObject({ code: "not_found", operation: "suggest_view", outcome: "refused" });
+});
+
+test("a suggestion sends only its blocks, about the task in focus exactly as the harness saw it", async () => {
+  const app = await open();
+  const scope = { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH };
+  await app.person("inside", "task.start", scope);
+  const id = app.tasks()[0]?.id ?? "";
+  // It shares the repository, base and route, so only the focus keeps it out of reach.
+  await app.person("beside", "task.start", scope);
+  const beside = app.tasks().find((task) => task.id !== id)?.id ?? "";
+  const before = app.tasks();
+
+  const accept = ({ req }: SubmitFrame): Reply => ({ t: "accepted", req, run: id, seq: 1 });
+  let respond = accept;
+  const sent: SubmitFrame[] = [];
+  const faults: string[] = [];
+  const link = await attach(app, { may: [], focus: id }, {
+    client: {
+      submit: async (frame) => {
+        sent.push(frame);
+        return respond(frame);
+      },
+    },
+    onFault: (where) => faults.push(where),
+  });
+  const task = `${id}@1`;
+  const suggest = (args: object) => link.call("task__suggest_view", args);
+  const change = { key: "suggest-01", task, blocks: "proofs,changes" };
+  expect(await link.call("task__status")).toMatchObject({ next: null, tasks: [{ task }] });
+  expect(await link.call("task__status", { task: `${beside}@1` })).toMatchObject({ code: "not_found" });
+
+  const all = "activity,evidence,changes,proofs,runs,branch,request";
+  const { blocks: _blocks, ...incomplete } = change;
+  const broken: ReadonlyArray<readonly [args: object, code: string]> = [
+    ...[
+      "", " ", ",", "proofs,", ",proofs", "proofs,,changes", "proofs, changes", "proofs changes", "proofs;changes", "proofs\n",
+      "Proofs", "checks", "text", "length", "constructor", "proofs,proofs", `${all},request`, "<b>proofs</b>",
+    ].map((blocks) => [{ ...change, blocks }, "invalid_payload"] as const),
+    [{ ...change, blocks: ["proofs"] }, "invalid_payload"],
+    [incomplete, "invalid_payload"],
+    [{ ...change, version: "1" }, "invalid_payload"],
+    [{ ...change, text: "Put checks first" }, "invalid_payload"],
+    [{ ...change, key: "short" }, "invalid_payload"],
+    [{ ...change, task: id }, "not_found"],
+    [{ ...change, task: `${beside}@1` }, "not_found"],
+    [{ ...change, task: "elsewhere@1" }, "not_found"],
+  ];
+  for (const [args, code] of broken) {
+    expect([args, await suggest(args)]).toMatchObject([args, { code, operation: "suggest_view", outcome: "refused" }]);
+  }
+  expect(sent).toEqual([]);
+
+  // The answer keeps the name of the task, and a repeat is the same request, so the host can give its first answer.
+  for (const args of [change, change, { ...change, key: "suggest-02", blocks: all }]) {
+    expect(await suggest(args)).toEqual({ outcome: "accepted", task });
+  }
+  const frame = (blocks: string): Omit<SubmitFrame, "req"> =>
+    ({ t: "submit", tag: "task.suggest", payload: { blocks }, expect: { task: id, revision: 1 } });
+  expect(sent.map(({ req, ...rest }) => rest)).toEqual([frame(change.blocks), frame(change.blocks), frame(all)]);
+  const [first = "", repeated, other] = sent.map(({ req }) => req);
+  expect(first).toMatch(/^mcp-[0-9a-f]{64}$/);
+  expect(repeated).toBe(first);
+  expect(other).not.toBe(first);
+
+  // The words for `busy` must not send a model to stop the work. Everything else is said as the host says it.
+  const detail = "What the host says.";
+  for (const [code, outcome] of [
+    ["busy", "refused"], ["stale_subject", "refused"], ["identity_conflict", "refused"], ["forbidden", "refused"],
+    ["unavailable", "unknown"], ["reply_expired", "accepted"],
+  ] as const) {
+    respond = ({ req }) => ({ t: "refused", req, code, detail });
+    const answer = await suggest(change);
+    expect(answer).toMatchObject({ code, operation: "suggest_view", outcome });
+    if (code === "busy") expect(answer.detail).toContain("choose Use view or Dismiss");
+    else expect(answer.detail).toBe(detail);
+  }
+  respond = () => {
+    throw new Error("lost at /private/place");
+  };
+  const lost = await suggest(change);
+  expect(lost).toMatchObject({ code: "unavailable", operation: "suggest_view", outcome: "unknown" });
+  expect(JSON.stringify(lost)).not.toContain("private");
+  expect(faults).toEqual(["attachment/submit"]);
+  expect(app.tasks()).toEqual(before);
+  expect(app.flows).toEqual([]);
+
+  // The person changes the task. The old name still says revision 1, so the host can refuse it.
+  await app.person("change", "task.revise", { text: "Newer words", route: "opus" }, { task: id, revision: 1 });
+  respond = accept;
+  sent.length = 0;
+  await suggest({ ...change, key: "suggest-03" });
+  await suggest({ ...change, key: "suggest-04", task: `${id}@2` });
+  expect(sent.map(({ expect: seen }) => seen)).toEqual([{ task: id, revision: 1 }, { task: id, revision: 2 }]);
+
+  // Once the task has moved to another route, nothing is sent about it any more.
+  await app.person("move", "task.revise", { text: "Elsewhere", route: "other" }, { task: id, revision: 2 });
+  expect(await suggest({ ...change, key: "suggest-05", task: `${id}@3` })).toMatchObject({ code: "not_found" });
+  expect(sent).toHaveLength(2);
+});
+
+test("a suggestion is answered during a wait and touches neither the wait nor the work", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const before = app.tasks();
+  const id = before[0]?.id ?? "";
+  const task = `${id}@1`;
+  const real = app.frame(FRAME, GRANT.id);
+  const tags: string[] = [];
+  const link = connect(app, { may: ["stop"], focus: id }, {
+    waitMs: ENDLESS,
+    client: {
+      submit: async (frame) => {
+        tags.push(frame.tag);
+        return frame.tag === "task.suggest" ? { t: "accepted", req: frame.req, run: id, seq: 1 } : real.submit(frame);
+      },
+    },
+  });
+  const { answer, order, say } = await dial(link);
+  say(
+    toolCall(2, "task__wait", { task }),
+    toolCall(3, "task__suggest_view", { key: "suggest-01", task, blocks: "changes,proofs" }),
+    toolCall(4, "task__status", { task }),
+  );
+  expect(await answer(4)).toMatchObject({ tasks: [{ task, phase: "working" }] });
+  expect(await answer(3)).toEqual({ outcome: "accepted", task });
+  expect(order()).toEqual([1, 3, 4]);
+  expect(app.tasks()).toEqual(before);
+  expect(app.flows).toEqual(["attempt"]);
+
+  // The wait is still open and ends for its own reason.
+  say(toolCall(5, "task__stop", { key: "stop-0001", task }));
+  expect(await answer(5)).toEqual({ outcome: "accepted", task });
+  expect(await answer(2)).toMatchObject({ tasks: [{ task, phase: "stopped" }] });
+  expect(tags).toEqual(["task.suggest", "task.stop"]);
 });
 
 test("expiry and revocation end access and leave accepted work alone", async () => {

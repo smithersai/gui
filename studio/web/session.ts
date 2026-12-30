@@ -49,6 +49,7 @@ const PAIRING = "studio.pairing.v1";
 const HISTORY = "task.history";
 const FOLLOWUP = "task.followup";
 const QUEUE = "task.queue";
+const LAYOUT = "task.layout";
 /** A host with at least one installed view lists this capability as proven. No other host is asked. */
 const APPS = "studio.apps";
 /** The live parts of a task that an installed view can name. This page draws or opens each itself. */
@@ -70,11 +71,16 @@ export type AppBlock =
   | Readonly<{ kind: (typeof SECTIONS)[number] }>;
 /** A personal view installed on the host. It is data, so show its title and texts as literal text. */
 export type AppView = Readonly<{ id: string; title: string; blocks: readonly AppBlock[] }>;
+export type LayoutRow = Readonly<{
+  id: string; rev: number; blocks: string; previous: string | null; suggestion: string | null;
+}>;
 export type View = Readonly<{
   status: Status; notice: string | null; repos: readonly RepoRow[]; routes: readonly RouteRow[];
   tasks: readonly TaskRow[]; voice: VoiceView;
   /** True only while a person is online with a host that has installed views. Show no way to them otherwise. */
   apps?: boolean;
+  /** Absent unless a person is online and the host proves task.layout. No row means the built-in view. */
+  layouts?: readonly LayoutRow[];
   /** Appending a turn is independent of the older, full replacement command. */
   followup?: boolean;
   /** One capability for both adding and removing a deferred follow-up. */
@@ -286,6 +292,24 @@ const isRepo = (row: object): row is RepoRow => exact(row, REPO);
 const isRoute = (row: object): row is RouteRow => exact(row, ROUTE);
 const readRepo = (row: JsonObject): RepoRow | null => (isRepo(row) ? row : null);
 const readRoute = (row: JsonObject): RouteRow | null => (isRoute(row) ? row : null);
+
+/** No normalization. Only an explicit reset can name the built-in view with an empty string. */
+function layoutBlocks(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > SECTIONS.join().length) return false;
+  if (value === "") return true;
+  const names = value.split(",");
+  return names.length <= SECTIONS.length && new Set(names).size === names.length &&
+    names.every((name) => SECTIONS.some((section) => name === section));
+}
+
+function readLayout(row: JsonObject, version: number): LayoutRow | null {
+  const { id, rev, blocks, previous, suggestion } = row;
+  if (Object.keys(row).length !== 5 || typeof id !== "string" || rev !== version || rev < 1 ||
+      !layoutBlocks(blocks) || (previous !== null && !layoutBlocks(previous)) ||
+      (suggestion !== null && (!layoutBlocks(suggestion) || suggestion === ""))) return null;
+  return { id, rev, blocks, previous, suggestion };
+}
+
 /** Rebuilds the derived fields, so a row that contradicts the shared rules is refused. */
 function readTask(row: JsonObject, rev: number): TaskRow | null {
   const { phase, evidence, blocked, workersUpdated, ...stored } = row;
@@ -313,9 +337,10 @@ class Table<T extends object> {
   stage(changes: readonly Change[], fresh: boolean): () => void {
     const staged = new Map<string, Entry<T> | null>();
     let size = fresh ? 0 : this.#held.size;
-    for (const { id, rev, row } of changes) {
+    for (const { table, id, rev, row } of changes) {
       if (staged.has(id)) throw damaged();
       if (row === null) {
+        if (table === "layouts") throw damaged();
         staged.set(id, null);
         continue;
       }
@@ -323,6 +348,7 @@ class Table<T extends object> {
       if (!fresh && held !== undefined && rev < held.rev) throw damaged();
       if ((fresh || held === undefined) && ++size > LIMITS.rows) throw tooLarge();
       const same = held !== undefined && held.rev === rev && canonical(held.row) === canonical(row);
+      if (!fresh && table === "layouts" && held?.rev === rev && !same) throw damaged();
       const next = same ? held.row : this.#read(row, rev);
       if (next === null || row.id !== id) throw damaged();
       staged.set(id, { rev, row: same ? next : freeze(next) });
@@ -501,6 +527,7 @@ type Link = {
   followup: boolean;
   queue: boolean;
   apps: boolean;
+  layout: boolean;
   cursor: string | null;
   acked: string | null;
   parts: Parts | null;
@@ -515,7 +542,9 @@ export class Session {
   readonly #client = crypto.randomUUID();
   readonly #drafts: Drafts;
   readonly #listeners = new Set<(view: View) => void>();
-  readonly #tables = { repo: new Table(readRepo), route: new Table(readRoute), task: new Table(readTask) };
+  readonly #tables = {
+    repo: new Table(readRepo), route: new Table(readRoute), task: new Table(readTask), layouts: new Table(readLayout),
+  };
   #view: View;
   #status: Status = "unpaired";
   #notice: string | null = null;
@@ -571,12 +600,13 @@ export class Session {
   }
 
   #compose(): View {
-    const { repo, route, task } = this.#tables;
+    const { repo, route, task, layouts } = this.#tables;
     const notice = [this.#notice, this.#drafts.notice].filter((part) => part !== null).join(" ");
     return Object.freeze({
       status: this.#status, notice: notice === "" ? null : notice,
       repos: repo.rows, routes: route.rows, tasks: task.rows, voice: this.#deps.voice.view,
       apps: this.#status === "online" && this.#link?.door === "person" && this.#link.apps,
+      ...(this.#status === "online" && this.#link?.layout ? { layouts: layouts.rows } : {}),
       followup: this.#status === "online" && this.#link?.door === "person" && this.#link.followup,
       queue: this.#status === "online" && this.#link?.door === "person" && this.#link.queue,
     });
@@ -664,7 +694,7 @@ export class Session {
       return done;
     }
     const link: Link = {
-      socket, epoch: null, door: null, history: false, apps: false, followup: false, queue: false,
+      socket, epoch: null, door: null, history: false, apps: false, followup: false, queue: false, layout: false,
       cursor: null, acked: null, parts: null,
       pending: new Map(), cancel: () => {},
     };
@@ -738,6 +768,7 @@ export class Session {
         link.followup = proven(FOLLOWUP);
         link.queue = proven(QUEUE);
         link.apps = proven(APPS);
+        link.layout = link.door === "person" && proven(LAYOUT);
         return;
       }
       if (frame.t !== "refused" || frame.req !== HELLO_REQUEST) throw damaged();
@@ -784,7 +815,7 @@ export class Session {
   /** Validates everything, installs it, shows it, and only then acknowledges the cursor. */
   #install(link: Link, cursor: string, changes: readonly Change[], fresh: boolean): void {
     const commits = Object.entries(this.#tables).map(([name, table]) =>
-      table.stage(changes.filter((change) => change.table === name), fresh));
+      table.stage(name === "layouts" && !link.layout ? [] : changes.filter((change) => change.table === name), fresh));
     for (const commit of commits) commit();
     link.cursor = cursor;
     if (this.#status !== "online") {
@@ -849,6 +880,8 @@ export class Session {
   }
 
   async #submit(tag: string, payload: Json, expect?: Subject): Promise<Accepted> {
+    if (tag === LAYOUT) return this.#saveLayout(payload, expect);
+    if (tag === "task.suggest") throw invalid(); // Only the focused voice frame may suggest a view.
     const command = readCommand(tag, payload, expect);
     if (command === null) throw invalid();
     // Stop may use an old page, because a race must not keep work alive.
@@ -857,6 +890,22 @@ export class Session {
     if (objection !== null) throw objection;
     const frame = { t: "submit" as const, req: crypto.randomUUID(), tag, payload };
     return this.#effect(expect === undefined ? frame : { ...frame, expect }, expect?.task ?? null);
+  }
+
+  /** Layout changes do not start work or consume a turn, even with a follow-up queued. */
+  async #saveLayout(payload: Json, expect?: Subject): Promise<Accepted> {
+    const link = this.#link;
+    if (link === null || this.#status !== "online") throw offline();
+    if (link.door !== "person") throw new StudioError("forbidden", "Only a person can save a task view.");
+    if (!link.layout) throw new StudioError("unknown_tag", "This host does not support task views.");
+    if (!expect || typeof expect.task !== "string" || !count(expect.revision) || expect.revision === 0 ||
+        Object.keys(expect).length !== 2 || !payload || typeof payload !== "object" || Array.isArray(payload) ||
+        Object.keys(payload).length !== 2 || !count(payload.version) || !layoutBlocks(payload.blocks)) throw invalid();
+    const task = this.#tables.task.rows.find(({ id }) => id === expect.task);
+    const layout = this.#tables.layouts.rows.find(({ id }) => id === expect.task);
+    if (link.parts !== null || link.cursor === null || link.acked !== link.cursor ||
+        task?.revision !== expect.revision || (layout?.rev ?? 0) !== payload.version) throw changed();
+    return this.#effect({ t: "submit", req: crypto.randomUUID(), tag: LAYOUT, payload, expect }, expect.task);
   }
 
   /** Checks the command against the rows on screen. The host still decides. */

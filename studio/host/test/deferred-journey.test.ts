@@ -822,8 +822,36 @@ test("ChatGPT voice lines up turn after turn, hangs up, and each one starts once
   await askVoice(f.home, "focus", "orchard", "builder", f.base, id, "4")
   const focused = await attachMcp(join(f.home, "run", VOICE_SOCKET))
   const tools = await focused.tools()
-  expect(tools).toEqual(expect.arrayContaining(["task__followup", "task__queue", "task__unqueue"]))
+  expect(tools).toEqual(expect.arrayContaining(["task__followup", "task__queue", "task__suggest_view", "task__unqueue"]))
   expect(tools).not.toContain("task__start")
+
+  // It can also suggest a view of that task. The suggestion waits, and nothing that the person sees moves.
+  const calls = (): number[] => ["builder", "second"].map((name) => f.model(name).prompts.length)
+  const called = calls()
+  const blocks = "proofs,changes,activity"
+  const view = { key: "voice-key-9", task: `${id}@4`, blocks }
+  expect(page.row("layouts", id)).toBeUndefined()
+  const suggested = await focused.tool("task__suggest_view", view)
+  expect(suggested).toEqual({ outcome: "accepted", task: `${id}@4` })
+  await page.until(() => page.row("layouts", id) !== undefined)
+  expect(page.row("layouts", id)).toEqual({ id, rev: 1, blocks: "", previous: null, suggestion: blocks })
+  expect(await focused.tool("task__suggest_view", view)).toEqual(suggested)
+  expect(await focused.tool("task__suggest_view", { ...view, key: "voice-key-10", blocks: "runs" }))
+    .toMatchObject({ code: "busy", outcome: "refused" })
+
+  // Only the person's own save uses it. Version 1 still fits, so neither the repeat nor the refusal counted.
+  expect(await page.ask(say("layout", id, 4, { version: 1, blocks }))).toMatchObject({ t: "accepted", run: id })
+  await page.until(() => page.row("layouts", id)?.rev === 2)
+  const used = { id, rev: 2, blocks, previous: "", suggestion: null }
+  expect(page.row("layouts", id)).toEqual(used)
+  // A late repeat gets its first answer and does not bring the suggestion back.
+  expect(await focused.tool("task__suggest_view", view)).toEqual(suggested)
+  await studio.idle()
+  expect(page.row("layouts", id)).toEqual(used)
+  // The same revision, text and candidate digest, and no model was asked again.
+  expect(page.task(id)).toEqual(task)
+  expect(calls()).toEqual(called)
+  expect(focused.heard()).not.toContain(blocks)
   focused.close()
 })
 

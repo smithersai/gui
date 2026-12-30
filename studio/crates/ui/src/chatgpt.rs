@@ -485,6 +485,11 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "For up to one hour, local Codex tasks in ChatGPT can check status, start work, and follow up on or stop any matching task. Only you can approve a branch in Studio."
             }));
+            if target.focus.is_some() && model.supports_layout() {
+                access = access.child(note(
+                    "ChatGPT can suggest a view for this task. Only you can accept it in Studio.",
+                ));
+            }
             if model.supports_queue() {
                 access = access.child(note("ChatGPT can queue or remove a follow-up. Disconnecting leaves running and queued work in place."));
             } else {

@@ -1,0 +1,370 @@
+use super::*;
+use studio_wire::{Capability, CapabilityState};
+
+fn layout(version: u64, blocks: &str, previous: Option<&str>, suggestion: Option<&str>) -> Row {
+    Row {
+        id: "a".into(),
+        rev: version,
+        table: "layouts".into(),
+        row: [
+            ("id".into(), "a".into()),
+            ("rev".into(), version.into()),
+            ("blocks".into(), blocks.into()),
+            ("previous".into(), previous.into()),
+            ("suggestion".into(), suggestion.into()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+fn host(task: Row, view: Option<Row>) -> Model {
+    let hello = HostFrame::Welcome {
+        proto: Proto,
+        door: Door::Person,
+        epoch: "e1".into(),
+        capabilities: vec![Capability {
+            id: "task.layout".into(),
+            state: CapabilityState::Proven,
+        }],
+    };
+    let mut rows = vec![task, built_in_pair("b")];
+    rows.extend(view);
+    projection(hello, rows)
+}
+
+fn open(cx: &mut TestAppContext, view: Option<Row>) -> (Fixture, &mut VisualTestContext) {
+    let (f, cx) = Fixture::mount(cx, host(built_in_pair("a"), view));
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    assert!(cx.debug_bounds("my-view").is_none());
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    cx.run_until_parked();
+    (f, cx)
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.run_until_parked();
+    let button = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+}
+
+fn update(f: &Fixture, cx: &mut VisualTestContext, view: Row) {
+    f.port.borrow_mut().model = host(built_in_pair("a"), Some(view));
+    f.event(cx, Event::Updated);
+}
+
+fn sent(version: u64, blocks: &str) -> Action {
+    Action::Layout(
+        Subject {
+            task: "a".into(),
+            revision: 1,
+        },
+        version,
+        blocks.into(),
+    )
+}
+
+fn accepted(ticket: u64) -> Event<u64> {
+    Event::Accepted {
+        ticket,
+        task: "a".into(),
+    }
+}
+
+#[gpui::test]
+fn edit_preview_and_undo_preserve_selection_across_both_receipt_orders(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, None);
+    let draft = f.page.update_in(cx, |p, w, cx| {
+        assert!(
+            p.editor
+                .append(&p.editor.token(cx), " Keep my unsent edit.", w, cx)
+        );
+        p.changed(cx);
+        p.here.draft.clone()
+    });
+    click(cx, "my-view");
+    let tree = accessible(cx);
+    assert!(tree.contains("No new merge markers") && tree.contains("Model review passed"));
+    assert!(tree.contains("Unsent edits stay in your draft."));
+    assert!(tree.contains("Create branch") && !tree.contains("Undo"));
+    assert!(
+        cx.debug_bounds("layout-block-proofs").unwrap().top()
+            < cx.debug_bounds("layout-block-changes").unwrap().top()
+    );
+
+    // The reader heading is a keyboard entry point into editing.
+    press(cx, "tab");
+    cx.run_until_parked();
+    press(cx, "enter");
+    assert!(accessible(cx).contains("Live preview"));
+    click(cx, "layout-down-proofs");
+    assert!(
+        cx.debug_bounds("layout-block-proofs").unwrap().top()
+            > cx.debug_bounds("layout-block-changes").unwrap().top()
+    );
+    click(cx, "layout-remove-proofs");
+    assert!(cx.debug_bounds("layout-block-proofs").is_none());
+    click(cx, "layout-add-branch");
+    assert!(accessible(cx).contains("Target branch"));
+    click(cx, "layout-open-evidence");
+    assert!(cx.debug_bounds("layout-save").is_none());
+    press(cx, "escape");
+    assert!(accessible(cx).contains("Live preview"));
+    assert!(f.port.borrow().actions.is_empty());
+    click(cx, "layout-save");
+    let order = "changes,evidence,runs,request,branch";
+    assert_eq!(f.port.borrow().actions, [sent(0, order)]);
+    f.event(cx, accepted(101));
+    assert!(accessible(cx).contains("Saving view"));
+    update(&f, cx, layout(1, order, Some(""), None));
+    click(cx, "layout-undo");
+    assert_eq!(f.port.borrow().actions, [sent(0, order), sent(1, "")]);
+    update(&f, cx, layout(2, "", Some(order), None));
+    assert!(accessible(cx).contains("Saving view"));
+    f.event(cx, accepted(102));
+    assert!(cx.debug_bounds("layout-block-proofs").is_some());
+    assert!(cx.debug_bounds("layout-undo").is_some());
+    press(cx, "escape");
+    f.page.update_in(cx, |p, w, cx| {
+        assert!(p.editor.focused(w, cx));
+        assert_eq!(p.editor.text(cx), draft.text);
+        assert!(p.here.draft == draft);
+        assert!(!p.busy());
+    });
+}
+
+#[gpui::test]
+fn a_compact_voice_suggestion_requires_a_person_to_preview_and_choose(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, None);
+    cx.simulate_resize(gpui::size(px(390.), px(680.)));
+    update(&f, cx, layout(1, "request", None, Some("branch,runs")));
+    assert!(accessible(cx).contains("My view · Suggestion"));
+    let entry = cx.debug_bounds("my-view").unwrap();
+    assert!(entry.left() >= px(0.) && entry.right() <= px(390.));
+    f.page
+        .update_in(cx, |p, w, cx| assert!(p.editor.focused(w, cx)));
+    click(cx, "my-view");
+    assert!(accessible(cx).contains("ChatGPT suggested a view"));
+    assert!(cx.debug_bounds("layout-reset").is_none());
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    click(cx, "layout-preview");
+    let preview = accessible(cx);
+    assert!(preview.contains("ChatGPT suggestion · Preview") && preview.contains("Use view"));
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    assert!(cx.debug_bounds("layout-block-request").is_none());
+    for name in ["layout-use", "layout-dismiss", "layout-edit"] {
+        let b = cx.debug_bounds(name).unwrap();
+        assert!(b.left() >= px(0.) && b.right() <= px(390.));
+    }
+    assert!(f.port.borrow().actions.is_empty());
+    click(cx, "layout-use");
+    assert_eq!(f.port.borrow().actions, [sent(1, "branch,runs")]);
+    f.event(cx, accepted(101));
+    update(&f, cx, layout(2, "branch,runs", Some("request"), None));
+    update(
+        &f,
+        cx,
+        layout(3, "branch,runs", Some("request"), Some("activity")),
+    );
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    click(cx, "layout-preview");
+    click(cx, "layout-dismiss");
+    assert_eq!(
+        f.port.borrow().actions,
+        [sent(1, "branch,runs"), sent(3, "branch,runs")]
+    );
+    f.event(cx, accepted(102));
+    update(&f, cx, layout(4, "branch,runs", Some("request"), None));
+    assert!(cx.debug_bounds("layout-undo").is_some());
+}
+
+#[gpui::test]
+fn conflicts_keep_the_local_preview_and_coding_draft_until_reload(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, Some(layout(1, "runs", None, None)));
+    let draft = f.page.update_in(cx, |p, w, cx| {
+        assert!(
+            p.editor
+                .append(&p.editor.token(cx), " Keep this text.", w, cx)
+        );
+        p.changed(cx);
+        p.here.draft.clone()
+    });
+    click(cx, "my-view");
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    click(cx, "layout-save");
+    f.event(
+        cx,
+        Event::Refused {
+            ticket: 101,
+            detail: "The view changed.".into(),
+        },
+    );
+    assert!(accessible(cx).contains("The view changed."));
+    update(&f, cx, layout(2, "activity", Some("runs"), None));
+    assert!(accessible(cx).contains("Your preview is still here"));
+    assert!(cx.debug_bounds("layout-save").is_none());
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    click(cx, "layout-reload");
+    assert!(cx.debug_bounds("layout-block-activity").is_some());
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    click(cx, "layout-edit");
+    click(cx, "layout-add-proofs");
+    assert!(cx.debug_bounds("layout-block-proofs").is_some());
+    // Change the task before the next UI event. An old button cannot bind its
+    // pending action to a task revision that the person has never seen.
+    let mut changed = built_in_pair("a");
+    changed.row.insert("revision".into(), 2.into());
+    changed.row.insert("updated".into(), 2.into());
+    changed.row.get_mut("proofs").unwrap()[0]["verdict"] = "failed".into();
+    f.port.borrow_mut().model = host(changed, Some(layout(2, "activity", Some("runs"), None)));
+    click(cx, "layout-save");
+    f.event(cx, Event::Updated);
+    let conflict = accessible(cx);
+    assert!(conflict.contains("Your preview is still here") && conflict.contains("Failed"));
+    assert_eq!(f.port.borrow().actions, [sent(1, "runs,branch")]);
+    f.page.update(cx, |p, cx| {
+        assert_eq!(p.editor.text(cx), draft.text);
+        assert!(p.here.draft == draft);
+    });
+    click(cx, "layout-reload");
+    assert!(accessible(cx).contains("A required check or review failed."));
+}
+
+#[gpui::test]
+fn cancel_disconnect_and_task_changes_cannot_leak_a_preview(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, Some(layout(1, "activity", None, None)));
+    click(cx, "my-view");
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    click(cx, "layout-cancel");
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    click(cx, "layout-reset");
+    assert_eq!(f.port.borrow().actions, [sent(1, "")]);
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("b".into()), w, cx));
+    cx.run_until_parked();
+    click(cx, "my-view");
+    f.event(cx, accepted(101));
+    assert!(cx.debug_bounds("layout-block-proofs").is_some());
+    assert!(cx.debug_bounds("layout-block-activity").is_none());
+    f.port.borrow_mut().model.disconnect();
+    f.event(cx, Event::Updated);
+    assert!(cx.debug_bounds("my-view").is_none() && cx.debug_bounds("layout-edit").is_none());
+    f.port.borrow_mut().model = live(vec![built_in_pair("b")]);
+    f.event(cx, Event::Updated);
+    assert!(cx.debug_bounds("my-view").is_none());
+    assert_eq!(f.port.borrow().actions, [sent(1, "")]);
+}
+
+#[gpui::test]
+fn compact_reset_is_immediate_and_back_keeps_the_receipt(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, Some(layout(2, "runs", Some("activity"), None)));
+    cx.simulate_resize(gpui::size(px(390.), px(680.)));
+    click(cx, "my-view");
+    for name in ["layout-reset", "layout-undo", "layout-edit"] {
+        let b = cx.debug_bounds(name).unwrap();
+        assert!(b.left() >= px(0.) && b.right() <= px(390.));
+    }
+    click(cx, "layout-reset");
+    assert_eq!(f.port.borrow().actions, [sent(2, "")]);
+    press(cx, "escape");
+    assert!(accessible(cx).contains("My view · Saving"));
+    f.event(cx, accepted(101));
+    update(&f, cx, layout(3, "", Some("runs"), None));
+    assert!(!accessible(cx).contains("My view · Saving"));
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-reset").is_none());
+    assert!(cx.debug_bounds("layout-undo").is_some());
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    click(cx, "layout-save");
+    press(cx, "escape");
+    assert!(accessible(cx).contains("My view · Saving"));
+    f.event(
+        cx,
+        Event::Refused {
+            ticket: 102,
+            detail: "Save declined.".into(),
+        },
+    );
+    assert!(accessible(cx).contains("My view · Check save"));
+    f.page.update_in(cx, |p, w, cx| {
+        assert!(p.editor.focused(w, cx));
+        assert!(!p.busy());
+    });
+    click(cx, "my-view");
+    assert!(accessible(cx).contains("Save declined."));
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    assert_eq!(f.port.borrow().actions.len(), 2);
+}
+
+#[gpui::test]
+fn interrupted_edits_reopen_only_on_request_for_the_same_task_and_epoch(cx: &mut TestAppContext) {
+    let (f, cx) = open(cx, Some(layout(1, "runs", None, None)));
+    let disconnect = |cx: &mut VisualTestContext| {
+        f.port.borrow_mut().model.disconnect();
+        f.event(cx, Event::Updated);
+        assert!(cx.debug_bounds("my-view").is_none() && cx.debug_bounds("layout-save").is_none());
+    };
+    click(cx, "my-view");
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    disconnect(cx);
+    update(&f, cx, layout(1, "runs", None, None));
+    assert!(accessible(cx).contains("My view · Unsaved"));
+    assert!(cx.debug_bounds("layout-save").is_none());
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-save").is_some());
+    assert!(cx.debug_bounds("layout-block-branch").is_some());
+    disconnect(cx);
+    update(&f, cx, layout(2, "activity", Some("runs"), None));
+    click(cx, "my-view");
+    assert!(accessible(cx).contains("Your preview is still here"));
+    assert!(cx.debug_bounds("layout-save").is_none());
+    disconnect(cx);
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("b".into()), w, cx));
+    update(&f, cx, layout(2, "activity", Some("runs"), None));
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    click(cx, "layout-edit");
+    click(cx, "layout-add-branch");
+    disconnect(cx);
+    {
+        let mut port = f.port.borrow_mut();
+        port.model
+            .apply(HostFrame::Welcome {
+                proto: Proto,
+                door: Door::Person,
+                epoch: "different".into(),
+                capabilities: vec![Capability {
+                    id: "task.layout".into(),
+                    state: CapabilityState::Proven,
+                }],
+            })
+            .unwrap();
+        port.model
+            .apply(HostFrame::Snapshot {
+                epoch: "different".into(),
+                cursor: "c1".into(),
+                part: 0,
+                parts: 1,
+                rows: vec![built_in_pair("a"), layout(2, "request", None, None)],
+            })
+            .unwrap();
+    }
+    f.event(cx, Event::Updated);
+    click(cx, "my-view");
+    assert!(cx.debug_bounds("layout-block-request").is_some());
+    assert!(cx.debug_bounds("layout-block-branch").is_none());
+    assert!(f.port.borrow().actions.is_empty());
+}

@@ -658,6 +658,47 @@ article[data-focus="changes"] .patch[open] > summary { display: none }
 .app-result { display: flex; gap: 4px 12px; justify-content: space-between; flex-wrap: wrap; align-items: baseline }
 .app-result + .app-result { padding-top: 9px; margin-top: 9px; border-top: 1px solid var(--line) }
 .app-links { margin-block: 16px }
+.my-view-open { align-self: flex-start; flex: none; margin-inline-end: -8px; color: var(--muted) }
+.view-badge {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--selected);
+  color: var(--ink);
+  font-size: 12px;
+}
+.personal > .annotated,
+.personal:not([data-focus="activity"]) .live-run > :is(.runs:not(:has(.run-warning)), .assignment) { display: none }
+.my-view-head { gap: 6px 10px; padding-bottom: 10px }
+.my-view-head > button { margin-inline-start: -8px; color: var(--muted) }
+.my-view-head h1 { font-size: 21px; letter-spacing: -.025em; font-weight: 580 }
+.view-tools { margin-inline-start: auto; gap: 4px }
+.view-notice { margin-bottom: 10px }
+.view-notice.error { color: var(--error) }
+.view-proposal {
+  margin-bottom: 10px;
+  padding: 7px 8px 7px 14px;
+  border-radius: 5px;
+  background: var(--selected);
+}
+.view-proposal .grow { flex-basis: 144px }
+.view-blocks { border-top: 1px solid var(--rule) }
+.view-block {
+  display: grid;
+  grid-template-columns: minmax(108px, 18%) minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 12px;
+  padding-block: 12px;
+}
+.view-block + .view-block { border-top: 1px solid var(--line) }
+.view-block h2 { font-size: 14px; line-height: 1.5; font-weight: 570; letter-spacing: -.012em }
+.view-block:has(button) h2 { padding-top: 5px }
+.view-block .app-data { min-width: 0; align-self: center }
+.view-link { gap: 6px 12px }
+.view-block .app-data > .literal { max-height: 32dvh; overflow: auto }
+.view-move { display: flex; gap: 2px; color: var(--muted) }
+.view-move button.quiet:disabled { opacity: .34 }
+.view-move button:last-child:enabled:hover { background: var(--remove); color: var(--error) }
+.view-add { border-top: 1px solid var(--line); padding-block: 12px }
 .source-inspector {
   min-height: 0;
   min-width: 0;
@@ -779,6 +820,18 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .top.opening .brand span { display: inline }
 }
 @media (max-width: 760px) {
+  .annotated:where(:has(.my-view-open:not([hidden]))) {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px;
+    align-items: center;
+  }
+  .annotated:has(.my-view-open:not([hidden])) .request-body { grid-row: 2; grid-column: 1 / -1 }
+  .my-view-head { gap: 4px 8px }
+  .view-block { grid-template-columns: minmax(0, 1fr) auto; padding-block: 10px; align-items: center }
+  .view-block:has(button) h2 { padding-top: 0 }
+  .view-move { grid-row: 1; grid-column: 2 }
+  .view-block .app-data { grid-row: 2; grid-column: 1 / -1 }
   .app-block { grid-template-columns: minmax(0, 1fr); padding-block: 12px }
   .app-toolbar .meta { font-size: 12px }
   .app-toolbar button:not(:first-child) .icon { display: none }
@@ -796,6 +849,7 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
   .assigned { margin-left: 0 }
 }
 @media (pointer: coarse), (max-width: 600px) {
+  .view-move button { min-width: 44px }
   button, button.small, input, select, summary { min-height: 44px }
   input, select, .destination select { font-size: 16px }
   button.gutter, .source-option { min-height: 44px }

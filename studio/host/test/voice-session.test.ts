@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
 import { openStudio, type Studio } from "../src/app.ts"
+import type { FrameClient, SubmitFrame } from "../src/catalog.ts"
 import { type Task, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
 import { askVoice, registration } from "../src/voice-client.ts"
@@ -243,7 +244,7 @@ test("the printed command connects ChatGPT with its own few tools, and a close d
   const { tools } = await client.ask("tools/list")
   expect(tools.map(({ name }: { name: string }) => name).sort())
     .toEqual(["task__followup", "task__queue", "task__start", "task__status", "task__stop", "task__unqueue", "task__wait"])
-  for (const name of ["text", "revise", "recheck", "propose", "press", "approve", "grant"]) {
+  for (const name of ["text", "revise", "recheck", "propose", "press", "approve", "grant", "suggest_view"]) {
     expect(await client.tool(`task__${name}`)).toMatchObject({ message: "Unknown tool" })
   }
   const started = await client.tool("task__start", { key: "voice-key-1", text: REQUEST })
@@ -342,9 +343,10 @@ test("a focus reaches one task through all its revisions while another on the sa
   const client = speak(chat.child.stdin, chat.child.stdout)
   await client.greet()
   const { tools } = await client.ask("tools/list")
-  expect(tools.map(({ name }: { name: string }) => name).sort())
-    .toEqual(["task__followup", "task__queue", "task__status", "task__stop", "task__unqueue", "task__wait"])
-  for (const name of ["start", "text", "revise", "recheck", "propose", "press", "focus"]) {
+  expect(tools.map(({ name }: { name: string }) => name).sort()).toEqual([
+    "task__followup", "task__queue", "task__status", "task__stop", "task__suggest_view", "task__unqueue", "task__wait"
+  ])
+  for (const name of ["start", "text", "revise", "recheck", "propose", "press", "focus", "layout", "suggest"]) {
     expect(await client.tool(`task__${name}`, { key: "voice-key-1", text: REQUEST })).toMatchObject({ message: "Unknown tool" })
   }
   expect(await client.tool("task__status")).toMatchObject({ next: null, tasks: [{ task: `${mine}@1`, phase: "review" }] })
@@ -352,7 +354,8 @@ test("a focus reaches one task through all its revisions while another on the sa
   // Named exactly, the other task still looks like one that does not exist.
   for (const [name, more] of [
     ["status", {}], ["wait", {}], ["followup", { key: "voice-key-2", text: REQUEST }], ["stop", { key: "voice-key-3" }],
-    ["queue", { key: "voice-key-8", text: REQUEST }], ["unqueue", { key: "voice-key-9", ticket: "ticket-1" }]
+    ["queue", { key: "voice-key-8", text: REQUEST }], ["unqueue", { key: "voice-key-9", ticket: "ticket-1" }],
+    ["suggest_view", { key: "voice-key-10", blocks: "proofs,changes" }]
   ] as const) {
     const answer = await client.tool(`task__${name}`, { task: `${other}@1`, ...more })
     expect(answer).toMatchObject({ code: "not_found" })
@@ -594,7 +597,10 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
 })
 
 /** The two sockets alone, with a repository that is read only when the test says so. */
-async function bench(lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] })) {
+async function bench(
+  lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] }),
+  submit: FrameClient["submit"] = () => Promise.reject(new Error("not used"))
+) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
   cleanups.push(() => rmSync(home, { recursive: true, force: true }))
   mkdirSync(join(home, "run"), { mode: 0o700 })
@@ -607,13 +613,19 @@ async function bench(lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ 
       reads += 1
       return gate.promise
     },
-    problem: () => null, view,
-    frame: () => ({ submit: () => Promise.reject(new Error("not used")) })
+    problem: () => null, view, frame: () => ({ submit })
   })
   cleanups.push(() => voice.close())
   return { gate, home, reads: () => reads }
 }
 const SCOPE = ["open", "orchard", "builder", "a".repeat(40)] as const
+/** A task in this scope that has no work and no change yet. */
+const TASK: Task = {
+  id: "task-1", rev: 1, at: 0, revision: 1, updated: 0, text: "Private words", branch: "smithers/task-1",
+  plan: { repo: SCOPE[1], base: SCOPE[3], route: { id: SCOPE[2], provider: "anthropic" }, requirements: [] },
+  seed: null, stopRequested: false, problem: null, note: null, runs: [], candidate: null, proofs: [],
+  decision: null, applied: null
+}
 
 test("a close wins over an open that is still in progress, and only one open succeeds", async () => {
   const { gate, home, reads } = await bench()
@@ -640,12 +652,7 @@ test("a close wins over an open that is still in progress, and only one open suc
 })
 
 test("a focus is compared once the repository was read, and a workspace that cannot be read ends it", async () => {
-  const task: Task = {
-    id: "task-1", rev: 1, at: 0, revision: 1, updated: 0, text: "Private words", branch: "smithers/task-1",
-    plan: { repo: SCOPE[1], base: SCOPE[3], route: { id: SCOPE[2], provider: "anthropic" }, requirements: [] },
-    seed: null, stopRequested: false, problem: null, note: null, runs: [], candidate: null, proofs: [],
-    decision: null, applied: null
-  }
+  const task = TASK
   let revision = 1
   let isReadable = true
   const { gate, home, reads } = await bench(undefined, () => {
@@ -671,6 +678,91 @@ test("a focus is compared once the repository was read, and a workspace that can
   isReadable = true
   expect(await askVoice(home, "status")).toEqual(CLOSED)
   expect(readFileSync(join(home, "logs/host.jsonl"), "utf8")).not.toContain("Private")
+})
+
+test("only a focus can suggest a view, and only of its own task as it is now", async () => {
+  let revision = 1
+  let route: string = SCOPE[2]
+  let isWaiting = false
+  const sent: SubmitFrame[] = []
+  const first = new Map<string, string>()
+  // The catalog keeps suggestions and has its own tests. This one judges them as the contract says and records nothing else.
+  const submit: FrameClient["submit"] = async (frame) => {
+    sent.push(frame)
+    const { expect: seen, payload, req } = frame
+    const accepted = { t: "accepted", req, run: TASK.id, seq: 1 } as const
+    if (first.get(req) === JSON.stringify([payload, seen])) return accepted
+    if (seen?.revision !== revision) return { t: "refused", req, code: "stale_subject", detail: "The task changed." }
+    if (isWaiting) return { t: "refused", req, code: "busy", detail: "Current work must end first." }
+    isWaiting = true
+    first.set(req, JSON.stringify([payload, seen]))
+    return accepted
+  }
+  const saved = "activity,branch"
+  const { gate, home } = await bench(undefined, () => ({
+    rows: [
+      // The person's own view has the id of the task. It must never reach ChatGPT.
+      { table: "layouts", id: TASK.id, rev: 3, row: { id: TASK.id, rev: 3, blocks: saved, previous: "", suggestion: null } },
+      { table: "task", id: "task-2", rev: 1, row: taskRow({ ...TASK, id: "task-2" }) },
+      {
+        table: "task", id: TASK.id, rev: 1,
+        row: taskRow({ ...TASK, revision, plan: { ...TASK.plan, route: { ...TASK.plan.route, id: route } } })
+      }
+    ]
+  }), submit)
+  gate.resolve()
+  const change = { key: "voice-key-1", task: `${TASK.id}@1`, blocks: "proofs,changes" }
+
+  // Wider access sees the same task and has no such tool.
+  await askVoice(home, ...SCOPE)
+  const wide = await attach(home)
+  expect((await wide.tool("task__status")).tasks).toHaveLength(2)
+  expect(JSON.stringify(await wide.ask("tools/list"))).not.toContain("suggest_view")
+  expect(await wide.tool("task__suggest_view", change)).toMatchObject({ message: "Unknown tool" })
+  await askVoice(home, "close")
+  await until(wide.isClosed)
+
+  await askVoice(home, "focus", ...SCOPE.slice(1), TASK.id, "1")
+  const live = await attach(home)
+  const suggest = (more: object = {}) => live.tool("task__suggest_view", { ...change, ...more })
+  for (const task of ["task-2@1", "elsewhere@1"]) expect(await suggest({ task })).toMatchObject({ code: "not_found" })
+  for (const blocks of ["", "checks,changes", "proofs, changes", "proofs,proofs"]) {
+    expect(await suggest({ blocks })).toMatchObject({ code: "invalid_payload", outcome: "refused" })
+  }
+  expect(sent).toEqual([])
+
+  const accepted = { outcome: "accepted", task: change.task }
+  expect(await suggest()).toEqual(accepted)
+  expect(sent.map(({ req, ...frame }) => [/^mcp-[0-9a-f]{64}$/.test(req), frame])).toEqual([[true, {
+    t: "submit", tag: "task.suggest", payload: { blocks: change.blocks }, expect: { task: TASK.id, revision: 1 }
+  }]])
+  const busy = await suggest({ key: "voice-key-2", blocks: "changes" })
+  expect(busy).toMatchObject({ code: "busy", operation: "suggest_view", outcome: "refused" })
+  expect(busy.detail).toContain("choose Use view or Dismiss")
+
+  // The person dismisses it and corrects the task. The name from before is old then, and a repeat keeps its answer.
+  isWaiting = false
+  revision = 2
+  expect(await suggest()).toEqual(accepted)
+  expect(await suggest({ key: "voice-key-3" })).toMatchObject({ code: "stale_subject", outcome: "refused" })
+  expect(sent.at(-1)?.expect).toEqual({ task: TASK.id, revision: 1 })
+  expect(isWaiting).toBe(false)
+  expect((await live.tool("task__status")).tasks).toMatchObject([{ task: `${TASK.id}@2` }])
+  expect(await suggest({ key: "voice-key-4", task: `${TASK.id}@2` })).toEqual({ ...accepted, task: `${TASK.id}@2` })
+  expect(new Set(sent.map(({ tag }) => tag))).toEqual(new Set(["task.suggest"]))
+  for (const secret of [saved, "layouts", TASK.text]) expect(live.heard()).not.toContain(secret)
+  expect(readFileSync(join(home, "logs/host.jsonl"), "utf8")).not.toContain(change.blocks)
+
+  // The task leaves the scope and nobody has told the session yet. The call finds out by itself and sends nothing.
+  const before = sent.length
+  route = "backup"
+  live.send({
+    id: "late", method: "tools/call",
+    params: { name: "task__suggest_view", arguments: { ...change, key: "voice-key-5", task: `${TASK.id}@2` } }
+  })
+  await until(live.isClosed)
+  expect(sent).toHaveLength(before)
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
 })
 
 test("an idle connection ends when its time is over", async () => {

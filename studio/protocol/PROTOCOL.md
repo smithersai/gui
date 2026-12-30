@@ -99,7 +99,7 @@ Refused as `canonical`, `number` and `field`
 
 ## Left to other owners
 
-- Shapes of `payload`, `args` and each table's `row`, along with the list of tags, queries and tables. They receive bounded JSON and must still validate it.
+- Shapes of `payload`, `args` and each table's `row`, along with the list of tags, queries and tables. They receive bounded JSON and must still validate it. [TASKS.md](TASKS.md) covers tasks. [LAYOUT.md](LAYOUT.md) covers `task.layout`, `task.suggest` and the `layouts` table.
 - Frame order, authentication, request replay, subject recomputation and the rule that a press needs an acknowledged cursor.
 - Audio sample layout, session control, queue limits and close timing.
 

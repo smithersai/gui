@@ -255,6 +255,115 @@ describe("connection", () => {
   });
 });
 
+describe("My view", () => {
+  const subject = { task: "t1", revision: 1 };
+  const offered: Capability = { id: "task.layout", state: "proven" };
+  const full = "activity,proofs,request,branch,changes,runs,evidence";
+  const initial = { id: "t1", rev: 1, blocks: "", previous: null, suggestion: full };
+  const layout: Row = { table: "layouts", id: "t1", rev: 1, row: initial };
+  const invalid = [
+    null, false, 1, {}, ["proofs"], "text", "proofs,", " runs", "runs ", "runs\n", "runs,runs",
+    "Runs", "runs,,branch", "activity,checks", "request,html", "runs,\u200brequest", full + ",runs",
+  ];
+  async function connect(rows: Row[], capabilities = [offered], door: "person" | "frame" = "person") {
+    const made = rig();
+    const done = made.port.connect(TOKEN);
+    serve(made.socket(), [row(deciding()), ...rows], door, capabilities);
+    await done;
+    return made;
+  }
+
+  test("only an online person with the proven capability sees or saves views", async () => {
+    for (const made of [
+      await connect([layout], []), await connect([layout], [{ id: "studio.apps", state: "proven" }]),
+      await connect([layout], [{ ...offered, state: "configured" }]), await connect([layout], [offered], "frame"),
+    ]) {
+      expect(made.view().layouts).toBeUndefined();
+      expect(await failure(made.port.submit("task.layout", { version: 1, blocks: full }, subject))).toBeTruthy();
+      expect(made.socket().last("submit")).toBeUndefined();
+    }
+    const made = await connect([layout]);
+    expect(made.view().apps).toBe(false);
+    expect(made.view().layouts).toEqual([initial]);
+    expect(made.view().tasks[0]).not.toHaveProperty("blocks");
+    expect(Object.isFrozen(made.view().layouts?.[0])).toBe(true);
+    made.socket().host({ t: "resync", reason: "gap" });
+    expect(made.view().layouts).toBeUndefined();
+    expect(await failure(made.port.submit("task.layout", { version: 1, blocks: "" }, subject)))
+      .toMatchObject({ code: "offline" });
+    expect(made.socket().last("submit")).toBeUndefined();
+  });
+
+  test("one layout delta leaves the decision, task identity and draft alone and advances only its own version", async () => {
+    const made = await connect([]);
+    const { port } = made;
+    const socket = made.socket();
+    const tasks = made.view().tasks;
+    const draft = { text: "Next turn", anchor: 7, head: 2, revision: 1 };
+    port.save("followup/t1", draft);
+    expect(made.view().layouts).toEqual([]);
+    const payload = { version: 0, blocks: full };
+    const saving = port.submit("task.layout", payload, subject);
+    const sent = socket.last("submit");
+    expect(sent).toEqual({ t: "submit", req: sent.req, tag: "task.layout", payload, expect: subject });
+    socket.host({ t: "accepted", req: sent.req, run: "t1", seq: 7 });
+    expect(await saving).toEqual({ task: "t1", seq: 7 });
+    expect(made.view().layouts).toEqual([]);
+    const saved = { ...initial, blocks: full, previous: "", suggestion: null };
+    socket.host({ t: "delta", from: "c1", to: "c2", epoch: "e1", changes: [{ ...layout, row: saved }] });
+    expect(made.view().layouts).toEqual([saved]);
+    expect(made.view().tasks).toBe(tasks);
+    expect(port.draft("followup/t1")).toEqual(draft);
+    expect((await failure(port.submit("task.layout", payload, subject))).code).toBe("stale_subject");
+    const reset = { version: 1, blocks: "" };
+    expect((await failure(port.submit("task.layout", reset, { ...subject, revision: 2 }))).code).toBe("stale_subject");
+    expect(socket.last("submit")).toBe(sent);
+    const answer = failure(port.submit("task.layout", reset, subject));
+    socket.host({ t: "accepted", req: socket.last("submit").req, run: "another", seq: 8 });
+    expect(await answer).toMatchObject({ uncertain: true });
+    socket.onclose();
+    expect(made.view().layouts).toBeUndefined();
+  });
+
+  test("one malformed layout or tombstone rejects the whole update before acknowledgement", async () => {
+    const bad = [
+      ...Object.keys(initial).map(key => Object.fromEntries(Object.entries(initial).filter(([name]) => name !== key))),
+      ...[{ id: "other" }, { rev: 3 }, { unexpected: true }, { suggestion: "" }].map(edit => ({ ...initial, ...edit })),
+      ...invalid.flatMap(blocks => [
+        { ...initial, blocks }, ...(blocks === null ? [] : [{ ...initial, previous: blocks }, { ...initial, suggestion: blocks }]),
+      ]),
+    ];
+    for (const change of [
+      ...bad.map(row => ({ ...layout, row })), { ...layout, row: null },
+      { ...layout, rev: 0, row: { ...initial, rev: 0 } },
+    ]) {
+      const made = await connect([]);
+      const socket = made.socket();
+      socket.host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [REPO, change] });
+      expect(made.view().status).toBe("offline");
+      expect(made.view().repos).toHaveLength(0);
+      expect(socket.last("ack").cursor).toBe("c1");
+    }
+    const made = await connect([layout]);
+    made.socket().host({ t: "delta", epoch: "e1", from: "c1", to: "c2",
+      changes: [{ ...layout, row: { ...initial, suggestion: null } }] });
+    expect(made.view().status).toBe("offline");
+  });
+
+  test("invalid payloads and frame-only suggestions never leave the browser", async () => {
+    const made = await connect([]);
+    for (const payload of [
+      ...invalid.map(blocks => ({ version: 0, blocks })), { version: 0, blocks: "", title: "Mine" }, { blocks: "runs" },
+      { version: "0", blocks: full }, { version: -1, blocks: full }, { version: 0.5, blocks: full },
+    ]) {
+      expect((await failure(made.port.submit("task.layout", payload, subject))).code).toBe("invalid_payload");
+    }
+    expect((await failure(made.port.submit("task.layout", { version: 0, blocks: "" }))).code).toBe("invalid_payload");
+    expect((await failure(made.port.submit("task.suggest", { blocks: full }, subject))).code).toBe("invalid_payload");
+    expect(made.socket().last("submit")).toBeUndefined();
+  });
+});
+
 describe("commands", () => {
   test("only a person with proven follow-up support submits the new words to the original route", async () => {
     const subject = { task: "t1", revision: 1 };

@@ -16,6 +16,10 @@ function displayTurns(task) {
 const paths = {
   refresh: "M20 3v6h-6M4 21v-6h6M4 9a8 8 0 0 1 14-3l2 3M20 15a8 8 0 0 1-14 3l-2-3",
   apps: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  layout: "M3 4h18v16H3zM3 10h18M10 10v10",
+  up: "m6 14 6-6 6 6",
+  down: "m6 10 6 6 6-6",
+  undo: "M3 10h11a6 6 0 0 1 6 6v2M8 5l-5 5 5 5",
   speaker: "M3 9h4l6-5v16l-6-5H3ZM16 9a4.5 4.5 0 0 1 0 6M19 6a8.5 8.5 0 0 1 0 12",
   silence: "M3 9h4l6-5v16l-6-5H3ZM17 10l4 4m0-4-4 4",
   keyboard: "M2 5h20v14H2zM6 9h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M6 12h.5m3.5 0h.5m3.5 0h.5m3.5 0h.5M8 15h8",
@@ -955,6 +959,52 @@ function taskForView(task) {
   return Object.freeze(accepted)
 }
 
+// Installed apps and My view share Studio's own links and read-only task values.
+const viewLinks = { changes: "Show changes", activity: "Show activity", evidence: "Show evidence" }
+
+function liveLink(kind, inspect) {
+  const go = button(viewLinks[kind], event => {
+    if (event.isTrusted && !go.disabled && go.isConnected) inspect(kind)
+  }, "small", kind === "changes" ? "files" : kind)
+  const draw = row => {
+    go.disabled = !row || (kind !== "activity" && !row.candidate)
+    go.title = !row ? "Open a task first." : go.disabled ? "No sealed change yet." : ""
+  }
+  return { go, draw }
+}
+
+function liveData(kind, block) {
+  let stamp = null
+  return row => {
+    const signature = JSON.stringify(row && (kind === "request" ? row.text :
+      kind === "branch" ? [row.branch, row.revision] : row[kind]))
+    if (stamp === signature) return
+    stamp = signature
+    if (!row) return put(block, "—")
+    if (kind === "request") block.replaceChildren(node("p", "literal", row.text))
+    if (kind === "branch") block.replaceChildren(node("span", "row", icon("branch"),
+      node("span", "mono", row.branch), node("span", "stamp", `r${row.revision}`)))
+    if (kind === "runs") {
+      block.replaceChildren(...row.runs.map(run => node("div", "app-result",
+        node("div", "", node("strong", "", runLabels[run.flow]),
+          node("div", "mono meta", `${run.ref ?? run.id} · r${run.revision}`)),
+        node("span", run.status === "unknown" ? "error" : "meta", runState(run)))))
+      if (!row.runs.length) put(block, "No outstanding runs.")
+    }
+    if (kind === "proofs") {
+      block.replaceChildren(...row.proofs.map(proof => node("div", "app-result",
+        node("div", "", node("strong", "", proof.id), node("div", "meta", [
+          proof.kind === "check" ? "Required check" : proof.independent ? "Independent review" : "Shared provider review",
+          proof.failures ? `${proof.failures} recorded failure${proof.failures === 1 ? "" : "s"}` : ""
+        ].filter(Boolean).join(" · "))),
+        node("span", proof.verdict === "failed" ? "error" : proof.verdict === "passed" ? "good" : "", verdictOf(proof)))))
+      if (!row.proofs.length) put(block, row.plan.requirements.length ?
+        "No check or review results yet." : "No checks or reviews required.")
+      if (row.proofs.some(p => p.verdict === "consistent")) block.append(node("p", "meta", limited))
+    }
+  }
+}
+
 // Installed views are data. Only Studio supplies controls, navigation targets
 // and live values. App copy is always literal and distinct from task results.
 export function createApps(parent, leave, inspect, reload) {
@@ -1016,22 +1066,16 @@ export function createApps(parent, leave, inspect, reload) {
     content.replaceChildren()
     render = []
     let links
-    const targets = { changes: "Show changes", activity: "Show activity", evidence: "Show evidence" }
     const names = { request: "Request", branch: "Target branch", runs: "Runs", proofs: "Checks and reviews" }
     for (const { kind, text } of item.blocks) {
-      if (Object.hasOwn(targets, kind)) {
+      if (Object.hasOwn(viewLinks, kind)) {
         if (!links) {
           links = node("div", "app-links row")
           content.append(links)
         }
-        const go = button(targets[kind], event => {
-          if (event.isTrusted && !go.disabled && go.isConnected) inspect(kind)
-        }, "small", kind === "changes" ? "files" : kind)
+        const { go, draw } = liveLink(kind, inspect)
         links.append(go)
-        render.push(row => {
-          go.disabled = !row || (kind !== "activity" && !row.candidate)
-          go.title = !row ? "Open a task first." : go.disabled ? "No sealed change yet." : ""
-        })
+        render.push(draw)
         continue
       }
       links = null
@@ -1042,34 +1086,7 @@ export function createApps(parent, leave, inspect, reload) {
       if (!Object.hasOwn(names, kind)) continue
       const block = node("div", "app-data")
       content.append(node("section", "app-block", node("h2", "", names[kind]), block))
-      let stamp = null
-      render.push(row => {
-        const signature = JSON.stringify(row && (kind === "request" ? row.text : row[kind]))
-        if (stamp === signature) return
-        stamp = signature
-        if (!row) return put(block, "—")
-        if (kind === "request") block.replaceChildren(node("p", "literal", row.text))
-        if (kind === "branch") block.replaceChildren(node("span", "row", icon("branch"),
-          node("span", "mono", row.branch), node("span", "stamp", `r${row.revision}`)))
-        if (kind === "runs") {
-          block.replaceChildren(...row.runs.map(run => node("div", "app-result",
-            node("div", "", node("strong", "", runLabels[run.flow]),
-              node("div", "mono meta", `${run.ref ?? run.id} · r${run.revision}`)),
-            node("span", run.status === "unknown" ? "error" : "meta", runState(run)))))
-          if (!row.runs.length) put(block, "No outstanding runs.")
-        }
-        if (kind === "proofs") {
-          block.replaceChildren(...row.proofs.map(proof => node("div", "app-result",
-            node("div", "", node("strong", "", proof.id), node("div", "meta", [
-              proof.kind === "check" ? "Required check" : proof.independent ? "Independent review" : "Shared provider review",
-              proof.failures ? `${proof.failures} recorded failure${proof.failures === 1 ? "" : "s"}` : ""
-            ].filter(Boolean).join(" · "))),
-            node("span", proof.verdict === "failed" ? "error" : proof.verdict === "passed" ? "good" : "", verdictOf(proof)))))
-          if (!row.proofs.length) put(block, row.plan.requirements.length ?
-            "No check or review results yet." : "No checks or reviews required.")
-          if (row.proofs.some(p => p.verdict === "consistent")) block.append(node("p", "meta", limited))
-        }
-      })
+      render.push(liveData(kind, block))
     }
     refresh()
     parent.scrollTop = 0
@@ -1129,6 +1146,287 @@ export function createApps(parent, leave, inspect, reload) {
   }
 }
 
+const builtIn = { rev: 0, blocks: "", previous: null, suggestion: null }
+const blockNames = {
+  proofs: "Checks", changes: "Changes", evidence: "Evidence", runs: "Runs",
+  request: "Request", branch: "Branch", activity: "Activity"
+}
+const orderOf = blocks => (blocks || "proofs,changes,evidence,runs,request").split(",")
+
+// The layout is a separate subject. It has no entry in the work queue or the
+// request draft store. Keep an unsaved arrangement in this task's page session.
+function createMyView(article, port, actions, inspect, recap) {
+  const entry = button("My view", open, "quiet small my-view-open", "layout")
+  const badge = node("span", "view-badge")
+  badge.setAttribute("role", "status")
+  entry.append(badge)
+  entry.hidden = true
+  entry.setAttribute("aria-controls", "my-view")
+  entry.setAttribute("aria-expanded", "false")
+  const exit = button("Back to request", () => close(true), "quiet small", "back")
+  exit.title = "Back to request (Escape)"
+  const title = node("h1", "", "My view")
+  title.tabIndex = -1
+  const revision = node("span", "stamp")
+  const tools = node("div", "row view-tools")
+  const head = node("div", "row my-view-head", exit, title, revision, tools)
+  const notice = node("p", "meta view-notice")
+  notice.setAttribute("role", "status")
+  const proposal = node("div", "view-proposal row")
+  const list = node("div", "view-blocks")
+  const add = node("div", "row view-add")
+  const body = node("section", "my-view", notice, proposal, list, add)
+  body.id = "my-view"
+  body.setAttribute("aria-label", "My view")
+  head.hidden = body.hidden = true
+  let task, memory, row
+  let scroll = 0
+  let render = []
+
+  function active() {
+    return memory && actions.layoutReady(task.id, task.revision, row.rev)
+  }
+
+  function open(event) {
+    if (!event.isTrusted || !active() || !body.hidden) return
+    scroll = article.parentElement.scrollTop
+    entry.setAttribute("aria-expanded", "true")
+    article.classList.add("personal")
+    head.hidden = body.hidden = false
+    paint()
+    article.parentElement.scrollTop = 0
+    title.focus({ preventScroll: true })
+  }
+
+  function close(focus = false) {
+    if (body.hidden) return
+    entry.setAttribute("aria-expanded", "false")
+    article.classList.remove("personal")
+    head.hidden = body.hidden = true
+    if (memory.draft?.preview && !memory.pending) memory.draft = null
+    render = []
+    for (const part of [tools, proposal, list, add]) part.replaceChildren()
+    article.parentElement.scrollTop = scroll
+    if (focus) actions.returnToRequest(entry)
+  }
+
+  function back() {
+    if (memory.draft && !memory.pending) discard()
+    else close(true)
+  }
+
+  function discard() {
+    memory.draft = null
+    memory.error = ""
+    memory.conflict = false
+    paint("Edit view")
+  }
+
+  function begin(blocks, preview = false) {
+    memory.draft = { version: row.rev, revision: task.revision, blocks, preview }
+    memory.error = ""
+    paint(preview ? "Use view" : "Cancel")
+  }
+
+  // Acceptance and projection may arrive in either order. Never fill in a
+  // guessed previous value, nor take another person's update as our receipt.
+  function settle() {
+    const op = memory.pending
+    if (!op?.accepted || row.rev <= op.version) return
+    memory.pending = null
+    if (row.rev !== op.version + 1 || row.blocks !== op.blocks || row.suggestion !== null) {
+      memory.conflict = true
+      return
+    }
+    memory.draft = null
+    memory.error = ""
+    memory.conflict = false
+    if (!body.hidden) actions.announce(op.message)
+  }
+
+  async function save(blocks, message) {
+    const owner = memory
+    const expect = { task: task.id, revision: task.revision }
+    const op = owner.pending = { version: row.rev, blocks, message }
+    owner.error = ""
+    paint()
+    try {
+      const receipt = await port.submit("task.layout", { version: op.version, blocks }, expect)
+      if (receipt.task !== expect.task) throw { uncertain: true }
+      op.accepted = true
+    } catch (error) {
+      owner.pending = null
+      owner.conflict = error?.code === "stale_subject" || Boolean(error?.uncertain)
+      owner.error = error?.uncertain ? "Save unconfirmed. Review the latest view before trying again." :
+        owner.conflict ? "" : "Couldn’t save this view. Try again."
+    }
+    if (memory === owner) {
+      settle()
+      paint()
+    }
+  }
+
+  function control(label, run, symbol, style = "small quiet") {
+    const el = button(label, event => {
+      if (event.isTrusted && el.isConnected && !el.disabled && !body.hidden && active()) run()
+    }, style, symbol)
+    el.dataset.action = label
+    el.disabled = Boolean(memory.pending)
+    return el
+  }
+
+  function move(kind, step) {
+    const order = orderOf(memory.draft.blocks)
+    const index = order.indexOf(kind)
+    order.splice(index, 1)
+    if (step) order.splice(index + step, 0, kind)
+    const name = blockNames[kind]
+    const up = step < 0
+    memory.draft.blocks = order.join()
+    memory.error = ""
+    if (step) paint(`Move ${name} ${up ? "up" : "down"}`, `Move ${name} ${up ? "down" : "up"}`)
+    else paint(`Remove ${blockNames[order[index] ?? order.at(-1)]}`, `Add ${name}`)
+    actions.announce(step ? `${name} moved to position ${index + step + 1} of ${order.length}.` : `${name} removed.`)
+  }
+
+  function drawBlock(kind, index, order) {
+    const name = blockNames[kind]
+    const data = node("div", "app-data")
+    const block = node("section", "view-block", node("h2", "", name), data)
+    block.dataset.block = kind
+    if (Object.hasOwn(viewLinks, kind)) {
+      const { go, draw } = liveLink(kind, target => { if (active()) inspect(target) })
+      go.dataset.action = viewLinks[kind]
+      const detail = node("span", "meta")
+      data.classList.add("row", "view-link")
+      data.append(go, detail)
+      render.push(live => {
+        draw(live)
+        if (kind === "activity") return put(detail, phaseName(live))
+        if (!live.candidate) return put(detail, "No sealed change yet.")
+        if (kind === "evidence") return put(detail, reviewResult(live).text)
+        const counts = recap(live.candidate.diff)
+        put(detail, counts ? `${counted(counts.files, "file")} · +${counts.added} −${counts.removed}` : `Sealed change · r${live.revision}`)
+      })
+    } else render.push(liveData(kind, data))
+    if (memory.draft && !memory.draft.preview) {
+      const controls = node("div", "view-move")
+      for (const [label, symbol, step, disabled] of [
+        [`Move ${name} up`, "up", -1, !index],
+        [`Move ${name} down`, "down", 1, index === order.length - 1],
+        [`Remove ${name}`, "close", 0, order.length === 1]
+      ]) {
+        const item = control(label, () => move(kind, step), symbol, "small quiet square")
+        item.title = label
+        item.lastChild.className = "sr"
+        item.disabled ||= disabled
+        controls.append(item)
+      }
+      block.append(controls)
+    }
+    return block
+  }
+
+  function refresh() {
+    const live = taskForView(task)
+    for (const draw of render) draw(live)
+  }
+
+  function paint(preferred, fallback) {
+    message(badge, row.suggestion ? "Suggestion" : memory.draft && !memory.draft.preview ? "Draft" : "")
+    if (body.hidden) return
+    const { draft, pending } = memory
+    const preview = draft?.preview
+    const editing = draft && !preview
+    const conflict = memory.conflict || (draft && (draft.version !== row.rev || draft.revision !== task.revision))
+    const current = document.activeElement
+    const restore = preferred || current?.dataset?.action
+    const refocus = preferred || tools.contains(current) || body.contains(current)
+    put(revision, `r${task.revision}`)
+    put(title, preview ? "Suggested view" : "My view")
+    tools.replaceChildren()
+    proposal.replaceChildren()
+    add.replaceChildren()
+    const order = orderOf(draft?.blocks ?? row.blocks)
+    const edit = control("Edit view", () => begin(preview ? draft.blocks : row.blocks), "edit", "small")
+    if (pending) {
+      tools.append(node("span", "meta", pending.accepted ? "Waiting for saved view…" : "Saving view…"))
+    } else if (conflict) {
+      tools.append(control("Reload view", discard, "refresh", "small"))
+    } else if (editing) {
+      const commit = control("Save view", () => save(draft.blocks, "View saved."), "check", "small primary")
+      commit.disabled = draft.blocks === row.blocks
+      tools.append(commit)
+    } else if (preview) {
+      tools.append(edit, control("Use view", () => save(draft.blocks, "View saved."), "check", "small primary"))
+    } else {
+      if (!row.suggestion) {
+        if (row.blocks) tools.append(control("Reset", () => save("", "Built-in view restored.")))
+        if (row.previous !== null) tools.append(control("Undo", () => save(row.previous, "Previous view restored."), "undo"))
+      }
+      tools.append(edit)
+    }
+    if (draft && !pending) tools.prepend(control("Cancel", discard))
+    const latest = orderOf(row.blocks).map(kind => blockNames[kind]).join(" · ")
+    const warning = !pending && conflict
+    notice.classList.toggle("error", Boolean(warning || memory.error))
+    message(notice, memory.error || (warning ?
+      `The task or view changed. ${draft ? "Your preview is still here. " : ""}Current view · ${latest}` :
+      editing ? row.suggestion ? "Editing a preview. Saving also clears the suggestion." :
+        "Live preview · Save for this task only" : ""))
+    proposal.hidden = !row.suggestion || Boolean(editing || warning || pending)
+    if (!proposal.hidden) {
+      proposal.append(node("strong", "grow", preview ? "Preview · Not saved" : "ChatGPT Voice suggested a view"))
+      if (!preview) proposal.append(control("Preview suggestion", () => begin(row.suggestion, true), null, "small"))
+      proposal.append(control("Dismiss", () => save(row.blocks, "Suggestion dismissed.")))
+    }
+    render = []
+    list.replaceChildren(...order.map(drawBlock))
+    refresh()
+    add.hidden = !editing || order.length === Object.keys(blockNames).length
+    if (!add.hidden) {
+      for (const [kind, name] of Object.entries(blockNames)) {
+        if (order.includes(kind)) continue
+        const item = control(`Add ${name}`, () => {
+          draft.blocks = [...order, kind].join()
+          memory.error = ""
+          paint(`Move ${name} up`)
+          actions.announce(`${name} added at position ${order.length + 1}.`)
+        }, "plus", "small")
+        add.append(item)
+      }
+    }
+    if (refocus) {
+      const enabled = [...article.querySelectorAll("[data-action]:enabled")]
+      const find = name => enabled.find(el => el.dataset.action === name)
+      const target = find(restore) || find(fallback) || title
+      target.focus({ preventScroll: true })
+      if (preferred) target.scrollIntoView({ block: "nearest" })
+    }
+  }
+
+  return {
+    entry, head, body, exit, close, back, refresh,
+    get opened() { return !body.hidden },
+    update(next, layout, state, busy) {
+      if (memory !== state) close()
+      entry.hidden = !state
+      entry.disabled = busy
+      const incoming = layout || builtIn
+      const changed = row !== incoming || task?.revision !== next?.revision || memory !== state
+      const live = task !== next
+      task = next
+      row = incoming
+      memory = state
+      if (!state) return
+      if (changed) {
+        settle()
+        paint()
+      } else if (live && !body.hidden) refresh()
+    }
+  }
+}
+
 export function createReview(article, port, actions) {
   let task = null
   let repo = null
@@ -1162,7 +1460,8 @@ export function createReview(article, port, actions) {
   turns.ontoggle = () => { if (!turns.open && prior.details.parentNode === turns) prior.close() }
   const latest = node("span", "meta", "Latest follow-up")
   const requestBody = node("div", "stack request-body", latest, request, unfold, turns, prior.details)
-  const scope = node("section", "section annotated", stamp, requestBody)
+  const personal = createMyView(article, port, actions, focusPanel, digest => diff?.recap(digest))
+  const scope = node("section", "section annotated", stamp, requestBody, personal.entry)
   let shownText = ""
   const phase = node("strong")
   const acknowledgement = node("span", "meta")
@@ -1226,7 +1525,7 @@ export function createReview(article, port, actions) {
   const branch = node("section", "section stack", result, destination)
   // The next step stays in view however long the change is.
   const next = node("div", "next row", actionReason, deny, create)
-  article.append(focusBar, scope, status, change, proofSection, branch, next)
+  article.append(focusBar, scope, personal.head, status, personal.body, change, proofSection, branch, next)
 
   // Expand the existing artifact. Keep the original controls, scroll and
   // line selection alive and leave the request editor mounted throughout.
@@ -1240,7 +1539,7 @@ export function createReview(article, port, actions) {
     focusBar.hidden = !focus
     article.dataset.focus = focus
     if (focus) {
-      put(exit.lastChild, fromApp ? "Back to app" : "Back to request")
+      put(exit.lastChild, fromApp ? "Back to app" : personal.opened ? "Back to My view" : "Back to request")
       exit.title = exit.textContent + " (Escape)"
       const label = { changes: "Sealed change", activity: "Activity", evidence: "Evidence" }[name]
       put(focusTitle, `${label} · r${task.revision} · ${task.plan.repo}`)
@@ -1253,7 +1552,8 @@ export function createReview(article, port, actions) {
     } else {
       if (returnToRequest && restore) {
         reading.scrollTop = restore.top
-        const target = restore.element?.isConnected && !restore.element.disabled ? restore.element : fromApp || reading
+        const target = restore.element?.isConnected && !restore.element.disabled ? restore.element :
+          fromApp || (personal.opened ? personal.exit : reading)
         target.focus({ preventScroll: true })
       }
       restore = null
@@ -1395,6 +1695,7 @@ export function createReview(article, port, actions) {
         const row = existing.get(run.id) || node("details", "run", node("summary"))
         row.dataset.id = run.id
         row.classList.toggle("stale", run.revision !== task.revision)
+        row.classList.toggle("run-warning", run.withdrawn || run.status === "unknown")
         row.firstChild.replaceChildren(node("span", "run-name", `${label} · ${run.ref ?? run.id.slice(0, 8)}`),
           node("span", "meta", `r${run.revision} · ${state}`))
         row.querySelector(".facts")?.remove()
@@ -1612,7 +1913,10 @@ export function createReview(article, port, actions) {
           (line, text) => {
             if (diff === currentDiff) actions.quote(task, line, text)
           }, () => {
-            if (diff === currentDiff) renderBranch()
+            if (diff === currentDiff) {
+              renderBranch()
+              if (personal.opened) personal.refresh()
+            }
           })
         diff = currentDiff
         files = artifact(port, "Changed files", task.candidate.files, flags.memory, false)
@@ -1634,6 +1938,7 @@ export function createReview(article, port, actions) {
 
   return {
     update,
+    personal,
     handleKey,
     focusPanel,
     get focused() { return Boolean(focus) },
@@ -1645,6 +1950,7 @@ export function createReview(article, port, actions) {
     },
     remember,
     dispose() {
+      personal.close()
       decision?.close()
       prior.dispose()
       flow.ontoggle = null

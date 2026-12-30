@@ -53,7 +53,10 @@ fn catalog(door: Door, payer: &str) -> Model {
         proto: Proto,
         door,
         epoch: "e1".into(),
-        capabilities: vec![],
+        capabilities: vec![studio_wire::Capability {
+            id: "task.layout".into(),
+            state: studio_wire::CapabilityState::Proven,
+        }],
     })
     .unwrap();
     live.apply(HostFrame::Snapshot {
@@ -267,6 +270,9 @@ fn task_access_follows_revisions_and_stays_on_that_task_in_new_work(cx: &mut Tes
     assert!(offered.contains("Fix the search box") && offered.contains("One task only · t1"));
     assert!(offered.contains("Allow this task for 1 hour"));
     assert!(offered.contains("can’t start new tasks or access other tasks"));
+    assert!(
+        offered.contains("ChatGPT can suggest a view") && offered.contains("Only you can accept")
+    );
     assert!(!offered.contains("any matching task"));
     let bounds = cx.debug_bounds("chatgpt-allow").unwrap();
     cx.simulate_click(bounds.center(), Default::default());
@@ -383,6 +389,7 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     let shown = tree(cx);
     assert!(shown.contains("Orchard") && shown.contains("Personal pays"));
     assert!(shown.contains("Only you can approve") && shown.contains("Allow for 1 hour"));
+    assert!(!shown.contains("suggest a view"));
     assert!(!shown.contains("Open ChatGPT"));
     click(cx, "chatgpt-allow");
     let active = tree(cx);

@@ -97,6 +97,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const history = []
   const forward = []
   let tasks = new Map()
+  let layouts = new Map()
   let repos = new Map()
   let routes = new Map()
   let view
@@ -149,7 +150,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
   }, "quiet square work-toggle", "panel")
   workButton.lastChild.className = "sr"
-  const back = button("Back", () => app ? backFromApp() : travel(history, forward), "quiet square history", "back")
+  const back = button("Back", () => {
+    if (app) backFromApp()
+    else if (!source && review.personal.opened) backFromView()
+    else travel(history, forward)
+  }, "quiet square history", "back")
   const next = button("Forward", () => travel(forward, history), "quiet square history", "forward")
   for (const b of [back, next]) {
     b.lastChild.className = "sr"
@@ -343,6 +348,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     failureExcerpt,
     failureDraft,
     announce,
+    layoutReady(id, revision, version) {
+      return !signal.aborted && !document.hidden && !app && !source && !capture && !composing &&
+        !root.querySelector("dialog[open]") && view.status === "online" && view.layouts !== undefined &&
+        current.id === id && tasks.get(id)?.revision === revision && (layouts.get(id)?.rev ?? 0) === version
+    },
+    returnToRequest(entry) {
+      if (!composing) (current.editing ? field : entry).focus({ preventScroll: true })
+    },
     showInspector(active) {
       if (!app) return null
       appPage.hidden = active
@@ -392,7 +405,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       route: task?.plan.route.id || "", repo: task?.plan.repo || "",
       routeStamp: "", repoStamp: "", version: 0, error: "", accepted: null,
       scroll: 0, editorScroll: 0, quote: "", suggestions: [], artifacts: new Map(),
-      prior: []
+      prior: [], layout: {}
     }
     sessions.set(key, state)
     return state
@@ -704,6 +717,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     closeDrawer()
     closeApps(false)
     closeSource(false)
+    review.personal.close()
     if (current?.id === id) {
       if (current.editing) field.focus()
       else reading.focus()
@@ -916,6 +930,18 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function backFromApp() {
     if (review.focused) review.focusPanel("")
     else closeApps()
+  }
+
+  function backFromView() {
+    if (review.focused) review.focusPanel("")
+    else review.personal.back()
+  }
+
+  function syncMyView() {
+    const task = tasks.get(current.id)
+    const enabled = task && view.status === "online" && view.layouts !== undefined
+    if (!enabled && review.personal.opened && review.focused && !app) review.focusPanel("", false)
+    review.personal.update(task, layouts.get(current.id), enabled ? current.layout : null, Boolean(capture))
   }
 
   function closeApps(focus = true) {
@@ -1918,6 +1944,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         if (source) source.back()
         else if (review.focused) review.focusPanel("")
         else if (app) closeApps()
+        else if (review.personal.opened) review.personal.back()
         else if (history.length) travel(history, forward)
         else return ["There’s no earlier view."]
         return ["Went back."]
@@ -2225,6 +2252,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       showTurns: view.followup,
       capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts, prior: state.prior
     })
+    syncMyView()
   }
 
   function receive(nextView) {
@@ -2233,6 +2261,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const previousTask = tasks.get(current?.id)
     view = nextView
     if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
+    if (previous?.layouts !== view.layouts) layouts = new Map(view.layouts?.map(row => [row.id, row]))
     if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)
@@ -2263,6 +2292,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (voiceSubject(capture.state) !== capture.subject || view.voice.state === "unavailable") finishVoice(true)
     }
     if (composing && app) syncApps()
+    if (composing) syncMyView()
     if (composing && (source || lookup)) syncReader()
     if (previous?.voice.state !== view.voice.state) {
       if (view.voice.state === "listening") announce("Listening on this device. Finish dictation to review your words.")
@@ -2382,10 +2412,10 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     }
     if (!capture && !source) review.handleKey(event)
     if (event.defaultPrevented) return
-    if (app && !capture && (event.key === "Escape" ||
+    if ((app || (!source && review.personal.opened)) && !capture && (event.key === "Escape" ||
         (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowLeft"))) {
       event.preventDefault()
-      if (!event.repeat) backFromApp()
+      if (!event.repeat) app ? backFromApp() : backFromView()
       return
     }
     if (findWork) {
@@ -2431,6 +2461,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     speaker?.stop()
     finishVoice(true)
     closeApps(false)
+    review.personal.close()
     savePlace()
   })
   on(document, "visibilitychange", () => {

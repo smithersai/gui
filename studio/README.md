@@ -62,6 +62,12 @@ Open **Activity** and choose **Earlier requests** to see what you asked for befo
 
 When a check fails, open its log in **Evidence** and choose **Add failure to request**. Studio appends a [short quote](protocol/FAILURE.md) to your current draft. It can include output from project code. Read it and remove any private information before sending the correction. Nothing runs until you send it.
 
+## Arrange a task with My view
+
+Open a task and choose **My view** to see its checks, changes, evidence, runs and request on one page. Choose **Edit view** to add, remove or move a part, check the live preview, then choose **Save view**. Every window and browser paired with this host shows the saved view for that task. It stays through later revisions and restarts. **Undo** restores the view before your last change.
+
+If you [limit ChatGPT Voice to one task](host/CHATGPT.md#limit-access-to-one-task), you can say “Put checks and changes first on this task.” ChatGPT sends a suggestion, and **My view** is marked. Open its preview and choose **Use view** or **Dismiss**. Your screen, your draft and the running work stay as they are until you choose. [Rules for My view](protocol/LAYOUT.md)
+
 ## Run a project check
 
 Studio checks for merge markers by default. To run a project test, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.

@@ -19,6 +19,7 @@
  *   them opens another workspace. The earlier folder stays as it is and opens again with the earlier
  *   settings. A person's own commit is no such change.
  * - The journal keeps the last requests of each task for the person alone. See history.ts.
+ * - It also keeps how the person wants to see a task, beside the task and never in it. See layout.ts.
  * - Access for ChatGPT voice is opened by the person while the host runs and never outlives it. See
  *   voice-session.ts.
  *
@@ -53,6 +54,7 @@ import {
 import { type Apply, EvidenceStore } from "./evidence.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
 import { openHistory } from "./history.ts"
+import { LAYOUT_CAPABILITY } from "./layout.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
 import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
@@ -413,6 +415,7 @@ async function assemble(
     }
   }
   // Voice has a frame of its own. It is new for every host, never leaves it and does nothing without a grant.
+  // This name alone may suggest a view. An agent acts as `agent-<id>`, also one whose id in settings is "voice".
   const voiceFrame: FrameCredential = { session: secret(), plugin: VOICE_ACTOR, actor: VOICE_ACTOR }
   sessions[voiceFrame.session] = {
     kind: "gui", door: "frame", plugin: VOICE_ACTOR, subject: OWNER, session: VOICE_ACTOR, capabilities: []
@@ -594,8 +597,9 @@ async function assemble(
   const start = (port: number): Promise<StudioServer> => StudioServer.start({
     tokens: identity.tokens, socket, port, assets: options.assets,
     // The server announces the capability of its reader. The history and the apps answer through the same one.
-    capabilities: [FOLLOWUP_CAPABILITY, QUEUE_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])]
-      .map((id) => ({ id, state: "proven" as const })),
+    capabilities: [
+      FOLLOWUP_CAPABILITY, QUEUE_CAPABILITY, LAYOUT_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])
+    ].map((id) => ({ id, state: "proven" as const })),
     reader: {
       capability: source.capability,
       read: async (request, signal) =>

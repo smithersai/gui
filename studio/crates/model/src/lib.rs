@@ -64,8 +64,9 @@ pub use lookup::{
 pub use problems::Problem;
 use rows::Record;
 pub use rows::{
-    Applied, Candidate, Decision, Evidence, Flow, Label, Phase, Plan, PlanRoute, Proof, ProofKind,
-    Queued, Repo, Requirement, Role, Route, Run, RunStatus, Task, Verdict,
+    Applied, Candidate, Decision, Evidence, Flow, Label, Layout, LayoutBlock, Phase, Plan,
+    PlanRoute, Proof, ProofKind, Queued, Repo, Requirement, Role, Route, Run, RunStatus, Task,
+    Verdict,
 };
 
 /// The branch named when a task starts. The host replaces it once the task has an identity.
@@ -75,6 +76,7 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const FOLLOW_UP_CAPABILITY: &str = "task.followup";
 /// The same capability covers both adding and removing one queued follow-up.
 pub const QUEUE_CAPABILITY: &str = "task.queue";
+pub const LAYOUT_CAPABILITY: &str = "task.layout";
 /// The host joins the previous instruction to the new message with these bytes.
 pub const FOLLOW_UP_SEPARATOR: &str = "\n\nFollow-up:\n";
 /// The most tasks held. Each task row is bounded as well, so this bounds memory.
@@ -165,6 +167,8 @@ pub enum Rejection {
     HistoryUnavailable,
     /// The host does not list [`APPS_CAPABILITY`] as proven.
     AppsUnavailable,
+    LayoutUnavailable,
+    InvalidLayout,
 }
 
 impl fmt::Display for Rejection {
@@ -191,6 +195,8 @@ impl fmt::Display for Rejection {
             Self::PathInvalid => "This is not a file in the repository.",
             Self::HistoryUnavailable => "This host does not keep earlier requests.",
             Self::AppsUnavailable => "This host has no installed views.",
+            Self::LayoutUnavailable => "This host does not support personal task views.",
+            Self::InvalidLayout => "Choose each section at most once.",
         })
     }
 }
@@ -233,6 +239,13 @@ pub enum Command<'a> {
     Unqueue {
         expect: Subject,
         ticket: &'a str,
+    },
+    /// A person changes only the reading order for this task. Both versions
+    /// come from the moment the person began editing.
+    Layout {
+        expect: Subject,
+        version: u64,
+        blocks: &'a str,
     },
     Stop {
         expect: Subject,
@@ -407,6 +420,16 @@ impl Model {
         self.view.tasks.get(id)
     }
 
+    pub fn supports_layout(&self) -> bool {
+        self.is_live()
+            && self.door() == Some(Door::Person)
+            && self.capability(LAYOUT_CAPABILITY) == CapabilityState::Proven
+    }
+
+    pub fn layout(&self, task: &str) -> Option<&Layout> {
+        self.view.layouts.get(task)
+    }
+
     pub fn repos(&self) -> &[Repo] {
         &self.view.repos.rows
     }
@@ -557,6 +580,28 @@ impl Model {
                     return Err(Rejection::Changed);
                 }
                 ("task.unqueue", json!({ "ticket": ticket }), Some(expect))
+            }
+            Command::Layout {
+                expect,
+                version,
+                blocks,
+            } => {
+                if self.door() != Some(Door::Person) {
+                    return Err(Rejection::PersonOnly);
+                }
+                if !self.supports_layout() {
+                    return Err(Rejection::LayoutUnavailable);
+                }
+                self.bound(&expect)?;
+                if self.layout(&expect.task).map_or(0, |row| row.rev) != version {
+                    return Err(Rejection::Changed);
+                }
+                LayoutBlock::parse(blocks).ok_or(Rejection::InvalidLayout)?;
+                (
+                    LAYOUT_CAPABILITY,
+                    json!({ "version": version, "blocks": blocks }),
+                    Some(expect),
+                )
             }
             Command::Stop { expect } => {
                 self.task(&expect.task).ok_or(Rejection::TaskMissing)?;
@@ -799,6 +844,7 @@ impl Model {
         let Staged { at, batch, .. } = staged;
         self.view = View {
             tasks: self.view.tasks.replaced(batch.tasks)?,
+            layouts: self.view.layouts.replaced(batch.layouts)?,
             repos: self.view.repos.replaced(batch.repos)?,
             routes: self.view.routes.replaced(batch.routes)?,
         };
@@ -817,10 +863,12 @@ impl Model {
             batch.push(&change.table, change.id, change.rev, change.row)?;
         }
         self.view.tasks.check_room(&batch.tasks)?;
+        self.view.layouts.check_room(&batch.layouts)?;
         self.view.repos.check_room(&batch.repos)?;
         self.view.routes.check_room(&batch.routes)?;
         // Nothing below can fail, so the tables and the cursor move together.
         self.view.tasks.edit(batch.tasks);
+        self.view.layouts.edit(batch.layouts);
         self.view.repos.edit(batch.repos);
         self.view.routes.edit(batch.routes);
         self.held = Some(Resume {
@@ -834,6 +882,7 @@ impl Model {
 #[derive(Default)]
 struct View {
     tasks: Table<Task>,
+    layouts: Table<Layout>,
     repos: Table<Repo>,
     routes: Table<Route>,
 }
@@ -848,6 +897,7 @@ struct Edit<T> {
 #[derive(Default)]
 struct Batch {
     tasks: Vec<Edit<Task>>,
+    layouts: Vec<Edit<Layout>>,
     repos: Vec<Edit<Repo>>,
     routes: Vec<Edit<Route>>,
 }
@@ -862,6 +912,8 @@ impl Batch {
     ) -> Result<(), Fault> {
         match table {
             Task::TABLE => read_into(&mut self.tasks, id, rev, row),
+            Layout::TABLE if row.is_none() => Err(Fault::Row(Layout::TABLE)),
+            Layout::TABLE => read_into(&mut self.layouts, id, rev, row),
             Repo::TABLE => read_into(&mut self.repos, id, rev, row),
             Route::TABLE => read_into(&mut self.routes, id, rev, row),
             // The protocol lets a host publish tables that this client does not know.

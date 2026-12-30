@@ -135,6 +135,7 @@ enum Action {
     StopListening,
     History(String, u64),
     Apps,
+    Layout(Subject, u64, String),
 }
 
 struct Fake {
@@ -149,8 +150,19 @@ impl Port for Fake {
     fn model(&self) -> &Model {
         &self.model
     }
-    fn send(&mut self, _: Command<'_>) -> Result<u64, String> {
-        panic!("speech never sends commands")
+    fn send(&mut self, command: Command<'_>) -> Result<u64, String> {
+        let Command::Layout {
+            ref expect,
+            version,
+            blocks,
+        } = command
+        else {
+            panic!("unexpected coding command")
+        };
+        let action = Action::Layout(expect.clone(), version, blocks.into());
+        self.model.command("layout", command).unwrap();
+        self.actions.push(action);
+        Ok(100 + self.actions.len() as u64)
     }
     fn read_text(&mut self, _: &str) -> Result<u64, String> {
         Ok(1)
@@ -919,6 +931,10 @@ fn request_history_rejects_wrong_late_and_failed_replies(cx: &mut TestAppContext
 #[cfg(debug_assertions)]
 #[path = "apps_tests.rs"]
 mod installed;
+
+#[cfg(debug_assertions)]
+#[path = "layout_tests.rs"]
+mod layout;
 
 #[path = "queue_tests.rs"]
 mod queue;

@@ -78,7 +78,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 
 - `TASK` is the task id alone, without `@`. `REVISION` is its current revision as a plain number. Once a model has finished with that revision, its [model request](MONITORING.md) in the host log names both.
 - Access opens only if the task is on that repository, commit and model and still at that revision. If it changed, look at it again before you repeat the command.
-- ChatGPT can read, wait for, follow up and stop this task, and queue one message for it. It cannot start another one. Any other task looks to it like one that does not exist.
+- ChatGPT can read, wait for, follow up and stop this task, and queue one message for it. It can also [suggest a view](#ask-for-another-view) of it. It cannot start another one. Any other task looks to it like one that does not exist.
 - Access stays with the task when you or ChatGPT change the request. `focus.revision` keeps the number that you opened it with.
 - To choose another task or the whole repository, run `voice-close` first. Studio never widens access by itself.
 
@@ -93,6 +93,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 | `task__queue` | Keep one message until the running work is done |
 | `task__unqueue` | Discard the queued message |
 | `task__stop` | Stop a task |
+| `task__suggest_view` | Suggest which parts of the task you see first. Only there while access is limited to one task |
 
 - A follow-up replaces work that is still running. Unfinished edits are lost, and the new attempt builds on the last finished change with the whole request.
 - A queued message leaves the running work alone. See [Now or after that](#now-or-after-that).
@@ -101,7 +102,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - The built-in check only looks for merge markers. When it is the only check and it passed, ChatGPT is told to say exactly that, and that Studio did not run your project tests. The numbers in `checks` alone never prove that tests ran. To run your own, [add a project check](CHECKS.md).
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - A list of tasks leaves out those whose branch exists. ChatGPT can still read such a task by its name.
-- It has no tool that reads the text of a request, a queued message, a diff, a file or a log. No tool can ask for a branch, approve one or change its own access.
+- It has no tool that reads the text of a request, a queued message, a diff, a file, a log or your saved view. No tool can ask for a branch, approve one, change your view or change its own access.
 - What you say goes to OpenAI, and so does every answer of these tools. An answer holds task ids, states, counts, digests and the commit. For a queued message it holds only an id and whether the message is held. Once a branch exists, it also holds the branch name, which contains words of the request.
 
 ### Now or after that
@@ -121,6 +122,22 @@ While a model works on a task, say which of the two you mean.
 - If the work ended just before your message arrived, nothing is queued. ChatGPT reads the status and can send the message as a follow-up instead.
 - If the message has already started, it can no longer be discarded. Stop the task or correct it.
 - A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.
+
+### Ask for another view
+
+While access is [limited to one task](#limit-access-to-one-task), ChatGPT can suggest what you see of that task and in which order. Say that you mean the view.
+
+| You say | ChatGPT sends as `blocks` |
+|---|---|
+| “Suggest a view with changes first, then checks.” | `changes,proofs,evidence,runs,request` |
+| “Suggest a view with only checks and changes.” | `proofs,changes` |
+
+- Nothing moves until you open **My view** in Studio and choose **Use view**. **Dismiss** keeps the view that you have. You can also change the order there yourself.
+- A suggestion never stops, restarts or changes work, and you can ask for one while a model works. A follow-up does replace running work. If ChatGPT starts to send your wish as one, say “only suggest a view, do not change the task”.
+- `blocks` holds one to seven different names from `request`, `branch`, `runs`, `proofs`, `changes`, `evidence` and `activity`. Studio shows `proofs` as Checks. A name that is left out is not in the view.
+- ChatGPT cannot see your saved view, so tell it what to keep.
+- One suggestion waits at a time. Until you use or dismiss it, Studio refuses another one as `busy`.
+- If the task changed since ChatGPT last looked, the suggestion is refused as `stale_subject`. ChatGPT reads the status and can suggest it again. One that already waits stays with the task through later revisions.
 
 ## When access ends
 

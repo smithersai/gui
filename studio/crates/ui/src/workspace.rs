@@ -1,5 +1,6 @@
 //! One conversation with a focused reader. Only projected host rows can supply a read target.
-//! The reader can inspect work; it cannot dispatch a flow or approve a decision.
+//! Reader content can inspect work or rearrange the person's own reading order.
+//! Only the separate trusted controls can dispatch a flow or approve a decision.
 
 use super::*;
 use crate::controls::*;
@@ -11,6 +12,8 @@ use studio_model::{Proof, ProofKind, Verdict};
 
 #[path = "apps.rs"]
 mod apps;
+#[path = "layout.rs"]
+mod layout;
 #[path = "past.rs"]
 mod past;
 #[path = "reader.rs"]
@@ -31,6 +34,7 @@ pub(super) enum View {
     #[default]
     Thread,
     Apps,
+    Personal,
     Activity,
     Change,
     Evidence,
@@ -107,6 +111,9 @@ pub(super) struct Workspace<T> {
     turns: VecDeque<Turn>,
     earlier: Option<past::Earlier<T>>,
     apps: Option<apps::Installed<T>>,
+    layout: Option<layout::Personal<T>>,
+    // A closed reader can still have a receipt in flight or an interrupted edit.
+    held_layout: Option<layout::Personal<T>>,
     details: ScrollHandle,
     output: Option<Output<T>>,
     file_focus: FocusHandle,
@@ -128,6 +135,8 @@ impl<T> Workspace<T> {
             turns: VecDeque::new(),
             earlier: None,
             apps: None,
+            layout: None,
+            held_layout: None,
             details: ScrollHandle::new(),
             output: None,
             file_focus: cx.focus_handle().tab_stop(true),
@@ -139,9 +148,39 @@ impl<T> Workspace<T> {
     pub fn close(&mut self) {
         self.view = View::Thread;
         self.apps = None;
+        self.layout = None;
         self.clear_request();
         self.output = None;
         self.details = ScrollHandle::new();
+    }
+
+    fn view_scroll(&self) -> Option<&ScrollHandle> {
+        match self.view {
+            View::Apps => Some(&self.apps.as_ref()?.scroll),
+            View::Personal => Some(&self.layout.as_ref()?.scroll),
+            _ => None,
+        }
+    }
+
+    fn scroll_view(&self, key: &str) -> bool {
+        let Some(scroll) = self.view_scroll() else {
+            return false;
+        };
+        let mut offset = scroll.offset();
+        let bottom = -scroll.max_offset().y.max(px(0.));
+        let page = (scroll.bounds().size.height - px(24.)).max(px(24.));
+        offset.y = match key {
+            "up" => offset.y + px(24.),
+            "down" => offset.y - px(24.),
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "home" => px(0.),
+            "end" => bottom,
+            _ => return false,
+        }
+        .clamp(bottom, px(0.));
+        scroll.set_offset(offset);
+        true
     }
 
     // Fold accepted updates of the same task and revision. Never infer a missing revision
@@ -175,16 +214,19 @@ impl<T> Workspace<T> {
             && self.epoch.as_ref() != Some(&resume.epoch)
         {
             self.close();
+            self.held_layout = None;
             self.turns.clear();
             self.epoch = Some(resume.epoch.clone());
         }
         let Some(task) = task else {
             self.close();
+            self.held_layout = None;
             return;
         };
         if self.apps.as_ref().is_some_and(|a| !a.matches(task, model)) {
             self.close();
         }
+        self.follow_layout(task, model);
         self.check_request(task, model);
         self.remember(task);
         let digest = task.candidate.as_ref().map(|c| &c.diff);
@@ -196,7 +238,10 @@ impl<T> Workspace<T> {
             };
             place.diff = UniformListScrollHandle::new();
             place.diff_cursor = 0;
-            if !matches!(self.view, View::Activity | View::Apps) {
+            if self.layout.is_some() && self.view != View::Activity {
+                self.output = None;
+                self.view = View::Personal;
+            } else if !matches!(self.view, View::Activity | View::Apps) {
                 self.close();
             }
         }
@@ -358,6 +403,8 @@ impl<P: Port> WorkingPage<P> {
             View::Evidence
         } else if self.workspace.return_to_apps() {
             View::Apps
+        } else if self.workspace.return_to_layout() {
+            View::Personal
         } else {
             View::Thread
         };
@@ -439,9 +486,9 @@ impl<P: Port> WorkingPage<P> {
             return true;
         }
         if !m.modified()
-            && self.workspace.view == View::Apps
+            && matches!(self.workspace.view, View::Apps | View::Personal)
             && self.heading.is_focused(w)
-            && self.workspace.scroll_apps(key)
+            && self.workspace.scroll_view(key)
         {
             w.refresh();
             return true;
@@ -490,6 +537,7 @@ impl<P: Port> WorkingPage<P> {
         if view != View::Thread {
             let title = match view {
                 View::Apps => "Apps",
+                View::Personal => "My view",
                 View::Activity => "Activity",
                 View::Evidence => "Evidence",
                 View::Change => "Changes",
@@ -548,16 +596,15 @@ impl<P: Port> WorkingPage<P> {
         } else {
             let content = match view {
                 View::Apps => self.installed_view(task, model, cx),
+                View::Personal => self.personal_view(task, model, cx),
                 View::Activity => self.activity(task, model, cx),
                 View::Evidence => self.results(task, model, cx),
                 _ => self.conversation(task, model, wide, cx),
             };
             let scroll = if view == View::Thread {
                 &self.here.surface
-            } else if view == View::Apps
-                && let Some(apps) = &self.workspace.apps
-            {
-                &apps.scroll
+            } else if let Some(scroll) = self.workspace.view_scroll() {
+                scroll
             } else {
                 &self.workspace.details
             };
@@ -575,7 +622,7 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         if task.candidate.is_some()
-            && view == View::Thread
+            && matches!(view, View::Thread | View::Personal)
             && !matches!(task.phase, Phase::Applying | Phase::Applied)
         {
             page = page.child(
@@ -629,13 +676,14 @@ impl<P: Port> WorkingPage<P> {
             })
             .child(shown);
         let apps = self.apps_button(task, model, cx);
+        let personal = self.layout_button(task, model, cx);
         let mut work = column()
             .gap(px(7.))
             .children(parts.map(|(earlier, _)| self.turn_history(earlier, previous, cx)))
             .child(
                 row()
                     .gap(px(7.))
-                    .when(apps.is_some(), |bar| bar.flex_wrap())
+                    .when(apps.is_some() || personal.is_some(), |bar| bar.flex_wrap())
                     .child(label("You"))
                     .child(note(format!("r{}", task.revision)))
                     .child(div().flex_1())
@@ -658,6 +706,7 @@ impl<P: Port> WorkingPage<P> {
                             .text_color(rgb(DIM)),
                         )
                     })
+                    .children(personal)
                     .children(apps)
                     .child(self.inspect_button("activity", "Activity", View::Activity, cx)),
             )

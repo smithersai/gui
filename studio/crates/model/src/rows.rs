@@ -600,3 +600,88 @@ fn is_branch(text: &str) -> bool {
     };
     text.len() <= MAX_BRANCH_LENGTH && text.split('/').all(valid)
 }
+
+/// A task's personal reading order has its own revision. A missing row starts
+/// at version zero. An empty string keeps Studio's built-in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub id: String,
+    pub rev: u64,
+    pub blocks: String,
+    #[serde(deserialize_with = "present")]
+    pub previous: Option<String>,
+    #[serde(deserialize_with = "present")]
+    pub suggestion: Option<String>,
+}
+
+impl Record for Layout {
+    const TABLE: &'static str = "layouts";
+    const LIMIT: usize = MAX_TASKS;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn valid(&self, rev: u64) -> bool {
+        let valid = |s: &str| LayoutBlock::parse(s).is_some();
+        rev > 0
+            && self.rev == rev
+            && valid(&self.blocks)
+            && optional(&self.previous, valid)
+            && optional(&self.suggestion, |s| !s.is_empty() && valid(s))
+    }
+}
+
+/// The closed vocabulary a person or a voice suggestion can arrange. Unlike
+/// installed app blocks these never include text from an author.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutBlock {
+    Proofs,
+    Changes,
+    Evidence,
+    Runs,
+    Request,
+    Branch,
+    Activity,
+}
+
+impl LayoutBlock {
+    pub const ALL: [Self; 7] = [
+        Self::Proofs,
+        Self::Changes,
+        Self::Evidence,
+        Self::Runs,
+        Self::Request,
+        Self::Branch,
+        Self::Activity,
+    ];
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Proofs => "proofs",
+            Self::Changes => "changes",
+            Self::Evidence => "evidence",
+            Self::Runs => "runs",
+            Self::Request => "request",
+            Self::Branch => "branch",
+            Self::Activity => "activity",
+        }
+    }
+
+    /// Parse an exact order, expanding the built-in default for display.
+    pub fn parse(blocks: &str) -> Option<Vec<Self>> {
+        if blocks.is_empty() {
+            return Some(Self::ALL[..5].to_vec());
+        }
+        let mut order = Vec::with_capacity(Self::ALL.len());
+        for token in blocks.split(',') {
+            let block = Self::ALL.into_iter().find(|b| b.token() == token)?;
+            if order.contains(&block) {
+                return None;
+            }
+            order.push(block);
+        }
+        Some(order)
+    }
+}

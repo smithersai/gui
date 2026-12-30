@@ -93,29 +93,10 @@ impl<T> Workspace<T> {
         }
         false
     }
-
-    pub(super) fn scroll_apps(&self, key: &str) -> bool {
-        let Some(a) = &self.apps else { return false };
-        let mut offset = a.scroll.offset();
-        let bottom = -a.scroll.max_offset().y.max(px(0.));
-        let page = (a.scroll.bounds().size.height - px(24.)).max(px(24.));
-        offset.y = match key {
-            "up" => offset.y + px(24.),
-            "down" => offset.y - px(24.),
-            "pageup" => offset.y + page,
-            "pagedown" => offset.y - page,
-            "home" => px(0.),
-            "end" => bottom,
-            _ => return false,
-        }
-        .clamp(bottom, px(0.));
-        a.scroll.set_offset(offset);
-        true
-    }
 }
 
 impl<P: Port> WorkingPage<P> {
-    fn apps_ready(&self, w: &Window, cx: &Cx<P>) -> bool {
+    pub(super) fn apps_ready(&self, w: &Window, cx: &Cx<P>) -> bool {
         w.is_visible()
             && self.files.is_none()
             && self.sheet.is_none()
@@ -279,7 +260,7 @@ impl<P: Port> WorkingPage<P> {
         .child(icon(Glyph::ChevronRight).size(px(13.)))
     }
 
-    fn can_inspect(&self, target: View, task: &Task) -> bool {
+    pub(super) fn can_inspect(&self, target: View, task: &Task) -> bool {
         match target {
             View::Change => task
                 .candidate
@@ -411,31 +392,10 @@ impl<P: Port> WorkingPage<P> {
                     .border_color(rgb(EDGE))
                     .child(note("App note"))
                     .child(words(text)),
-                AppBlock::Request => section("Request")
-                    .child(words(&task.text))
-                    .when(self.here.edited(), |s| {
-                        s.child(note("Unsent edits stay in your draft."))
-                    }),
-                AppBlock::Branch => {
-                    let (title, branch, revision) = match &task.applied {
-                        Some(done) => ("Local branch", &done.branch, done.revision),
-                        None => ("Target branch", &task.branch, task.revision),
-                    };
-                    section(title).child(
-                        row()
-                            .child(icon(Glyph::Branch))
-                            .child(
-                                code()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .whitespace_normal()
-                                    .child(words(branch)),
-                            )
-                            .child(note(format!("r{revision}"))),
-                    )
-                }
-                AppBlock::Runs => runs_block(task),
-                AppBlock::Proofs => proofs_block(task),
+                AppBlock::Request => self.request_block(section("Request"), task),
+                AppBlock::Branch => branch_block(section(branch_title(task)), task),
+                AppBlock::Runs => runs_block(section("Open runs"), task),
+                AppBlock::Proofs => proofs_block(section("Checks and reviews"), task),
                 _ => unreachable!(),
             };
             body = body.child(section.id(("app-block", i)));
@@ -444,6 +404,41 @@ impl<P: Port> WorkingPage<P> {
             .items_center()
             .child(body.children(actions).w_full().max_w(px(880.)))
     }
+
+    pub(super) fn request_block(&self, section: Div, task: &Task) -> Div {
+        section
+            .child(words(&task.text))
+            .when(self.here.edited(), |s| {
+                s.child(note("Unsent edits stay in your draft."))
+            })
+    }
+}
+
+pub(super) fn branch_title(task: &Task) -> &'static str {
+    if task.applied.is_some() {
+        "Local branch"
+    } else {
+        "Target branch"
+    }
+}
+
+pub(super) fn branch_block(section: Div, task: &Task) -> Div {
+    let (branch, revision) = match &task.applied {
+        Some(done) => (&done.branch, done.revision),
+        None => (&task.branch, task.revision),
+    };
+    section.child(
+        row()
+            .child(icon(Glyph::Branch))
+            .child(
+                code()
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_normal()
+                    .child(words(branch)),
+            )
+            .child(note(format!("r{revision}"))),
+    )
 }
 
 fn section(title: &str) -> Div {
@@ -455,8 +450,7 @@ fn section(title: &str) -> Div {
         .child(label(title).text_color(rgb(DIM)))
 }
 
-fn runs_block(task: &Task) -> Div {
-    let mut body = section("Open runs");
+pub(super) fn runs_block(mut body: Div, task: &Task) -> Div {
     if task.runs.is_empty() {
         return body.child(note("No open runs."));
     }
@@ -489,9 +483,8 @@ fn runs_block(task: &Task) -> Div {
     body
 }
 
-fn proofs_block(task: &Task) -> Div {
+pub(super) fn proofs_block(mut body: Div, task: &Task) -> Div {
     const AMBER: u32 = 0x8b5604;
-    let mut body = section("Checks and reviews");
     if task.proofs.is_empty() {
         body = body.child(note("No results reported."))
     }

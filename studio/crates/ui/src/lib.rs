@@ -565,6 +565,13 @@ impl<P: Port> WorkingPage<P> {
 
     /// Call on the main thread, after releasing any borrow of the port.
     pub fn observe(&mut self, event: Event<P::Ticket>, window: &mut Window, cx: &mut Cx<P>) {
+        if self
+            .workspace
+            .layout_event(&event, self.port.borrow().model())
+        {
+            cx.notify();
+            return;
+        }
         match event {
             Event::Updated => {
                 self.filter(cx);

@@ -1,6 +1,6 @@
 /**
- * The commands of one workspace. This module joins the task rules in domain.ts to app-core and the
- * durable store, and it is the only writer of tasks.
+ * The commands of one workspace. This module joins the task rules in domain.ts and the view rules in
+ * layout.ts to app-core and the durable store, and it is the only writer of tasks and of their views.
  *
  *   const catalog = await openCatalog({ store, credentials, person, resolve })
  *   const person = catalog.clients.person(hello.client)
@@ -10,7 +10,7 @@
  * `clients` is for the owner of client connections.
  * - Every method answers with the exact frame to send. `accepted.run` is always the task id.
  * - Authenticate the connection first. Speech, models, MCP and subapps use `frame`, which has no
- *   way to press. Before `press`, check the acknowledged cursor and the focus lockout.
+ *   way to press or to save a view. Before `press`, check the acknowledged cursor and the focus lockout.
  * - Repeating a request with the same content returns its first answer, even after a restart.
  *   `unavailable` leaves the outcome open, so repeat the same request. A person presses again.
  *
@@ -32,6 +32,9 @@ import {
 } from "./domain.ts";
 import { ownsBranch, taskBranch } from "./branch.ts";
 import { ContextError, referencesIn } from "./context.ts";
+import {
+  arrange, isLayout, isLayoutCommand, type Layout, LAYOUT_TABLE, type LayoutCommand, readLayoutCommand, SUGGESTER,
+} from "./layout.ts";
 import { bindRequest, type Cursor, type Flow, type StateStore, StoreError, type Tx } from "./store.ts";
 import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 
@@ -48,6 +51,8 @@ export type Reply = Extract<HostFrame, { t: "accepted" | "refused" }>;
 export type PlanRequest = { repo: string; base: string; route: string };
 /** Fits the wire's `Row`. `rev` equals the task's own `rev`. */
 export type TaskEnvelope = { table: string; id: string; rev: number; row: TaskRow };
+/** The view of the task with the same `id`. `rev` equals the view's own `rev` and says nothing about the task. */
+export type LayoutEnvelope = { table: string; id: string; rev: number; row: Layout };
 export type ActiveRun = Run & { task: string };
 /** The answer to a report. `code` is exact and may name a host fault. */
 export type Outcome = { ok: true; task: string; seq: number } | { ok: false; code: string };
@@ -87,8 +92,11 @@ export interface PersonClient extends FrameClient {
 export interface Clients {
   readonly person: (client: string) => PersonClient;
   readonly frame: (credential: FrameCredential, client: string) => FrameClient;
-  /** Every public task and the journal position it reflects. Treat the rows as read only. */
-  readonly tasks: () => { cursor: Cursor; rows: TaskEnvelope[] };
+  /**
+   * Every public task and the journal position it reflects. Treat the rows as read only. `layouts` holds the views
+   * that a person saved or was offered. They are for the person's own clients and never for a frame.
+   */
+  readonly tasks: () => { cursor: Cursor; rows: TaskEnvelope[]; layouts: LayoutEnvelope[] };
 }
 
 export interface Workers {
@@ -126,6 +134,17 @@ const COMMANDS: Record<Command["t"], { readonly title: string; readonly fields: 
   recheck: { title: "Run open checks again", fields: ["task", "revision", "candidate"] },
   propose: { title: "Ask to create the branch", fields: ["task", "revision", "candidate", "branch"] },
   deny: { title: "Decline the branch", fields: ["task", "revision", "decision"] },
+};
+
+/** These change how a task is shown. They never reach the task rules, write a task or launch anything. */
+const LAYOUTS: Record<
+  LayoutCommand["t"], { readonly title: string; readonly fields: readonly string[]; readonly personOnly?: string }
+> = {
+  layout: {
+    title: "Save the view of a task", fields: ["task", "revision", "version", "blocks"],
+    personOnly: "Only the person chooses how a task is shown.",
+  },
+  suggest: { title: "Suggest a view of a task", fields: ["task", "revision", "blocks"] },
 };
 
 /** Codes from app-core and the store that a client knows by another name. */
@@ -167,6 +186,8 @@ const DETAILS: Readonly<Record<string, string>> = {
   queue_pending: "A follow-up already waits on this task. Remove it before you change anything else.",
 };
 const UNAVAILABLE = "Smithers could not confirm this request. Try it again.";
+/** `busy` speaks of running work everywhere else, and here work may be running or not. */
+const SUGGESTION_WAITS = "A suggested view already waits on this task. The person has to use or dismiss it first.";
 
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const failed = (code: string): Core.Failed => new Core.Failed(code, code);
@@ -200,7 +221,7 @@ function subjectOf(task: Task | null, decision: string): string | null {
 }
 
 /** The host names every branch. A name from an old revision passes here and is refused as stale. */
-function branchAllowed(command: Command): boolean {
+function branchAllowed(command: Command | LayoutCommand): boolean {
   if (command.t === "start") return command.branch === AUTO_BRANCH;
   if (command.t === "propose") {
     return command.branch === AUTO_BRANCH || ownsBranch(command.branch, command.task, command.revision);
@@ -308,6 +329,19 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     return { task: next.id };
   }
 
+  /** Also runs inside one commit. It reads the task and writes only the row of its view. */
+  function show(tx: Tx, by: string, command: LayoutCommand): Core.Json | Core.Failed {
+    const task = tx.get(TASK_TABLE, command.task);
+    if (task === undefined) return failed("not_found");
+    const stored = tx.get(LAYOUT_TABLE, command.task);
+    if (stored !== undefined && !isLayout(stored)) return failed("store_failed");
+    const door = tx.act === undefined ? "person" : "frame";
+    const arranged = arrange(stored ?? null, readTask(task).revision, command, { door, actor: by });
+    if (!arranged.ok) return failed(arranged.code);
+    tx.put(LAYOUT_TABLE, arranged.layout.id, arranged.layout);
+    return { task: arranged.layout.id };
+  }
+
   const flows: Flow[] = [
     ...Object.entries(COMMANDS).map(([t, { fields, title }]): Flow => ({
       tag: `task/${t}`,
@@ -318,6 +352,16 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
         const command: unknown = { ...rest, ...revision, t };
         if (!isCommand(command)) return failed("invalid_payload");
         return decide(tx, tx.act === undefined ? "person" : "frame", String(by), command);
+      },
+    })),
+    ...Object.entries(LAYOUTS).map(([t, { fields, ...about }]): Flow => ({
+      ...about,
+      tag: `task/${t}`,
+      payload: strings("actor", ...fields),
+      run: ({ actor: by, ...rest }, tx) => {
+        const version = rest.version === undefined ? {} : { version: Number(rest.version) };
+        const command: unknown = { ...rest, ...version, revision: Number(rest.revision), t };
+        return isLayoutCommand(command) ? show(tx, String(by), command) : failed("invalid_payload");
       },
     })),
     {
@@ -380,7 +424,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   function reply(operation: string, req: string, outcome: Outcome): Reply {
     if (outcome.ok) return { t: "accepted", req, run: outcome.task, seq: outcome.seq };
     const code = ALIASES[outcome.code] ?? outcome.code;
-    const detail = DETAILS[code];
+    const detail = operation === "task/suggest" && code === "busy" ? SUGGESTION_WAITS : DETAILS[code];
     if (detail !== undefined) return { t: "refused", req, code, detail };
     options.onFault?.(operation, outcome.code);
     return { t: "refused", req, code: "unavailable", detail: UNAVAILABLE };
@@ -390,10 +434,10 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   const submitAs = (by: string, client: string, send: Send): FrameClient["submit"] => {
     const identity = digest([by, client]);
     return async ({ expect, payload, req, tag }) => {
-      if (!tag.startsWith(TAG_PREFIX) || !Object.hasOwn(COMMANDS, tag.slice(TAG_PREFIX.length))) {
-        return reply(tag, req, { ok: false, code: "unknown_tag" });
-      }
-      const command = readCommand(tag, payload, expect);
+      const name = tag.startsWith(TAG_PREFIX) ? tag.slice(TAG_PREFIX.length) : "";
+      const isView = Object.hasOwn(LAYOUTS, name);
+      if (!isView && !Object.hasOwn(COMMANDS, name)) return reply(tag, req, { ok: false, code: "unknown_tag" });
+      const command = isView ? readLayoutCommand(tag, payload, expect) : readCommand(tag, payload, expect);
       if (command === null || !branchAllowed(command)) {
         return reply(tag, req, { ok: false, code: "invalid_payload" });
       }
@@ -433,11 +477,17 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
 
   // Follows the journal. No row is ever removed, so the epoch holds and `seen` stays valid.
   const view = new Map<string, TaskEnvelope>();
+  const layouts = new Map<string, LayoutEnvelope>();
   let seen: Cursor | null = null;
   function refresh(): Cursor {
     for (;;) {
       const page = store.changes(seen);
-      for (const { row, table } of page.changes) {
+      for (const { id, row, table } of page.changes) {
+        if (table === LAYOUT_TABLE) {
+          // It is only a preference, so a damaged one is left out and never hides the tasks.
+          if (isLayout(row) && row.id === id) layouts.set(id, { table, id, rev: row.rev, row });
+          else options.onFault?.(LAYOUT_TABLE, "store_failed");
+        }
         if (table !== TASK_TABLE) continue;
         const task = readTask(row);
         view.set(task.id, { table, id: task.id, rev: task.rev, row: taskRow(task) });
@@ -458,6 +508,11 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
           reply(PRESS, req, await call(digest([actor, client]), req, PRESS, { actor, decision, subject }, asPress)),
       }),
       frame: (credential, client) => {
+        // app-core proves which plugin a session belongs to and takes the actor on trust. This ties the one name
+        // that may suggest a view to its own plugin, so no other session can carry it.
+        if (credential.actor === SUGGESTER && credential.plugin !== SUGGESTER) {
+          throw new StoreError("invalid_input", "actor");
+        }
         const from = { session: credential.session, plugin: credential.plugin };
         return {
           submit: submitAs(checkedActor(credential.actor), client, (engine, intent) =>
@@ -466,7 +521,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
       },
       tasks: () => {
         const cursor = refresh();
-        return { cursor, rows: [...view.values()] };
+        return { cursor, rows: [...view.values()], layouts: [...layouts.values()] };
       },
     },
     workers: {

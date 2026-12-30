@@ -37,6 +37,8 @@
  *   new message. The host adds it to the request and never shows the harness what was asked before.
  * - `queue` and `unqueue` are two more, and `followup` includes neither. One message can wait for the running
  *   work of a task. The harness learns its id and whether it is held, and never its words, not even with `text`.
+ * - `suggest_view` is no permission. It exists only in a grant with a `focus`, and it only proposes which blocks a
+ *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
  * What goes on at the same time
@@ -60,6 +62,7 @@ import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { MERGE_MARKERS } from "./enact.ts";
+import { BLOCKS, isBlocks } from "./layout.ts";
 import { StoreError } from "./store.ts";
 import type { JsonObject, Subject } from "./wire.ts";
 
@@ -70,7 +73,7 @@ export const PAGE_SIZE = 20;
 export const WAIT_MS = 25_000;
 /** How often a wait looks at its task. */
 const POLL_MS = 100;
-/** What a person may allow in addition to reading status. */
+/** What a person may allow in addition to reading status. Settings offer exactly these, so `suggest_view` stays out. */
 export const PERMISSIONS = [
   "text", "start", "revise", "followup", "queue", "unqueue", "stop", "recheck", "propose",
 ] as const;
@@ -85,6 +88,8 @@ export interface Grant {
   readonly base: string;
   readonly route: string;
   readonly may: readonly Permission[];
+  /** The id of the only task in reach. It alone brings `suggest_view`. Set it only when a person chose this task. */
+  readonly focus?: string;
   /** Host time in milliseconds from which nothing is allowed. */
   readonly expiresAt: number;
 }
@@ -125,8 +130,8 @@ export interface Attachment {
 }
 
 type Id = string | number;
-type Change = Exclude<Permission, "text">;
-type Argument = "after" | "candidate" | "key" | "task" | "text" | "ticket";
+type Change = Exclude<Permission, "text"> | "suggest_view";
+type Argument = "after" | "blocks" | "candidate" | "key" | "task" | "text" | "ticket";
 type Arguments = { readonly [name in Argument]?: string };
 type Outcome = "accepted" | "refused" | "unknown";
 interface Answer {
@@ -134,7 +139,7 @@ interface Answer {
   readonly body: JsonObject;
 }
 interface Tool {
-  readonly name: "status" | "wait" | Permission;
+  readonly name: "status" | "wait" | "suggest_view" | Permission;
   readonly title: string;
   readonly description: string;
   readonly required: readonly Argument[];
@@ -280,7 +285,25 @@ const TOOLS: readonly Tool[] = [
       "confirms it in Studio.",
     required: ["key", "task", "candidate"],
   },
+  {
+    name: "suggest_view",
+    title: "Suggest a view of the task",
+    description: "Proposes which parts of this task the person sees in Studio and in which order. Use it when the person " +
+      "asks to see something first, or to see more or less of the task. It never touches the work, so do not send such a " +
+      "wish with task__followup, which would replace running work, or with task__queue. blocks is the whole view from " +
+      "top to bottom: one to seven different names, separated by commas without spaces. The names are request, branch, " +
+      "runs, proofs, changes, evidence and activity, and the person sees proofs as Checks. A name that you leave out is " +
+      "not in the view. Without a view of their own the person sees proofs,changes,evidence,runs,request. To put " +
+      "changes first, send changes,proofs,evidence,runs,request. You cannot read a view that the person saved, so ask " +
+      "what to keep if it matters. Accepted means that the suggestion waits in Studio. Nothing on the screen has moved, so " +
+      "tell the person to look at it there and choose Use view or Dismiss. A busy refusal means that an earlier " +
+      "suggestion still waits for that choice, so do not repeat the call before the person has made it. A stale_subject " +
+      "refusal means that the task changed and nothing was suggested, so read the status first.",
+    required: ["key", "task", "blocks"],
+  },
 ];
+/** Replaces the host's words for `busy`, which speak of work. Work must never be stopped to make room for a view. */
+const SUGGESTION_WAITS = "An earlier suggestion still waits. The person has to choose Use view or Dismiss in Studio first.";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -337,12 +360,18 @@ function accepts({ optional = [], required }: Tool, value: unknown): value is Ar
     Object.entries(value).every(([name, item]) => allowed.includes(name) && typeof item === "string" && item !== "");
 }
 
-function checkedGrant({ base, caller, expiresAt, id, may, repo, route }: Grant): Grant {
+function checkedGrant({ base, caller, expiresAt, focus, id, may, repo, route }: Grant): Grant {
   const valid = IDENTIFIER.test(id) && IDENTIFIER.test(caller) && Number.isSafeInteger(expiresAt) &&
-    may.every((name) => PERMISSIONS.includes(name)) &&
+    (focus === undefined || IDENTIFIER.test(focus)) && may.every((name) => PERMISSIONS.includes(name)) &&
     isCommand({ t: "start", text: "scope", repo, base, route, branch: AUTO_BRANCH });
   if (!valid) throw new StoreError("invalid_input", "grant");
-  return { base, caller, expiresAt, id, may: [...may], repo, route };
+  return { base, caller, expiresAt, focus, id, may: [...may], repo, route };
+}
+
+/** Reading is always possible. A view can be suggested only in a focus, whatever the permissions say. */
+function isOffered({ name }: Tool, { focus, may }: Grant): boolean {
+  if (name === "suggest_view") return focus !== undefined;
+  return name === "status" || name === "wait" || may.includes(name);
 }
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
@@ -512,9 +541,9 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const { client, onFault, signal } = options;
   const now = options.now ?? Date.now;
   const grant = checkedGrant(options.grant);
-  const { base, repo, route } = grant;
+  const { base, focus, repo, route } = grant;
   const waitMs = options.waitMs ?? WAIT_MS;
-  const tools = TOOLS.filter(({ name }) => name === "status" || name === "wait" || grant.may.includes(name));
+  const tools = TOOLS.filter((tool) => isOffered(tool, grant));
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
@@ -531,7 +560,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     return failure(null, RPC.request, `A message may hold at most ${MAX_MESSAGE_BYTES} bytes`);
   };
 
-  const visible = (): TaskRow[] => options.tasks().filter((task) => inScope(task, grant));
+  const visible = (): TaskRow[] =>
+    options.tasks().filter((task) => inScope(task, grant) && (focus === undefined || task.id === focus));
 
   /** Finds a task by its name. The revision is what the harness saw and may be old. */
   function locate(name: string): { row: TaskRow; expect: Subject } | null {
@@ -595,7 +625,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
    * the host judges the phase. A check here would refuse the repeat of a follow-up that was accepted.
    */
   async function change(name: Change, args: Arguments): Promise<Answer> {
-    const { candidate = "", key = "", task = "", text = "", ticket = "" } = args;
+    const { blocks = "", candidate = "", key = "", task = "", text = "", ticket = "" } = args;
     if (!KEY.test(key)) {
       return refuse(name, "invalid_payload", "key must hold 8 to 64 letters, digits, dots, colons, dashes or underscores.");
     }
@@ -610,12 +640,16 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       stop: {},
       recheck: { candidate },
       propose: { candidate, branch: AUTO_BRANCH },
+      suggest_view: { blocks },
     };
     const payload = payloads[name];
-    const tag = `${TAG_PREFIX}${name}`;
-    if (readCommand(tag, payload, expect) === null) {
-      return refuse(name, "invalid_payload",
-        `text must hold 1 to ${LIMITS.textBytes} bytes. candidate and ticket must be the values from the status.`);
+    const isSuggestion = name === "suggest_view";
+    const tag = `${TAG_PREFIX}${isSuggestion ? "suggest" : name}`;
+    // A suggestion is no command to a task, so the task rules do not know it.
+    if (isSuggestion ? !isBlocks(blocks) : readCommand(tag, payload, expect) === null) {
+      return refuse(name, "invalid_payload", isSuggestion
+        ? `blocks must hold different names from ${BLOCKS.join(",")} with a comma between them and no spaces.`
+        : `text must hold 1 to ${LIMITS.textBytes} bytes. candidate and ticket must be the values from the status.`);
     }
     // The tool is not part of the identity, so one key cannot name two different actions.
     const identity = createHash("sha256").update(JSON.stringify([grant.id, grant.caller, key])).digest("hex");
@@ -627,14 +661,14 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       return refuse(name, "unavailable", "The outcome is not known. Repeat this call with the same key.", "unknown");
     }
     if (reply.t === "accepted") {
-      // A queued message changes the revision only when it starts, so its answer keeps the name.
+      // A queued message changes the revision only when it starts and a suggestion never does, so both keep the name.
       const isNewRevision = name === "start" || name === "revise" || name === "followup";
       return succeed({ outcome: "accepted", task: nameOf(reply.run, (expect?.revision ?? 0) + (isNewRevision ? 1 : 0)) });
     }
     let outcome: Outcome = "refused";
     if (reply.code === "unavailable") outcome = "unknown";
     if (reply.code === "reply_expired") outcome = "accepted";
-    return refuse(name, reply.code, reply.detail, outcome);
+    return refuse(name, reply.code, isSuggestion && reply.code === "busy" ? SUGGESTION_WAITS : reply.detail, outcome);
   }
 
   async function run({ name }: Tool, args: Arguments, quit: AbortSignal): Promise<Answer> {
