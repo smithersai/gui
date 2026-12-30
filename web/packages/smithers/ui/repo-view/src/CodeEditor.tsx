@@ -153,7 +153,11 @@ export function CodeEditor({
   const source = useRef(value);
   const access = useRef(new Compartment());
   const latest = useRef({ onChange, onSelectionChange });
-  latest.current = { onChange, onSelectionChange };
+
+  // A suspended file switch leaves the current view editable. Publish its new callbacks only at commit.
+  useLayoutEffect(() => {
+    latest.current = { onChange, onSelectionChange };
+  }, [onChange, onSelectionChange]);
 
   useLayoutEffect(() => {
     const view = new EditorView({
