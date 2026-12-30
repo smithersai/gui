@@ -64,6 +64,21 @@ fn split_turn<'a>(text: &'a str, previous: Option<&str>) -> Option<(&'a str, &'a
     (!earlier.trim().is_empty() && !latest.trim().is_empty()).then_some((earlier, latest))
 }
 
+fn turn_parts<'a>(
+    task: &'a Task,
+    model: &Model,
+    previous: Option<&Turn>,
+) -> Option<(&'a str, &'a str)> {
+    if task.revision > 1
+        && model.capability(studio_model::FOLLOW_UP_CAPABILITY)
+            == studio_wire::CapabilityState::Proven
+    {
+        split_turn(&task.text, previous.map(|t| t.request.as_str()))
+    } else {
+        None
+    }
+}
+
 struct Output<T> {
     subject: Subject,
     candidate: String,
@@ -122,6 +137,15 @@ pub(super) struct Workspace<T> {
 }
 
 impl<T> Workspace<T> {
+    pub(super) fn task_title<'a>(&self, task: &'a Task, model: &Model) -> &'a str {
+        let previous = self.previous_turn(&task.id, task.revision);
+        turn_parts(task, model, previous)
+            .map_or(task.text.as_str(), |(_, latest)| latest)
+            .lines()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(&task.id)
+    }
+
     fn previous_turn(&self, task: &str, revision: u64) -> Option<&Turn> {
         self.turns
             .iter()
@@ -645,14 +669,7 @@ impl<P: Port> WorkingPage<P> {
 
     fn conversation(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
         let previous = self.workspace.previous_turn(&task.id, task.revision);
-        let parts = if task.revision > 1
-            && model.capability(studio_model::FOLLOW_UP_CAPABILITY)
-                == studio_wire::CapabilityState::Proven
-        {
-            split_turn(&task.text, previous.map(|t| t.request.as_str()))
-        } else {
-            None
-        };
+        let parts = turn_parts(task, model, previous);
         let latest = parts.map_or(task.text.as_str(), |(_, latest)| latest);
         let (long, folds) = request_size(latest);
         let preview = compact_references(latest);

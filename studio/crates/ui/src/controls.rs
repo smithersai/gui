@@ -1236,11 +1236,7 @@ impl<P: Port> WorkingPage<P> {
                                         let id = task.id.clone();
                                         let active = page.key.as_ref() == Some(&id);
                                         let focused = choosing && page.rail_cursor == ix;
-                                        let title = task
-                                            .text
-                                            .lines()
-                                            .find(|s| !s.trim().is_empty())
-                                            .unwrap_or(&task.id);
+                                        let title = page.workspace.task_title(task, model);
                                         let repo = model
                                             .repo(&task.plan.repo)
                                             .map_or(&task.plan.repo, |r| &r.name);
@@ -1279,7 +1275,7 @@ impl<P: Port> WorkingPage<P> {
                                                         .aria_active_descendant()
                                                 })
                                                 .cursor_pointer()
-                                                .tooltip(tip(title.to_owned()))
+                                                .when(!active, |s| s.tooltip(tip(title.to_owned())))
                                                 .hover(move |s| s.bg(rgb(if active { SELECTED_HOVER } else { HOVER })))
                                                 .child(phase_icon(task))
                                                 .child(
@@ -1290,7 +1286,6 @@ impl<P: Port> WorkingPage<P> {
                                                             div()
                                                                 .w_full()
                                                                 .truncate()
-                                                                .text_ellipsis_middle()
                                                                 .text_size(px(13.))
                                                                 .line_height(px(18.))
                                                                 .font_weight(FontWeight::MEDIUM)
@@ -1844,6 +1839,16 @@ impl<P: Port> WorkingPage<P> {
         }
         if let Some(route) = draft.chosen(model) {
             details.push(terms(route));
+        }
+        if browser(cx) && model.door() == Some(Door::Person) {
+            details.push(
+                if task.is_some() {
+                    "Open this task in Studio on Mac and choose ChatGPT Voice."
+                } else {
+                    "Open Studio on Mac and choose ChatGPT Voice."
+                }
+                .into(),
+            );
         }
         if let Microphone::Denied(reason) | Microphone::Unavailable(reason) = mic
             && !reason.trim().is_empty()

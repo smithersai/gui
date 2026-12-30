@@ -212,6 +212,14 @@ pub(crate) mod live {
             }
         }
 
+        fn selected_task(&self) -> Option<String> {
+            self.drafts.selected_task()
+        }
+
+        fn remember_task(&mut self, task: Option<&str>) {
+            self.drafts.remember_task(task);
+        }
+
         fn restore(&self, task: Option<&str>) -> Option<Draft> {
             self.drafts.restore(task)
         }

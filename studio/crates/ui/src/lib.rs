@@ -50,6 +50,12 @@ pub trait Port: 'static {
     }
     fn reconnect(&mut self) -> Result<(), String>;
 
+    /// Browser navigation only. An absent selection opens New work.
+    fn selected_task(&self) -> Option<String> {
+        None
+    }
+    fn remember_task(&mut self, _task: Option<&str>) {}
+
     /// Use the local cache. None as a key means the unsent new task.
     fn restore(&self, task: Option<&str>) -> Option<Draft>;
     /// Coalesce by task, preserve write order and report Saved after storage acknowledges.
@@ -438,7 +444,28 @@ pub struct WorkingPage<P: Port> {
 
 impl<P: Port> WorkingPage<P> {
     pub fn new(port: Rc<RefCell<P>>, window: &mut Window, cx: &mut Cx<P>) -> Self {
-        let here = Place::open(&*port.borrow(), &None);
+        // Resolve the destination once, before loading any draft. Reconnects
+        // and later snapshots must never switch the person to another task.
+        let rail = UniformListScrollHandle::new();
+        let mut rail_cursor = 0;
+        let mut key = None;
+        if controls::browser(cx) {
+            let mut live = port.borrow_mut();
+            let model = live.model();
+            if model.is_live()
+                && model.door() == Some(Door::Person)
+                && let Some(id) = live.selected_task()
+            {
+                if let Some(ix) = model.tasks().iter().position(|task| task.id == id) {
+                    key = Some(id);
+                    rail_cursor = ix;
+                    rail.scroll_to_item(ix, gpui::ScrollStrategy::Nearest);
+                } else {
+                    live.remember_task(None);
+                }
+            }
+        }
+        let here = Place::open(&*port.borrow(), &key);
         let editor = Editor::new(false, window, cx);
         let search = Editor::new(true, window, cx);
         editor.load(&here.draft, window, cx);
@@ -484,12 +511,12 @@ impl<P: Port> WorkingPage<P> {
             diff_focus: cx.focus_handle().tab_stop(true),
             sheet: None,
             dialog: ScrollHandle::new(),
-            key: None,
+            key,
             history: HashMap::new(),
             back: Vec::new(),
             forward: Vec::new(),
-            rail: UniformListScrollHandle::new(),
-            rail_cursor: 0,
+            rail,
+            rail_cursor,
             rail_hidden: false,
             waiting: 0,
             workspace: Workspace::new(cx),
@@ -758,6 +785,9 @@ impl<P: Port> WorkingPage<P> {
             std::mem::replace(&mut self.key, key),
             std::mem::replace(&mut self.here, place),
         );
+        if controls::browser(cx) {
+            self.port.borrow_mut().remember_task(self.key.as_deref());
+        }
         self.files = None;
         self.workspace.close();
         self.whole = false;

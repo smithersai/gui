@@ -1,4 +1,4 @@
-//! Unsent edits stay in this origin and tab. The caller supplies a domain-separated
+//! Unsent edits and task selection stay in this origin and tab. The caller supplies a domain-separated
 //! digest of the authenticated person pairing, never a credential or a URL.
 
 use std::ops::Range;
@@ -18,6 +18,10 @@ const MAX_RECORD: usize = 512 * 1024;
 const MAX_PENDING: usize = 8;
 
 type Key = Option<String>;
+
+fn selection_name(prefix: &str) -> String {
+    format!("{prefix}/selected")
+}
 
 fn name(prefix: &str, task: Option<&str>) -> String {
     match task {
@@ -234,6 +238,28 @@ mod browser {
             }
         }
 
+        pub(crate) fn selected_task(&self) -> Key {
+            let queue = &self.queue;
+            queue
+                .storage
+                .as_ref()?
+                .get_item(&selection_name(&queue.prefix))
+                .ok()?
+        }
+
+        // Navigation is immediate, independent of pending edits and their receipts.
+        // New work has no entry. If a write fails, don't keep an older selection.
+        pub(crate) fn remember_task(&self, task: Option<&str>) {
+            let queue = &self.queue;
+            let Some(storage) = &queue.storage else {
+                return;
+            };
+            let name = selection_name(&queue.prefix);
+            if task.is_none_or(|id| storage.set_item(&name, id).is_err()) {
+                let _ = storage.remove_item(&name);
+            }
+        }
+
         pub(crate) fn restore(&self, task: Option<&str>) -> Option<Draft> {
             let queue = &self.queue;
             if let Some(draft) = queue.pending.borrow().get(task) {
@@ -303,6 +329,9 @@ mod tests {
 
     #[test]
     fn new_requests_and_task_ids_are_scoped_to_the_pairing() {
+        assert_ne!(selection_name("a"), selection_name("b"));
+        assert_ne!(selection_name("a"), name("a", None));
+        assert_ne!(selection_name("a"), name("a", Some("selected")));
         assert_ne!(name("a", None), name("b", None));
         assert_ne!(name("a", Some("new")), name("a", None));
         assert_ne!(name("a", Some("task")), name("b", Some("task")));

@@ -66,12 +66,113 @@ fn queue_model(row: Row, queue: CapabilityState) -> Model {
     projection(hello, vec![row, route])
 }
 
-#[gpui::test]
-fn mac_browser_retains_playback_and_leaves_navigation_to_the_browser(cx: &mut TestAppContext) {
+fn browser(cx: &mut TestAppContext) {
     cx.set_platform_info(gpui::PlatformInfo {
         os: gpui::OperatingSystem::Mac,
         target: gpui::PlatformTarget::Web,
     });
+}
+
+#[gpui::test]
+fn browser_reopens_the_task_without_an_edit_and_tracks_new_work_and_history(
+    cx: &mut TestAppContext,
+) {
+    browser(cx);
+    let model = checking(5, CapabilityState::Proven, None);
+    let new = Draft {
+        text: "Other work".into(),
+        ..Draft::default()
+    };
+    let (f, cx) = Fixture::mount_saved(cx, model, Some("a".into()), Some((None, new)));
+    f.event(cx, Event::Updated);
+    f.page.update_in(cx, |p, w, cx| {
+        assert_eq!(p.key.as_deref(), Some("a"));
+        assert!(p.back.is_empty() && p.here.draft.follow_up && p.editor.text(cx).is_empty());
+        p.go(None, w, cx);
+        assert_eq!(p.editor.text(cx), "Other work");
+        assert!(f.port.borrow().selected.is_none());
+        p.travel(true, w, cx);
+        assert_eq!(f.port.borrow().selected.as_deref(), Some("a"));
+        p.travel(false, w, cx);
+        assert!(f.port.borrow().selected.is_none());
+    });
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn missing_selection_never_opens_an_orphaned_follow_up_or_switches_later(cx: &mut TestAppContext) {
+    browser(cx);
+    let model = checking(5, CapabilityState::Proven, None);
+    let mut draft = Draft::for_task(model.task("a").unwrap(), &model);
+    draft.text = "Unsent follow-up".into();
+    let key = Some("a".to_owned());
+    let (f, cx) = Fixture::mount_saved(cx, live(vec![]), key.clone(), Some((key, draft)));
+    assert!(f.port.borrow().selected.is_none());
+    f.port.borrow_mut().model = model;
+    f.event(cx, Event::Updated);
+    f.page.update(cx, |p, cx| {
+        assert!(p.key.is_none() && !p.here.draft.follow_up && p.editor.text(cx).is_empty());
+    });
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn browser_reloads_stale_follow_up_for_review_without_rebinding_it(cx: &mut TestAppContext) {
+    browser(cx);
+    let model = checking(5, CapabilityState::Proven, None);
+    let mut draft = Draft::for_task(model.task("a").unwrap(), &model);
+    draft.text = "Unsent follow-up".into();
+    let mut row = checking_row(6, None);
+    row.row.insert("revision".into(), 2.into());
+    row.row.insert("updated".into(), 2.into());
+    let model = queue_model(row, CapabilityState::Proven);
+    let key = Some("a".to_owned());
+    let (f, cx) = Fixture::mount_saved(cx, model, key.clone(), Some((key, draft)));
+    f.event(cx, Event::Updated);
+    f.page.update(cx, |p, cx| {
+        assert_eq!(p.key.as_deref(), Some("a"));
+        assert!(p.here.draft.follow_up);
+        assert_eq!(p.editor.text(cx), "Unsent follow-up");
+        assert_eq!(p.here.draft.revision, Some(1));
+        assert_eq!(
+            p.blocked(&f.port.borrow().model, Delivery::Now, cx),
+            Some("Review the new revision before sending.")
+        );
+    });
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn sidebar_title_follows_the_thread_and_preserves_literal_separators(cx: &mut TestAppContext) {
+    let model = checking(5, CapabilityState::Proven, None);
+    let mut task = model.task("a").unwrap().clone();
+    let first = task.text.clone();
+    let (f, cx) = Fixture::mount(cx, model);
+    f.page.update_in(cx, |p, w, cx| {
+        let title = |page: &WorkingPage<Fake>, task: &Task, model: &Model| {
+            page.workspace.task_title(task, model).to_owned()
+        };
+        task.text = format!("{first}{FOLLOW_UP_SEPARATOR}Add tests");
+        {
+            let model = &f.port.borrow().model;
+            assert_eq!(title(p, &task, model), first); // first revision
+            task.revision = 2;
+            assert_eq!(title(p, &task, model), "Add tests"); // after reload
+            assert_eq!(title(p, &task, &live(vec![])), first); // no proven support
+        }
+        p.go(Some("a".into()), w, cx);
+        let model = &f.port.borrow().model;
+        task.text
+            .push_str(&format!("{FOLLOW_UP_SEPARATOR}Literal example"));
+        assert_eq!(title(p, &task, model), "Add tests");
+        task.text = format!("Replacement{FOLLOW_UP_SEPARATOR}Another example");
+        assert_eq!(title(p, &task, model), "Replacement");
+    });
+}
+
+#[gpui::test]
+fn mac_browser_retains_playback_and_leaves_navigation_to_the_browser(cx: &mut TestAppContext) {
+    browser(cx);
     let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, None));
     cx.simulate_input("Draft");
     cx.run_until_parked();
@@ -99,6 +200,11 @@ fn mac_browser_retains_playback_and_leaves_navigation_to_the_browser(cx: &mut Te
     }
     let tree = accessible(cx);
     assert!(tree.contains("Write a follow-up") && tree.contains("Meta+Shift+Enter"));
+    f.page.update(cx, |p, cx| {
+        p.here.details_open = true;
+        cx.notify();
+    });
+    assert!(accessible(cx).contains("Open this task in Studio on Mac and choose ChatGPT Voice."));
     assert!(f.port.borrow().actions.is_empty());
     press(cx, "shift-f8");
     assert!(f.playing(cx).is_some());

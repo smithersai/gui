@@ -141,6 +141,8 @@ enum Action {
 
 struct Fake {
     model: Model,
+    selected: Key,
+    saved: Option<(Key, Draft)>,
     available: bool,
     fail: bool,
     actions: Vec<Action>,
@@ -184,8 +186,15 @@ impl Port for Fake {
     fn reconnect(&mut self) -> Result<(), String> {
         panic!("speech never reconnects")
     }
-    fn restore(&self, _: Option<&str>) -> Option<Draft> {
-        None
+    fn selected_task(&self) -> Key {
+        self.selected.clone()
+    }
+    fn remember_task(&mut self, task: Option<&str>) {
+        self.selected = task.map(str::to_owned);
+    }
+    fn restore(&self, task: Option<&str>) -> Option<Draft> {
+        let (key, draft) = self.saved.as_ref()?;
+        (key.as_deref() == task).then(|| draft.clone())
     }
     fn save(&mut self, _: Option<&str>, _: &Draft, _: u64) -> Result<(), String> {
         Ok(())
@@ -226,8 +235,19 @@ struct Fixture {
 
 impl Fixture {
     fn mount(cx: &mut TestAppContext, model: Model) -> (Self, &mut VisualTestContext) {
+        Self::mount_saved(cx, model, None, None)
+    }
+
+    fn mount_saved(
+        cx: &mut TestAppContext,
+        model: Model,
+        selected: Key,
+        saved: Option<(Key, Draft)>,
+    ) -> (Self, &mut VisualTestContext) {
         let port = Rc::new(RefCell::new(Fake {
             model,
+            selected,
+            saved,
             available: true,
             fail: false,
             actions: vec![],
