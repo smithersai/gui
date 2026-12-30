@@ -2,12 +2,13 @@ import { Principal } from "@smthrs/app-core";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { openStudio } from "../src/app.ts";
 import {
-  type AttachmentOptions, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, PERMISSIONS, scopedTasks,
+  type AttachmentOptions, type End, type Grant, MAX_MESSAGE_BYTES, openAttachment, PAGE_SIZE, PERMISSIONS, scopedTasks,
 } from "../src/attachment.ts";
 import { AUTO_BRANCH, type SubmitFrame } from "../src/catalog.ts";
 import { type Candidate, type Phase, type Plan, type Proof, type Task, type TaskRow, taskRow } from "../src/domain.ts";
@@ -188,7 +189,10 @@ const INITIALIZED = { jsonrpc: "2.0", method: "notifications/initialized" };
 const PING = { jsonrpc: "2.0", id: "ping", method: "ping" };
 const toolCall = (id: number, name: string, args: unknown) =>
   ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const cancelled = (params?: unknown) => ({ jsonrpc: "2.0", method: "notifications/cancelled", params });
 const line = (message: object): string => `${JSON.stringify(message)}\n`;
+/** So long that only the task, a cancellation or the end of the connection can end a wait within a test. */
+const ENDLESS = 600_000;
 
 /** One connection that has not said anything yet. */
 const connect = (
@@ -222,6 +226,50 @@ const attach = async (...options: Parameters<typeof connect>) => {
   expect((await link.send(INITIALIZE))?.result.protocolVersion).toBe("2025-06-18");
   expect(await link.send(INITIALIZED)).toBeNull();
   return link;
+};
+
+/** Serves a connection on a real local socket, as the host does. `order` lists the answered ids as they arrived. */
+const dial = async ({ attachment }: ReturnType<typeof connect>) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-stream-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "s");
+  const { promise: served, resolve } = Promise.withResolvers<End>();
+  const server = createServer((peer) => resolve(attachment.serve(peer, peer)));
+  cleanups.push(() => void server.close());
+  await new Promise<void>((done) => void server.listen(path, done));
+  const socket = createConnection(path);
+  cleanups.push(() => void socket.destroy());
+  socket.on("error", () => {}); // A close event always follows.
+  const heard: RpcReply[] = [];
+  let rest = "";
+  socket.on("data", (chunk: Buffer) => {
+    const lines = `${rest}${chunk.toString()}`.split("\n");
+    rest = lines.pop() ?? "";
+    for (const text of lines) heard.push(JSON.parse(text));
+  });
+  /** Everything of one call is written at once, so the host has the later messages while it handles the first. */
+  const say = (...messages: object[]): void => void socket.write(messages.map(line).join(""));
+  const answer = async (id: RpcReply["id"]): Promise<any> => {
+    await until(() => heard.some((reply) => reply.id === id));
+    const found = heard.find((reply) => reply.id === id);
+    return found?.result?.structuredContent ?? found?.result ?? found?.error;
+  };
+  say(INITIALIZE, INITIALIZED);
+  await answer(1);
+  return { answer, order: () => heard.map(({ id }) => id), say, served, socket };
+};
+
+/** A conversation about one task that works until it is stopped. Id 2 has started it. */
+const converse = async (more: (app: App) => Partial<AttachmentOptions> = () => ({})) => {
+  const { asked, enact } = paced();
+  const app = await open(enact);
+  app.start();
+  const link = connect(app, { may: ["start", "followup", "queue", "unqueue", "stop"] }, { waitMs: ENDLESS, ...more(app) });
+  const voice = await dial(link);
+  voice.say(toolCall(2, "task__start", { key: "start-0001", text: "Make slugs unique" }));
+  const { task } = await voice.answer(2);
+  await until(() => app.tasks()[0]?.phase === "working");
+  return { ...voice, app, asked, id: app.tasks()[0]?.id ?? "", link, task };
 };
 
 const collect = async (stream: Readable): Promise<RpcReply[]> => {
@@ -1053,6 +1101,217 @@ test("a wait ends when somebody else has to act, when time is up or when nobody 
   expect(await waited).toMatchObject({
     tasks: [{ phase: "stopped", nextStep: "The task was stopped. The person can change the request in Studio." }],
   });
+});
+
+test("an open wait holds back no status, correction, queued message or stop on the same connection", async () => {
+  const { answer, app, asked, id, order, say, task } = await converse();
+  const steered = `${id}@2`;
+  say(
+    toolCall(3, "task__wait", { task }),
+    toolCall(4, "task__status", { task }),
+    toolCall(5, "task__followup", { key: "follow-0001", task, text: "Keep the old links" }),
+    toolCall(6, "task__queue", { key: "queue-0001", task: steered, text: "Then add a test" }),
+  );
+  expect(await answer(6)).toEqual({ outcome: "accepted", task: steered });
+  expect(order()).toEqual([1, 2, 4, 5, 6]);
+  expect(await answer(4)).toMatchObject({ tasks: [{ task, phase: "working" }] });
+  expect(await answer(5)).toEqual({ outcome: "accepted", task: steered });
+  await until(() => asked.length === 2 && app.tasks()[0]?.phase === "working");
+  expect(order()).toEqual([1, 2, 4, 5, 6]);
+
+  // The wait followed the task through the correction and answers once the stop has ended the work.
+  say(toolCall(7, "task__stop", { key: "stop-0001", task: steered }));
+  expect(await answer(7)).toEqual({ outcome: "accepted", task: steered });
+  const stopped = { tasks: [{ task: steered, phase: "stopped", queued: { held: true } }] };
+  expect(await answer(3)).toMatchObject(stopped);
+  say(toolCall(8, "task__wait", { task }));
+  expect(await answer(8)).toMatchObject(stopped);
+  expect(asked).toEqual(["Make slugs unique", "Make slugs unique\n\nFollow-up:\nKeep the old links"]);
+});
+
+test("changes keep their order during a wait, and a change in progress cannot be cancelled", async () => {
+  const gate = Promise.withResolvers<void>();
+  cleanups.push(() => gate.resolve());
+  const sent: string[] = [];
+  const { answer, id, order, say, task } = await converse((app) => {
+    const real = app.frame(FRAME, GRANT.id);
+    return {
+      client: {
+        submit: async (frame) => {
+          sent.push(frame.tag);
+          if (frame.tag === "task.followup") await gate.promise;
+          return real.submit(frame);
+        },
+      },
+    };
+  });
+  const steered = `${id}@2`;
+  say(
+    toolCall(3, "task__wait", { task }),
+    toolCall(4, "task__followup", { key: "follow-0001", task, text: "Keep the old links" }),
+    cancelled({ requestId: 4 }),
+    toolCall(5, "task__status", { task }),
+    toolCall(6, "task__stop", { key: "stop-0001", task: steered }),
+  );
+  await until(() => sent.length === 2);
+  await Bun.sleep(50);
+  expect(sent).toEqual(["task.start", "task.followup"]);
+  expect(order()).toEqual([1, 2]);
+
+  gate.resolve();
+  expect(await answer(4)).toEqual({ outcome: "accepted", task: steered });
+  expect(await answer(5)).toMatchObject({ tasks: [{ task: steered }] });
+  expect(await answer(6)).toEqual({ outcome: "accepted", task: steered });
+  expect(sent).toEqual(["task.start", "task.followup", "task.stop"]);
+  expect(await answer(3)).toMatchObject({ tasks: [{ task: steered, phase: "stopped" }] });
+  expect(order().filter((found) => found !== 3)).toEqual([1, 2, 4, 5, 6]);
+});
+
+test("a cancelled wait frees its place without an answer and leaves the task alone", async () => {
+  const { answer, app, id, link, order, say, served, socket, task } = await converse();
+  const wait = (request: number) => toolCall(request, "task__wait", { task });
+  const working = { tasks: [{ task, phase: "working" }] };
+  // None of these names the open wait, so it keeps its place and the second wait only reads the status.
+  const others = [
+    undefined, [], {}, { requestId: null }, { requestId: "3" }, { requestId: 2 }, { requestId: 99 },
+    { requestId: 3, reason: 7 },
+  ];
+  say(wait(3), ...others.map((params) => cancelled(params)), { ...cancelled({ requestId: 3 }), id: 4 }, wait(5));
+  expect(await answer(5)).toMatchObject(working);
+  expect(await answer(4)).toMatchObject({ code: -32601 });
+
+  // The next wait takes the free place, so the one behind it finds it taken. A repeated cancellation changes nothing.
+  const correct = cancelled({ requestId: 3, reason: "The person spoke" });
+  say(correct, correct, wait(6), wait(7));
+  expect(await answer(7)).toMatchObject(working);
+  expect(order()).toEqual([1, 2, 4, 5, 7]);
+
+  // A caller of `handle` gets no answer to a cancelled wait either.
+  const direct = await attach(app, {}, { waitMs: ENDLESS });
+  const waited = direct.send(wait(3));
+  expect(await direct.send(correct)).toBeNull();
+  expect(await waited).toBeNull();
+
+  expect(app.tasks()).toMatchObject([
+    { revision: 1, phase: "working", stopRequested: false, runs: [{ withdrawn: false }] },
+  ]);
+  expect(app.flows).toEqual(["attempt"]);
+  await app.person("stop-1", "task.stop", {}, { task: id, revision: 1 });
+  expect(await answer(6)).toMatchObject({ tasks: [{ task, phase: "stopped" }] });
+  socket.end();
+  expect(await served).toBe("closed");
+  expect(link.attachment.ended()).toBe("closed");
+  expect(order()).toEqual([1, 2, 4, 5, 7, 6]);
+});
+
+test("a lost or revoked connection ends its wait at once and never the work", async () => {
+  for (const end of ["closed", "revoked"] as const) {
+    let reads = 0;
+    const { answer, app, link, order, say, served, socket, task } = await converse((app) => {
+      const tasks = scopedTasks(() => app.service.view(), GRANT);
+      return {
+        tasks: () => {
+          reads++;
+          return tasks();
+        },
+      };
+    });
+    say(toolCall(3, "task__wait", { task }), toolCall(4, "task__status", {}));
+    expect(await answer(4)).toMatchObject({ tasks: [{ task }] });
+    if (end === "closed") socket.destroy();
+    else link.revocation.abort();
+    expect(await served).toBe(end);
+
+    // Nothing goes on looking at the task for a peer that is gone.
+    const before = reads;
+    await Bun.sleep(250);
+    expect(reads).toBe(before);
+    expect(order()).toEqual([1, 2, 4]);
+    expect(app.tasks()).toMatchObject([{ phase: "working", stopRequested: false, runs: [{ withdrawn: false }] }]);
+  }
+});
+
+test("a wait tells nothing about its task once access has expired", async () => {
+  const { answer, app, link, order, say, served, task } = await converse();
+  say(toolCall(3, "task__wait", { task }), toolCall(4, "task__status", {}));
+  await answer(4);
+  link.clock.now = GRANT.expiresAt;
+  expect(await answer(3)).toEqual({ code: -32001, message: expect.stringContaining("Access has ended") });
+  // As without a wait, the next message then ends the connection.
+  say(PING);
+  expect(await answer("ping")).toMatchObject({ code: -32001 });
+  expect(await served).toBe("expired");
+  expect(order()).toEqual([1, 2, 4, 3, "ping"]);
+  expect(app.tasks()).toMatchObject([{ phase: "working", stopRequested: false }]);
+});
+
+test("a wait in a finite input is still answered, after everything that came behind it", async () => {
+  const app = await open(held);
+  app.start();
+  const { task } = await (await attach(app)).call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  const messages = [INITIALIZE, INITIALIZED, toolCall(2, "task__wait", { task }), toolCall(3, "task__status", {})];
+  const output = new PassThrough();
+  const received = collect(output);
+  const { attachment } = connect(app, {}, { waitMs: 250 });
+  expect(await attachment.serve(Readable.from([Buffer.from(messages.map(line).join(""))]), output)).toBe("closed");
+  const answers = await received;
+  expect(answers.map(({ id }) => id)).toEqual([1, 3, 2]);
+  expect(answers[2]?.result.structuredContent.tasks[0].nextStep).toContain("Call task__wait");
+});
+
+test("a slow reader holds back new work and every further answer while a wait is open", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  const starter = await attach(app);
+  const { task: first } = await starter.call("task__start", { key: "start-0001", text: "Make slugs unique" });
+  const stop = async (task: string): Promise<void> => {
+    const [id = ""] = task.split("@");
+    await until(() => app.tasks().some((row) => row.id === id && row.phase === "working"));
+    await app.person(`stop-${id}`, "task.stop", {}, { task: id, revision: 1 });
+  };
+
+  /** Takes one answer at a time and calls it read only when `release` is called. */
+  const written: RpcReply[] = [];
+  let release = (): void => {};
+  const output = new Writable({
+    write: (chunk, _encoding, callback) => {
+      written.push(JSON.parse(String(chunk)));
+      release = () => callback();
+    },
+  });
+  const input = new PassThrough();
+  const { attachment, revocation } = connect(app, {}, { waitMs: ENDLESS });
+  const served = attachment.serve(input, output);
+  const say = (...messages: object[]): void => void input.write(messages.map(line).join(""));
+  say(INITIALIZE, INITIALIZED, toolCall(2, "task__wait", { task: first }));
+  await until(() => written.length === 1);
+  release();
+  await stop(first);
+  await until(() => written.length === 2);
+  expect(written[1]).toMatchObject({ id: 2, result: { structuredContent: { tasks: [{ phase: "stopped" }] } } });
+
+  // The answer of the wait has not been read. It is too late to cancel it, and no new work begins behind it.
+  say(cancelled({ requestId: 2 }), toolCall(3, "task__start", { key: "start-0002", text: "Wait your turn" }));
+  await Bun.sleep(50);
+  expect(app.tasks()).toHaveLength(1);
+  release();
+  await until(() => written.length === 3);
+  expect(written[2]).toMatchObject({ id: 3, result: { isError: false } });
+  expect(app.tasks()).toHaveLength(2);
+  release();
+
+  // Now the answer of the wait is ready behind one that nobody reads. The pipe gets it only after that one.
+  const second = written[2]?.result.structuredContent.task;
+  say(toolCall(4, "task__wait", { task: second }), toolCall(5, "task__status", {}));
+  await until(() => written.length === 4);
+  expect(written[3]).toMatchObject({ id: 5 });
+  await stop(second);
+  await app.idle();
+  await Bun.sleep(250);
+  expect(output.writableLength).toBe(Buffer.byteLength(line(written[3] ?? {})));
+  revocation.abort();
+  expect(await served).toBe("revoked");
+  expect(written.map(({ id }) => id)).toEqual([1, 2, 3, 5]);
 });
 
 test("the next step names only what this harness may do", async () => {

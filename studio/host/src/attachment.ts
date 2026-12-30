@@ -39,12 +39,22 @@
  *   work of a task. The harness learns its id and whether it is held, and never its words, not even with `text`.
  * - The name in `clientInfo` is only a claim. It is ignored and never recorded as the model that ran.
  *
+ * What goes on at the same time
+ * - Messages are handled strictly one after another, except that one `task__wait` may stay open. Everything that
+ *   arrives in the meantime is answered at once, so a correction or a stop never waits for it.
+ * - A second wait does not queue up. It returns the status at once.
+ * - `notifications/cancelled` with the exact id of the open wait ends it without an answer. That never reaches the
+ *   task. No other request can be cancelled, and an unknown id or a malformed notification is ignored.
+ * - No message is taken while an answer is on its way out. So a slow reader holds back new work, and at most two
+ *   answers are in memory, one of them from the wait.
+ *
  * Revocation closes the connection and stops new work. Work that the host already accepted continues, and
  * the person can stop it in Studio. An idle connection notices expiry at its next message.
  */
 import { type Core, McpAdapter } from "@smthrs/app-core";
 import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, TASK_TABLE, type TaskRow, taskRow,
@@ -58,6 +68,8 @@ export const MAX_MESSAGE_BYTES = 128 * 1024;
 export const PAGE_SIZE = 20;
 /** The longest answer to one wait. It stays below the time after which common harnesses give up. */
 export const WAIT_MS = 25_000;
+/** How often a wait looks at its task. */
+const POLL_MS = 100;
 /** What a person may allow in addition to reading status. */
 export const PERMISSIONS = [
   "text", "start", "revise", "followup", "queue", "unqueue", "stop", "recheck", "propose",
@@ -101,7 +113,10 @@ export interface AttachmentOptions {
 }
 
 export interface Attachment {
-  /** Answers one message, or null when nothing must be sent. Await each answer before the next message. */
+  /**
+   * Answers one message, or null when nothing must be sent. Await each answer before the next message. Only a
+   * wait may stay open meanwhile, and its answer is null once it was cancelled.
+   */
   readonly handle: (message: string | Uint8Array) => Promise<string | null>;
   /** Not null once the connection must end. Every later message is ignored. */
   readonly ended: () => End | null;
@@ -125,6 +140,14 @@ interface Tool {
   readonly required: readonly Argument[];
   readonly optional?: readonly Argument[];
 }
+/** The one wait of a connection that is still open. */
+interface Wait {
+  readonly id: Id | null;
+  /** Aborting it ends the wait at once and touches nothing else. */
+  readonly quit: AbortController;
+  /** Must be sent only if `finish` still finds the wait in its place. */
+  readonly answer: Promise<string>;
+}
 
 const NEWLINE = 0x0a;
 const MIN_KEY_LENGTH = 8;
@@ -134,6 +157,9 @@ const TASK_NAME = /^([^@]+)@([1-9][0-9]{0,14})$/;
 const RPC = {
   parse: -32700, request: -32600, method: -32601, params: -32602, notReady: -32000, ended: -32001,
 } as const;
+const ENDED = "Access has ended. Work that was already accepted is not cancelled.";
+/** A wait with this signal only reads the status. */
+const AT_ONCE = AbortSignal.abort();
 
 const REPEAT = "Choose a new key for each new action. After a lost reply or an unknown outcome, " +
   "send the same arguments, also the old task name, with the same key. A recorded call then gives its first answer " +
@@ -145,6 +171,8 @@ const INSTRUCTIONS = [
   "A task is named id@revision. Pass the name back exactly as you received it, so you act on what you saw.",
   "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
   "The nextStep of a task says what can happen now. Follow it.",
+  "An open task__wait holds nothing back. When the person speaks, call the other tools at once and do not wait for it " +
+  "to end.",
   "A task with queued has one message that waits for the running work. While held is true, it never starts by itself.",
   "Outcome refused means that this call changed nothing.",
   "Outcome unknown means that the request may have been recorded. Send the same tool, arguments and key again. " +
@@ -170,7 +198,9 @@ const TOOLS: readonly Tool[] = [
     title: "Wait for a task",
     description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
       "returns its status. Call it again while nextStep says so. Use it and never poll task__status. If a queued " +
-      `message starts in the meantime, the wait goes on with it and the answer names the new revision. ${COUNTS}`,
+      "message starts in the meantime, the wait goes on with it and the answer names the new revision. Every other tool " +
+      "is answered while a wait is open. Only one wait can be open, so another one returns the status at once. " +
+      `Cancelling a wait never stops the work. ${COUNTS}`,
     required: ["task"],
   },
   {
@@ -488,8 +518,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
-  /** The peer is gone, so nobody reads the answer of a wait. */
-  let gone = false;
+  let waiting: Wait | null = null;
 
   /** A clock that returns no usable time counts as expired. */
   const lapse = (): End | null => {
@@ -527,15 +556,37 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     return succeed({ repo, base, route, tasks: page.map((row) => summary(row, grant.may)), next });
   }
 
-  /** Answers when the task needs somebody, or after `waitMs` with the state at that time. */
-  async function wait(task: string): Promise<Answer> {
+  /** Answers when the task needs somebody, once `quit` is aborted or after `waitMs`, with the state at that time. */
+  async function wait(task: string, quit: AbortSignal): Promise<Answer> {
     const from = locate(task)?.row.phase;
-    for (const end = performance.now() + waitMs; performance.now() < end && lapse() === null && !gone;) {
+    for (const end = performance.now() + waitMs; performance.now() < end && lapse() === null && !quit.aborted;) {
       const row = locate(task)?.row;
       if (row === undefined || (!isMoving(row) && (row.phase !== "deciding" || from !== "deciding"))) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // It rejects only when `quit` is aborted, and the loop then ends.
+      await sleep(POLL_MS, undefined, { signal: quit }).catch(() => {});
     }
     return locate(task) === null ? missing("wait") : status({ task });
+  }
+
+  /** Ends the open wait and frees its place, so its answer is never sent. The task does not notice. */
+  function drop(): void {
+    waiting?.quit.abort();
+    waiting = null;
+  }
+
+  /** Frees the place of a wait right before its answer is sent. False when the wait was dropped before that. */
+  function finish(wait: Wait): boolean {
+    if (waiting !== wait) return false;
+    waiting = null;
+    return true;
+  }
+
+  /** Reaches only the open wait and only by its exact id, so a number never stands for a string. */
+  function cancel(params: unknown): void {
+    if (waiting === null || !isObject(params)) return;
+    const { reason, requestId } = params;
+    if (!isId(requestId) || requestId !== waiting.id) return;
+    if (reason === undefined || typeof reason === "string") drop();
   }
 
   /**
@@ -586,10 +637,10 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     return refuse(name, reply.code, reply.detail, outcome);
   }
 
-  async function run({ name }: Tool, args: Arguments): Promise<Answer> {
+  async function run({ name }: Tool, args: Arguments, quit: AbortSignal): Promise<Answer> {
     try {
       if (name === "status") return status(args);
-      if (name === "wait") return await wait(args.task ?? "");
+      if (name === "wait") return await wait(args.task ?? "", quit);
       if (name !== "text") return await change(name, args);
       const found = locate(args.task ?? "");
       if (found === null) return missing(name);
@@ -602,18 +653,36 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     }
   }
 
-  async function callTool(id: Id | null, params: unknown): Promise<string> {
+  /** Runs one tool. A wait that finds the place free takes it and comes back while it is still open. */
+  async function callTool(id: Id | null, params: unknown): Promise<string | Wait> {
     const { arguments: args = {}, name } = isObject(params) ? params : {};
     const tag = typeof name === "string" ? offered.byName.get(name)?.tag : undefined;
     const tool = tools.find((item) => tagOf(item) === tag);
     if (tool === undefined) return failure(id, RPC.params, "Unknown tool");
-    const { body, isError } = accepts(tool, args)
-      ? await run(tool, args)
-      : refuse(tool.name, "invalid_payload", "The arguments must match the input schema exactly.");
-    return result(id, { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError });
+    const answered = ({ body, isError }: Answer): string =>
+      result(id, { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError });
+    if (!accepts(tool, args)) {
+      return answered(refuse(tool.name, "invalid_payload", "The arguments must match the input schema exactly."));
+    }
+    if (tool.name !== "wait" || waiting !== null) return answered(await run(tool, args, AT_ONCE));
+    const quit = new AbortController();
+    // Access can end during the wait, and no status may leave after that.
+    const answer = run(tool, args, quit.signal)
+      .then((found) => (lapse() === null ? answered(found) : failure(id, RPC.ended, ENDED)));
+    const opened: Wait = { id, quit, answer };
+    waiting = opened;
+    return opened;
   }
 
   async function handle(message: string | Uint8Array): Promise<string | null> {
+    const found = await receive(message);
+    if (found === null || typeof found === "string") return found;
+    const reply = await found.answer;
+    return finish(found) ? reply : null;
+  }
+
+  /** Handles one message completely, except that a wait may come back open. */
+  async function receive(message: string | Uint8Array): Promise<string | Wait | null> {
     if (ended !== null) return null;
     if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) return overflow();
     const lapsed = lapse();
@@ -624,7 +693,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (lapsed !== null) {
       ended = lapsed;
       if (isNotification) return null;
-      return failure(id, RPC.ended, "Access has ended. Work that was already accepted is not cancelled.");
+      return failure(id, RPC.ended, ENDED);
     }
     if (root === undefined) return failure(null, RPC.parse, "Parse error");
     const { method, params } = request;
@@ -634,6 +703,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     }
     if (isNotification) {
       if (method === "notifications/initialized" && stage === "greeted") stage = "ready";
+      if (method === "notifications/cancelled") cancel(params);
       return null;
     }
     switch (method) {
@@ -663,7 +733,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   async function serve(input: Readable, output: Writable): Promise<End> {
     const settle = (): End => (ended ??= signal.aborted ? "revoked" : "closed");
     const stop = (): void => {
-      gone = true;
+      drop();
       input.destroy();
       output.destroy();
     };
@@ -674,17 +744,34 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     signal.addEventListener("abort", stop, { once: true });
     if (signal.aborted) stop();
 
-    /** Waits until the pipe took the reply, so at most one reply is ever held in memory. */
-    const send = (reply: string): Promise<void> =>
-      new Promise((resolve) => {
-        const done = (): void => {
-          output.off("close", done);
-          resolve();
-        };
-        output.once("close", done);
-        output.write(`${reply}\n`, done);
-      });
+    /** Settles once the pipe took the reply that is on its way out. Null while there is none. */
+    let writing: Promise<void> | null = null;
 
+    /** Sends one reply after the other and waits until the pipe took it. The reply of a dropped wait is not sent. */
+    const send = async (reply: string, wait?: Wait): Promise<void> => {
+      while (writing !== null) await writing;
+      // Nothing may come between this check and the write, or a cancelled wait could still be answered.
+      if (output.destroyed || (wait !== undefined && !finish(wait))) return;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const done = (): void => {
+        output.off("close", done);
+        writing = null;
+        resolve();
+      };
+      writing = promise;
+      output.once("close", done);
+      output.write(`${reply}\n`, done);
+      await promise;
+    };
+
+    /** Takes a message only when no reply is on its way out, so a slow reader holds back new work. */
+    const take = async (message: Uint8Array): Promise<string | Wait | null> => {
+      while (writing !== null) await writing;
+      return output.destroyed ? null : receive(message);
+    };
+
+    /** Settles when the latest wait was answered or dropped. It never rejects. */
+    let delivered: Promise<void> = Promise.resolve();
     const frame = new Uint8Array(MAX_MESSAGE_BYTES);
     let size = 0;
     try {
@@ -702,16 +789,22 @@ export function openAttachment(options: AttachmentOptions): Attachment {
           // Without its newline a message is not complete, so it never runs if the input ends here.
           if (newline === -1) break;
           from = newline + 1;
-          const reply = size === 0 ? null : await handle(frame.subarray(0, size));
+          const found = size === 0 ? null : await take(frame.subarray(0, size));
           size = 0;
-          if (reply !== null) await send(reply);
+          if (typeof found === "string") await send(found);
+          // Only a wait is not awaited here, so the next message is read while it is open.
+          else if (found !== null) delivered = found.answer.then((reply) => send(reply, found)).catch(stop);
           // The input may already be closed by a normal end, so only the output tells whether to go on.
           if (ended !== null || output.destroyed) return settle();
         }
       }
+      // The input ended normally, so an open wait still gets its answer while the output can take it.
+      await delivered;
     } catch {
       // The pipe broke or the grant was revoked. Both end the connection below.
     } finally {
+      drop();
+      await delivered;
       signal.removeEventListener("abort", stop);
       output.end();
     }

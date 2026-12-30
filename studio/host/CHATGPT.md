@@ -87,7 +87,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 | Tool | Use |
 |---|---|
 | `task__status` | Read the state of the tasks |
-| `task__wait` | Wait up to 25 seconds until a task needs somebody |
+| `task__wait` | Wait up to 25 seconds until a task needs somebody. Studio answers every other tool meanwhile |
 | `task__start` | Start a task from a complete description. Missing while access is limited to one task |
 | `task__followup` | Add a message to the same task on the same model at once |
 | `task__queue` | Keep one message until the running work is done |
@@ -114,6 +114,7 @@ While a model works on a task, say which of the two you mean.
 | “After that, add a test.” | `task__queue` | Goes on. The message starts when it is done |
 | “Forget the test.” | `task__unqueue` | Goes on. The queued message is discarded |
 
+- You can say any of these while ChatGPT waits for the task. Studio acts on the call as soon as ChatGPT sends it. If ChatGPT cancels its wait to listen to you, only the wait ends and the work goes on. [More about waits](VOICE-ATTACHMENT.md#limits)
 - A queued message starts by itself only if the running work ends with a change and every required check and review has passed. It builds on that change, and the task gets its next revision.
 - After anything else, Studio holds the message and never starts it by itself. That covers a failure, a stop, a check that [proves less](#what-chatgpt-can-do), an outcome that Studio cannot prove, a new commit in your repository and a model that is no longer offered. ChatGPT is told to tell you. Decide whether to discard the message, then say what should happen next.
 - One task holds one queued message. Until it has started or been discarded, Studio refuses a second one, a follow-up, a changed request, a repeated check and a request for a branch. You can always stop the work.

@@ -162,6 +162,9 @@ Later, `task__wait` returns `1f0c2a9b@3` without `queued`, so the message has st
 
 ## Limits
 
-- One connection answers one call at a time. A follow-up sent during `task__wait` is read when that wait ends, up to 25 seconds later. In a live conversation, let the client use `task__status` when you ask and `task__wait` only when you have nothing to add.
+- One connection handles one call after the other, except for one open `task__wait`. While it is open, a status, a follow-up, a queued message or a stop is answered at once, and changes keep the order in which they were sent. The wait stays with the task and answers when the task needs somebody.
+- Only one wait can be open. Another one returns the status at once.
+- A client can end its wait with `notifications/cancelled` and the exact request id. It gets no answer to it, and the work goes on. No other call can be cancelled. To stop work, the client calls `task__stop`.
+- Studio cannot make a client send a call while another one is open. If yours waits for each answer first, what you say during a wait can still arrive up to 25 seconds later. Let such a client use `task__status` in a live conversation.
 - Studio does not call the client. The client learns about a finished change when it asks.
 - Studio cannot tell whether the client understood you. The task in Studio shows the exact request that the model received.
