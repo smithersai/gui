@@ -8,6 +8,20 @@ const limit = 16384
 const sourceScope = correction => correction ?
   "Only referenced files are in scope. Earlier changes carry over. No new files." :
   "Only referenced files are in scope. The worker cannot create new files."
+const incompleteScope = task => task?.phase === "failed" && task.problem === "reference_incomplete"
+const editScope = "Reference every file changed earlier, or remove all references to use all approved files."
+const sourceMarker = /\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/
+function needsScopeEdit(task, state) {
+  if (!incompleteScope(task)) return false
+  const { text } = state.draft
+  if (state.followup || text === task.text) return true
+  if (!sourceMarker.test(text)) return false
+  // Only a new path can cover a missing file. Validate whole tokens with
+  // the preview reader before comparing their paths (which cannot contain ':').
+  if (!compactReferences(text)) return true
+  return text.split("[Source ").slice(1).every(token =>
+    task.text.includes("[Source " + token.slice(0, token.indexOf(":") + 1)))
+}
 const roles = {
   lead: "Lead",
   build: "Implementation",
@@ -19,7 +33,7 @@ const keyFor = id => id == null ? "new" : `task/${id}`
 const turnKey = id => `followup/${id}`
 const suggestionTitle = item => item.queueEdit ? "Unsaved queue edit" : "Transcript to review"
 const dirty = state => state?.editing && (!state.followup || Boolean(state.draft.text))
-const canFollow = task => task && !task.stopRequested && !task.decision &&
+const canFollow = task => task && !incompleteScope(task) && !task.stopRequested && !task.decision &&
   !(task.candidate && task.applied?.candidate === task.candidate.digest) &&
   !["unknown", "applying", "stopping", "stopped", "applied", "deciding"].includes(task.phase) &&
   !task.runs.some(run => run.flow === "apply")
@@ -29,7 +43,7 @@ const canDefer = task => running(task) && canFollow(task) && !task.problem &&
   !task.proofs.some(proof => proof.verdict === "failed" || proof.verdict === "consistent")
 const canQueue = task => canDefer(task) && !task.queued
 function followupIssue(task, text) {
-  if (/\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/.test(text))
+  if (sourceMarker.test(text))
     return "Use Edit request to change source references."
   if (text.length > limit || encoder.encode(task.text + turnSeparator + text).length > limit)
     return "The full request would exceed 16 KiB. Shorten your follow-up or edit the request."
@@ -1646,6 +1660,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       "Connect to start work and to see saved drafts."
     if (view.status === "connecting") return "You can keep editing while the host connects."
     if (view.status !== "online") return "Keep drafting. Reconnect to send your request."
+    if (needsScopeEdit(task, state)) return editScope
     if (defer && (!state.followup || !view.queue || !canQueue(task))) return "This work can’t take a queued follow-up."
     if (state.followup) {
       if (!defer && !view.followup) return "This host does not accept follow-ups. Your draft is still here."
@@ -2341,6 +2356,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     modal?.syncQueue?.()
     closed.hidden = fresh || state.editing
     edit.disabled = !task || Boolean(op || capture)
+    const fixScope = incompleteScope(task)
+    for (const action of [edit, replace]) {
+      put(action.lastChild, fixScope ? "Edit references" : "Edit request")
+      action.classList.toggle("primary", fixScope)
+    }
+    replace.classList.toggle("quiet", !fixScope)
     put(correctionHint, known ? `r${known.revision} · ${phaseName(known)}` : "")
     editorLabel.hidden = !state.editing
     editorLabel.classList.toggle("sr", fresh)
@@ -2354,7 +2375,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     after.hidden = !offerQueue
     followup.setAttribute("aria-keyshortcuts", offerQueue ?
       "Meta+Enter Control+Enter Meta+Shift+Enter Control+Shift+Enter Alt+Space" : "Meta+Enter Control+Enter Alt+Space")
-    start.hidden = (fresh && !connected) || (offerQueue && !view.followup)
+    start.hidden = (fresh && !connected) || (offerQueue && !view.followup) || (turn && fixScope)
     controls.hidden = !state.editing || (fresh && repoSelect.hidden && routeSelect.hidden)
     replace.hidden = !turn
     replace.disabled = edit.disabled
@@ -2377,7 +2398,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     reconcile.disabled = Boolean(capture)
     message(quoteHint, state.checklistAddedAt === state.version ? "Checklist added to your draft." :
       state.quote ? state.quote.split("\n", 1)[0] : "")
-    message(scopeHint, !turn && state.editing && state.draft.text.includes("[Source ") ? sourceScope(!fresh) : "")
+    message(scopeHint, turn || !state.editing || obstruction === editScope ? "" :
+      state.draft.text.includes("[Source ") ? sourceScope(!fresh) :
+      fixScope && !obstruction ? "The full request will use all approved files." : "")
     message(repoInfo, repo ? `${fresh ? "" : repoLabel(repo) + " · "}Isolated copy${repo.excluded ?
       ` · ${repo.excluded} local item${repo.excluded === 1 ? "" : "s"} excluded` : ""}` : known ? `${known.plan.repo} · ${known.branch}` : "")
     message(baseInfo, known?.plan.base || repo?.base ? `Base ${known?.plan.base || repo.base}` : "")

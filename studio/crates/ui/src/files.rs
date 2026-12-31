@@ -82,9 +82,47 @@ fn safe_path(path: &str) -> bool {
             .any(|part| part.starts_with('.') || part.trim() != part)
 }
 
+pub(super) fn incomplete_scope(task: &Task) -> bool {
+    task.phase == Phase::Failed && task.problem.as_deref() == Some("reference_incomplete")
+}
+
+pub(super) const EDIT_SCOPE: &str =
+    "Reference every file changed earlier, or remove all references to use all approved files.";
+
+/// The host knows which files changed. A subset of the failed paths cannot
+/// cover them, even with new wording, line numbers or a different model.
+pub(super) fn needs_scope_edit(task: &Task, draft: &Draft) -> bool {
+    if !incomplete_scope(task) {
+        return false;
+    }
+    if draft.follow_up || draft.text == task.text {
+        return true;
+    }
+    if !draft.text.contains("[Source ") {
+        // Don't mistake a partially erased reference for removing all of them.
+        return draft
+            .text
+            .contains(&format!("· {}@{}", task.plan.repo, task.plan.base))
+            || draft
+                .text
+                .split("[Source")
+                .skip(1)
+                .any(|s| s.starts_with(char::is_whitespace));
+    }
+    let mut added = false;
+    let complete = preview_references(&draft.text, |path| {
+        added |= !task.text.contains(&format!("[Source {path}:"));
+    });
+    complete.is_none() || !added
+}
+
 /// Only abbreviate complete source tokens. An incomplete edit leaves the entire
 /// request literal. The host still owns validation and permissions.
 pub(super) fn compact_references(text: &str) -> Option<String> {
+    preview_references(text, |_| {})
+}
+
+fn preview_references(text: &str, mut visit: impl FnMut(&str)) -> Option<String> {
     const OPEN: &str = "[Source ";
     let mut rest = text;
     let mut out = String::new();
@@ -109,6 +147,7 @@ pub(super) fn compact_references(text: &str) -> Option<String> {
         {
             return None;
         }
+        visit(path);
         out.push_str(before);
         out.push_str(&format!("[{path}:{line} · {repo}@{}…]", &base[..8]));
         rest = after;

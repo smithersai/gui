@@ -983,6 +983,9 @@ impl<P: Port> WorkingPage<P> {
             if !draft.bound_to(task) {
                 return Some("Review the new revision before sending.");
             }
+            if files::needs_scope_edit(task, draft) {
+                return Some(files::EDIT_SCOPE);
+            }
             if task.phase == Phase::Unknown {
                 return Some(
                     if review::CheckIssue::of(task) == Some(review::CheckIssue::Unknown) {
@@ -1047,10 +1050,12 @@ impl<P: Port> WorkingPage<P> {
         }
         self.changed(cx);
         if let Some(reason) = self.blocked(self.port.borrow().model(), delivery, cx) {
-            // The queue notice tracks the live ticket. A sticky copy would outlive removal.
-            if self
-                .current(self.port.borrow().model())
-                .is_none_or(|t| t.queued.is_none())
+            // These notices track the live ticket or draft. Don't leave a
+            // sticky copy when the person removes the ticket or fixes the scope.
+            if reason != files::EDIT_SCOPE
+                && self
+                    .current(self.port.borrow().model())
+                    .is_none_or(|t| t.queued.is_none())
             {
                 self.here.message = Some(reason.into());
             }

@@ -1911,8 +1911,8 @@ impl<P: Port> WorkingPage<P> {
             line = line.child(detail);
         }
         if let Some(task) = task {
-            if draft.bound_to(task) {
-                let changed = draft.has_edits(task);
+            let changed = draft.has_edits(task);
+            if draft.bound_to(task) && (changed || !files::incomplete_scope(task)) {
                 let revision = task.revision;
                 let expected = task.binding();
                 if changed {
@@ -2165,12 +2165,34 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 primary(setup, true)
             }
+        } else if let Some(task) =
+            task.filter(|t| draft.bound_to(t) && files::needs_scope_edit(t, draft))
+        {
+            let expected = task.binding();
+            let enabled = self.can_switch_composer(cx) && self.here.queue_edit.is_none();
+            let edit = control(
+                "edit-references",
+                "Edit references",
+                enabled,
+                cx.listener(move |p, _, w, cx| {
+                    if p.here.draft.follow_up {
+                        p.switch_composer(&expected, false, w, cx);
+                    } else {
+                        p.editor.focus(w, cx);
+                        reveal_focus(w, cx);
+                    }
+                }),
+            )
+            .aria_description(files::EDIT_SCOPE)
+            .tooltip(tip(files::EDIT_SCOPE));
+            primary(edit, enabled)
         } else {
             let label = match task {
                 Some(_) if after.is_some() => "Send now",
                 Some(_) if draft.follow_up => "Send follow-up",
                 Some(t)
                     if t.text == draft.text
+                        && !files::incomplete_scope(t)
                         && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
                 {
                     "Retry work"
@@ -2312,7 +2334,8 @@ impl<P: Port> WorkingPage<P> {
             .child(frame.child(bar))
             .child(self.request_details(model, &mic, narrow, cx));
         let mut notices = Vec::new();
-        if !draft.follow_up && draft.text.contains("[Source ") {
+        if !draft.follow_up && draft.text.contains("[Source ") && blocked != Some(files::EDIT_SCOPE)
+        {
             notices.push(note(
                 "Source references limit edits to the named files. Keep each reference complete.",
             ));
@@ -2375,6 +2398,8 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "Adds to this request using the same model and file scope."
             }));
+        } else if task.is_some_and(files::incomplete_scope) && !draft.text.contains("[Source ") {
+            notices.push(note("The full request will use all approved files."));
         } else if task.is_some() {
             notices.push(note(
                 "Replaces the full instruction and stops earlier runs.",
@@ -2414,18 +2439,39 @@ impl<P: Port> WorkingPage<P> {
                 return;
             };
             let draft = &self.here.draft;
+            let keep_turn = draft.follow_up && files::incomplete_scope(task);
             if task.binding() != *expected
                 || !draft.bound_to(task)
-                || draft.has_edits(task)
+                || (draft.has_edits(task) && !keep_turn)
                 || draft.follow_up == follow_up
-                || (follow_up && !model.can_draft_follow_up(task))
+                || (follow_up
+                    && (files::incomplete_scope(task) || !model.can_draft_follow_up(task)))
             {
                 return;
             }
-            Draft::for_mode(task, model, follow_up)
+            let next = Draft::for_mode(task, model, follow_up);
+            if keep_turn
+                && next.text.len() + FOLLOW_UP_SEPARATOR.len() + draft.text.len()
+                    > studio_composer::MAX_BYTES
+            {
+                self.here.message = Some("Shorten the follow-up to fit the full request.".into());
+                cx.notify();
+                return;
+            }
+            next
         };
         self.interrupt();
+        let previous = std::mem::take(&mut self.here.draft.text);
         self.here.fill(next);
+        if !follow_up && !previous.is_empty() {
+            // Edit references explicitly opens the combined text for review.
+            // Keep the original instruction as the baseline for Discard edits.
+            let draft = &mut self.here.draft;
+            draft.text.push_str(FOLLOW_UP_SEPARATOR);
+            draft.text.push_str(&previous);
+            let end = draft.text.encode_utf16().count();
+            draft.selection = end..end;
+        }
         self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
