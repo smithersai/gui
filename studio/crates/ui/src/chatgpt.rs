@@ -8,8 +8,8 @@ use gpui::{ClipboardItem, Div, FontWeight, Role as Aria, Stateful, div, px, rgb}
 
 use super::*;
 use crate::controls::{
-    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, note, primary, row,
-    terms, tip, words,
+    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, note, primary, role,
+    row, terms, tip, words,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,10 +73,29 @@ enum State {
 
 #[derive(PartialEq, Eq)]
 struct Choice {
-    target: Target,
-    route: Route,
+    repository: String,
+    base: String,
+    focus: Option<Subject>,
+    // Keep the binding even when the model is unavailable or still to be chosen.
+    route: Option<Route>,
     // Creating a branch can change permissions without changing the revision.
     applied: bool,
+}
+
+impl Choice {
+    fn needs_model(&self) -> bool {
+        self.focus.is_none() && !self.route.as_ref().is_some_and(runnable)
+    }
+
+    fn target(&self) -> Option<Target> {
+        let route = self.route.as_ref().filter(|r| runnable(r))?;
+        Some(Target {
+            repository: self.repository.clone(),
+            base: self.base.clone(),
+            focus: self.focus.clone(),
+            route: route.id.clone(),
+        })
+    }
 }
 
 // Dropping the reply does not stop the native command. Keep the slot until it
@@ -94,6 +113,7 @@ pub(super) struct Panel {
     state: State,
     epoch: Option<String>,
     choice: Option<Choice>,
+    offered: Vec<Route>,
     grant_route: Option<Route>,
     grant_inspected: bool,
     inspection: Option<Inspection>,
@@ -110,7 +130,19 @@ fn epoch(model: &Model) -> Option<&str> {
     Some(&model.resume()?.epoch)
 }
 
+fn ready_models(model: &Model) -> impl Iterator<Item = &Route> {
+    model.routes().iter().filter(|route| runnable(route))
+}
+
 impl Panel {
+    fn capture_offer(&mut self, model: &Model) {
+        self.offered = if self.choice.as_ref().is_some_and(Choice::needs_model) {
+            ready_models(model).cloned().collect()
+        } else {
+            Vec::new()
+        };
+    }
+
     pub(super) fn check_host(&mut self, model: &Model) {
         let changed = self.epoch.as_deref() != epoch(model);
         if changed {
@@ -130,7 +162,8 @@ impl Panel {
                         || self
                             .choice
                             .as_ref()
-                            .is_some_and(|choice| choice.route.id == r.id && r != &choice.route)
+                            .and_then(|choice| choice.route.as_ref())
+                            .is_some_and(|seen| seen.id == r.id && r != seen)
                         || target.focus.as_ref().is_some_and(|focus| {
                             model.task(&focus.task).is_none_or(|task| {
                                 task.plan.repo != target.repository
@@ -215,11 +248,16 @@ impl<P: Port> WorkingPage<P> {
         if !repo.ready || repo.base != *base {
             return None;
         }
-        let route = draft.chosen(model)?;
+        let route = draft.route.as_ref().and_then(|selected| {
+            model
+                .route(&selected.id)
+                .filter(|r| works(r) && r.is_choice(selected))
+        });
         // Only New work can offer a repository grant. Never widen a stale task.
         let (focus, applied) = match &self.key {
             Some(id) => {
                 let task = model.task(id)?;
+                let route = route?;
                 if !draft.bound_to(task)
                     || task.plan.route.id != route.id
                     || task.plan.route.provider != route.provider
@@ -233,23 +271,28 @@ impl<P: Port> WorkingPage<P> {
             None => return None,
         };
         Some(Choice {
-            target: Target {
-                repository: repository.clone(),
-                route: route.id.clone(),
-                base: base.clone(),
-                focus,
-            },
-            route: route.clone(),
+            repository: repository.clone(),
+            base: base.clone(),
+            focus,
+            route: route.cloned(),
             applied,
         })
     }
 
     /// Preserve the exact route terms, head and branch creation state shown on entry. A host update
     /// cannot silently retarget the button, even when there is only one choice.
-    fn reviewed_target(&self, model: &Model) -> Option<&Target> {
+    fn reviewed_choice(&self, model: &Model) -> Option<&Choice> {
         let choice = self.chatgpt.choice.as_ref()?;
-        (self.chatgpt.epoch.as_deref() == epoch(model) && self.voice_choice(model)? == *choice)
-            .then_some(&choice.target)
+        if self.chatgpt.epoch.as_deref() != epoch(model) || self.voice_choice(model)? != *choice {
+            return None;
+        }
+        // GPUI can redraw between press and release and deliver the click to a
+        // new listener under the same model id. Check the whole offer on both
+        // render and selection, even when the draft has no model yet.
+        if choice.needs_model() && !ready_models(model).eq(&self.chatgpt.offered) {
+            return None;
+        }
+        Some(choice)
     }
 
     fn show_chatgpt(&mut self, w: &mut Window, cx: &mut Cx<P>) {
@@ -262,7 +305,10 @@ impl<P: Port> WorkingPage<P> {
             if matches!(self.chatgpt.state, State::Pending(_))
                 && self.chatgpt.inspection != Some(Inspection::Initial)
             {
-                return; // An explicit open or close still owns the result.
+                // The pending open or close owns the result, but the person
+                // may have switched from a task to New work before reopening.
+                self.chatgpt.capture_offer(self.port.borrow().model());
+                return;
             }
             // Pin the host alongside the reviewed choice, even if the window
             // isn't ready or a previous sheet still owns the read slot.
@@ -276,7 +322,8 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
-    fn inspect_chatgpt_on_entry(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+    pub(super) fn inspect_chatgpt_on_entry(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.chatgpt.capture_offer(self.port.borrow().model());
         self.chatgpt.replace(State::AwaitingForeground);
         self.refresh_chatgpt_on_return(w, cx);
     }
@@ -312,7 +359,11 @@ impl<P: Port> WorkingPage<P> {
             Request::Status if self.chatgpt.inspection.is_none() => "Checking access…",
             Request::Open(target)
                 if matches!(&self.chatgpt.state, State::Known(s) if s.grant.is_none())
-                    && self.reviewed_target(live.model()) == Some(target) =>
+                    && self
+                        .reviewed_choice(live.model())
+                        .and_then(Choice::target)
+                        .as_ref()
+                        == Some(target) =>
             {
                 "Allowing access…"
             }
@@ -627,6 +678,135 @@ impl<P: Port> WorkingPage<P> {
             .child(receipt)
     }
 
+    fn voice_model_action(&mut self, picked: Option<&Route>, w: &mut Window, cx: &mut Cx<P>) {
+        let live = self.port.borrow();
+        let model = live.model();
+        if !matches!(self.sheet, Some(Sheet::ChatGpt))
+            || !matches!(&self.chatgpt.state, State::Known(status) if status.grant.is_none())
+            || self.chatgpt.inspection.is_some()
+            || self.recording.is_some()
+            || !w.is_window_active()
+            || !w.is_visible()
+            || live.chatgpt_voice().is_none()
+        {
+            return;
+        }
+        let Some(choice) = self.reviewed_choice(model) else {
+            return;
+        };
+        if choice.applied || choice.route.as_ref().is_some_and(runnable) {
+            return;
+        }
+        let Some(route) = picked else {
+            drop(live);
+            self.show(Some(Sheet::VoiceModels), w, cx);
+            return;
+        };
+        // A stale button cannot select changed terms, even under the same route id.
+        if choice.focus.is_some() || !runnable(route) || model.route(&route.id) != Some(route) {
+            return;
+        }
+        self.here.draft.route = Some(route.clone());
+        self.chatgpt.choice = self.voice_choice(model);
+        drop(live);
+        self.save(&None);
+        self.dialog.set_offset(Default::default());
+        w.focus(&self.heading, cx);
+        cx.notify();
+    }
+
+    fn voice_models(&self, model: &Model, choice: Option<&Choice>, cx: &Cx<P>) -> Div {
+        let warning = |message: &str| note(message).text_color(rgb(GOLD));
+        if self
+            .current(model)
+            .is_some_and(|task| task.phase == Phase::Applied)
+        {
+            return warning(
+                "This task already has a branch. Check the repository and model, then reopen ChatGPT Voice.",
+            );
+        }
+        let Some(choice) = choice else {
+            return warning(if self.key.is_some() {
+                "Check this task’s revision, repository and model. Reopen ChatGPT Voice when the model is ready."
+            } else if self.chatgpt.choice.is_some() {
+                "The repository or model changed. Reopen ChatGPT Voice to review it."
+            } else {
+                "Choose a current repository in New work, then reopen ChatGPT Voice."
+            });
+        };
+        let mut body = column();
+        if let Some(route) = &choice.route {
+            body = body.child(warning(&format!("{} isn’t ready.", route.name)));
+            if let Some(reason) = route
+                .reason
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                body = body.child(note(reason));
+            }
+        }
+        if choice.needs_model() {
+            if !self.chatgpt.offered.is_empty() {
+                let name = model
+                    .repo(&choice.repository)
+                    .map_or(&choice.repository, |r| &r.name);
+                body = body.child(words(format!(
+                    "Choose a model for New work in {name}, then review access."
+                )));
+                for route in &self.chatgpt.offered {
+                    let picked = route.clone();
+                    let details = voice_terms(route);
+                    let id = format!("chatgpt-choose-{}", route.id);
+                    let select = button(
+                        id.clone(),
+                        "Use this model",
+                        true,
+                        cx.listener(move |page, _, w, cx| {
+                            page.voice_model_action(Some(&picked), w, cx)
+                        }),
+                    )
+                    .debug_selector(move || id.clone())
+                    .aria_description(format!("{} · {details}", route.name))
+                    .border_color(rgb(EDGE));
+                    body = body.child(
+                        column()
+                            .id(format!("chatgpt-model-{}", route.id))
+                            .gap(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgb(WASH))
+                            .p(px(10.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(words(&route.name)),
+                                    )
+                                    .child(select),
+                            )
+                            .child(note(details)),
+                    );
+                }
+                return body;
+            }
+            body = body.child(warning("No coding models are ready."));
+        }
+        body.child(
+            row().child(
+                button(
+                    "chatgpt-models",
+                    "Open Models",
+                    true,
+                    cx.listener(|page, _, w, cx| page.voice_model_action(None, w, cx)),
+                )
+                .debug_selector(|| "chatgpt-models".into())
+                .border_color(rgb(EDGE)),
+            ),
+        )
+    }
+
     pub(super) fn chatgpt_sheet(&self, model: &Model, cx: &Cx<P>) -> Div {
         let grant = self.chatgpt.grant();
         let remaining = grant.and_then(|g| countdown(g.expires, SystemTime::now()));
@@ -682,9 +862,10 @@ impl<P: Port> WorkingPage<P> {
                 .child(status_line("chatgpt-status", &status, color))
                 .child(actions),
         );
-        let target = self.reviewed_target(model);
+        let choice = self.reviewed_choice(model);
+        let target = choice.and_then(Choice::target);
         if matches!(self.chatgpt.state, State::Known(_))
-            && let Some(target) = grant.map(|g| &g.target).or(target)
+            && let Some(target) = grant.map(|g| &g.target).or(target.as_ref())
         {
             let repo = model.repo(&target.repository);
             let name = repo.map_or(&target.repository, |r| &r.name);
@@ -737,7 +918,7 @@ impl<P: Port> WorkingPage<P> {
                     )
                     .child(note(route.map_or_else(
                         || target.route.clone(),
-                        |route| format!("{} · {}", route.name, terms(route)),
+                        |route| format!("{} · {}", route.name, voice_terms(route)),
                     ))),
             );
             if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
@@ -797,7 +978,7 @@ impl<P: Port> WorkingPage<P> {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));
         }
         if grant.is_none() && matches!(self.chatgpt.state, State::Known(_)) {
-            if let Some(target) = target.cloned() {
+            if let Some(target) = target {
                 let allow = primary(
                     control(
                         "chatgpt-allow",
@@ -821,23 +1002,7 @@ impl<P: Port> WorkingPage<P> {
                         .child(note("First time? Set up below.")),
                 );
             } else {
-                let task = self.current(model);
-                let message = if task.is_some_and(|t| t.phase == Phase::Applied) {
-                    "This task already has a branch. Check the repository and model, then reopen ChatGPT Voice."
-                } else if let Some(task) = task
-                    && model.is_live()
-                    && self.here.draft.bound_to(task)
-                    && let Some(route) = model.route(&task.plan.route.id)
-                    && route.provider == task.plan.route.provider
-                    && !route.ready
-                {
-                    "This task’s model isn’t ready. Open Models to see why, then reopen ChatGPT Voice."
-                } else if self.key.is_some() {
-                    "Check this task’s revision, repository and model. Reopen ChatGPT Voice when the model is ready."
-                } else {
-                    "Choose a current repository and a ready model in New work, then reopen ChatGPT Voice."
-                };
-                access = access.child(note(message).text_color(rgb(GOLD)));
+                access = access.child(self.voice_models(model, choice, cx));
             }
         }
         column()
@@ -848,6 +1013,15 @@ impl<P: Port> WorkingPage<P> {
                 body.child(self.registration(cx))
             })
     }
+}
+
+fn voice_terms(route: &Route) -> String {
+    format!(
+        "{} · {} · {}",
+        terms(route),
+        role(route.role),
+        route.provider
+    )
 }
 
 fn status_line(id: &'static str, text: &str, color: u32) -> Stateful<Div> {

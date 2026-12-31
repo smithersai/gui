@@ -25,6 +25,112 @@ async function activate(tab: Tab, label: string) {
   await key(tab, "Enter");
 }
 
+test("Models keeps the new request and its selection, and asks again when the account changes", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url, { width: 320, height: 740 });
+    await tab.shows("Connect host");
+    // Publish changes while the real picker is open, without using any model accounts.
+    await tab.read(`(async () => {
+      const { mount } = await import("/surface.mjs")
+      window.dispatchEvent(new PageTransitionEvent("pagehide"))
+      const route = (role, name) => ({
+        id: role, role, name, model: role + "-model", effort: "high", provider: "example",
+        account: "design", payer: "team", destination: "studio.example", ready: true, reason: null
+      })
+      const ui = route("ui", "Designer")
+      const view = {
+        status: "online", tasks: [], voice: { state: "off", reason: null, partial: "", seconds: 0 },
+        repos: [{ id: "orchard", name: "Orchard", base: "a".repeat(40), branch: "main", where: "This Mac", ready: true }],
+        routes: [{ ...route("build", "Builder"), ready: false, reason: "Account paused" },
+          ui, route("lead", "Planner"), route("review", "Reviewer")]
+      }
+      let publish
+      const dispose = mount(document.getElementById("studio"), {
+        subscribe(fn) { publish = fn; fn(view); return () => {} },
+        draft: () => null, save() {}
+      })
+      window.modelsDemo = {
+        dispose, offline() { publish({ ...view, status: "offline" }) }, online() { publish(view) },
+        unconfirmed() {
+          const prompt = 'Add to "confirmed" in settings.json what is true, then restart the host: account-names-login, plan-covers-use, extra-usage-off, '
+          publish({ ...view, routes: [
+            { ...route("build", "Claude Opus"), account: "Personal Max", ready: false, reason: prompt + "single-profile." },
+            { ...ui, account: "Personal ChatGPT", ready: false, reason: prompt + "profile-locked, no-local-extensions, no-auto-update." }
+          ] })
+        },
+        changeAccount() { publish({ ...view, routes: [{ ...ui, account: "other-team" }] }) }
+      }
+    })()`);
+    const model = 'document.querySelector(\'select[aria-label="Model for this request"]\')';
+    const selection = () => tab.read(`[${model}.value, document.querySelector(".send-actions .end").disabled]`);
+    const dialog = 'document.querySelector("dialog[open]")';
+    expect(await tab.read(`[...${model}.options].filter(o => o.value).map(o => [o.value, o.disabled])`))
+      .toEqual([["build", true], ["ui", false]]);
+    // A choice made before typing also belongs to the reviewed account.
+    await tab.pick("Model for this request", "Designer");
+    expect(await tab.read(`${model}.value`)).toBe("ui");
+    await tab.read("modelsDemo.changeAccount()");
+    expect(await tab.read(`${model}.value`)).toBe("");
+    await tab.read("modelsDemo.online()");
+    await tab.type("#request", "Keep the reviewed wording.");
+    await tab.read(`${field}.setSelectionRange(5, 17, "backward")`);
+    const before = await draft(tab);
+    await tab.click("Models · 1/2 ready");
+    expect(await tab.read(`[...${dialog}.querySelectorAll("section h3")].map(h => h.innerText).sort()`))
+      .toEqual(["Implementation", "Independent review", "Interface", "Lead"]);
+    expect(await tab.read(`${dialog}.innerText`)).toContain("Account paused");
+    expect(await tab.read(`${dialog}.scrollWidth <= ${dialog}.clientWidth && document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
+    await tab.click("Use for this request");
+    expect(await selection()).toEqual(["ui", false]);
+    expect(await tab.read("document.activeElement.id")).toBe("request");
+    expect(await draft(tab)).toEqual(before);
+
+    await tab.click("Models");
+    await tab.shows("Selected · Ready");
+    await tab.read("modelsDemo.offline()");
+    await tab.shows("Reconnect to check model availability.");
+    expect(await tab.read(`${dialog}.innerText`)).not.toContain("Selected · Ready");
+    await tab.read("modelsDemo.online()");
+    await tab.shows("Selected · Ready");
+    expect(await selection()).toEqual(["ui", false]);
+    // Even the sole remaining route needs consent if its account changed.
+    await tab.read("modelsDemo.changeAccount()");
+    await tab.shows("Model settings changed. Check the account and choose again.");
+    expect(await selection()).toEqual(["", true]);
+    expect(await tab.read(`${dialog}.innerText`)).toContain("other-team");
+    await tab.click("Use for this request");
+    expect(await selection()).toEqual(["ui", false]);
+    expect(await draft(tab)).toEqual(before);
+
+    // Expanding the first checklist pushes the second past the footer. Click its center after scrolling.
+    await tab.read("modelsDemo.unconfirmed()");
+    for (const [width, height] of [[320, 568], [390, 544]]) {
+      await tab.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      await tab.until("resized", `innerWidth === ${width} && innerHeight === ${height}`);
+      expect(await tab.read('document.querySelector(".top").scrollWidth <= innerWidth')).toBe(true);
+      await tab.click("Models · 0/2 ready");
+      await tab.click("Host setup · Personal Max");
+      await tab.click("Host setup · Personal ChatGPT");
+      expect(await tab.read(`${dialog}?.querySelectorAll("section details[open]").length`)).toBe(2);
+      expect(await tab.read("document.activeElement.innerText")).toBe("Host setup · Personal ChatGPT");
+      expect(await tab.read(`document.activeElement.getBoundingClientRect().bottom <=
+        ${dialog}.querySelector(".sheet-actions").getBoundingClientRect().top`)).toBe(true);
+      await tab.click("Done");
+      expect(await tab.read(dialog)).toBeNull();
+    }
+    await tab.read("modelsDemo.dispose()");
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
 test("My view saves without changing work, sees another person's version, and restores the editor on Back", async () => {
   const place = makePlace();
   const cleanup: Array<() => unknown> = [place.remove];

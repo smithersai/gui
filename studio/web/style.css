@@ -798,6 +798,10 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-head { border-bottom: 1px solid var(--line) }
 .sheet-head h2 { flex: 1 }
 .sheet-body { padding: 20px 24px; display: grid; gap: 16px }
+/* Scroll the catalog between the heading and Done so expanded setup rows
+   can never put a focused control behind the footer. */
+.model-picker[open] { display: flex; flex-direction: column }
+.model-picker .sheet-body { overflow: auto; scroll-padding-block: 4px }
 /* Keep the search field and Cancel under the pointer while results arrive
    or a narrowed query replaces the list. Only the results need to scroll. */
 .file-picker .sheet-body {

@@ -3,6 +3,13 @@ use super::*;
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 
 #[test]
+fn setup_discloses_the_exact_codex_release_the_host_accepts() {
+    let host = include_str!("../../../host/src/codex.ts");
+    let expected = format!(r#"export const CODEX_VERSION = "{CODEX_VERSION}";"#);
+    assert!(host.lines().any(|line| line.trim() == expected));
+}
+
+#[test]
 fn each_selected_account_and_the_repository_need_separate_consent() {
     for claude in [false, true] {
         for codex in [false, true] {
@@ -56,6 +63,11 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
         prefer_character_input: false,
     });
     cx.simulate_event(KeyUpEvent { keystroke });
+    if matches!(key, "tab" | "shift-tab") {
+        // Test windows have no display link. Deliver the focus anchor's
+        // next frame without forcing a repaint on behalf of the app.
+        cx.update(|w, cx| w.simulate_next_frame(cx));
+    }
 }
 
 #[gpui::test]
@@ -383,10 +395,12 @@ fn dictation_before_setup_is_explicit_and_the_result_stays_editable(cx: &mut Tes
     check_local_draft(cx, &format!("{words}!"));
 }
 
-#[gpui::test]
-fn cancelling_a_repository_change_keeps_existing_choices(cx: &mut TestAppContext) {
+fn coding_models(
+    cx: &mut TestAppContext,
+) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<Outcome>) {
     let (view, cx, outcome) = setup_window(cx);
     cx.simulate_accessibility_activation();
+    cx.update(|w, _| w.activate_window());
     view.update(cx, |p, cx| {
         p.plan = Some(Plan {
             repository: "/example".into(),
@@ -396,6 +410,188 @@ fn cancelling_a_repository_change_keeps_existing_choices(cx: &mut TestAppContext
             claude: Some("/claude".into()),
             codex: Some("/codex".into()),
         });
+        cx.notify();
+    });
+    (view, cx, outcome)
+}
+
+#[gpui::test]
+fn claude_alone_can_reach_review_without_a_codex_profile(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    let offered = controls(cx).to_string();
+    assert!(offered.contains("Claude Code alone") && offered.contains("ChatGPT Voice"));
+    assert!(offered.contains("MCP separately for the desktop app"));
+    activate(cx, "Use Claude Code");
+    cx.run_until_parked();
+    cx.simulate_input("person@example.com");
+    press(cx, "enter");
+    let review = controls(cx).to_string();
+    assert!(review.contains("person@example.com") && review.contains("0 of 2 confirmed"));
+    assert!(review.contains("to Anthropic") && !review.contains("OpenAI"));
+    assert!(!review.contains("Astra") && !review.contains("Codex"));
+    assert!(!cx.did_prompt_for_paths());
+    view.update(cx, |page, _| {
+        let grants = page.review.as_ref().unwrap();
+        assert!(grants.codex_profile.is_none() && grants.choices().is_none());
+    });
+    assert!(outcome.is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn backing_out_of_astra_keeps_claude_but_voids_all_grants(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    let offered = controls(cx).to_string();
+    assert!(
+        offered.contains(&format!("Codex CLI {CODEX_VERSION} exactly")),
+        "missing exact Codex version before profile selection"
+    );
+    assert!(
+        offered.contains("Setup doesn’t check the installed version"),
+        "missing version check warning"
+    );
+    assert!(
+        offered.contains("separate from chat and MCP"),
+        "missing profile isolation instructions"
+    );
+    assert!(
+        offered.contains("Astra · Optional") && offered.contains("Choose profile"),
+        "missing optional Astra choice"
+    );
+    assert!(
+        !cx.did_prompt_for_paths(),
+        "opened a picker before selecting Astra"
+    );
+
+    activate(cx, "Use Claude Code");
+    cx.run_until_parked();
+    cx.simulate_input("person@example.com");
+    activate(cx, "Choose profile");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "Choose profile did not open the picker"
+    );
+    cx.simulate_path_prompt_response(|options| {
+        assert!(
+            options.directories && !options.files && !options.multiple,
+            "expected a single profile folder"
+        );
+        Some(vec!["/studio-only".into()])
+    });
+    cx.run_until_parked();
+    activate(cx, "Review access");
+    let review = controls(cx);
+    let consent = review["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|node| node["aria"]["label"].as_str())
+        .find(|label| label.contains(&format!("Codex CLI {CODEX_VERSION}")))
+        .expect("version in the Astra confirmation");
+    for fact in [
+        "Setup doesn’t check",
+        "extra usage off",
+        "Only Studio",
+        "MCP servers",
+        "automatic updates",
+    ] {
+        assert!(
+            consent.contains(fact),
+            "missing {fact:?} in Astra confirmation {consent:?}"
+        );
+    }
+    let review = review.to_string();
+    assert!(
+        review.contains("/studio-only") && review.contains("remove Astra"),
+        "review must show the profile and how to remove Astra"
+    );
+    assert!(
+        review.contains("0 of 3 confirmed") && review.contains("saves these choices once"),
+        "review must begin with three unconfirmed choices and explain saving"
+    );
+
+    let grants = |cx: &VisualTestContext| {
+        view.read_with(cx, |page, _| {
+            let review = page.review.as_ref().expect("still reviewing access");
+            [review.claude, review.codex, review.source]
+        })
+    };
+    let mut expected = [false; 3];
+    for (index, id) in ["allow-claude", "allow-codex", "source-access"]
+        .into_iter()
+        .enumerate()
+    {
+        press(cx, "tab");
+        cx.run_until_parked();
+        // Read the painted frame directly. The controls helper would refresh it
+        // and hide a missing redraw between keyboard navigation and a click.
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} was not painted after Tab"));
+        view.update_in(cx, |page, w, cx| {
+            let target = [&page.claude, &page.codex, &page.source][index];
+            assert!(
+                target.focus.is_focused(w),
+                "Tab to {id} expected {:?}, got {:?}",
+                target.focus,
+                w.focused(cx)
+            );
+            // The title bar and wrapping footer sit outside the scroll area.
+            let visible = page.scroll.bounds().intersect(&w.fully_visible_bounds());
+            assert!(
+                !bounds.is_empty() && bounds.intersect(&visible) == bounds,
+                "{id} clipped after Tab: {bounds:?} in {visible:?}, offset {:?}, max {:?}",
+                page.scroll.offset(),
+                page.scroll.max_offset()
+            );
+        });
+        assert_eq!(grants(cx), expected, "Tab to {id} changed consent");
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+        expected[index] = true;
+        assert_eq!(
+            grants(cx),
+            expected,
+            "clicking {id} at {:?} must grant only that permission",
+            bounds.center()
+        );
+    }
+    assert!(
+        controls(cx).to_string().contains("3 of 3 confirmed"),
+        "footer did not count all three clicks"
+    );
+    activate(cx, "Back");
+    activate(cx, "Remove Astra");
+    activate(cx, "Review access");
+    let review = controls(cx).to_string();
+    assert!(
+        review.contains("0 of 2 confirmed") && review.contains("person@example.com"),
+        "returning to review should keep Claude and clear all confirmations"
+    );
+    assert!(
+        !review.contains("OpenAI") && !review.contains("/studio-only"),
+        "removed Astra profile leaked into Claude-only review"
+    );
+    assert_eq!(grants(cx), [false; 3], "Back must invalidate every grant");
+    view.update(cx, |page, _| {
+        let grants = page.review.as_ref().expect("Claude-only review");
+        assert!(
+            grants.codex_profile.is_none() && grants.choices().is_none(),
+            "Claude-only setup must await fresh consent"
+        );
+    });
+    assert!(
+        !cx.did_prompt_for_paths() && outcome.is_empty(),
+        "removing Astra must not prompt for a folder or finish setup"
+    );
+}
+
+#[gpui::test]
+fn cancelling_a_repository_change_keeps_existing_choices(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    view.update(cx, |p, cx| {
         p.codex_profile = Some("/profile".into());
         cx.notify();
     });

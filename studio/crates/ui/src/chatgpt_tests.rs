@@ -90,6 +90,36 @@ fn with_task(revision: u64, route: &str, applied: bool) -> Model {
     task_with_text("t1", revision, route, applied, "Fix the search box")
 }
 
+#[cfg(debug_assertions)]
+fn with_alternate(mut live: Model, payer: &str) -> Model {
+    let fields = [
+        ("id", "alternate".into()),
+        ("name", "Designer".into()),
+        ("model", "gemini".into()),
+        ("provider", "google".into()),
+        ("effort", "medium".into()),
+        ("account", "Team plan".into()),
+        ("payer", payer.into()),
+        ("destination", "EU".into()),
+        ("role", "ui".into()),
+        ("ready", true.into()),
+        ("reason", Json::Null),
+    ];
+    live.apply(HostFrame::Delta {
+        epoch: "e1".into(),
+        from: live.resume().unwrap().cursor.clone(),
+        to: "c3".into(),
+        changes: vec![studio_wire::Change {
+            table: "route".into(),
+            id: "alternate".into(),
+            rev: 1,
+            row: Some(fields.into_iter().map(|(k, v)| (k.into(), v)).collect()),
+        }],
+    })
+    .unwrap();
+    live
+}
+
 fn task_with_text(id: &str, revision: u64, route: &str, applied: bool, text: &str) -> Model {
     let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, None);
     task_on(live, id, revision, route, applied, text)
@@ -175,6 +205,7 @@ impl HeldRead {
 struct Fake {
     model: Model,
     calls: RefCell<Vec<Request>>,
+    saved: Vec<(Key, Draft)>,
     active: RefCell<Option<Target>>,
     expires: SystemTime,
     checked: Cell<Option<bool>>,
@@ -259,7 +290,8 @@ impl Port for Fake {
     fn restore(&self, _: Option<&str>) -> Option<Draft> {
         None
     }
-    fn save(&mut self, _: Option<&str>, _: &Draft, _: u64) -> Result<(), String> {
+    fn save(&mut self, task: Option<&str>, draft: &Draft, _: u64) -> Result<(), String> {
+        self.saved.push((task.map(str::to_owned), draft.clone()));
         Ok(())
     }
     fn microphone(&self) -> Microphone {
@@ -283,9 +315,14 @@ struct Fixture {
 
 impl Fixture {
     fn mount(cx: &mut TestAppContext, door: Door) -> (Self, &mut VisualTestContext) {
+        Self::mount_with(cx, catalog(door, "Personal"))
+    }
+
+    fn mount_with(cx: &mut TestAppContext, model: Model) -> (Self, &mut VisualTestContext) {
         let port = Rc::new(RefCell::new(Fake {
-            model: catalog(door, "Personal"),
+            model,
             calls: RefCell::default(),
+            saved: Vec::new(),
             active: RefCell::default(),
             expires: SystemTime::now() + Duration::from_secs(3570),
             checked: Cell::new(Some(false)),
@@ -384,6 +421,20 @@ fn click(cx: &mut VisualTestContext, name: &'static str) {
     let bounds = cx.debug_bounds(name).unwrap();
     cx.simulate_click(bounds.center(), Default::default());
     cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+#[track_caller]
+fn fits_narrow_sheet(cx: &mut VisualTestContext, name: &'static str) {
+    let bounds = cx.debug_bounds(name).unwrap();
+    assert!(
+        bounds.left() >= px(0.) && bounds.right() <= px(390.),
+        "{name}"
+    );
+    assert!(
+        bounds.top() >= px(44.) && bounds.bottom() <= px(544.),
+        "{name}"
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -868,8 +919,247 @@ fn an_unready_task_model_points_to_models_without_offering_access(cx: &mut TestA
     f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
     let shown = tree(cx);
     assert!(shown.contains("Access off") && shown.contains("Open Models"));
+    assert!(shown.contains("Builder") && shown.contains("Offline"));
     assert!(!shown.contains("for 1 hour") && !shown.contains("Open ChatGPT"));
     f.calls(&[Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn voice_inspects_models_without_switching_a_blocked_task(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let reason = "Sign in again on the host";
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some(reason));
+    let task = task_on(live, "t1", 2, "builder", false, "Fix the search box");
+    f.select_task(cx, "t1", with_alternate(task, "Studio"));
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    let blocked = tree(cx);
+    assert!(blocked.contains("Builder") && blocked.contains(reason));
+    assert!(blocked.contains("Open Models") && !blocked.contains("Use this model"));
+    assert!(!blocked.contains("for 1 hour") && !blocked.contains("any matching task"));
+    fits_narrow_sheet(cx, "chatgpt-models");
+    click(cx, "chatgpt-models");
+    let models = tree(cx);
+    assert!(models.contains("Back to Voice") && models.contains("original model"));
+    assert!(models.contains("Builder") && models.contains(reason));
+    assert!(models.contains("Designer") && models.contains("Studio pays"));
+    assert!(!models.contains("Use this model") && !models.contains("Allow microphone"));
+    f.calls(&[Request::Status]);
+
+    press(cx, "escape");
+    let back = tree(cx);
+    assert!(back.contains("ChatGPT Voice") && back.contains(reason));
+    assert!(back.contains("Access off") && !back.contains("for 1 hour"));
+    f.calls(&[Request::Status, Request::Status]);
+
+    // Inspecting the catalog is not consent to a replacement under the same id.
+    click(cx, "chatgpt-models");
+    let replacement = catalog_with(Door::Person, "Another", WITHOUT_FOLLOW_UP, None);
+    f.publish(
+        cx,
+        task_on(replacement, "t1", 2, "builder", false, "Fix the search box"),
+    );
+    assert!(tree(cx).contains("Another pays"));
+    press(cx, "escape");
+    let stale = tree(cx);
+    assert!(stale.contains("Access off") && !stale.contains("for 1 hour"));
+    assert!(!stale.contains("Use this model") && !stale.contains("any matching task"));
+    f.page.update(cx, |p, _| {
+        assert_eq!(p.key.as_deref(), Some("t1"));
+        let route = p.here.draft.route.as_ref().unwrap();
+        assert_eq!(route.id, "builder");
+        assert_eq!(route.payer, "Personal");
+    });
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn voice_models_scroll_by_keyboard_and_held_escape_returns_only_to_voice(cx: &mut TestAppContext) {
+    let reason = "Sign in again on the host.\n".repeat(48);
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some(&reason));
+    let (f, cx) = Fixture::mount_with(cx, live);
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    assert!(tree(cx).contains("Open Models"));
+    click(cx, "chatgpt-models");
+    assert!(tree(cx).contains("Back to Voice"));
+    let dialog = f.page.update(cx, |p, _| p.dialog.clone());
+    press(cx, "shift-down");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "down");
+    assert_eq!(dialog.offset().y, -px(24.));
+    press(cx, "up");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "pagedown");
+    assert!(dialog.offset().y < -px(24.));
+    press(cx, "pageup");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "end");
+    assert_eq!(dialog.offset().y, -dialog.max_offset().y);
+    press(cx, "home");
+    assert_eq!(dialog.offset().y, px(0.));
+
+    for is_held in [false, true] {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+    }
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+    });
+    assert!(tree(cx).contains("Open Models"));
+    f.page
+        .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
+    assert!(f.port.borrow().saved.is_empty());
+    f.calls(&[Request::Status, Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_model_becoming_ready_does_not_choose_it_for_new_work_in_voice(cx: &mut TestAppContext) {
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some("Offline"));
+    let (f, cx) = Fixture::mount_with(cx, live);
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    let blocked = tree(cx);
+    assert!(blocked.contains("No coding models are ready") && blocked.contains("Open Models"));
+    assert!(!blocked.contains("Use this model") && !blocked.contains("for 1 hour"));
+    click(cx, "chatgpt-models");
+    assert!(tree(cx).contains("Offline"));
+    f.publish(cx, catalog(Door::Person, "Personal"));
+    assert!(!tree(cx).contains("Use this model"));
+    press(cx, "escape");
+    let back = tree(cx);
+    assert!(back.contains("Builder") && back.contains("Use this model"));
+    assert!(!back.contains("for 1 hour"));
+    assert!(f.port.borrow().saved.is_empty());
+    f.calls(&[Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn reopening_voice_in_new_work_during_disconnect_offers_models(cx: &mut TestAppContext) {
+    let models = || with_alternate(with_task(2, "builder", false), "Studio");
+    let (f, cx) = Fixture::mount_with(cx, models());
+    f.port.borrow().active.replace(Some(focused()));
+    f.select_task(cx, "t1", models());
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("Access active"));
+
+    // Stay in one update so the disconnect reply arrives after reopening.
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Close, w, cx);
+        p.show(None, w, cx);
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+        assert!(matches!(p.chatgpt.state, State::Pending(_)));
+    });
+    let shown = tree(cx);
+    assert!(shown.contains("Access off") && shown.contains("Use this model"));
+    assert!(cx.debug_bounds("chatgpt-choose-builder").is_some());
+    assert!(cx.debug_bounds("chatgpt-choose-alternate").is_some());
+    assert!(!shown.contains("for 1 hour"));
+    f.page
+        .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
+    f.calls(&[Request::Status, Request::Close]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_work_can_choose_and_review_a_model_in_voice_before_allowing(cx: &mut TestAppContext) {
+    let live = with_alternate(catalog(Door::Person, "Personal"), "Studio");
+    let (f, cx) = Fixture::mount_with(cx, live);
+    let mut expected = f.page.update_in(cx, |p, w, cx| {
+        assert!(p.here.draft.route.is_none());
+        p.here.draft.text = "Keep this unsent".into();
+        p.load_editor(w, cx);
+        p.here.draft.clone()
+    });
+    expected.route = f.port.borrow().model.route("alternate").cloned();
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    press(cx, "f8");
+    let choices = tree(cx);
+    assert!(choices.contains("Access off") && choices.contains("Use this model"));
+    let builder = "opus · high · My plan · Personal pays · US · Implementation · anthropic";
+    let designer = "gemini · medium · Team plan · Studio pays · EU · Interface · google";
+    assert!(choices.contains("Builder") && choices.contains(builder));
+    assert!(choices.contains("Designer") && choices.contains(designer));
+    assert!(!choices.contains("for 1 hour") && !choices.contains("Allow microphone"));
+    for id in ["chatgpt-choose-builder", "chatgpt-choose-alternate"] {
+        fits_narrow_sheet(cx, id);
+    }
+    click(cx, "chatgpt-choose-alternate");
+    let review = tree(cx);
+    assert!(review.contains("ChatGPT Voice") && review.contains("Access off"));
+    assert!(review.contains("Orchard · main · 0123456789"));
+    assert!(review.contains(&format!("Designer · {designer}")));
+    assert!(!review.contains("Personal pays") && !review.contains("Open ChatGPT"));
+    assert!(review.contains("any matching task") && review.contains("Allow for 1 hour"));
+    fits_narrow_sheet(cx, "chatgpt-allow");
+    assert!(f.port.borrow().saved.as_slice() == [(None, expected)]);
+    f.calls(&[Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+
+    click(cx, "chatgpt-allow");
+    assert!(tree(cx).contains("Access active"));
+    f.calls(&[
+        Request::Status,
+        Request::Open(Target {
+            route: "alternate".into(),
+            ..target()
+        }),
+    ]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn stale_voice_buttons_cannot_select_or_allow_a_replacement_payer(cx: &mut TestAppContext) {
+    let models = |payer| with_alternate(catalog(Door::Person, "Personal"), payer);
+    let (f, cx) = Fixture::mount_with(cx, models("Studio"));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    assert!(tree(cx).contains("Studio pays"));
+
+    // The catalog moves before the press. GPUI can redraw the same button
+    // with a new listener between mouse-down and mouse-up.
+    f.port.borrow_mut().model = models("Another");
+    click(cx, "chatgpt-choose-alternate");
+    assert!(f.port.borrow().saved.is_empty());
+    f.page
+        .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
+    let stale = tree(cx);
+    assert!(stale.contains("Reopen ChatGPT Voice"));
+    assert!(!stale.contains("Use this model") && !stale.contains("for 1 hour"));
+    f.calls(&[Request::Status]);
+
+    // Review the new terms, then change the payer again under the Allow button.
+    press(cx, "escape");
+    click(cx, "chatgpt-voice");
+    assert!(tree(cx).contains("Another pays"));
+    click(cx, "chatgpt-choose-alternate");
+    let review = tree(cx);
+    assert!(review.contains("Another pays") && review.contains("Allow for 1 hour"));
+    f.port.borrow_mut().model = models("Studio");
+    click(cx, "chatgpt-allow");
+    let stale = tree(cx);
+    assert!(stale.contains("Reopen ChatGPT Voice") && !stale.contains("for 1 hour"));
+    let port = f.port.borrow();
+    assert_eq!(port.saved.len(), 1);
+    assert_eq!(port.saved[0].1.route.as_ref().unwrap().payer, "Another");
+    f.calls(&[Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
 }
 
 #[gpui::test]
