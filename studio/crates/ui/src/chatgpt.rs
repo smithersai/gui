@@ -83,6 +83,10 @@ struct Choice {
 }
 
 impl Choice {
+    fn needs_model(&self) -> bool {
+        self.focus.is_none() && !self.route.as_ref().is_some_and(runnable)
+    }
+
     fn target(&self) -> Option<Target> {
         let route = self.route.as_ref().filter(|r| runnable(r))?;
         Some(Target {
@@ -109,6 +113,7 @@ pub(super) struct Panel {
     state: State,
     epoch: Option<String>,
     choice: Option<Choice>,
+    offered: Vec<Route>,
     grant_route: Option<Route>,
     grant_inspected: bool,
     inspection: Option<Inspection>,
@@ -125,7 +130,19 @@ fn epoch(model: &Model) -> Option<&str> {
     Some(&model.resume()?.epoch)
 }
 
+fn ready_models(model: &Model) -> impl Iterator<Item = &Route> {
+    model.routes().iter().filter(|route| runnable(route))
+}
+
 impl Panel {
+    fn capture_offer(&mut self, model: &Model) {
+        self.offered = if self.choice.as_ref().is_some_and(Choice::needs_model) {
+            ready_models(model).cloned().collect()
+        } else {
+            Vec::new()
+        };
+    }
+
     pub(super) fn check_host(&mut self, model: &Model) {
         let changed = self.epoch.as_deref() != epoch(model);
         if changed {
@@ -266,8 +283,16 @@ impl<P: Port> WorkingPage<P> {
     /// cannot silently retarget the button, even when there is only one choice.
     fn reviewed_choice(&self, model: &Model) -> Option<&Choice> {
         let choice = self.chatgpt.choice.as_ref()?;
-        (self.chatgpt.epoch.as_deref() == epoch(model) && self.voice_choice(model)? == *choice)
-            .then_some(choice)
+        if self.chatgpt.epoch.as_deref() != epoch(model) || self.voice_choice(model)? != *choice {
+            return None;
+        }
+        // GPUI can redraw between press and release and deliver the click to a
+        // new listener under the same model id. Check the whole offer on both
+        // render and selection, even when the draft has no model yet.
+        if choice.needs_model() && !ready_models(model).eq(&self.chatgpt.offered) {
+            return None;
+        }
+        Some(choice)
     }
 
     fn show_chatgpt(&mut self, w: &mut Window, cx: &mut Cx<P>) {
@@ -280,7 +305,10 @@ impl<P: Port> WorkingPage<P> {
             if matches!(self.chatgpt.state, State::Pending(_))
                 && self.chatgpt.inspection != Some(Inspection::Initial)
             {
-                return; // An explicit open or close still owns the result.
+                // The pending open or close owns the result, but the person
+                // may have switched from a task to New work before reopening.
+                self.chatgpt.capture_offer(self.port.borrow().model());
+                return;
             }
             // Pin the host alongside the reviewed choice, even if the window
             // isn't ready or a previous sheet still owns the read slot.
@@ -295,6 +323,7 @@ impl<P: Port> WorkingPage<P> {
     }
 
     pub(super) fn inspect_chatgpt_on_entry(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.chatgpt.capture_offer(self.port.borrow().model());
         self.chatgpt.replace(State::AwaitingForeground);
         self.refresh_chatgpt_on_return(w, cx);
     }
@@ -716,16 +745,15 @@ impl<P: Port> WorkingPage<P> {
                 body = body.child(note(reason));
             }
         }
-        if choice.focus.is_none() {
-            let mut ready = model.routes().iter().filter(|r| runnable(r)).peekable();
-            if ready.peek().is_some() {
+        if choice.needs_model() {
+            if !self.chatgpt.offered.is_empty() {
                 let name = model
                     .repo(&choice.repository)
                     .map_or(&choice.repository, |r| &r.name);
                 body = body.child(words(format!(
                     "Choose a model for New work in {name}, then review access."
                 )));
-                for route in ready {
+                for route in &self.chatgpt.offered {
                     let picked = route.clone();
                     let details = voice_terms(route);
                     let id = format!("chatgpt-choose-{}", route.id);

@@ -839,7 +839,10 @@ impl<P: Port> WorkingPage<P> {
             let model = live.model();
             if self.key.is_none()
                 && model.is_live()
-                && !matches!(self.sheet, Some(Sheet::ChatGpt | Sheet::VoiceModels))
+                && !matches!(
+                    self.sheet,
+                    Some(Sheet::Models | Sheet::ChatGpt | Sheet::VoiceModels)
+                )
             {
                 self.here.choose_only(model);
             }

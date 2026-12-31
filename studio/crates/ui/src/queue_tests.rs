@@ -75,6 +75,51 @@ fn queue_projection(
     projection(hello, vec![row, route])
 }
 
+fn models(payer: &str) -> Model {
+    queue_projection(
+        checking_row(5, None),
+        CapabilityState::Proven,
+        CapabilityState::Proven,
+        payer,
+    )
+}
+
+fn open_models(f: &Fixture, cx: &mut VisualTestContext) {
+    f.page
+        .update_in(cx, |p, w, cx| p.show(Some(Sheet::Models), w, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn models_cancels_enter_and_space_when_the_payer_changes(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, models("Plan"));
+    for (key, payer) in [("enter", "Team"), ("space", "Work")] {
+        open_models(&f, cx);
+        press(cx, "tab"); // Back
+        press(cx, "tab"); // Use this model
+        down(cx, key, false);
+        f.port.borrow_mut().model = models(payer);
+        f.event(cx, Event::Updated);
+        assert!(accessible(cx).contains(&format!("{payer} pays")));
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+        });
+        f.page.update(cx, |p, _| {
+            assert!(matches!(p.sheet, Some(Sheet::Models)));
+            assert!(p.here.draft.route.is_none() && p.here.storage.is_none());
+        });
+    }
+
+    open_models(&f, cx);
+    press(cx, "tab");
+    press(cx, "tab");
+    press(cx, "space");
+    f.page.update(cx, |p, _| {
+        assert!(p.sheet.is_none() && p.here.storage.is_some());
+        assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Work");
+    });
+}
+
 fn browser(cx: &mut TestAppContext) {
     cx.set_platform_info(gpui::PlatformInfo {
         os: gpui::OperatingSystem::Mac,
@@ -311,6 +356,34 @@ mod editing {
         assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(544.));
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn models_rejects_a_replacement_payer_before_and_after_redraw(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, models("Plan"));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        open_models(&f, cx);
+        assert!(accessible(cx).contains("Plan pays"));
+        for (payer, redraw) in [("Team", true), ("Work", false)] {
+            let point = cx.debug_bounds("choose-opus").unwrap().center();
+            cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+            f.port.borrow_mut().model = models(payer);
+            if redraw {
+                f.event(cx, Event::Updated);
+                assert_eq!(cx.debug_bounds("choose-opus").unwrap().center(), point);
+            }
+            cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+            f.page.update(cx, |p, _| {
+                assert!(matches!(p.sheet, Some(Sheet::Models)));
+                assert!(p.here.draft.route.is_none() && p.here.storage.is_none());
+            });
+            assert!(accessible(cx).contains(&format!("{payer} pays")));
+        }
+        click(cx, "choose-opus");
+        f.page.update(cx, |p, _| {
+            assert!(p.sheet.is_none() && p.here.storage.is_some());
+            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Work");
+        });
     }
 
     fn with_follow_up_room(

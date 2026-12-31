@@ -978,6 +978,52 @@ fn voice_inspects_models_without_switching_a_blocked_task(cx: &mut TestAppContex
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn voice_models_scroll_by_keyboard_and_held_escape_returns_only_to_voice(cx: &mut TestAppContext) {
+    let reason = "Sign in again on the host.\n".repeat(48);
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some(&reason));
+    let (f, cx) = Fixture::mount_with(cx, live);
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(tree(cx).contains("ChatGPT Voice"));
+    click(cx, "chatgpt-voice");
+    assert!(tree(cx).contains("Open Models"));
+    click(cx, "chatgpt-models");
+    assert!(tree(cx).contains("Back to Voice"));
+    let dialog = f.page.update(cx, |p, _| p.dialog.clone());
+    press(cx, "shift-down");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "down");
+    assert_eq!(dialog.offset().y, -px(24.));
+    press(cx, "up");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "pagedown");
+    assert!(dialog.offset().y < -px(24.));
+    press(cx, "pageup");
+    assert_eq!(dialog.offset().y, px(0.));
+    press(cx, "end");
+    assert_eq!(dialog.offset().y, -dialog.max_offset().y);
+    press(cx, "home");
+    assert_eq!(dialog.offset().y, px(0.));
+
+    for is_held in [false, true] {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+    }
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+    });
+    assert!(tree(cx).contains("Open Models"));
+    f.page
+        .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
+    assert!(f.port.borrow().saved.is_empty());
+    f.calls(&[Request::Status, Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn a_model_becoming_ready_does_not_choose_it_for_new_work_in_voice(cx: &mut TestAppContext) {
     let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some("Offline"));
     let (f, cx) = Fixture::mount_with(cx, live);
@@ -997,6 +1043,34 @@ fn a_model_becoming_ready_does_not_choose_it_for_new_work_in_voice(cx: &mut Test
     assert!(f.port.borrow().saved.is_empty());
     f.calls(&[Request::Status, Request::Status]);
     assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn reopening_voice_in_new_work_during_disconnect_offers_models(cx: &mut TestAppContext) {
+    let models = || with_alternate(with_task(2, "builder", false), "Studio");
+    let (f, cx) = Fixture::mount_with(cx, models());
+    f.port.borrow().active.replace(Some(focused()));
+    f.select_task(cx, "t1", models());
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("Access active"));
+
+    // Stay in one update so the disconnect reply arrives after reopening.
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_access(Request::Close, w, cx);
+        p.show(None, w, cx);
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+        assert!(matches!(p.chatgpt.state, State::Pending(_)));
+    });
+    let shown = tree(cx);
+    assert!(shown.contains("Access off") && shown.contains("Use this model"));
+    assert!(cx.debug_bounds("chatgpt-choose-builder").is_some());
+    assert!(cx.debug_bounds("chatgpt-choose-alternate").is_some());
+    assert!(!shown.contains("for 1 hour"));
+    f.page
+        .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
+    f.calls(&[Request::Status, Request::Close]);
 }
 
 #[cfg(debug_assertions)]
@@ -1058,13 +1132,16 @@ fn stale_voice_buttons_cannot_select_or_allow_a_replacement_payer(cx: &mut TestA
     click(cx, "chatgpt-voice");
     assert!(tree(cx).contains("Studio pays"));
 
-    // The live catalog moves before GPUI redraws the old choice.
+    // The catalog moves before the press. GPUI can redraw the same button
+    // with a new listener between mouse-down and mouse-up.
     f.port.borrow_mut().model = models("Another");
     click(cx, "chatgpt-choose-alternate");
     assert!(f.port.borrow().saved.is_empty());
     f.page
         .update(cx, |p, _| assert!(p.here.draft.route.is_none()));
-    assert!(!tree(cx).contains("for 1 hour"));
+    let stale = tree(cx);
+    assert!(stale.contains("Reopen ChatGPT Voice"));
+    assert!(!stale.contains("Use this model") && !stale.contains("for 1 hour"));
     f.calls(&[Request::Status]);
 
     // Review the new terms, then change the payer again under the Allow button.
@@ -1072,10 +1149,15 @@ fn stale_voice_buttons_cannot_select_or_allow_a_replacement_payer(cx: &mut TestA
     click(cx, "chatgpt-voice");
     assert!(tree(cx).contains("Another pays"));
     click(cx, "chatgpt-choose-alternate");
-    assert!(tree(cx).contains("Allow for 1 hour"));
+    let review = tree(cx);
+    assert!(review.contains("Another pays") && review.contains("Allow for 1 hour"));
     f.port.borrow_mut().model = models("Studio");
     click(cx, "chatgpt-allow");
-    assert!(!tree(cx).contains("for 1 hour"));
+    let stale = tree(cx);
+    assert!(stale.contains("Reopen ChatGPT Voice") && !stale.contains("for 1 hour"));
+    let port = f.port.borrow();
+    assert_eq!(port.saved.len(), 1);
+    assert_eq!(port.saved[0].1.route.as_ref().unwrap().payer, "Another");
     f.calls(&[Request::Status, Request::Status]);
     assert_eq!(f.port.borrow().launches.get(), 0);
 }
