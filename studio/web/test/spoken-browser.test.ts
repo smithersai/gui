@@ -148,6 +148,7 @@ const turn = 'document.querySelector("#followup")';
 const preview = 'document.querySelector("#queued-text")';
 const queuedButton = 'document.querySelector(\'.queued [aria-label="Remove queued follow-up"]\')';
 const editButton = 'document.querySelector(\'.queued [aria-label="Edit queued follow-up"]\')';
+const useButton = 'document.querySelector(\'.queued [aria-describedby~="queued-hint"]\')';
 const replacement = 'document.querySelector("#queued-edit")';
 const saveChange = 'document.querySelector("dialog[open] .primary")';
 const now = 'document.querySelector(".editor-footer button.end")';
@@ -447,12 +448,86 @@ test("a late removal cannot discard a replacement, and a held follow-up can be r
     await tab.until("the stop is confirmed", 'document.querySelector("article .status")?.dataset.phase === "stopped"');
     expect(peer.task(id).queued?.held).toBe(true);
     expect(await tab.read(`${editButton}.checkVisibility()`)).toBe(false);
+    expect(await tab.read(`${useButton}.checkVisibility()`)).toBe(false);
+    await tab.click("Edit request");
+    await tab.type("#request", "Keep this correction too.");
+    expect(await tab.read(`${useButton}.checkVisibility()`)).toBe(false);
+    await tab.read(`${useButton}.click()`);
+    expect(await tab.read('document.querySelector("#request").value')).toBe("Keep this correction too.");
+    await tab.click("Back to follow-up");
+    await tab.click("Discard draft");
+    expect(await tab.read(`${turn}.value`)).toBe(unsent);
     expect(await tab.read(`${queuedButton}.offsetHeight >= 44 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true);
     await tab.click("Remove");
     await peer.until(() => !peer.task(id).queued);
     await tab.until("the queue closes and the unsent draft still has focus", `!${preview}.checkVisibility() &&
       ${turn}.value === ${JSON.stringify(unsent)} && document.activeElement === ${turn}`);
     expect(peer.task(id).revision).toBe(1);
+  }), 90_000);
+
+test("a held message becomes a local full correction before explicit removal, review and send", () =>
+  runningTask(async (tab, peer, id, release) => {
+    const original = peer.task(id);
+    const text = "Keep <b>literal</b> words.\r\nTest 🍏 too.";
+    const joined = original.text + "\n\nFollow-up:\n" + text;
+    const displayed = joined.replace(/\r\n/g, "\n");
+    const subject = { task: id, revision: original.revision };
+    expect((await peer.ask({ t: "submit", tag: "task.queue", expect: subject, payload: { route: "builder", text } })).t)
+      .toBe("accepted");
+    await tab.until("the message is waiting", `${preview}.checkVisibility()`);
+    expect(await tab.read(`${useButton}.checkVisibility()`)).toBe(false);
+    await tab.click("Stop work");
+    await tab.shows("Follow-up held");
+    expect(await tab.read(`${useButton}.checkVisibility()`)).toBe(false);
+    release();
+    await peer.until(() => peer.task(id).phase === "stopped");
+    const held = peer.task(id).queued;
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, mobile: true, deviceScaleFactor: 2 });
+    await tab.until("recovery is ready", `${useButton}.checkVisibility() && !${useButton}.disabled`);
+    expect(await tab.read(`[${useButton}, ${queuedButton}].every(b => b.offsetHeight >= 44) &&
+      document.documentElement.scrollWidth <= innerWidth && ${useButton}.textContent === "Use in draft"`)).toBe(true);
+    await tab.read(`${useButton}.focus()`);
+    await queueKey(tab, "Enter");
+    await tab.shows("In your draft.");
+    await sendShortcut(tab);
+    const field = 'document.querySelector("#request")';
+    expect(await tab.read(`[document.activeElement === ${field}, ${field}.value, ${field}.selectionStart,
+      ${useButton}.checkVisibility(), ${now}.disabled, !!document.querySelector("dialog[open]"), effects]`))
+      .toEqual([true, displayed, displayed.length, false, true, false, ["submit"]]);
+    expect(peer.task(id).queued).toEqual(held);
+    expect(peer.task(id).text).toBe(original.text);
+
+    await tab.read("window.oldPage = true");
+    await tab.call("Page.reload");
+    await tab.until("the draft and held message return together", `!window.oldPage &&
+      ${field}?.value === ${JSON.stringify(displayed)} && ${preview}?.checkVisibility() && !${queuedButton}.disabled`);
+    expect(await tab.read(`[${useButton}.checkVisibility(), ${now}.disabled, effects]`)).toEqual([false, true, []]);
+    await delaySubmit(tab, "task.unqueue");
+    await tab.click("Remove");
+    await tab.until("removal is in flight", "window.releaseSubmit");
+    await tab.read('releaseSubmit("unknown_tag")');
+    await tab.shows("Removal not confirmed.");
+    expect(await tab.read(`[${field}.value, ${now}.disabled, effects]`)).toEqual([displayed, true, []]);
+    expect(peer.task(id).queued).toEqual(held);
+    await tab.click("Remove");
+    await peer.until(() => !peer.task(id).queued);
+    await tab.until("the correction stays ready for review", `!${preview}.checkVisibility() && !${now}.disabled`);
+    expect(await tab.read(`(() => {
+      const button = ${now};
+      const { x, y, width, height } = button.getBoundingClientRect();
+      return height >= 44 && y >= 0 && y + height <= innerHeight &&
+        button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    })()`)).toBe(true);
+    await tab.click("Review correction");
+    expect(await tab.read('[...document.querySelectorAll("dialog[open] .prose")].map(p => p.textContent)'))
+      .toEqual([original.text, joined]);
+    expect(await tab.read("effects")).toEqual(["submit"]);
+    expect(peer.task(id).revision).toBe(original.revision);
+    await tab.click("Send correction");
+    await peer.until(() => peer.task(id).revision === original.revision + 1);
+    expect(peer.task(id).text).toBe(joined);
+    expect(peer.task(id).plan.route).toEqual(original.plan.route);
+    expect(await tab.read("effects")).toEqual(["submit", "submit"]);
   }), 90_000);
 
 test("finishing before a queued submit never silently converts it to an immediate follow-up", () =>

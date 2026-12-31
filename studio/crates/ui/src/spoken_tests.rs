@@ -136,6 +136,7 @@ enum Action {
     History(String, u64),
     Apps,
     Layout(Subject, u64, String),
+    Revise(Subject, String, String),
     ReplaceQueued(Subject, String, String, String),
 }
 
@@ -160,6 +161,11 @@ impl Port for Fake {
                 version,
                 blocks,
             } => Action::Layout(expect.clone(), version, blocks.into()),
+            Command::Revise {
+                ref expect,
+                route,
+                text,
+            } => Action::Revise(expect.clone(), route.into(), text.into()),
             Command::ReplaceQueued {
                 ref expect,
                 ticket,

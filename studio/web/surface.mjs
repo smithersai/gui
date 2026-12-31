@@ -341,6 +341,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const closed = node("div", "row correction", correctionHint, dictateEdit, edit, closedPartial)
   const queueTitle = node("strong")
   const queueHint = node("span", "meta")
+  queueHint.id = "queued-hint"
   const queueText = node("p", "literal queued-text")
   queueText.tabIndex = 0
   queueText.id = "queued-text"
@@ -554,7 +555,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     draw()
   }
 
-  function beginEdit(focus = true) {
+  function beginEdit(focus = true, replacement = null) {
     const task = tasks.get(current.id)
     if (!task || composing || capture || pending(current)) return
     if (current.followup || !current.editing) {
@@ -563,9 +564,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       current.editing = true
       current.route = task.plan.route.id
       current.routeStamp = choiceOf(routes.get(current.route))
-      current.draft = {
-        text: task.text, anchor: task.text.length, head: task.text.length, revision: task.revision
-      }
+      const text = replacement ?? task.text
+      current.draft = { text, anchor: text.length, head: text.length, revision: task.revision }
       current.version++
       current.quote = ""
       current.error = ""
@@ -1688,6 +1688,17 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     input.setSelectionRange(original.length, original.length)
   }
 
+  // Copy only into an idle editor. Even an empty full replacement or a saved
+  // turn from an earlier revision belongs to the person who was editing it.
+  function canUseHeld(task) {
+    return task?.queued?.held && ["stopped", "failed"].includes(task.phase) &&
+      !task.runs.length && !incompleteScope(task) && !current.awaitingDraft &&
+      !dirty(current) && !current.savedTurn && (!current.editing ||
+        (current.draft.revision === task.revision && field.value === current.draft.text)) &&
+      current.route === task.plan.route.id && routes.get(current.route)?.provider === task.plan.route.provider &&
+      !changed(routes.get(current.route), current.routeStamp) && !followupIssue(task, task.queued.text)
+  }
+
   // Bind the buttons themselves to one ticket. A same-revision replacement
   // between pointerdown and click must never inherit the earlier gesture.
   function drawQueue(task, available) {
@@ -1717,6 +1728,17 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       }, "small", "edit")
       change.setAttribute("aria-label", "Edit queued follow-up")
       change.setAttribute("aria-haspopup", "dialog")
+      const use = button("Use in draft", () => {
+        if (signal.aborted || !use.isConnected || use.hidden || use.disabled) return
+        const latest = target()
+        if (!canUseHeld(latest) || latest.text !== task.text || latest.queued.text !== queued.text ||
+            micBusy() || document.hidden || root.querySelector("dialog[open]")) return
+        beginEdit(true, latest.text + turnSeparator + latest.queued.text)
+        field.scrollTop = field.scrollHeight
+        field.scrollIntoView({ block: "nearest" })
+        announce("Follow-up added to your draft. Remove the held message before reviewing the correction.")
+      }, "small use-held", "plus")
+      use.setAttribute("aria-describedby", `${queueText.id} ${queueHint.id}`)
       const remove = button("Remove", () => {
         const latest = target()
         if (!latest) return
@@ -1726,17 +1748,23 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       remove.setAttribute("aria-label", "Remove queued follow-up")
       remove.title = "Remove this follow-up without stopping work"
       for (const action of [change, remove]) action.setAttribute("aria-describedby", queueText.id)
-      shownQueue = { id, revision, ticket, change, remove }
-      queueActions.replaceChildren(change, remove)
+      shownQueue = { id, revision, ticket, change, use, remove }
+      queueActions.replaceChildren(change, use, remove)
       queueText.scrollTop = 0
       if (wasFocused) queueText.focus({ preventScroll: true })
     }
     shownQueue.change.hidden = queued.held || !canDefer(task)
+    shownQueue.use.hidden = !available || !canUseHeld(task)
+    shownQueue.use.disabled = Boolean(pending(current) || micBusy())
     shownQueue.change.disabled = shownQueue.remove.disabled = !available || Boolean(pending(current) || capture)
     queuePanel.classList.toggle("held", queued.held)
     put(queueTitle, queued.held ? "Follow-up held" : "After this · Queued")
     put(queueText, queued.text)
     put(queueHint, !available ? "Last known follow-up. Connect to a host with queue support to manage it." :
+      !shownQueue.use.hidden ? "Won’t run automatically. Use in draft adds this to the full request for review." :
+      queued.held && current.editing && !current.followup && current.draft.revision === revision &&
+        current.draft.text === task.text + turnSeparator + queued.text ?
+        "In your draft. Remove the held message, then review the correction." :
       queued.held ? "Won’t run automatically. Copy what you need, then remove it to make a correction." :
       "Runs after this work and its checks succeed. Editing or removing it won’t stop the current work.")
     return false
@@ -1794,7 +1822,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function submitDraft(defer = false) {
-    if (!current.editing || current.draft.text !== field.value || obstacle(defer)) return
+    // A textarea displays CRLF from another client as LF. Keep the exact
+    // original request and held words for review until the person edits them.
+    if (!current.editing || current.draft.text.replace(/\r\n?/g, "\n") !== field.value || obstacle(defer)) return
     const state = current
     const task = tasks.get(state.id)
     if (state.followup) {

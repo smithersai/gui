@@ -43,7 +43,9 @@ Try “Use Smithers Studio to start a task. Count the JavaScript files in the bu
 
 To correct the next step while the agent works, choose **Edit** beside the queued message. **Save change** replaces it without interrupting the current step. **Cancel** leaves it alone. This editor keeps your separate draft intact. If the task advances or someone changes the queued message first, copy any wording you want to keep and check what is waiting now. On Mac, finish the queued edit before dictating into the main draft.
 
-You can also give ChatGPT the full replacement. It cannot see the old wording. To change the work in progress, remove the queued message first. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. Save any wording you want to keep before removing it. If the work finished before you could queue a message, read the result and send a regular follow-up.
+You can also give ChatGPT the full replacement. It cannot see the old wording. To change the work in progress, remove the queued message first. If work stops, a check fails or Studio cannot verify the outcome, the message is **held**. It stays visible and never starts on its own. If the work finished before you could queue a message, read the result and send a regular follow-up.
+
+**To reuse a held message after Stop**, choose **Use in draft**. Studio adds the words to a local copy of your full request. Check the copy, then choose **Remove** to clear the held message. Neither step starts a worker. If you already have edits, Studio leaves them alone. Copy any words you want to keep before removing the message.
 
 Ask “What passed?” The default check looks for merge markers. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
 
@@ -62,6 +64,8 @@ Long source references shorten while you read. Editing and copying use the full 
 ## Review a correction
 
 **Follow up** adds a message to the same task and model. The next revision starts with your earlier instructions and edits the last finished change. Files that the new turn leaves alone stay exactly as they were, and **Changes** still shows the whole difference from the starting commit. Sending while an agent is working supersedes that attempt. Use **Edit request** to rewrite the whole instruction. The [protocol](protocol/FOLLOWUP.md) explains the combined size limit and how older hosts behave.
+
+Choose **Review correction** to compare the current request with the full replacement. Check the repository, worker, account and payer. **Keep editing** returns you to your draft. **Send correction** starts a new revision and withdraws any work still running on the earlier request.
 
 Open **Activity** and choose **Earlier requests** to see what you asked for before a correction. The [private history](protocol/HISTORY.md) keeps up to 32 revisions of each task, including the current request. Reopen the same workspace on either client to read them. Older tasks can have gaps. Opening a revision leaves your draft alone.
 

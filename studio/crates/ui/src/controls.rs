@@ -949,8 +949,10 @@ impl<P: Port> WorkingPage<P> {
             if !e.is_held {
                 self.back_from_sheet(w, cx);
             }
-        } else if matches!(self.sheet, Some(Sheet::VoiceModels)) && !m.modified() {
-            // Read-only model rows have no tab stops to reveal them.
+        } else if matches!(self.sheet, Some(Sheet::VoiceModels | Sheet::Confirm(_)))
+            && !m.modified()
+        {
+            // Read-only rows and long requests need keyboard scrolling between tab stops.
             let mut offset = self.dialog.offset();
             let bottom = -self.dialog.max_offset().y.max(px(0.));
             let page = (self.dialog.bounds().size.height - px(24.)).max(px(24.));
@@ -1437,7 +1439,7 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Work => "Work",
             Sheet::Permission => "Dictation on this device",
             Sheet::ChatGpt => "ChatGPT Voice",
-            Sheet::Confirm(_) => "Create local branch",
+            Sheet::Confirm(open) => open.title(),
         };
         let frame = column().size_full().gap_0().items_center().child(
             drag_area()
@@ -1626,7 +1628,7 @@ impl<P: Port> WorkingPage<P> {
                         ready,
                     )));
             }
-            Sheet::Confirm(open) => body = body.child(self.confirmation(open, cx)),
+            Sheet::Confirm(open) => body = body.child(self.confirmation(open, model, cx)),
             Sheet::Work => {}
         }
         frame.child(
@@ -2119,7 +2121,8 @@ impl<P: Port> WorkingPage<P> {
         let blocked = self.blocked(model, Delivery::Now, cx);
         let limit = self.follow_up_limit(model);
         let edit = task.filter(|t| {
-            draft.bound_to(t) && (limit.is_some() || files::needs_scope_edit(t, draft))
+            draft.bound_to(t)
+                && (limit.is_some() || files::needs_scope_edit(t, draft) || draft.stopped_turn(t))
         });
         let after = task.filter(|t| {
             edit.is_none()
@@ -2264,8 +2267,20 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 ("edit-request", "Edit request")
             };
-            let enabled = self.can_switch_composer(cx) && limit != Some(EDITOR_LIMIT);
-            let hint = if enabled && !references {
+            let fits = !draft.follow_up
+                || draft.text.len() <= follow_up_room(task, studio_composer::MAX_BYTES);
+            let enabled = self.can_switch_composer(cx) && fits;
+            let hint = if !fits {
+                if limit != Some(EDITOR_LIMIT) {
+                    notices.push(note(EDITOR_LIMIT));
+                }
+                EDITOR_LIMIT
+            } else if enabled && draft.stopped_turn(task) {
+                let hint =
+                    "Edit request adds your unsent message to the full draft. Nothing is sent.";
+                notices.push(note(hint));
+                hint
+            } else if enabled && !references {
                 if draft.text.is_empty() {
                     "Open the full request without sending."
                 } else {
@@ -2316,16 +2331,24 @@ impl<P: Port> WorkingPage<P> {
                 {
                     "Retry work"
                 }
-                Some(_) => "Update scope",
+                Some(_) => "Review correction",
                 None => "Start",
             };
             let enabled = blocked.is_none();
             let (key, aria) = send_key(cx, false);
+            let expected = task.map(Task::binding);
+            let token = self.editor.token(cx);
             let submit = control(
                 "submit",
                 label,
                 enabled,
-                cx.listener(|p, _, _, cx| p.submit(Delivery::Now, cx)),
+                cx.listener(move |p, _, w, cx| {
+                    if p.current(p.port.borrow().model()).map(Task::binding) == expected
+                        && p.editor.token(cx) == token
+                    {
+                        p.submit(Delivery::Now, w, cx);
+                    }
+                }),
             )
             .aria_keyshortcuts(aria)
             .when(!narrow, |s| s.child(keycap(key)))
@@ -2564,7 +2587,9 @@ impl<P: Port> WorkingPage<P> {
             };
             let draft = &self.here.draft;
             let keep_turn = draft.follow_up
-                && (files::incomplete_scope(task) || self.follow_up_limit(model).is_some());
+                && (files::incomplete_scope(task)
+                    || self.follow_up_limit(model).is_some()
+                    || draft.stopped_turn(task));
             if task.binding() != *expected
                 || !draft.bound_to(task)
                 || (draft.has_edits(task) && !keep_turn)

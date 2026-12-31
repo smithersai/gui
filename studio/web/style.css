@@ -918,6 +918,12 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
   .fresh:not(.inspecting) .composer { padding-block: 24px }
   .composer { padding-top: 8px; padding-bottom: max(10px, env(safe-area-inset-bottom)); max-height: 50dvh }
   .compose-inner { gap: 6px }
+  /* Keep the next action in reach when a full replacement opens. */
+  .page:not(.fresh) .composer:has(#request:not([hidden])) { max-height: 64dvh }
+  .page:not(.fresh) .composer:has(#request:not([hidden])):has(.queued.held:not([hidden])) { max-height: 76dvh }
+  .page:not(.fresh) .compose-inner:not(.following) .destination label { flex-basis: 100% }
+  .page:not(.fresh) .compose-inner:not(.following) .destination .picker { flex: 1 1 0 }
+  .page:not(.fresh) .compose-inner:not(.following) .destination button { flex: none; padding-inline: 6px }
   .fresh:not(.inspecting) .destination .picker { flex-basis: 100% }
   .fresh:not(.inspecting) .editor, .editor { padding: 12px 12px 6px }
   textarea { max-height: 7.5em }
@@ -928,6 +934,7 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
   .following .send-actions:has(.after:not([hidden])) button { flex: 1 1 0; padding-inline: 6px }
   .queued { column-gap: 6px }
   .queue-actions { grid-row: 1 }
+  .queued.held .queue-actions:has(.use-held:not([hidden])) { grid-column: 1 / -1; grid-row: auto; justify-content: flex-end; flex-wrap: wrap }
   .queued-text { grid-column: 1 / -1 }
   .queued button { min-width: 44px; padding-inline: 7px }
   .queued button .icon { display: none }

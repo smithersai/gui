@@ -84,6 +84,55 @@ fn models(payer: &str) -> Model {
     )
 }
 
+fn review_stopped_model(payer: &str) -> Model {
+    let mut row = task("a", "stopped");
+    row.row.insert("decision".into(), Json::Null);
+    row.row.insert("stopRequested".into(), true.into());
+    queue_projection(row, CapabilityState::Proven, CapabilityState::Proven, payer)
+}
+
+fn review_stopped(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext, Draft) {
+    let (f, cx) = Fixture::mount(cx, review_stopped_model("Plan"));
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    assert!(accessible(cx).contains("Retry work"));
+    cx.simulate_input(" plus a correction 🌱");
+    cx.run_until_parked();
+    let draft = f.page.update(cx, |p, _| p.here.draft.clone());
+    press(cx, "cmd-enter");
+    let tree = accessible(cx);
+    assert!(tree.contains("A new worker starts r2") && tree.contains("Send correction"));
+    assert!(!tree.contains("Retry work"));
+    assert!(f.port.borrow().actions.is_empty());
+    (f, cx, draft)
+}
+
+#[gpui::test]
+fn a_review_cannot_follow_a_new_payer_or_a_changed_task(cx: &mut TestAppContext) {
+    let mut revised = task("a", "review");
+    revised.row.insert("decision".into(), Json::Null);
+    revised.row.insert("revision".into(), 2.into());
+    revised.row.insert("updated".into(), 2.into());
+    // Respect changes on the same revision as well as a whole new request.
+    for next in [
+        review_stopped_model("Team"),
+        models("Plan"),
+        queue_model(revised, CapabilityState::Proven),
+    ] {
+        let (f, cx, draft) = review_stopped(cx);
+        f.port.borrow_mut().model = next;
+        let tree = accessible(cx);
+        assert!(tree.contains("Review the correction again") && !tree.contains("Send correction"));
+        f.event(cx, Event::Updated);
+        f.page.update_in(cx, |p, w, cx| {
+            assert!(p.sheet.is_none() && p.editor.focused(w, cx));
+            assert!(p.here.draft == draft && p.editor.text(cx) == draft.text);
+        });
+        assert!(f.port.borrow().actions.is_empty());
+    }
+}
+
 fn open_models(f: &Fixture, cx: &mut VisualTestContext) {
     f.page
         .update_in(cx, |p, w, cx| p.show(Some(Sheet::Models), w, cx));
@@ -388,6 +437,42 @@ mod editing {
     }
 
     #[gpui::test]
+    fn only_a_fresh_press_can_send_a_replacement_for_stopped_work(cx: &mut TestAppContext) {
+        let (f, cx, draft) = review_stopped(cx);
+        press(cx, "end");
+        let point = cx.debug_bounds("send-correction").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        // No Updated event or redraw between the host change and button release.
+        f.port.borrow_mut().model = review_stopped_model("Other payer");
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        assert!(f.port.borrow().actions.is_empty());
+        assert!(
+            f.page
+                .update(cx, |p, _| p.sheet.is_none() && p.here.draft == draft)
+        );
+
+        f.port.borrow_mut().model = review_stopped_model("Plan");
+        f.event(cx, Event::Updated);
+        press(cx, "cmd-enter");
+        press(cx, "end");
+        let point = cx.debug_bounds("send-correction").unwrap().center();
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        assert!(f.port.borrow().actions.is_empty());
+        click(cx, "send-correction");
+        assert_eq!(
+            f.port.borrow().actions,
+            [Action::Revise(
+                Subject {
+                    task: "a".into(),
+                    revision: 1
+                },
+                "opus".into(),
+                draft.text
+            )]
+        );
+    }
+
+    #[gpui::test]
     fn models_rejects_a_replacement_payer_before_and_after_redraw(cx: &mut TestAppContext) {
         let (f, cx, original) = mount_models(cx);
         cx.simulate_resize(gpui::size(px(390.), px(544.)));
@@ -428,6 +513,179 @@ mod editing {
         press(cx, "cmd-a");
         press(cx, "cmd-c");
         cx.read_from_clipboard().and_then(|c| c.text()).unwrap()
+    }
+
+    const HELD: &str = " Keep the old URLs.\nAdd a redirect test 🌱 ";
+
+    fn stopped(rev: u64, ticket: Option<&str>, payer: &str) -> Model {
+        let mut row = checking_row(rev, ticket.map(|_| true));
+        row.row.insert("phase".into(), "stopped".into());
+        row.row.insert("stopRequested".into(), true.into());
+        row.row.insert("runs".into(), Json::Array(vec![]));
+        if let Some(id) = ticket {
+            let queued = row.row.get_mut("queued").unwrap();
+            queued["id"] = id.into();
+            queued["text"] = HELD.into();
+        }
+        queue_projection(row, CapabilityState::Proven, CapabilityState::Proven, payer)
+    }
+
+    #[gpui::test]
+    fn held_words_are_one_undoable_local_edit_until_explicit_removal(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, stopped(6, Some("q1"), "Plan"));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        let request = f.port.borrow().model.task("a").unwrap().text.clone();
+        let combined = format!("{request}{FOLLOW_UP_SEPARATOR}{HELD}");
+        press(cx, "cmd-a");
+        click(cx, "use-held");
+        let tree = accessible(cx);
+        assert!(tree.contains("In your unsent draft") && tree.contains("Remove queued follow-up"));
+        assert!(!tree.contains("Use in draft"));
+        f.page.update_in(cx, |p, w, cx| {
+            assert!(p.editor.focused(w, cx));
+            assert_eq!(p.here.given.text, request);
+            assert_eq!(p.here.draft.text, combined);
+            assert!(!p.here.draft.follow_up && p.here.edited());
+            assert!(matches!(p.here.storage, Some((_, Storage::Queued))));
+            let end = combined.encode_utf16().count();
+            assert_eq!(p.here.draft.selection, end..end);
+        });
+        press(cx, "cmd-enter");
+        press(cx, "cmd-shift-enter");
+        press(cx, "cmd-z");
+        assert!(accessible(cx).contains("Use in draft"));
+        f.page
+            .update(cx, |p, cx| assert_eq!(p.editor.text(cx), request));
+        click(cx, "use-held");
+        f.port.borrow_mut().model = stopped(7, None, "Plan");
+        f.event(cx, Event::Updated);
+        assert_eq!(copy_all(cx), combined);
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn stopping_and_staging_do_not_accept_new_terms(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, Some(false)));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        f.port.borrow_mut().model = stopped(6, Some("q1"), "Changed");
+        f.event(cx, Event::Updated);
+        click(cx, "use-held");
+        f.port.borrow_mut().model = stopped(7, None, "Changed");
+        f.event(cx, Event::Updated);
+        f.page.update(cx, |p, cx| {
+            let model = &f.port.borrow().model;
+            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Plan");
+            assert!(p.here.draft.text.ends_with(HELD));
+            assert!(p.here.draft.chosen(model).is_none());
+            assert!(p.blocked(model, Delivery::Now, cx).is_some());
+        });
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_queue_receipt_after_stop_keeps_the_terms_of_the_sent_message(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, None));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        cx.simulate_input(HELD);
+        cx.run_until_parked();
+        f.page.update(cx, |p, _| {
+            p.requests.push(Pending {
+                ticket: 101,
+                key: p.key.clone(),
+                intent: Intent::Queue(Box::new(p.here.draft.clone())),
+                rev: Some(5),
+                accepted: None,
+            });
+        });
+        f.port.borrow_mut().model = stopped(7, Some("q1"), "Changed");
+        f.event(cx, Event::Updated);
+        assert!(!accessible(cx).contains("Use in draft"));
+        f.event(cx, accepted());
+        click(cx, "use-held");
+        f.page.update(cx, |p, _| {
+            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Plan");
+            assert!(p.here.draft.text.ends_with(HELD));
+            assert!(!p.busy());
+        });
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_pending_press_cannot_adopt_a_replacement_ticket_or_payer(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, stopped(6, Some("q1"), "Plan"));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        let original = f.page.update(cx, |p, _| p.here.draft.clone());
+        for (rev, ticket, payer, redraw) in [
+            (7, "q2", "Plan", false),
+            (8, "q3", "Plan", true),
+            // Catalog changes do not require a new task row.
+            (8, "q3", "Team", false),
+            (8, "q3", "Work", true),
+        ] {
+            let point = cx.debug_bounds("use-held").unwrap().center();
+            cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+            f.port.borrow_mut().model = stopped(rev, Some(ticket), payer);
+            if redraw {
+                f.event(cx, Event::Updated);
+            }
+            cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+            f.event(cx, Event::Updated);
+            f.page.update(cx, |p, _| assert!(p.here.draft == original));
+        }
+        // A composed phrase may arrive before the parent sees the edit.
+        use gpui::EntityInputHandler;
+        let point = cx.debug_bounds("use-held").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        let editor = f.page.update(cx, |p, _| p.editor.element());
+        editor.update_in(cx, |input, w, cx| {
+            input.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+        });
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        f.page.update(cx, |p, cx| {
+            assert!(p.editor.marked(cx));
+            assert_eq!(p.editor.text(cx), format!("{}仮", original.text));
+            assert!(p.here.draft == original);
+        });
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn stopped_task_keeps_an_unsent_follow_up_separate_from_the_held_one(cx: &mut TestAppContext) {
+        let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, Some(false)));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        cx.simulate_input("My own draft");
+        cx.run_until_parked();
+        f.port.borrow_mut().model = stopped(6, Some("q1"), "Changed");
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert!(tree.contains("Edit request") && !tree.contains("Use in draft"));
+        click(cx, "edit-request");
+        let request = f.port.borrow().model.task("a").unwrap().text.clone();
+        assert_eq!(
+            copy_all(cx),
+            format!("{request}{FOLLOW_UP_SEPARATOR}My own draft")
+        );
+        let tree = accessible(cx);
+        assert!(tree.contains("Remove queued follow-up") && !tree.contains("Use in draft"));
+        f.page.update(cx, |p, _| {
+            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Plan");
+        });
+        assert!(f.port.borrow().actions.is_empty());
     }
 
     #[gpui::test]
