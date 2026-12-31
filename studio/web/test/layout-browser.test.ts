@@ -252,19 +252,32 @@ async function suggestionJourney(tab: Tab) {
       runs: [{ id: "r1", flow: "check", revision: 1, status: "acknowledged", withdrawn: true, at: 1 }],
       proofs: [], blocked: "busy"
     }
-    const view = { status: "online", repos: [], routes: [], tasks: [task],
-      voice: { state: "off", reason: null, partial: "", seconds: 0 } }
+    const held = { ...task, id: "held", text: "Other work", branch: "feature/other", phase: "failed",
+      queued: { id: "next", text: "Private follow-up", held: true } }
+    const quiet = { ...task, id: "quiet", text: "Quiet work" }
+    const checking = [task, quiet]
+    const view = { status: "online", repos: [], routes: [], tasks: [task, held, quiet],
+      voice: { state: "ready", reason: null, partial: "", seconds: 0 } }
+    const pending = [task, held].map(({ id }) => ({ id, rev: 1, blocks: "", previous: null, suggestion: "branch,runs" }))
+    const cleared = pending.map(row => ({ ...row, rev: 2, suggestion: null }))
+    let saves = 0
     const dispose = mount(document.getElementById("studio"), {
       subscribe(fn) { publish = fn; fn(view); return () => {} },
-      save() {}, draft: () => null,
+      save() { saves++ }, draft: () => null,
+      dictate: () => "Smithers, what needs me?",
       submit(...args) {
         effects.push(args)
         return new Promise((resolve,reject) => { respond = ok => ok ? resolve({ task: "demo", seq: 3 }) :
           reject({ code: "stale_subject" }) })
       }
-    })
+    }, null, null, { parse: () => "attention", spokenStatus: ({ kind }) => kind })
     window.demo = {
       dispose, effects, answer(ok) { respond(ok) },
+      get saves() { return saves },
+      layouts(mode, withHeld = true) {
+        publish({ ...view, tasks: withHeld ? view.tasks : checking, status: mode === "offline" ? "offline" : "online",
+          layouts: mode === "unsupported" ? undefined : mode === "cleared" ? cleared : pending })
+      },
       update(rev, suggestion, blocks = "", revision = 1) {
         publish({ ...view, tasks: [{ ...task, revision, rev: revision }],
           layouts: [{ id: "demo", rev, blocks, previous: null, suggestion }] })
@@ -272,7 +285,7 @@ async function suggestionJourney(tab: Tab) {
       offline() { publish({ ...view, status: "offline" }) }
     }
   })()`);
-  await tab.click("Work");
+  await backgroundSuggestion(tab);
   await tab.click("Keep the task");
   expect(await tab.text()).not.toContain("My view");
   await tab.read('demo.update(1, "branch,runs")');
@@ -326,4 +339,77 @@ async function suggestionJourney(tab: Tab) {
     ["task.layout", { version: 4, blocks: "branch,runs,request" }, subject],
   ]);
   await tab.read("demo.dispose()");
+}
+
+async function backgroundSuggestion(tab: Tab) {
+  const count = 'document.querySelector(".attention").textContent';
+  const details = 'document.querySelector(".voice-answer p").textContent';
+  const rows = '[...document.querySelectorAll(".task-link small")].map(row => row.textContent)';
+  const work = 'document.querySelector(".work-toggle")';
+  const cue = () => tab.read(`[${work}.title, ${work}.getAttribute("aria-description"),
+    getComputedStyle(${work}, "::after").content !== "none"]`);
+  // Tuck the wide list, then add and clear the only alert without replacing the tasks.
+  await tab.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 810, deviceScaleFactor: 2, mobile: false });
+  await tab.read('demo.layouts("cleared", false)');
+  await tab.shows("Needs you · 0");
+  await tab.click("Work");
+  const bounds = `${work}.getBoundingClientRect().toJSON()`;
+  const tucked = await tab.read(bounds);
+  await tab.read('demo.layouts("pending", false)');
+  await tab.until("one suggestion in tucked work", `${count} === "Needs you · 1"`);
+  expect(await cue()).toEqual(["Show work · Needs you · 1", "Needs you · 1", true]);
+  expect(await tab.read(bounds)).toEqual(tucked);
+  await tab.read('demo.layouts("cleared", false)');
+  await tab.until("no remaining suggestions", `${count} === "Needs you · 0"`);
+  expect(await cue()).toEqual(["Show work", null, false]);
+  expect(await tab.read(`document.activeElement === ${work}`)).toBe(true);
+  await key(tab, "Enter");
+  await tab.read('demo.layouts("unsupported")');
+  await tab.shows("Needs you · 1");
+  expect(await cue()).toEqual(["Hide work", null, false]);
+  await tab.call("Emulation.setDeviceMetricsOverride", { width: 360, height: 740, deviceScaleFactor: 2, mobile: true });
+  await tab.until("Work drawer closed", `${work}.getAttribute("aria-expanded") === "false"`);
+  expect(await cue()).toEqual(["Show work · Needs you · 1", "Needs you · 1", true]);
+  await tab.type("#request", "Keep drafting elsewhere");
+  await tab.read(`${field}.setSelectionRange(2, 8, "backward")`);
+  const before = await draft(tab);
+  await tab.click("Dictate");
+  await tab.shows("1 task needs you.");
+  await tab.read(`${field}.focus()`);
+  const saves = await tab.read("demo.saves");
+  // A layout-only delivery must refresh the reply and even the closed Work drawer.
+  await tab.read('demo.layouts("pending")');
+  await tab.until("two distinct tasks need attention", `${count} === "Needs you · 2"`);
+  expect(await cue()).toEqual(["Show work · Needs you · 2", "Needs you · 2", true]);
+  const { nodes } = await tab.call("Accessibility.getFullAXTree");
+  expect(nodes).toContainEqual(expect.objectContaining({
+    role: expect.objectContaining({ value: "button" }), name: expect.objectContaining({ value: "Work" }),
+    description: expect.objectContaining({ value: "Needs you · 2" }),
+  }));
+  await tab.shows("2 tasks need you.");
+  expect(await tab.read(details)).toBe("sample / feature/other · r1 · Follow-up held\nsample / feature/example · r1 · View suggestion");
+  expect(await tab.read("[document.activeElement.id, history.state?.studioTask ?? null, demo.saves, demo.effects]"))
+    .toEqual(["request", null, saves, []]);
+  expect(await draft(tab)).toEqual(before);
+  await tab.click("Work");
+  expect(await cue()).toEqual(["Hide work", null, false]);
+  expect(await tab.read('document.activeElement.matches(".search input")')).toBe(true);
+  await tab.click("Needs you · 2");
+  expect(await tab.read(rows)).toEqual(["Checking · View suggestion", "Follow-up held · Work interrupted · View suggestion"]);
+  expect(await tab.read('[...document.querySelectorAll(".task-link small")].every(row => row.scrollWidth <= row.clientWidth)')).toBe(true);
+  await tab.read('demo.layouts("cleared")');
+  await tab.shows("Needs you · 1");
+  expect(await tab.read(rows)).toEqual(["Follow-up held · Work interrupted"]);
+  expect(await tab.read(details)).toBe("sample / feature/other · r1 · Follow-up held");
+  // Even if the port retains the same layout array offline, it no longer represents a live proposal.
+  for (const mode of ["offline", "unsupported"]) {
+    await tab.read('demo.layouts("pending")');
+    await tab.shows("Needs you · 2");
+    await tab.read(`demo.layouts("${mode}")`);
+    await tab.shows("Needs you · 1");
+    expect(await tab.read(rows)).toEqual(["Follow-up held · Work interrupted"]);
+    expect(await tab.read(details)).not.toContain("View suggestion");
+  }
+  await tab.click("Needs you · 1");
+  expect(await draft(tab)).toEqual(before);
 }

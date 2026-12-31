@@ -182,6 +182,19 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
   letter-spacing: -.035em;
 }
 .brand img { width: 23px; height: 23px }
+.work-toggle { position: relative }
+.work-toggle[aria-description]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--on-signal);
+  background: var(--signal);
+}
 .top .models { white-space: nowrap }
 .top .open-file { margin-inline-start: auto }
 .top .open-file[hidden] + .models { margin-inline-start: auto }

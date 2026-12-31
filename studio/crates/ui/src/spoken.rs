@@ -173,10 +173,11 @@ impl Summary {
             return Self::Empty;
         }
         let (mut waiting, mut active) = (0, 0);
+        let attention = controls::Attention::new(model);
         for task in model.tasks() {
-            if controls::waits(task) {
-                waiting += 1;
-            } else if matches!(
+            // A task can keep running while its suggested view awaits review.
+            waiting += usize::from(attention.needs_you(task));
+            if matches!(
                 task.phase,
                 Phase::Starting
                     | Phase::Working

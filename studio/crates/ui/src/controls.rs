@@ -212,11 +212,45 @@ pub(super) fn primary(control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
     }
 }
 
-/// The next step is a person's.
+pub(super) const VIEW_SUGGESTION: &str = "View suggestion";
+
+/// Check the live person capability once per pass, including when the host
+/// retains layout rows across a disconnect.
+pub(super) struct Attention<'a> {
+    layouts: Option<&'a Model>,
+}
+
+impl<'a> Attention<'a> {
+    pub(super) fn new(model: &'a Model) -> Self {
+        Self {
+            layouts: model.supports_layout().then_some(model),
+        }
+    }
+
+    pub(super) fn suggested(&self, task: &Task) -> bool {
+        self.layouts
+            .and_then(|model| model.layout(&task.id))
+            .is_some_and(|layout| layout.suggestion.is_some())
+    }
+
+    pub(super) fn needs_you(&self, task: &Task) -> bool {
+        waits(task) || self.suggested(task)
+    }
+}
+
+/// Work that needs a person takes precedence over an optional view.
 pub(super) fn waits(task: &Task) -> bool {
     use Phase::{Deciding, Failed, Review, Unknown};
     matches!(task.phase, Deciding | Failed | Unknown | Review)
         || task.queued.as_ref().is_some_and(|q| q.held)
+}
+
+pub(super) fn queue_suffix(task: &Task) -> &'static str {
+    match &task.queued {
+        Some(q) if q.held => " · Held",
+        Some(_) => " · Queued",
+        None => "",
+    }
 }
 
 pub(super) fn phase(task: &Task) -> &'static str {
@@ -422,6 +456,32 @@ fn phase_icon(task: &Task) -> gpui::Svg {
         _ => (Glyph::Clock, DIM),
     };
     icon(glyph).size(px(15.)).text_color(rgb(color))
+}
+
+fn work_title(title: &str, suggested: bool) -> Div {
+    let title = div()
+        .truncate()
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(crate::files::compact_references(title).unwrap_or_else(|| title.to_owned()));
+    if !suggested {
+        return title.w_full();
+    }
+    // Reserve space for the cue without crowding the status and queue line.
+    row()
+        .w_full()
+        .gap(px(5.))
+        .child(title.flex_1().min_w_0())
+        .child(
+            small()
+                .debug_selector(|| "view-suggestion".into())
+                .flex_none()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .text_color(rgb(GOLD))
+                .child(VIEW_SUGGESTION),
+        )
 }
 
 impl<P: Port> Render for WorkingPage<P> {
@@ -1043,32 +1103,30 @@ impl<P: Port> WorkingPage<P> {
         let model = live.model();
         // Host updates and navigation refresh this count. Rendering a draft
         // should only touch the visible rows, even at the 16k task limit.
-        self.waiting = model.tasks().iter().filter(|task| waits(task)).count();
+        let attention = Attention::new(model);
         let query = if matches!(self.sheet, Some(Sheet::Work)) {
             self.search.text(cx).trim().to_lowercase()
         } else {
             String::new()
         };
-        self.filtered = (self.needs_you || !query.is_empty()).then(|| {
-            model
-                .tasks()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, task)| {
-                    if self.needs_you && !waits(task) {
-                        return None;
-                    }
-                    (query.is_empty()
-                        || task.text.to_lowercase().contains(&query)
-                        || task.plan.repo.to_lowercase().contains(&query)
-                        || model
-                            .repo(&task.plan.repo)
-                            .is_some_and(|r| r.name.to_lowercase().contains(&query))
-                        || task.branch.to_lowercase().contains(&query))
-                    .then_some(index)
-                })
-                .collect()
-        });
+        self.waiting = 0;
+        self.filtered = (self.needs_you || !query.is_empty()).then(Vec::new);
+        for (index, task) in model.tasks().iter().enumerate() {
+            let needed = attention.needs_you(task);
+            self.waiting += usize::from(needed);
+            if let Some(rows) = &mut self.filtered
+                && (!self.needs_you || needed)
+                && (query.is_empty()
+                    || task.text.to_lowercase().contains(&query)
+                    || task.plan.repo.to_lowercase().contains(&query)
+                    || model
+                        .repo(&task.plan.repo)
+                        .is_some_and(|r| r.name.to_lowercase().contains(&query))
+                    || task.branch.to_lowercase().contains(&query))
+            {
+                rows.push(index);
+            }
+        }
         self.rail_cursor = self
             .rail_cursor
             .min(self.rail_count(model).saturating_sub(1));
@@ -1195,6 +1253,7 @@ impl<P: Port> WorkingPage<P> {
                     p.filter(cx);
                 }),
             )
+            .debug_selector(|| "needs".into())
             .justify_start()
             .h(px(34.))
             .gap(px(10.))
@@ -1267,11 +1326,13 @@ impl<P: Port> WorkingPage<P> {
                             cx.processor(move |page, range: Range<usize>, w, cx| {
                                 let live = page.port.borrow();
                                 let model = live.model();
+                                let attention = Attention::new(model);
                                 let searching = sheet && page.search.focused(w, cx);
                                 let choosing = page.rail_focus.is_focused(w) || searching;
                                 // Uniform list rows lay out as independent roots. Give the
                                 // row its actual viewport width before the text is measured.
-                                let width = page.rail.0.borrow().last_item_size.map(|s| s.item.width);
+                                let width =
+                                    page.rail.0.borrow().last_item_size.map(|s| s.item.width);
                                 range
                                     .filter_map(|ix| {
                                         let task = page.rail_task(model, ix)?;
@@ -1283,14 +1344,21 @@ impl<P: Port> WorkingPage<P> {
                                             .repo(&task.plan.repo)
                                             .map_or(&task.plan.repo, |r| &r.name);
                                         let status = match task.problem.as_deref() {
-                                            Some(code) if review::CheckIssue::of(task).is_none() => Problem::of(code).what,
+                                            Some(code)
+                                                if review::CheckIssue::of(task).is_none() =>
+                                            {
+                                                Problem::of(code).what
+                                            }
                                             _ => phase(task).into(),
                                         };
-                                        let detail = match &task.queued {
-                                            Some(q) if q.held => format!("{repo} · {status} · Held"),
-                                            Some(_) => format!("{repo} · {status} · Queued"),
-                                            None => format!("{repo} · {status}"),
-                                        };
+                                        let detail =
+                                            format!("{repo} · {status}{}", queue_suffix(task));
+                                        let suggested = attention.suggested(task);
+                                        let mut label = format!("{title}, {detail}");
+                                        if suggested {
+                                            label.push_str(" · ");
+                                            label.push_str(VIEW_SUGGESTION);
+                                        }
                                         Some(
                                             row()
                                                 .id(format!("task-{id}"))
@@ -1299,7 +1367,7 @@ impl<P: Port> WorkingPage<P> {
                                                 .h(px(54.))
                                                 .gap(px(8.))
                                                 .role(Aria::ListItem)
-                                                .aria_label(format!("{title}, {detail}"))
+                                                .aria_label(label)
                                                 .aria_selected(if searching {
                                                     focused
                                                 } else {
@@ -1318,21 +1386,19 @@ impl<P: Port> WorkingPage<P> {
                                                 })
                                                 .cursor_pointer()
                                                 .when(!active, |s| s.tooltip(tip(title.to_owned())))
-                                                .hover(move |s| s.bg(rgb(if active { SELECTED_HOVER } else { HOVER })))
+                                                .hover(move |s| {
+                                                    s.bg(rgb(if active {
+                                                        SELECTED_HOVER
+                                                    } else {
+                                                        HOVER
+                                                    }))
+                                                })
                                                 .child(phase_icon(task))
                                                 .child(
                                                     column()
                                                         .flex_1()
                                                         .gap(px(1.))
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .truncate()
-                                                                .text_size(px(13.))
-                                                                .line_height(px(18.))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .child(crate::files::compact_references(title).unwrap_or_else(|| title.to_owned())),
-                                                        )
+                                                        .child(work_title(title, suggested))
                                                         .child(
                                                             small()
                                                                 .w_full()
