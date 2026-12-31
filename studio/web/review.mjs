@@ -254,9 +254,11 @@ const runLabels = { attempt: "Implementation", check: "Check", review: "Review",
 function evidenceText(task) {
   const e = task.evidence
   const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
+  const marker = e.checks === 1 && task.proofs.find(p => p.kind === "check" && p.id === "merge-markers")
   return [
+    marker ? `Merge marker check only · ${verdictOf(marker)} · No project tests run` :
     e.checks ? `${e.passed + (e.consistent || 0)} of ${counted(e.checks, "required check")} passed` : "Unchecked · No required checks",
-    e.consistent ? `${e.consistent} with limited coverage. ${limited}` : "",
+    e.consistent ? (marker ? limited : `${e.consistent} with limited coverage. ${limited}`) : "",
     requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
       "No independent review required",
     e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
@@ -270,7 +272,7 @@ function time(at) {
 
 function artifact(port, label, digest, memory, isDiff, onQuote, onChange) {
   const details = node("details", isDiff ? "artifact patch" : "artifact")
-  const summary = node("summary", "", isDiff ? node("h2", "", "Sealed change") : label)
+  const summary = node("summary", "", isDiff ? node("h2", "", "All task changes") : label)
   const status = node("div", "meta")
   status.setAttribute("role", "status")
   const retry = button("Try again", load, "small")
@@ -773,7 +775,7 @@ function confirmation(root, task, repo, valid, press) {
     ["Files", candidate.files], ["Decision", decision.id], ["Subject SHA-256", decision.subject]
   ]))
   body.append(
-    node("p", "", "Create a new local branch from this sealed change. The current checkout stays untouched. Nothing is pushed."),
+    node("p", "", "The new local branch will include all task changes shown in the diff. The current checkout stays untouched. Nothing is pushed."),
     facts([
       ["Branch", task.branch], ["Repository", `${repo.name} · ${repo.where}`], ["Revision", `r${task.revision}`],
       ["Requested by", decision.by]
@@ -801,7 +803,7 @@ function confirmation(root, task, repo, valid, press) {
       put(guard, "Return to this window to confirm.")
       return
     }
-    put(guard, "Review the destination and change before confirming.")
+    put(guard, "Review the destination and changes before confirming.")
     armedAt = performance.now() + 400
     const arm = () => {
       if (signal.aborted || consumed || !visible() || !valid()) return
@@ -1024,8 +1026,8 @@ function taskForView(task) {
 const viewLinks = { changes: "Show changes", activity: "Show activity", evidence: "Show evidence" }
 
 function missingChange(task, kind) {
-  if (!hasOnlyEarlierChange(task)) return "No sealed change yet."
-  return kind === "evidence" ? "No results for this attempt." : "No new change to review."
+  if (!hasOnlyEarlierChange(task)) return "No changes to review yet."
+  return kind === "evidence" ? "No results for this attempt." : "No new changes to review."
 }
 
 function liveLink(kind, inspect) {
@@ -1372,7 +1374,7 @@ function createMyView(article, port, actions, inspect, recap) {
         if (!live.candidate) return put(detail, missingChange(live, kind))
         if (kind === "evidence") return put(detail, reviewResult(live).text)
         const counts = recap(live.candidate.diff)
-        put(detail, counts ? `${counted(counts.files, "file")} · +${counts.added} −${counts.removed}` : `Sealed change · r${live.revision}`)
+        put(detail, counts ? `${counted(counts.files, "file")} · +${counts.added} −${counts.removed}` : `All task changes · r${live.revision}`)
       })
     } else render.push(liveData(kind, data))
     if (memory.draft && !memory.draft.preview) {
@@ -1612,7 +1614,7 @@ export function createReview(article, port, actions) {
     if (focus) {
       put(exit.lastChild, fromApp ? "Back to app" : personal.opened ? "Back to My view" : "Back to request")
       exit.title = exit.textContent + " (Escape)"
-      const label = { changes: "Sealed change", activity: "Activity", evidence: "Evidence" }[name]
+      const label = { changes: "All task changes", activity: "Activity", evidence: "Evidence" }[name]
       put(focusTitle, `${label} · r${task.revision} · ${task.plan.repo}`)
       reading.scrollTop = 0
       if (name === "changes") {
@@ -1884,7 +1886,7 @@ export function createReview(article, port, actions) {
           facts([["Destination", `${repo?.name || task.plan.repo}${repo ? ` · ${repo.where}` : ""}`],
             ["Branch", task.branch], ["Base", task.plan.base], ["Candidate", task.candidate.digest],
             ["Decision", task.decision?.id], ["Subject", task.decision?.subject]]),
-          node("p", "meta", "A new branch from the sealed snapshot. Your checkout stays untouched. No push."))
+          node("p", "meta", "A new local branch with all changes for this task. Your checkout stays untouched. No push."))
       }
     }
     branch.hidden = !task.applied && !task.candidate
@@ -1897,8 +1899,8 @@ export function createReview(article, port, actions) {
     next.hidden = create.hidden && deny.hidden
     put(create.lastChild, task.decision ? "Review decision…" : "Create branch…")
     const diffReason = diff?.state === "ready" ? "" :
-      diff?.state === "closed" ? `Open Sealed change to review r${task.revision}.` :
-      diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under Sealed change.` :
+      diff?.state === "closed" ? `Open All task changes to review r${task.revision}.` :
+      diff?.state === "failed" ? `The diff for r${task.revision} could not be shown. Choose Try again under All task changes.` :
       `Loading the diff for r${task.revision} before branch review.`
     const otherReason = task.queued?.held ? "Remove the held follow-up before creating a branch." :
       task.queued ? "Wait for the queued follow-up or remove it before creating a branch." : flags.dirty ?
