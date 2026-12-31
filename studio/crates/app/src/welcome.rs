@@ -22,6 +22,9 @@ const RULE: u32 = 0xdadbd3;
 const YELLOW: u32 = 0xffda45;
 const RED: u32 = 0x9d302a;
 
+// A host requirement, never a claim about the binary found by setup.
+const CODEX_VERSION: &str = "0.169.1";
+
 pub(super) fn open(
     cx: &mut App,
     home: PathBuf,
@@ -261,7 +264,7 @@ impl Welcome {
                 match what {
                     Folder::Repository => "Choose repository",
                     Folder::Claude => "Use Claude Code profile",
-                    Folder::Codex => "Use Codex profile",
+                    Folder::Codex => "Use dedicated Codex profile",
                 }
                 .into(),
             ),
@@ -606,14 +609,14 @@ impl Welcome {
         let mut body = column()
             .gap(px(9.))
             .flex_none()
-            .child(text("clients", "Models").font_weight(FontWeight::SEMIBOLD))
+            .child(text("clients", "Coding models").font_weight(FontWeight::SEMIBOLD))
             .child(note(
-                "recommendation",
-                "We recommend Claude Opus for implementation and Astra for UI work.",
-            ))
-            .child(note(
-                "model-scope",
-                "The model proposes changes without running commands. Studio runs checks separately.",
+                "conversation",
+                if plan.claude.is_some() {
+                    "Claude Code alone can do the coding while you talk in ChatGPT Voice. Register Studio via MCP separately for the desktop app."
+                } else {
+                    "For ChatGPT Voice, register Studio via MCP separately for the desktop app."
+                },
             ));
         if let Some(binary) = &plan.claude {
             body = body
@@ -626,9 +629,9 @@ impl Welcome {
                             action(
                                 "claude",
                                 if self.login.is_some() {
-                                    "Remove"
+                                    "Remove Claude"
                                 } else {
-                                    "Add account"
+                                    "Use Claude Code"
                                 },
                                 active,
                                 false,
@@ -681,23 +684,47 @@ impl Welcome {
             body = body.child(note("no-claude", "Claude Code not found"));
         }
         if let Some(binary) = &plan.codex {
+            let requirement = format!(
+                "Astra requires Codex CLI {CODEX_VERSION} exactly. Setup doesn’t check the installed version."
+            );
+            let profile = "Use a private, locked Codex profile signed in with ChatGPT. Reserve it for Studio, separate from chat and MCP.";
             body = body
+                .child(rule())
+                .when(plan.claude.is_some(), |s| {
+                    s.child(note(
+                        "recommendation",
+                        "We recommend Claude Opus for implementation and Astra for UI work.",
+                    ))
+                })
+                .child(note("codex-requirement", &requirement).text_color(rgb(INK)))
+                .child(note("profile-help", profile))
                 .child(
                     row()
                         .justify_between()
                         .flex_wrap()
-                        .child(text("astra", "Astra · Codex with ChatGPT"))
+                        .child(text(
+                            "astra",
+                            if plan.claude.is_some() {
+                                "Astra · Optional"
+                            } else {
+                                "Astra · Codex"
+                            },
+                        ))
                         .child(
                             action(
                                 "codex",
                                 if self.codex_profile.is_some() {
-                                    "Remove profile"
+                                    "Remove Astra"
                                 } else {
                                     "Choose profile"
                                 },
                                 active,
                                 false,
                                 cx.listener(|p, _, _, cx| {
+                                    if p.pending.is_some() || p.review.is_some() || p.composing(cx)
+                                    {
+                                        return;
+                                    }
                                     if p.codex_profile.take().is_none() {
                                         p.pick(Folder::Codex, cx);
                                     } else {
@@ -706,20 +733,18 @@ impl Welcome {
                                     }
                                 }),
                             )
+                            .when(self.codex_profile.is_none(), |s| {
+                                s.aria_description(format!("{requirement} {profile}"))
+                            })
                             .when(active, |s| self.codex.track(s)),
                         ),
                 )
                 .child(note("codex-path", binary.display().to_string()).font_family("Geist Mono"));
             if let Some(path) = &self.codex_profile {
                 body = body.child(note("profile", format!("Profile · {}", path.display())));
-            } else {
-                body = body.child(note(
-                    "profile-help",
-                    "Choose a private, locked ChatGPT profile used only by Studio.",
-                ));
             }
         } else {
-            body = body.child(note("no-codex", "Codex not found"));
+            body = body.child(note("no-codex", "Codex CLI not found for Astra."));
         }
         let guidance = match (self.login.is_some(), self.codex_profile.is_some()) {
             (true, true) => {
@@ -730,9 +755,13 @@ impl Welcome {
             (false, false) if plan.claude.is_none() && plan.codex.is_none() => {
                 "Studio needs Claude Code or Codex to start work. You can keep drafting locally."
             }
-            (false, false) => {
-                "Choose one or both signed-in accounts. You’ll review access before saving."
+            (false, false) if plan.claude.is_some() && plan.codex.is_some() => {
+                "Unsure about Astra? Use Claude Code alone."
             }
+            (false, false) if plan.codex.is_some() => {
+                "Unsure about Astra? Go back to your draft without saving."
+            }
+            (false, false) => "Choose your signed-in Claude Max account to review access.",
         };
         body.child(note("availability", guidance))
     }
@@ -740,17 +769,19 @@ impl Welcome {
     fn consent(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<gpui::SharedString>,
         checked: bool,
         target: &Target,
         toggle: fn(&mut Review),
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let active = self.pending.is_none();
+        let label = label.into();
         row()
             .id(id)
+            .debug_selector(move || id.into())
             .role(Role::CheckBox)
-            .aria_label(label)
+            .aria_label(label.clone())
             .aria_toggled(checked.into())
             .items_start()
             .px(px(7.))
@@ -794,7 +825,10 @@ impl Welcome {
     }
 
     fn confirmations(&self, plan: &Plan, grants: &Review, cx: &Context<Self>) -> Div {
-        let mut body = column().gap(px(6.)).flex_none();
+        let mut body = column().gap(px(6.)).flex_none().child(note(
+            "model-scope",
+            "The model proposes changes without running commands. Studio runs checks separately.",
+        ));
         if let (Some(email), Some(binary)) = (&grants.login, &plan.claude) {
             let profile = grants.claude_profile.as_ref().map_or_else(
                 || "Default Claude Code profile".to_owned(),
@@ -817,8 +851,16 @@ impl Welcome {
                 .child(text("codex-route", format!("{role} · Codex Astra · xhigh")).font_weight(FontWeight::SEMIBOLD))
                 .child(note("codex-log", format!("gpt-6.3-astra · {}\nPersonal ChatGPT · {}", binary.display(), path.display())))
                 .child(self.consent("allow-codex",
-                    "This is my ChatGPT login. My plan covers this use with extra usage off. Only Studio can change this profile. No local tools, settings, MCP servers, hooks or automatic updates apply.",
+                    format!("I verified Codex CLI {CODEX_VERSION}. Setup doesn’t check the version. This is my ChatGPT login. My plan covers this use with extra usage off. Only Studio can use or change this profile. No chat, local tools, settings, MCP servers, hooks or automatic updates apply."),
                     grants.codex, &self.codex, |g| g.codex = !g.codex, cx));
+            let help = if grants.login.is_some() {
+                "Unsure? Go back and remove Astra to use Claude Code alone."
+            } else if plan.claude.is_some() {
+                "Unsure? Go back, remove Astra and choose Claude Code."
+            } else {
+                "Unsure? Go back to your draft without saving."
+            };
+            body = body.child(note("astra-back", help));
         }
         let permission = match (grants.login.is_some(), grants.codex_profile.is_some()) {
             (true, true) => {
@@ -843,7 +885,7 @@ impl Welcome {
         .child(note(
             "settings-target",
             format!(
-                "Save settings to {}. You’ll return to your draft before starting work.",
+                "Setup saves these choices once to {}. You’ll return to your draft before starting work.",
                 self.home.join("settings.json").display()
             ),
         ))

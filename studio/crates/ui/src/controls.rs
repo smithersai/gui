@@ -924,7 +924,7 @@ impl<P: Port> WorkingPage<P> {
         } else if key == "escape" && self.recording.is_some() {
             self.stop_recording();
         } else if key == "escape" && self.sheet.is_some() {
-            self.show(None, w, cx);
+            self.back_from_sheet(w, cx);
         } else if self.sheet.is_none() && (hold || toggle) && w.is_window_active() {
             if !e.is_held && toggle && self.recording.is_some() {
                 self.stop_recording();
@@ -1366,9 +1366,19 @@ impl<P: Port> WorkingPage<P> {
         rail
     }
 
+    fn back_from_sheet(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if matches!(self.sheet, Some(Sheet::VoiceModels)) {
+            // Check access again without replacing the reviewed task or terms.
+            self.show(Some(Sheet::ChatGpt), w, cx);
+            self.inspect_chatgpt_on_entry(w, cx);
+        } else {
+            self.show(None, w, cx);
+        }
+    }
+
     fn sheet_view(&self, sheet: &Sheet, model: &Model, cx: &Cx<P>) -> Div {
         let title = match sheet {
-            Sheet::Models => "Models",
+            Sheet::Models | Sheet::VoiceModels => "Models",
             Sheet::Repos => "Choose repository",
             Sheet::Work => "Work",
             Sheet::Permission => "Dictation on this device",
@@ -1396,11 +1406,13 @@ impl<P: Port> WorkingPage<P> {
                 .child(
                     button(
                         "close",
-                        "Back",
+                        if matches!(sheet, Sheet::VoiceModels) {
+                            "Back to Voice"
+                        } else {
+                            "Back"
+                        },
                         true,
-                        cx.listener(|page, _, w, cx| {
-                            page.show(None, w, cx);
-                        }),
+                        cx.listener(|page, _, w, cx| page.back_from_sheet(w, cx)),
                     )
                     .aria_keyshortcuts("Escape")
                     .child(keycap("Esc")),
@@ -1415,10 +1427,15 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         match sheet {
-            Sheet::Models => {
+            Sheet::Models | Sheet::VoiceModels => {
+                let viewing = matches!(sheet, Sheet::VoiceModels);
                 let pinned = self.current(model).filter(|_| self.here.draft.follow_up);
                 body = body.child(note(if model.routes().is_empty() {
                     "No models listed. Configure a model on the host to start work."
+                } else if viewing && self.key.is_some() {
+                    "Voice uses this task’s original model. Check its availability on the host."
+                } else if viewing {
+                    "Check model availability on the host, then return to Voice."
                 } else if pinned.is_some() {
                     "Follow-ups use the same model. Edit the full request to switch models."
                 } else {
@@ -1427,7 +1444,8 @@ impl<P: Port> WorkingPage<P> {
                 for (index, route) in model.routes().iter().enumerate() {
                     let chosen = self.here.draft.route.as_ref();
                     let selected = chosen.is_some_and(|chosen| chosen.is_choice(route));
-                    let available = runnable(route)
+                    let available = !viewing
+                        && runnable(route)
                         && model.is_live()
                         && pinned.is_none_or(|t| {
                             t.plan.route.id == route.id && t.plan.route.provider == route.provider

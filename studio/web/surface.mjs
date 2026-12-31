@@ -89,10 +89,11 @@ function picker(label) {
   return select
 }
 
-function options(select, label, rows, format, value) {
+function options(select, label, rows, format, value, readyOnly = false) {
   const items = [new Option(label, "")]
   for (const row of rows) {
     const item = new Option(`${format(row)}${row.ready ? "" : " · Unavailable"}`, row.id)
+    item.disabled = readyOnly && !row.ready
     items.push(item)
   }
   select.replaceChildren(...items)
@@ -195,6 +196,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const branchName = node("span", "clip")
   const crumb = node("div", "crumb", icon("folder"), workspaceName, icon("branch"), branchName)
   const models = button("Models", openModels, "quiet models", "model")
+  models.setAttribute("aria-haspopup", "dialog")
   const openFile = button("Open file", pickSource, "quiet open-file", "file")
   openFile.setAttribute("aria-keyshortcuts", "Meta+P Control+P")
   openFile.append(node("kbd", "", commandName + "P"))
@@ -1329,44 +1331,132 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     dialog.actions.append(button("Done", dialog.close))
   }
 
+  function modelLock() {
+    if (view.status === "unpaired") return "Connect your host to see its models and accounts."
+    if (view.status === "connecting") return "Connecting to the host…"
+    if (view.status !== "online") return "Reconnect to check model availability."
+    const task = tasks.get(current.id)
+    if (current.id != null && !task) return "This task is missing from the host."
+    if (pending(current)) return "Waiting for the host."
+    if (capture) return "Finish dictation before choosing a model."
+    if (!current.editing) return "Edit the request to change models."
+    if (task && current.draft.revision !== task.revision) return "Compare requests before changing models."
+    if (current.followup) {
+      if (current.route !== task.plan.route.id || routes.get(current.route)?.provider !== task.plan.route.provider)
+        return "The original model changed. Edit the request to choose again."
+      return "Follow-ups keep the original model. Edit the request to switch."
+    }
+    return ""
+  }
+
   function openModels() {
     if (composing) return
+    const state = current
     const dialog = openSheet("Models")
-    dialog.body.append(node("p", "meta",
-      "Use a fast, inexpensive lead, Opus for implementation, Astra for interface work and a reviewer from another provider."))
+    dialog.dialog.classList.add("model-picker")
+    const status = node("strong")
+    status.setAttribute("role", "status")
+    const step = node("p")
+    const voice = node("p", "meta", "Set up ChatGPT Voice separately in Studio on Mac.")
+    const intro = node("div", "stack", status, step, voice)
     const catalog = node("div", "stack")
-    dialog.body.append(catalog, node("p", "meta",
-      "The host configures these routes. Readiness comes from the host. A configured name does not establish which model served a request."))
+    const guidance = node("div", "stack")
+    const tips = node("details", "meta", node("summary", "", "How Studio uses models"), guidance)
+    dialog.body.append(intro, catalog, tips)
+    // Only fold the standard host checklist. Show unfamiliar fields and errors in full.
+    const prompt = 'Add to "confirmed" in settings.json what is true, then restart the host: '
+    const checks = new Set(["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile",
+      "profile-locked", "no-local-extensions", "no-auto-update"])
+    const needsSetup = route => !route.ready && route.reason?.startsWith(prompt) && route.reason.endsWith(".") &&
+      route.reason.slice(prompt.length, -1).split(", ").every(field => checks.has(field))
+    const setups = new Map()
+    let previous
     const render = () => {
-      if (!view.routes.length && view.status !== "online") {
-        catalog.replaceChildren(node("p", "", "Connect your host to see its models and accounts."))
+      if (current !== state) return dialog.close()
+      const lock = modelLock()
+      const { version } = state
+      // Preserve keyboard focus while unrelated task and speech updates arrive.
+      if (previous?.rows === view.routes && previous.version === version && previous.lock === lock) return
+      previous = { rows: view.routes, version, lock }
+      const online = view.status === "online"
+      catalog.hidden = !online || !view.routes.length
+      tips.hidden = !online || !view.routes.length
+      const focused = document.activeElement
+      const existing = new Map(setups)
+      setups.clear()
+      catalog.replaceChildren()
+      guidance.replaceChildren()
+      if (!online) {
+        intro.hidden = false
+        voice.hidden = step.hidden = true
+        message(status, lock)
+        if (!focused.isConnected || tips.contains(focused)) dialog.heading.focus()
         return
       }
-      const sections = []
-      for (const [role, label] of Object.entries(roles)) {
-        const group = node("section", "stack", node("h3", "", label))
+      const coding = view.routes.filter(executable)
+      const ready = coding.filter(r => r.ready)
+      const pinned = tasks.get(state.id)?.plan.route
+      const selected = state.editing && coding.find(r => r.id === state.route &&
+        (!state.followup || (r.id === pinned?.id && r.provider === pinned.provider)))
+      message(status, lock || (!coding.length ? "Set up a coding model on the host." :
+        !ready.length ? "No coding models are ready." :
+        !state.route && state.routeStamp ? "Model settings changed. Check the account and choose again." :
+        !selected ? "Choose a model for this request." :
+        !selected.ready ? "The selected model is unavailable. Choose another." : ""))
+      message(step, !ready.length && coding.length && !lock ?
+        coding.every(needsSetup) ? "On the host, confirm the account settings for just one model." :
+        "You need one ready coding model on the host." : "")
+      voice.hidden = !!ready.length
+      intro.hidden = status.hidden && voice.hidden
+      const first = selected?.ready ? selected : ready[0]
+      const order = first?.role === "ui" ? ["ui", "build"] : ["build", "ui"]
+      const rank = r => !r.ready ? 2 : r === selected ? 0 : 1
+      for (const role of [...order, "lead", "review"]) {
         const choices = view.routes.filter(r => r.role === role)
-        if (!choices.length) group.append(node("p", "meta", "No configured route."))
+        if (!choices.length) continue
+        const group = node("section", "stack", node("h3", "", roles[role]))
+        choices.sort((a, b) => rank(a) - rank(b))
         for (const route of choices) {
-          const detail = node("div", "stack", node("strong", "", routeLabel(route)),
-            node("div", "meta", destination(route)),
-            node("div", route.ready ? "good" : "error",
-              route.ready ? "Ready" : route.reason || "Service unavailable"))
-          if (executable(route) && current.editing && !current.followup) {
-            const choose = button(current.route === route.id ? "Selected" : "Use for this request", () => {
-              if (routes.get(route.id) !== route) return
+          const chosen = route === selected
+          const detail = node("div", "stack", node("strong", "", routeLabel(route)))
+          const account = node("div", "meta", destination(route))
+          const setup = needsSetup(route)
+          if (!setup) detail.append(account)
+          if (route.ready) detail.append(node("div", "good", chosen ? "Selected · Ready" : "Ready"))
+          else {
+            if (chosen) detail.append(node("div", "meta", "Selected · Unavailable"))
+            if (setup) {
+              const key = choiceOf(route)
+              const row = existing.get(key) || node("details", "", node("summary", "", `Host setup · ${route.account}`))
+              row.replaceChildren(row.firstChild, node("div", "stack", account, node("p", "", route.reason)))
+              setups.set(key, row)
+              detail.append(row)
+            } else if (route.reason || !chosen) detail.append(node("div", "error", route.reason || "Unavailable"))
+          }
+          if (!lock && !chosen && executable(route) && route.ready) {
+            const choose = button("Use for this request", () => {
+              if (!dialog.dialog.open || !choose.isConnected || current !== state ||
+                  state.version !== version || routes.get(route.id) !== route || modelLock()) return
               selectRoute(route.id)
               dialog.close()
               field.focus()
             }, "small")
-            choose.disabled = current.route === route.id || !route.ready
+            choose.setAttribute("aria-label", `Use for this request · ${routeLabel(route)} · ${route.account}`)
             detail.append(choose)
           }
           group.append(detail)
         }
-        sections.push(group)
+        catalog.append(group)
       }
-      catalog.replaceChildren(...sections)
+      if (!focused.isConnected || (tips.hidden && tips.contains(focused))) dialog.heading.focus()
+      else if (catalog.contains(focused)) focused.focus({ preventScroll: true })
+      guidance.append(node("p", "", "The host reports readiness. Check its log for details of each request."))
+      if (ready.length) guidance.append(node("p", "", voice.textContent))
+      if (coding.length > 1) guidance.append(node("p", "", "Try Opus for implementation and Astra for UI."))
+      if (view.routes.some(r => r.role === "lead"))
+        guidance.append(node("p", "", "Use a fast, low-cost model for the lead."))
+      if (view.routes.some(r => r.role === "review"))
+        guidance.append(node("p", "", "For independent review, choose another provider."))
     }
     dialog.refresh = render
     render()
@@ -1435,10 +1525,13 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function selectRoute(id) {
-    if (current.followup) return
-    if (capture) finishVoice(true)
+    const route = routes.get(id)
+    if (modelLock() || (id && (!route?.ready || !executable(route)))) {
+      routeSelect.value = current.route
+      return
+    }
     current.route = id
-    current.routeStamp = choiceOf(routes.get(id))
+    current.routeStamp = choiceOf(route)
     current.version++
     routeSelect.value = id
     draw()
@@ -1451,8 +1544,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     return ""
   }
 
-  /** With one repository or one model there is nothing to choose. After a change the person looks again,
-   * unless they have not written or dictated anything yet. */
+  /** A blank request can follow repository changes. A change of model or account
+   * always needs another choice, even before the person starts writing. */
   function chooseOnly(state) {
     if (state.id != null) return
     const empty = !state.draft.text && !state.suggestions.length && capture?.state !== state
@@ -1460,7 +1553,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (!state.repo && (empty || !state.repoStamp) && view.repos.length === 1) {
       Object.assign(state, { repo: view.repos[0].id, repoStamp: "" })
     }
-    if (!state.route && (empty || !state.routeStamp) && models.length === 1) {
+    if (!state.route && !state.routeStamp && models.length === 1) {
       Object.assign(state, { route: models[0].id, routeStamp: "" })
     }
   }
@@ -1485,7 +1578,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       lastRepoRows = view.repos
     }
     if (view.routes !== lastRouteRows) {
-      options(routeSelect, "Choose model", view.routes.filter(executable), routeLabel, state.route)
+      const coding = view.routes.filter(executable)
+      options(routeSelect, "Choose model", coding,
+        r => coding.length > 1 ? `${routeLabel(r)} · ${r.account}` : routeLabel(r), state.route, true)
       lastRouteRows = view.routes
     }
     if (repoSelect.value !== state.repo) repoSelect.value = state.repo
@@ -2320,7 +2415,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const busyStop = pending(state, "task.stop")
     syncApps()
     syncReader()
-    const ready = view.routes.filter(r => r.ready).length
+    const coding = view.routes.filter(executable)
+    const ready = coding.filter(r => r.ready).length
     const title = fresh ? "New work" : known ? taskTitle(known) : state.id
     if (title !== lastTitle) {
       document.title = `${title} · Smithers Studio`
@@ -2340,8 +2436,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     crumb.title = [project, branch].filter(Boolean).join(" / ")
     if (fresh) newWork.setAttribute("aria-current", "page")
     else newWork.removeAttribute("aria-current")
-    put(models.lastChild, view.routes.length ? `Models · ${ready}/${view.routes.length} ready` :
-      connected ? "Models · Set up" : "Models")
+    put(models.lastChild, !connected ? "Models" : coding.length ? `Models · ${ready}/${coding.length} ready` : "Models · Set up")
     online.hidden = !connected
     put(device, connected ? `Host connected · ${view.repos.length} ${view.repos.length === 1 ? "repository" : "repositories"}`
       : view.status === "connecting" ? "Connecting…" : view.status === "offline" ? "Host offline" : "No host connected")
@@ -2366,6 +2461,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     heading.hidden = !fresh
     const queueClosed = drawQueue(known, connected && !missing && view.queue)
     modal?.syncQueue?.()
+    modal?.refresh?.()
     closed.hidden = fresh || state.editing
     edit.disabled = !task || Boolean(op || capture)
     const fixScope = incompleteScope(task)
@@ -2378,7 +2474,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     composeInner.classList.toggle("following", turn)
     editor.hidden = !state.editing
     repoPicker.hidden = repoSelect.hidden = !fresh || !view.repos.length
-    routePicker.hidden = routeSelect.hidden = turn || !view.routes.some(executable)
+    routePicker.hidden = routeSelect.hidden = turn || !coding.length
     const offerQueue = turn && view.queue && canQueue(task)
     const wasAfter = document.activeElement === after
     after.hidden = !offerQueue
@@ -2391,7 +2487,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     cancel.hidden = fresh || (turn && !state.draft.text)
     put(cancel.lastChild, turn ? "Discard…" : state.savedTurn ? "Back to follow-up" : "Cancel edit")
     cancel.disabled = Boolean(capture || op)
-    routeSelect.disabled = turn || Boolean(capture)
+    routeSelect.disabled = Boolean(modelLock())
     repoSelect.disabled = Boolean(capture)
     put(start.lastChild, fresh ? "Start" : !turn ? "Review correction" :
       view.queue && running(task) ? "Send now" : "Send follow-up")
@@ -2503,7 +2599,6 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (composing) return
     settle()
     draw()
-    if (previous?.routes !== view.routes || previous?.status !== view.status) modal?.refresh?.()
     if (previous?.tasks !== view.tasks || previous?.repos !== view.repos ||
         (!view.tasks.length && previous?.status !== view.status)) scheduleList()
     if (first) {

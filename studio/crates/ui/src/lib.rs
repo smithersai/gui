@@ -337,6 +337,7 @@ enum Sheet {
     Models,
     Permission,
     ChatGpt,
+    VoiceModels,
     Confirm(Box<Confirmation>),
 }
 
@@ -836,7 +837,10 @@ impl<P: Port> WorkingPage<P> {
         let next = {
             let live = self.port.borrow();
             let model = live.model();
-            if self.key.is_none() && model.is_live() {
+            if self.key.is_none()
+                && model.is_live()
+                && !matches!(self.sheet, Some(Sheet::ChatGpt | Sheet::VoiceModels))
+            {
                 self.here.choose_only(model);
             }
             let current = self.current(model);
