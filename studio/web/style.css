@@ -305,6 +305,7 @@ small, .meta { font-size: 12.5px; line-height: 1.5; color: var(--muted) }
 }
 .editor:focus-within { border-color: var(--rule) }
 .editor:has(textarea:focus-visible) { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink) }
+.page:not(.fresh) textarea { scroll-margin-block: 10px }
 textarea, .source-preview {
   grid-area: 1 / 1;
   display: block;
@@ -672,6 +673,7 @@ article[data-focus="changes"] .patch[open] > summary { display: none }
 .my-view-head > button { margin-inline-start: -8px; color: var(--muted) }
 .my-view-head h1 { font-size: 21px; letter-spacing: -.025em; font-weight: 580 }
 .view-tools { margin-inline-start: auto; gap: 4px }
+.view-tools button { scroll-margin-block-start: 4px }
 .view-notice { margin-bottom: 10px }
 .view-notice.error { color: var(--error) }
 .view-proposal {
@@ -681,6 +683,8 @@ article[data-focus="changes"] .patch[open] > summary { display: none }
   background: var(--selected);
 }
 .view-proposal .grow { flex-basis: 144px }
+.view-order { display: none }
+.my-view:has(.view-block:nth-child(4)) .view-order { display: block }
 .view-blocks { border-top: 1px solid var(--rule) }
 .view-block {
   display: grid;
@@ -838,6 +842,9 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
   .top .brand span { display: none }
   .top.opening .brand span { display: inline }
 }
+@media (max-width: 760px), (max-height: 580px) {
+  .view-order { display: block }
+}
 @media (max-width: 760px) {
   .annotated:where(:has(.my-view-open:not([hidden]))) {
     display: grid;
@@ -846,6 +853,7 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
     align-items: center;
   }
   .annotated:has(.my-view-open:not([hidden])) .request-body { grid-row: 2; grid-column: 1 / -1 }
+  .my-view-open { margin-inline-end: 0; white-space: nowrap }
   .my-view-head { gap: 4px 8px }
   .view-block { grid-template-columns: minmax(0, 1fr) auto; padding-block: 10px; align-items: center }
   .view-block:has(button) h2 { padding-top: 0 }
@@ -940,6 +948,15 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
   .patch-bar > button:last-child { margin-inline-start: auto }
   .patch-bar:has(button:first-child:not([hidden])) .patch-path { flex-basis: 68%; order: 1 }
   .patch-bar:has(button:first-child:not([hidden])) .mono { order: 2 }
+}
+@media (max-width: 380px) {
+  /* Let the model count wrap before Stop work needs a second row. */
+  .top:has(.danger:not([hidden])) .models {
+    flex: 1 1 64px;
+    padding: 4px 2px;
+    white-space: normal;
+    text-wrap: balance;
+  }
 }
 @media (max-height: 580px) {
   .composer { max-height: 46dvh }

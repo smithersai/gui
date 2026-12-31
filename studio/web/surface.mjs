@@ -374,7 +374,10 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         current.id === id && tasks.get(id)?.revision === revision && (layouts.get(id)?.rev ?? 0) === version
     },
     returnToRequest(entry) {
-      if (!composing) (current.editing ? field : entry).focus({ preventScroll: true })
+      if (composing) return
+      const target = current.editing ? field : entry
+      target.focus({ preventScroll: true })
+      if (target === field) field.scrollIntoView({ block: "nearest" })
     },
     showInspector(active) {
       if (!app) return null
