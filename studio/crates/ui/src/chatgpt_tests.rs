@@ -1216,7 +1216,7 @@ fn an_unknown_outcome_cannot_authorize_and_back_preserves_the_draft(cx: &mut Tes
     f.port.borrow_mut().fail = true;
     f.page.update_in(cx, |p, w, cx| {
         p.here.draft.text = "private draft".into();
-        p.editor.load(&p.here.draft, w, cx);
+        p.load_editor(w, cx);
         p.show_chatgpt(w, cx);
         p.voice_access(Request::Status, w, cx);
     });

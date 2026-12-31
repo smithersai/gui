@@ -252,6 +252,13 @@ impl Place {
     }
 }
 
+/// Space for the message itself, after the host's UTF-8 separator.
+fn follow_up_room(task: &Task, limit: usize) -> usize {
+    limit.saturating_sub(task.text.len() + FOLLOW_UP_SEPARATOR.len())
+}
+
+const EDITOR_LIMIT: &str = "Shorten the follow-up to fit both in the 64 KiB editor.";
+
 impl Draft {
     fn oversized(&self) -> bool {
         self.text.len() > studio_composer::MAX_BYTES
@@ -468,8 +475,6 @@ impl<P: Port> WorkingPage<P> {
         let here = Place::open(&*port.borrow(), &key);
         let editor = Editor::new(false, window, cx);
         let search = Editor::new(true, window, cx);
-        editor.load(&here.draft, window, cx);
-        editor.focus(window, cx);
         cx.observe_window_activation(window, |page, window, cx| {
             if window.is_window_active() {
                 page.refresh_chatgpt_on_return(window, cx);
@@ -501,7 +506,7 @@ impl<P: Port> WorkingPage<P> {
         })
         .detach();
         cx.on_release(|page, _| page.interrupt()).detach();
-        Self {
+        let page = Self {
             port,
             local_draft: None,
             here,
@@ -537,7 +542,10 @@ impl<P: Port> WorkingPage<P> {
             notice: None,
             whole: false,
             earlier_turns: false,
-        }
+        };
+        page.load_editor(window, cx);
+        page.editor.focus(window, cx);
+        page
     }
 
     /// Opt in only when the person opened a draft before configuring a host.
@@ -794,13 +802,24 @@ impl<P: Port> WorkingPage<P> {
         self.workspace.close();
         self.whole = false;
         self.earlier_turns = false;
-        self.editor.load(&self.here.draft, window, cx);
+        self.load_editor(window, cx);
         self.show(None, window, cx);
         self.check_context(window, cx);
     }
 
     fn current<'a>(&self, model: &'a Model) -> Option<&'a Task> {
         self.key.as_deref().and_then(|id| model.task(id))
+    }
+
+    fn load_editor(&self, window: &mut Window, cx: &mut App) {
+        let draft = &self.here.draft;
+        let full = draft.follow_up
+            && self
+                .current(self.port.borrow().model())
+                .is_some_and(|task| {
+                    draft.bound_to(task) && follow_up_room(task, MAX_TEXT_BYTES) == 0
+                });
+        self.editor.load(draft, full, window, cx);
     }
 
     /// Another surface can change the request. The page shows the new one unless the person edited
@@ -844,7 +863,7 @@ impl<P: Port> WorkingPage<P> {
         if let Some(mut next) = next {
             next.keep_caret(&self.here.draft);
             self.here.fill(next);
-            self.editor.load(&self.here.draft, window, cx);
+            self.load_editor(window, cx);
         }
     }
 
@@ -930,6 +949,42 @@ impl<P: Port> WorkingPage<P> {
         self.requests.iter().any(|p| p.key == self.key)
     }
 
+    fn follow_up_limit(&self, model: &Model) -> Option<&'static str> {
+        let draft = &self.here.draft;
+        let task = self.current(model)?;
+        if !draft.follow_up || !draft.bound_to(task) || task.queued.is_some() {
+            return None;
+        }
+        // Before dictation, check that even one byte could be sent.
+        if draft.text.len().max(1) <= follow_up_room(task, MAX_TEXT_BYTES) {
+            return None;
+        }
+        if draft.text.len() > follow_up_room(task, studio_composer::MAX_BYTES) {
+            return Some(EDITOR_LIMIT);
+        }
+        // A queue-only host closes the queue at Review. The unsent message
+        // can still be carried into a correction on this same revision.
+        let retained_in_review = task.phase == Phase::Review
+            && !draft.text.is_empty()
+            && model.supports_queue()
+            && task.decision.is_none()
+            && !task.stop_requested
+            && task.applied.is_none()
+            && !task
+                .runs
+                .iter()
+                .any(|run| run.flow == studio_model::Flow::Apply);
+        if files::incomplete_scope(task) || !(model.can_draft_follow_up(task) || retained_in_review)
+        {
+            return None;
+        }
+        Some(if draft.text.is_empty() {
+            "Edit the request to make room within 16 KiB."
+        } else {
+            "Edit the full request to fit 16 KiB. Your follow-up stays in the draft."
+        })
+    }
+
     fn blocked<'a>(&self, model: &'a Model, delivery: Delivery, cx: &App) -> Option<&'a str> {
         let draft = &self.here.draft;
         if self.recording.is_some() {
@@ -956,6 +1011,9 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "Wait for the queued follow-up or remove it first."
             });
+        }
+        if let Some(reason) = self.follow_up_limit(model) {
+            return Some(reason);
         }
         if draft
             .text
@@ -1007,9 +1065,6 @@ impl<P: Port> WorkingPage<P> {
                 if draft.text.contains("[Source ") {
                     return Some("Edit the full request to change source references.");
                 }
-                if task.text.len() + FOLLOW_UP_SEPARATOR.len() + draft.text.len() > MAX_TEXT_BYTES {
-                    return Some("Shorten the follow-up or edit the full request to fit 16 KiB.");
-                }
                 if draft.route.as_ref().is_some_and(|route| {
                     route.id != task.plan.route.id || route.provider != task.plan.route.provider
                 }) {
@@ -1055,6 +1110,7 @@ impl<P: Port> WorkingPage<P> {
             // These notices track the live ticket or draft. Don't leave a
             // sticky copy when the person removes the ticket or fixes the scope.
             if reason != files::EDIT_SCOPE
+                && self.follow_up_limit(self.port.borrow().model()) != Some(reason)
                 && self
                     .current(self.port.borrow().model())
                     .is_none_or(|t| t.queued.is_none())
@@ -1271,7 +1327,7 @@ impl<P: Port> WorkingPage<P> {
             place.message = None;
             self.save(&pending.key);
             if current {
-                self.editor.load(&self.here.draft, window, cx);
+                self.load_editor(window, cx);
                 if pending.key.is_some() && self.sheet.is_none() && self.files.is_none() {
                     self.editor.focus(window, cx);
                 }
