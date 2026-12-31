@@ -255,7 +255,7 @@ fn repo_label(repo: &Repo) -> String {
     }
 }
 
-fn role(role: Role) -> &'static str {
+pub(super) fn role(role: Role) -> &'static str {
     match role {
         Role::Build => "Implementation",
         Role::Ui => "Interface",

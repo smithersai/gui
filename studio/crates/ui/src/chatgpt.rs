@@ -8,8 +8,8 @@ use gpui::{ClipboardItem, Div, FontWeight, Role as Aria, Stateful, div, px, rgb}
 
 use super::*;
 use crate::controls::{
-    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, note, primary, row,
-    terms, tip, words,
+    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, note, primary, role,
+    row, terms, tip, words,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -727,6 +727,7 @@ impl<P: Port> WorkingPage<P> {
                 )));
                 for route in ready {
                     let picked = route.clone();
+                    let details = voice_terms(route);
                     let id = format!("chatgpt-choose-{}", route.id);
                     let select = button(
                         id.clone(),
@@ -737,7 +738,7 @@ impl<P: Port> WorkingPage<P> {
                         }),
                     )
                     .debug_selector(move || id.clone())
-                    .aria_description(format!("{} · {}", route.name, terms(route)))
+                    .aria_description(format!("{} · {details}", route.name))
                     .border_color(rgb(EDGE));
                     body = body.child(
                         column()
@@ -757,7 +758,7 @@ impl<P: Port> WorkingPage<P> {
                                     )
                                     .child(select),
                             )
-                            .child(note(terms(route))),
+                            .child(note(details)),
                     );
                 }
                 return body;
@@ -889,7 +890,7 @@ impl<P: Port> WorkingPage<P> {
                     )
                     .child(note(route.map_or_else(
                         || target.route.clone(),
-                        |route| format!("{} · {}", route.name, terms(route)),
+                        |route| format!("{} · {}", route.name, voice_terms(route)),
                     ))),
             );
             if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
@@ -984,6 +985,15 @@ impl<P: Port> WorkingPage<P> {
                 body.child(self.registration(cx))
             })
     }
+}
+
+fn voice_terms(route: &Route) -> String {
+    format!(
+        "{} · {} · {}",
+        terms(route),
+        role(route.role),
+        route.provider
+    )
 }
 
 fn status_line(id: &'static str, text: &str, color: u32) -> Stateful<Div> {

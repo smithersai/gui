@@ -1017,8 +1017,10 @@ fn new_work_can_choose_and_review_a_model_in_voice_before_allowing(cx: &mut Test
     press(cx, "f8");
     let choices = tree(cx);
     assert!(choices.contains("Access off") && choices.contains("Use this model"));
-    assert!(choices.contains("Builder") && choices.contains("Personal pays"));
-    assert!(choices.contains("Designer") && choices.contains("Team plan · Studio pays · EU"));
+    let builder = "opus · high · My plan · Personal pays · US · Implementation · anthropic";
+    let designer = "gemini · medium · Team plan · Studio pays · EU · Interface · google";
+    assert!(choices.contains("Builder") && choices.contains(builder));
+    assert!(choices.contains("Designer") && choices.contains(designer));
     assert!(!choices.contains("for 1 hour") && !choices.contains("Allow microphone"));
     for id in ["chatgpt-choose-builder", "chatgpt-choose-alternate"] {
         fits_narrow_sheet(cx, id);
@@ -1027,7 +1029,7 @@ fn new_work_can_choose_and_review_a_model_in_voice_before_allowing(cx: &mut Test
     let review = tree(cx);
     assert!(review.contains("ChatGPT Voice") && review.contains("Access off"));
     assert!(review.contains("Orchard · main · 0123456789"));
-    assert!(review.contains("Designer · gemini · medium · Team plan · Studio pays · EU"));
+    assert!(review.contains(&format!("Designer · {designer}")));
     assert!(!review.contains("Personal pays") && !review.contains("Open ChatGPT"));
     assert!(review.contains("any matching task") && review.contains("Allow for 1 hour"));
     fits_narrow_sheet(cx, "chatgpt-allow");

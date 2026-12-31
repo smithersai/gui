@@ -168,7 +168,10 @@ impl Target {
         let reveal = anchor.clone();
         cx.on_focus(&focus, w, move |page, w, cx| {
             if w.last_input_was_keyboard() && page.scroll.max_offset().y > px(0.) {
+                // GPUI applies the anchor's measured offset on the next frame.
+                // The offset alone doesn't invalidate the painted hitboxes.
                 reveal.scroll_to(w, cx);
+                w.on_next_frame(|w, _| w.refresh());
             }
         })
         .detach();
