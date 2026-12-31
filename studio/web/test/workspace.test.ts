@@ -281,3 +281,99 @@ test("a branch decision opens at the newest follow-up and stays where the person
     for (const action of cleanup.reverse()) await action();
   }
 }, 90_000);
+
+// Count only text above both requests whose lines are visible on first open.
+// In particular, innerText alone includes words hidden under a sticky footer.
+const correctionTerms = (tab: Tab) => tab.read<string>(`(async () => {
+  await document.fonts.ready
+  const body = document.querySelector("dialog[open] .sheet-body")
+  const top = body.querySelector(".prose").getBoundingClientRect().top
+  const nodes = document.createTreeWalker(body, NodeFilter.SHOW_TEXT)
+  const range = document.createRange()
+  const seen = []
+  for (let text; (text = nodes.nextNode());) {
+    range.selectNodeContents(text)
+    const lines = [...range.getClientRects()]
+    if (lines.length && lines.every(r => r.bottom <= top && r.left >= 0 && r.right <= innerWidth &&
+        text.parentElement.contains(document.elementFromPoint(r.left + 1, r.bottom - 1)))) seen.push(text.data)
+  }
+  return seen.join(" ")
+})()`);
+
+test("a phone shows correction terms before long requests and never sends to a changed payer", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url);
+    await tab.shows("Connect host");
+    await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 2 });
+    const original = "Keep the checklist.\n".repeat(20) + "Original end";
+    const replacement = original + "\n\nFollow-up:\nCheck the examples first.";
+    // Republish just the selected route with a new payer during confirmation.
+    await tab.read(`(async () => {
+      const { mount } = await import("/surface.mjs")
+      window.dispatchEvent(new PageTransitionEvent("pagehide"))
+      const repo = { id: "orchard", name: "Orchard", base: "a".repeat(40), branch: "main", where: "This Mac", ready: true }
+      const route = { id: "second", name: "Designer", role: "ui", provider: "openai", model: "second-1",
+        effort: "high", account: "Fixture", payer: "chatgpt-subscription", destination: "Studio", ready: true }
+      const task = { id: "demo", rev: 1, revision: 1, text: ${JSON.stringify(original)}, phase: "stopped",
+        branch: "feature/test", blocked: "stopped", stopRequested: true, runs: [], proofs: [],
+        plan: { repo: repo.id, base: repo.base, route: { id: route.id }, requirements: [] } }
+      const view = { status: "online", repos: [repo], routes: [route], tasks: [task],
+        voice: { state: "off", reason: null, partial: "", seconds: 0 } }
+      window.submissions = []
+      window.disposeCorrection = mount(document.getElementById("studio"), {
+        subscribe(show) {
+          window.changePayer = () => show({ ...view, routes: [{ ...route, payer: "Other" }] })
+          show(view)
+          return () => {}
+        },
+        draft: () => null, save() {},
+        async submit(...args) { submissions.push(args); return { task: task.id, seq: 2 } }
+      })
+    })()`);
+    await tab.click("Work");
+    await tab.click("Keep the checklist.");
+    await tab.click("Edit request");
+    await tab.type("#request", replacement);
+    await tab.click("Review correction");
+    const terms = await correctionTerms(tab);
+    expect(terms).toMatch(/new worker/i);
+    expect(terms).toContain("r2");
+    expect(terms).toMatch(/orchard/i);
+    for (const term of ["second-1", "high", "openai", "Fixture", "chatgpt-subscription", "Studio"])
+      expect(terms).toContain(term);
+
+    for (const [label, text] of [["Current request", original], ["Complete replacement", replacement]] as const) {
+      const focused = `document.activeElement.matches('dialog[open] [role="region"][aria-label="${label}"]')`;
+      for (let i = 0; i < 6 && !(await tab.read<boolean>(focused)); i++) await press(tab, "Tab", 9);
+      expect(await tab.read<boolean>(focused)).toBe(true);
+      expect(await tab.read("document.activeElement.textContent")).toBe(text);
+      await press(tab, "End", 35);
+      await tab.until(`the keyboard reaches the end of ${label}`, `((box) =>
+        box.scrollTop > 0 && box.scrollHeight - box.clientHeight - box.scrollTop <= 1)(document.activeElement)`);
+    }
+    await tab.click("Keep editing");
+    expect(await tab.read('document.querySelector("#request").value')).toBe(replacement);
+    await tab.click("Review correction");
+    await tab.read("changePayer()");
+    await tab.click("Send correction");
+    expect(await tab.read("submissions")).toEqual([]);
+    expect(await tab.read('document.querySelector("#request").value')).toBe(replacement);
+    await tab.pick("Model for this request", "Designer");
+    await tab.click("Review correction");
+    expect(await correctionTerms(tab)).toContain("Other");
+    await tab.click("Send correction");
+    expect(await tab.read("submissions")).toEqual([
+      ["task.revise", { text: replacement, route: "second" }, { task: "demo", revision: 1 }],
+    ]);
+    await tab.read("disposeCorrection()");
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
