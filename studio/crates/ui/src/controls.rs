@@ -255,7 +255,7 @@ fn repo_label(repo: &Repo) -> String {
     }
 }
 
-fn role(role: Role) -> &'static str {
+pub(super) fn role(role: Role) -> &'static str {
     match role {
         Role::Build => "Implementation",
         Role::Ui => "Interface",
@@ -269,6 +269,28 @@ pub(super) fn terms(route: &Route) -> String {
         "{} · {} · {} · {} pays · {}",
         route.model, route.effort, route.account, route.payer, route.destination
     )
+}
+
+// GPUI keeps a pending mouse or keyboard press under the row's identity.
+// A catalog refresh can reuse both the position and route id for new terms.
+fn model_row_id(index: usize, route: &Route) -> ElementId {
+    let mut id = DefaultHasher::new();
+    (
+        index,
+        &route.id,
+        &route.name,
+        &route.provider,
+        &route.model,
+        &route.effort,
+        &route.account,
+        &route.payer,
+        &route.destination,
+        route.role,
+        route.ready,
+        &route.reason,
+    )
+        .hash(&mut id);
+    ("route", id.finish()).into()
 }
 
 pub(super) fn browser(cx: &App) -> bool {
@@ -924,7 +946,25 @@ impl<P: Port> WorkingPage<P> {
         } else if key == "escape" && self.recording.is_some() {
             self.stop_recording();
         } else if key == "escape" && self.sheet.is_some() {
-            self.show(None, w, cx);
+            if !e.is_held {
+                self.back_from_sheet(w, cx);
+            }
+        } else if matches!(self.sheet, Some(Sheet::VoiceModels)) && !m.modified() {
+            // Read-only model rows have no tab stops to reveal them.
+            let mut offset = self.dialog.offset();
+            let bottom = -self.dialog.max_offset().y.max(px(0.));
+            let page = (self.dialog.bounds().size.height - px(24.)).max(px(24.));
+            offset.y = match key {
+                "up" => offset.y + px(24.),
+                "down" => offset.y - px(24.),
+                "pageup" => offset.y + page,
+                "pagedown" => offset.y - page,
+                "home" => px(0.),
+                "end" => bottom,
+                _ => return,
+            }
+            .clamp(bottom, px(0.));
+            self.dialog.set_offset(offset);
         } else if self.sheet.is_none() && (hold || toggle) && w.is_window_active() {
             if !e.is_held && toggle && self.recording.is_some() {
                 self.stop_recording();
@@ -1366,9 +1406,33 @@ impl<P: Port> WorkingPage<P> {
         rail
     }
 
+    fn back_from_sheet(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if matches!(self.sheet, Some(Sheet::VoiceModels)) {
+            // Check access again without replacing the reviewed task or terms.
+            self.show(Some(Sheet::ChatGpt), w, cx);
+            self.inspect_chatgpt_on_entry(w, cx);
+        } else {
+            self.show(None, w, cx);
+        }
+    }
+
+    fn selectable_model<'a>(&self, model: &'a Model, index: usize) -> Option<&'a Route> {
+        if !matches!(self.sheet, Some(Sheet::Models)) || !model.is_live() {
+            return None;
+        }
+        let route = model.routes().get(index)?;
+        if self.here.draft.follow_up {
+            let pinned = &self.current(model)?.plan.route;
+            if pinned.id != route.id || pinned.provider != route.provider {
+                return None;
+            }
+        }
+        runnable(route).then_some(route)
+    }
+
     fn sheet_view(&self, sheet: &Sheet, model: &Model, cx: &Cx<P>) -> Div {
         let title = match sheet {
-            Sheet::Models => "Models",
+            Sheet::Models | Sheet::VoiceModels => "Models",
             Sheet::Repos => "Choose repository",
             Sheet::Work => "Work",
             Sheet::Permission => "Dictation on this device",
@@ -1396,11 +1460,13 @@ impl<P: Port> WorkingPage<P> {
                 .child(
                     button(
                         "close",
-                        "Back",
+                        if matches!(sheet, Sheet::VoiceModels) {
+                            "Back to Voice"
+                        } else {
+                            "Back"
+                        },
                         true,
-                        cx.listener(|page, _, w, cx| {
-                            page.show(None, w, cx);
-                        }),
+                        cx.listener(|page, _, w, cx| page.back_from_sheet(w, cx)),
                     )
                     .aria_keyshortcuts("Escape")
                     .child(keycap("Esc")),
@@ -1415,31 +1481,28 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         match sheet {
-            Sheet::Models => {
+            Sheet::Models | Sheet::VoiceModels => {
+                let viewing = matches!(sheet, Sheet::VoiceModels);
                 let pinned = self.current(model).filter(|_| self.here.draft.follow_up);
                 body = body.child(note(if model.routes().is_empty() {
                     "No models listed. Configure a model on the host to start work."
+                } else if viewing && self.key.is_some() {
+                    "Voice uses this task’s original model. Check its availability on the host."
+                } else if viewing {
+                    "Check model availability on the host, then return to Voice."
                 } else if pinned.is_some() {
                     "Follow-ups use the same model. Edit the full request to switch models."
                 } else {
                     "Choose an implementation or interface model. The host reports available routes here."
                 }));
                 for (index, route) in model.routes().iter().enumerate() {
-                    let chosen = self.here.draft.route.as_ref();
-                    let selected = chosen.is_some_and(|chosen| chosen.is_choice(route));
-                    let available = runnable(route)
-                        && model.is_live()
-                        && pinned.is_none_or(|t| {
-                            t.plan.route.id == route.id && t.plan.route.provider == route.provider
-                        });
-                    let choice = route.clone();
                     let detail = route.reason.as_deref().unwrap_or(if route.ready {
                         "Ready"
                     } else {
                         "Unavailable"
                     });
                     let mut item = column()
-                        .id(("route", index))
+                        .id(model_row_id(index, route))
                         .pt(px(16.))
                         .border_t_1()
                         .border_color(rgb(RULE))
@@ -1456,7 +1519,10 @@ impl<P: Port> WorkingPage<P> {
                                 .child(words(&route.name)),
                         )
                         .child(note(terms(route)));
-                    if available {
+                    if let Some(choice) = self.selectable_model(model, index) {
+                        let chosen = self.here.draft.route.as_ref();
+                        let selected = chosen.is_some_and(|chosen| chosen.is_choice(choice));
+                        let choice = choice.clone();
                         item = item.child(
                             row().child(
                                 button(
@@ -1468,11 +1534,19 @@ impl<P: Port> WorkingPage<P> {
                                     },
                                     true,
                                     cx.listener(move |p, _, w, cx| {
+                                        // The catalog may also change before the next redraw.
+                                        if p.selectable_model(p.port.borrow().model(), index)
+                                            != Some(&choice)
+                                        {
+                                            cx.notify();
+                                            return;
+                                        }
                                         p.here.draft.route = Some(choice.clone());
                                         p.save(&p.key.clone());
                                         p.show(None, w, cx);
                                     }),
                                 )
+                                .debug_selector(|| format!("choose-{}", route.id))
                                 .border_color(rgb(EDGE)),
                             ),
                         );
