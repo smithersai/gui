@@ -408,43 +408,158 @@ enum Gesture {
     Enter,
 }
 
+enum Review {
+    Branch {
+        exact: bool,
+    },
+    Correction {
+        draft: Box<Draft>,
+        token: editor::Token,
+    },
+}
+
 pub(super) struct Confirmation {
     task: Task,
     epoch: String,
     repository: Option<Repo>,
+    review: Review,
     ready: Box<dyn Fn(&App) -> bool>,
     gesture: Option<Gesture>,
     retry: bool,
-    exact: bool,
 }
 
 impl Confirmation {
-    fn open(task: &Task, epoch: String, repository: Option<Repo>, cx: &App) -> Self {
+    fn open(task: &Task, model: &Model, review: Review, cx: &App) -> Option<Self> {
         let entered = cx.background_executor().now();
-        Self {
+        let branch = matches!(review, Review::Branch { .. });
+        Some(Self {
             task: task.clone(),
-            epoch,
-            repository,
+            epoch: model.resume()?.epoch.clone(),
+            repository: model.repo(&task.plan.repo).cloned(),
+            review,
             gesture: None,
             retry: false,
-            exact: false,
             ready: Box::new(move |cx| {
-                cx.background_executor().now() - entered >= Duration::from_millis(400)
+                !branch || cx.background_executor().now() - entered >= Duration::from_millis(400)
             }),
+        })
+    }
+
+    pub(super) fn title(&self) -> &'static str {
+        match self.review {
+            Review::Branch { .. } => "Create local branch",
+            Review::Correction { .. } => "Review correction",
         }
     }
 
-    pub fn matches(&self, model: &Model, task: Option<&Task>) -> bool {
-        model.is_live()
-            && model.door() == Some(Door::Person)
-            && model.resume().is_some_and(|r| r.epoch == self.epoch)
-            && model.repo(&self.task.plan.repo) == self.repository.as_ref()
-            && task == Some(&self.task)
-            && self.task.decision.is_some()
-            && self.task.queued.is_none()
-            && self.task.blocked.is_none()
-            && self.task.phase == Phase::Deciding
+    pub(super) fn stale_message(&self) -> &'static str {
+        match self.review {
+            Review::Branch { .. } => "This decision changed. Review the current change.",
+            Review::Correction { .. } => {
+                "The work or destination changed. Review the correction again."
+            }
+        }
     }
+
+    fn destination(&self) -> String {
+        self.repository.as_ref().map_or_else(
+            || self.task.plan.repo.clone(),
+            |r| format!("{} · {} · {}", r.name, r.location, r.id),
+        )
+    }
+}
+
+fn correction_details(open: &Confirmation, draft: &Draft) -> Div {
+    let task = &open.task;
+    let Some(route) = &draft.route else {
+        return div();
+    };
+    let next = task.revision + 1;
+    let consequence = if matches!(task.phase, Phase::Stopped | Phase::Failed) {
+        format!("A new worker starts r{next} with the full replacement.")
+    } else {
+        format!(
+            "Sending withdraws any active work and closes any open branch decision. A new worker starts r{next} with the full replacement."
+        )
+    };
+    let mut body = column().w_full().gap(px(18.)).child(
+        div()
+            .w_full()
+            .text_size(px(16.))
+            .line_height(px(24.))
+            .child(words(consequence)),
+    );
+    if files::incomplete_scope(task) && !draft.text.contains("[Source ") {
+        body =
+            body.child(note("The full request will use all approved files.").text_color(rgb(GOLD)));
+    }
+    let mut facts = column().w_full().gap(px(4.));
+    for (name, value) in [
+        ("Repository", open.destination()),
+        ("Base", task.plan.base.clone()),
+        (
+            "Worker",
+            format!("{} · {} · {}", route.name, route.model, route.effort),
+        ),
+        ("Account", format!("{} · {}", route.provider, route.account)),
+        ("Paid by", route.payer.clone()),
+        ("Destination", route.destination.clone()),
+    ] {
+        facts = facts.child(
+            row()
+                .id(name)
+                .w_full()
+                .items_start()
+                .child(note(name).w(px(90.)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .w_full()
+                        .whitespace_normal()
+                        .child(words(value)),
+                ),
+        );
+    }
+    body = body.child(facts);
+    // Show literal text, including source references and every earlier turn.
+    // One scrolling sheet keeps the keyboard and pointer on the same reading path.
+    for (label, revision, text) in [
+        ("Current request", task.revision, &task.text),
+        ("Complete replacement", next, &draft.text),
+    ] {
+        body = body.child(
+            column()
+                .id(label)
+                .w_full()
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .pt(px(14.))
+                .child(
+                    row()
+                        .child(
+                            div()
+                                .id("request-heading")
+                                .role(Aria::Heading)
+                                .aria_level(2)
+                                .aria_label(label)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                        .child(note(format!("r{revision}"))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(15.))
+                        .line_height(px(23.))
+                        .child(words(text)),
+                ),
+        );
+    }
+    body
 }
 
 /// How many lines of a folded request stay in view.
@@ -690,9 +805,6 @@ impl<P: Port> WorkingPage<P> {
                             let live = port.borrow();
                             let model = live.model();
                             let Some(task) = p.current(model) else { return };
-                            let Some(epoch) = model.resume().map(|r| r.epoch.clone()) else {
-                                return;
-                            };
                             if !p.ready_for_branch(task, model, cx)
                                 || task.binding() != expect
                                 || task
@@ -702,8 +814,14 @@ impl<P: Port> WorkingPage<P> {
                             {
                                 return;
                             }
-                            let repo = model.repo(&task.plan.repo).cloned();
-                            let confirmation = Confirmation::open(task, epoch, repo, cx);
+                            let Some(confirmation) = Confirmation::open(
+                                task,
+                                model,
+                                Review::Branch { exact: false },
+                                cx,
+                            ) else {
+                                return;
+                            };
                             drop(live);
                             p.show(Some(Sheet::Confirm(Box::new(confirmation))), w, cx);
                         }),
@@ -754,25 +872,71 @@ impl<P: Port> WorkingPage<P> {
         actions
     }
 
-    pub(super) fn confirmation(&self, open: &Confirmation, cx: &Cx<P>) -> Div {
+    pub(super) fn review_correction(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        let live = self.port.borrow();
+        let model = live.model();
+        let Some(task) = self.current(model) else {
+            return;
+        };
+        let review = Review::Correction {
+            draft: Box::new(self.here.draft.clone()),
+            token: self.editor.token(cx),
+        };
+        let Some(open) = Confirmation::open(task, model, review, cx) else {
+            return;
+        };
+        if !self.confirmation_current(&open, model, cx) {
+            return;
+        }
+        drop(live);
+        self.show(Some(Sheet::Confirm(Box::new(open))), window, cx);
+    }
+
+    // A projection can change between drawing the button and receiving its click.
+    // Recheck the snapshot, including same-revision work, at both boundaries.
+    pub(super) fn confirmation_current(
+        &self,
+        open: &Confirmation,
+        model: &Model,
+        cx: &App,
+    ) -> bool {
+        let task = &open.task;
+        model.is_live()
+            && model.door() == Some(Door::Person)
+            && model.resume().is_some_and(|r| r.epoch == open.epoch)
+            && model.repo(&task.plan.repo) == open.repository.as_ref()
+            && self.current(model) == Some(task)
+            && match &open.review {
+                Review::Branch { .. } => {
+                    task.decision.is_some()
+                        && task.phase == Phase::Deciding
+                        && self.ready_for_branch(task, model, cx)
+                }
+                Review::Correction { draft, token } => {
+                    !draft.follow_up
+                        && draft.has_edits(task)
+                        && draft.as_ref() == &self.here.draft
+                        && *token == self.editor.token(cx)
+                        && self.editor.text(cx) == draft.text
+                        && self.blocked(model, Delivery::Now, cx).is_none()
+                }
+            }
+    }
+
+    fn branch_details(&self, open: &Confirmation, exact: bool, cx: &Cx<P>) -> Div {
         let task = &open.task;
         let (Some(candidate), Some(decision)) = (&task.candidate, &task.decision) else {
             return div();
         };
-        let repo = open.repository.as_ref();
-        let destination = repo.map_or_else(
-            || task.plan.repo.clone(),
-            |r| format!("{} · {} · {}", r.name, r.location, r.id),
-        );
         let mut body = column().w_full().gap(px(12.))
             .child(div().text_size(px(17.)).line_height(px(26.))
                 .child(words("Create a new local branch from this sealed change. Your checkout stays as it is. Nothing is pushed.")))
-            .child(note(destination))
+            .child(note(open.destination()))
             .child(mono(&task.branch).w_full().min_w_0().whitespace_normal().font_weight(FontWeight::MEDIUM))
             .child(note(format!("Task {} · r{} · Requested by {}", task.id, task.revision, decision.by)))
             .child(words(&task.text)).child(evidence(task));
         // The decision is about the words above. The identifiers are for whoever compares them.
-        let label = if open.exact {
+        let label = if exact {
             "Hide exact identifiers"
         } else {
             "Show exact identifiers"
@@ -782,13 +946,15 @@ impl<P: Port> WorkingPage<P> {
             label,
             true,
             cx.listener(|p, _, _, cx| {
-                if let Some(Sheet::Confirm(open)) = &mut p.sheet {
-                    open.exact = !open.exact;
+                if let Some(Sheet::Confirm(open)) = &mut p.sheet
+                    && let Review::Branch { exact } = &mut open.review
+                {
+                    *exact = !*exact;
                     cx.notify();
                 }
             }),
         )));
-        let exact = [
+        let identifiers = [
             ("Exact base", &task.plan.base),
             ("Change", &candidate.digest),
             ("Tree", &candidate.tree),
@@ -796,7 +962,7 @@ impl<P: Port> WorkingPage<P> {
             ("Decision", &decision.id),
             ("Subject", &decision.subject),
         ];
-        for (name, value) in exact.into_iter().filter(|_| open.exact) {
+        for (name, value) in identifiers.into_iter().filter(|_| exact) {
             // Keep tokens intact for assistive technology. An explicit width
             // lets GPUI wrap an unbroken digest at grapheme boundaries.
             body = body.child(
@@ -816,50 +982,66 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
+        body
+    }
+
+    pub(super) fn confirmation(&self, open: &Confirmation, model: &Model, cx: &Cx<P>) -> Div {
+        if !self.confirmation_current(open, model, cx) {
+            return note(open.stale_message()).text_color(rgb(RED));
+        }
+        let (mut body, id, label, cancel, description) = match &open.review {
+            Review::Branch { exact } => (
+                self.branch_details(open, *exact, cx),
+                "confirm-local",
+                "Create local branch",
+                "Cancel",
+                format!(
+                    "Create {} from {} on the host.",
+                    open.task.branch, open.task.plan.base
+                ),
+            ),
+            Review::Correction { draft, .. } => (
+                correction_details(open, draft),
+                "send-correction",
+                "Send correction",
+                "Keep editing",
+                format!("Replace the full request for r{}.", open.task.revision),
+            ),
+        };
         let retry = "Release any held keys. Click once, press Return or Space, or activate with a screen reader.";
         if open.retry {
             body = body.child(note(retry).text_color(rgb(RED)));
         }
-        let press = primary(
-            control(
-                "confirm-local",
-                "Create local branch",
-                true,
-                cx.listener(Self::press),
-            ),
-            true,
-        )
-        .aria_description(if open.retry {
-            retry.into()
-        } else {
-            format!(
-                "Create {} from {} on the host.",
-                task.branch, task.plan.base
+        let press = primary(control(id, label, true, cx.listener(Self::press)), true)
+            .debug_selector(move || id.into())
+            .aria_description(if open.retry {
+                retry.into()
+            } else {
+                description
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|p, ev: &MouseDownEvent, w, cx| {
+                    let valid = !ev.first_mouse && ev.click_count == 1 && !ev.modifiers.modified();
+                    p.arm(valid.then_some(Gesture::Mouse), w, cx);
+                }),
             )
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|p, ev: &MouseDownEvent, w, cx| {
-                let valid = !ev.first_mouse && ev.click_count == 1 && !ev.modifiers.modified();
-                p.arm(valid.then_some(Gesture::Mouse), w, cx);
-            }),
-        )
-        .on_key_down(cx.listener(|p, ev: &KeyDownEvent, w, cx| {
-            let gesture = match ev.keystroke.key.as_str() {
-                "enter" => Some(Gesture::Enter),
-                "space" => Some(Gesture::Space),
-                _ => None,
-            };
-            let clean = !ev.is_held && !ev.keystroke.modifiers.modified();
-            p.arm(gesture.filter(|_| clean), w, cx);
-        }));
+            .on_key_down(cx.listener(|p, ev: &KeyDownEvent, w, cx| {
+                let gesture = match ev.keystroke.key.as_str() {
+                    "enter" => Some(Gesture::Enter),
+                    "space" => Some(Gesture::Space),
+                    _ => None,
+                };
+                let clean = !ev.is_held && !ev.keystroke.modifiers.modified();
+                p.arm(gesture.filter(|_| clean), w, cx);
+            }));
         body.child(
             row()
                 .justify_end()
                 .flex_wrap()
                 .child(button(
                     "cancel",
-                    "Cancel",
+                    cancel,
                     true,
                     cx.listener(|p, _, w, cx| p.show(None, w, cx)),
                 ))
@@ -879,7 +1061,11 @@ impl<P: Port> WorkingPage<P> {
         };
         let gesture = open.gesture.take();
         let fresh = match ev {
-            ClickEvent::Mouse(m) => gesture == Some(Gesture::Mouse) && m.up.click_count == 1,
+            ClickEvent::Mouse(m) => {
+                gesture == Some(Gesture::Mouse)
+                    && m.up.button == MouseButton::Left
+                    && m.up.click_count == 1
+            }
             ClickEvent::Keyboard(k) => matches!(
                 (gesture, k.button),
                 (Some(Gesture::Enter), KeyboardButton::Enter)
@@ -902,21 +1088,39 @@ impl<P: Port> WorkingPage<P> {
         let valid = {
             let live = self.port.borrow();
             let model = live.model();
-            open.matches(model, self.current(model)) && self.ready_for_branch(&open.task, model, cx)
+            self.confirmation_current(&open, model, cx)
         };
         self.show(None, w, cx);
-        if valid && let Some(d) = &open.task.decision {
-            self.enqueue(
-                Command::Press {
-                    expect: open.task.binding(),
-                    decision: &d.id,
-                    subject: &d.subject,
-                },
-                Intent::Press,
-                cx,
-            );
-        } else {
-            self.here.message = Some("The change needs another review.".into());
+        if !valid {
+            self.here.message = Some(open.stale_message().into());
+            return;
+        }
+        let expect = open.task.binding();
+        match &open.review {
+            Review::Branch { .. } => {
+                let Some(d) = &open.task.decision else { return };
+                self.enqueue(
+                    Command::Press {
+                        expect,
+                        decision: &d.id,
+                        subject: &d.subject,
+                    },
+                    Intent::Press,
+                    cx,
+                );
+            }
+            Review::Correction { draft, .. } => {
+                let Some(route) = &draft.route else { return };
+                self.enqueue(
+                    Command::Revise {
+                        expect,
+                        route: &route.id,
+                        text: &draft.text,
+                    },
+                    Intent::Submit(draft.clone()),
+                    cx,
+                );
+            }
         }
     }
 }

@@ -56,7 +56,7 @@ impl Editor {
                         } else if page.local_draft.is_some() {
                             page.open_setup(w, cx);
                         } else {
-                            page.submit(Delivery::Now, cx);
+                            page.submit(Delivery::Now, w, cx);
                         }
                     }
                     ComposerEvent::QueueRequested(token)
@@ -65,7 +65,7 @@ impl Editor {
                             && !input.is_composing()
                             && field.focus_handle(cx).is_focused(w) =>
                     {
-                        page.submit(Delivery::After, cx);
+                        page.submit(Delivery::After, w, cx);
                     }
                     ComposerEvent::Rejected(error) => {
                         if search {

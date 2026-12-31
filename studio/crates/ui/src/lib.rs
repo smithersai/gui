@@ -294,6 +294,10 @@ impl Draft {
         }
     }
 
+    fn stopped_turn(&self, task: &Task) -> bool {
+        self.follow_up && task.phase == Phase::Stopped && !self.text.is_empty()
+    }
+
     /// The same words keep the caret where the person left it.
     fn keep_caret(&mut self, old: &Self) {
         if self.text == old.text {
@@ -864,7 +868,13 @@ impl<P: Port> WorkingPage<P> {
                     return None;
                 }
                 // Someone editing the whole instruction stays in that mode across remote edits.
-                Some(Draft::for_mode(task, model, draft.follow_up && !closed))
+                let mut next = Draft::for_mode(task, model, draft.follow_up && !closed);
+                if closed && draft.bound_to(task) {
+                    // A stop can arrive with new terms under the same route ID.
+                    // Changing composer mode is not consent to those terms.
+                    next.route.clone_from(&draft.route);
+                }
+                Some(next)
             })
         };
         if let Some(mut next) = next {
@@ -891,8 +901,10 @@ impl<P: Port> WorkingPage<P> {
             .and_then(|t| t.candidate.as_ref())
             .map(|c| c.diff.as_str());
         let invalid = match &self.sheet {
-            Some(Sheet::Confirm(open)) => !open.matches(model, task),
-            _ => false,
+            Some(Sheet::Confirm(open)) if !self.confirmation_current(open, model, cx) => {
+                Some(open.stale_message())
+            }
+            _ => None,
         };
         // A disconnected or replaced workspace cannot revive a pending voice shortcut.
         if let Some(r) = &mut self.recording
@@ -930,9 +942,9 @@ impl<P: Port> WorkingPage<P> {
         if stop {
             self.interrupt();
         }
-        if invalid {
+        if let Some(message) = invalid {
             self.show(None, window, cx);
-            self.here.message = Some("This decision changed. Review the current change.".into());
+            self.here.message = Some(message.into());
         }
         if let Some(digest) = request {
             self.load_diff(digest);
@@ -1108,7 +1120,7 @@ impl<P: Port> WorkingPage<P> {
         None
     }
 
-    fn submit(&mut self, delivery: Delivery, cx: &mut Cx<P>) {
+    fn submit(&mut self, delivery: Delivery, window: &mut Window, cx: &mut Cx<P>) {
         if self.sheet.is_some() || self.editor.marked(cx) || self.here.queue_edit.is_some() {
             return;
         }
@@ -1163,7 +1175,14 @@ impl<P: Port> WorkingPage<P> {
                     route: &route.id,
                     text: &draft.text,
                 }
+            } else if self
+                .current(self.port.borrow().model())
+                .is_some_and(|t| draft.has_edits(t))
+            {
+                self.review_correction(window, cx);
+                return;
             } else {
+                // Only an unchanged retry can bypass the review sheet.
                 Command::Revise {
                     expect,
                     route: &route.id,
@@ -1291,6 +1310,9 @@ impl<P: Port> WorkingPage<P> {
                 self.finish_queue_edit(&pending.key, text, window, cx);
                 continue;
             }
+            // A queue receipt can arrive after Stop, bypassing the mode
+            // change in follow(). The same revision keeps its reviewed terms.
+            let keep_terms = matches!(&pending.intent, Intent::Queue(sent) if sent.bound_to(task));
             let (Intent::Submit(sent) | Intent::Queue(sent)) = pending.intent else {
                 continue;
             };
@@ -1303,6 +1325,9 @@ impl<P: Port> WorkingPage<P> {
                     ..Draft::default()
                 }
             };
+            if keep_terms {
+                next.route.clone_from(&sent.route);
+            }
             drop(live);
             let current = self.key == pending.key;
             if current && (self.editor.marked(cx) || self.recording.is_some()) {

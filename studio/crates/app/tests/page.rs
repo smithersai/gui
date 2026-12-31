@@ -722,7 +722,45 @@ fn a_changed_requirement_replaces_the_reply_of_the_old_one(cx: &mut TestAppConte
     );
     app.choose("Edit request");
     app.rewrite(&long);
-    app.choose("Update scope");
+    app.choose("Review correction");
+    let controls = app.controls();
+    assert!(
+        controls
+            .iter()
+            .any(|c| c.focused && c.role == "Heading" && c.label == "Review correction")
+    );
+    for text in [REQUEST, long.as_str(), place.base.as_str()] {
+        assert!(
+            controls
+                .iter()
+                .any(|c| c.role == "Label" && c.value == text)
+        );
+    }
+    let page = app.page();
+    let route = app.live.borrow().model().route("builder").unwrap().clone();
+    for text in [
+        "withdraws any active work",
+        "Current request",
+        "Complete replacement",
+        "Orchard",
+        &route.model,
+        &route.effort,
+        &route.account,
+        &route.payer,
+        &route.destination,
+    ] {
+        assert!(page.contains(text), "missing {text} in {page}");
+    }
+    app.press("cmd-enter");
+    app.press("escape");
+    assert_eq!(app.text(), long);
+    assert_eq!(app.runs(), [(1, false)]);
+    app.press("cmd-enter");
+    app.reach("Send correction");
+    app.press("cmd-enter");
+    assert!(app.page().contains("Send correction"));
+    assert_eq!((app.task().unwrap().revision, place.prompts()), (1, 1));
+    app.choose("Send correction");
     app.until("the host records the correction", |live| {
         live.model().tasks()[0].revision == 2
     });
@@ -1475,7 +1513,16 @@ fn an_earlier_request_is_read_only_and_survives_a_new_window(cx: &mut TestAppCon
     app.arrive(Phase::Review);
     app.choose("Edit request");
     app.rewrite(second);
-    app.choose("Update scope");
+    app.choose("Review correction");
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.role == "Label" && c.value == first)
+    );
+    app.choose("Keep editing");
+    assert_eq!(app.text(), second);
+    app.choose("Review correction");
+    app.choose("Send correction");
     app.until("the host accepts revision two", |live| {
         live.model().tasks()[0].revision == 2
     });

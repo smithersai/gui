@@ -16,6 +16,38 @@ struct Target {
     ticket: String,
 }
 
+/// A held ticket can be copied into the original instruction, never into
+/// another local edit. Keep both the selected terms and the live catalog
+/// entry so a refresh cannot retarget a pending click.
+#[derive(PartialEq, Eq)]
+struct HeldDraft {
+    epoch: String,
+    expect: Subject,
+    rev: u64,
+    plan: Plan,
+    queued: Queued,
+    selected: Option<Route>,
+    live: Option<Route>,
+    token: editor::Token,
+}
+
+impl HeldDraft {
+    fn button_id(&self) -> ElementId {
+        let mut id = DefaultHasher::new();
+        (
+            &self.epoch,
+            &self.expect.task,
+            self.expect.revision,
+            self.rev,
+            &self.queued.id,
+            self.selected.as_ref().map(|r| model_row_id(0, r)),
+            self.live.as_ref().map(|r| model_row_id(0, r)),
+        )
+            .hash(&mut id);
+        ("use-held", id.finish()).into()
+    }
+}
+
 impl Target {
     fn new(model: &Model, task: &Task, queued: &Queued) -> Option<Self> {
         let route = model.route(&task.plan.route.id)?;
@@ -147,6 +179,59 @@ fn held_reason(task: &Task) -> &'static str {
 }
 
 impl<P: Port> WorkingPage<P> {
+    fn held_draft(&self, model: &Model, cx: &App) -> Option<HeldDraft> {
+        let task = self.current(model)?;
+        let queued = task.queued.as_ref()?;
+        let draft = &self.here.draft;
+        if !queued.held
+            || task.phase != Phase::Stopped
+            || !model.is_live()
+            || !model.supports_queue()
+            || !self.can_switch_composer(cx)
+            || self.files.is_some()
+            || self.search.marked(cx)
+            || !draft.bound_to(task)
+            || draft.follow_up
+            || draft.has_edits(task)
+            || self.editor.text(cx) != task.text
+        {
+            return None;
+        }
+        Some(HeldDraft {
+            epoch: model.resume()?.epoch.clone(),
+            expect: task.binding(),
+            rev: task.rev,
+            plan: task.plan.clone(),
+            queued: queued.clone(),
+            selected: draft.route.clone(),
+            live: draft
+                .route
+                .as_ref()
+                .and_then(|r| model.route(&r.id))
+                .cloned(),
+            token: self.editor.token(cx),
+        })
+    }
+
+    fn use_held(&mut self, target: &HeldDraft, w: &mut Window, cx: &mut Cx<P>) {
+        if !w.is_visible()
+            || self.held_draft(self.port.borrow().model(), cx).as_ref() != Some(target)
+        {
+            cx.notify();
+            return;
+        }
+        // Append in one undo step. The original ticket still blocks sending
+        // until the person explicitly removes it.
+        let addition = [FOLLOW_UP_SEPARATOR, &target.queued.text].concat();
+        if self.editor.append_paragraph(&addition, w, cx) {
+            self.interrupt();
+            self.here.message = None;
+            self.changed(cx);
+            self.editor.focus(w, cx);
+            reveal_focus(w, cx);
+        }
+    }
+
     fn edit_queued(&mut self, target: &Target, w: &mut Window, cx: &mut Cx<P>) {
         if self.key.as_ref() != Some(&target.expect.task)
             || self.here.queue_edit.is_some()
@@ -414,12 +499,12 @@ impl<P: Port> WorkingPage<P> {
             "after-this",
             "After this",
             blocked.is_none(),
-            cx.listener(move |p, _, _, cx| {
+            cx.listener(move |p, _, w, cx| {
                 if p.key.as_ref() == Some(&expected.task)
                     && p.here.draft.revision == Some(expected.revision)
                     && p.editor.token(cx) == token
                 {
-                    p.submit(Delivery::After, cx);
+                    p.submit(Delivery::After, w, cx);
                 }
             }),
         )
@@ -478,6 +563,23 @@ impl<P: Port> WorkingPage<P> {
             let ticket = queued.id.clone();
             let expected = task.binding();
             let copied = ticket.clone();
+            if let Some(target) = self.held_draft(model, cx) {
+                let hint =
+                    "Add the held follow-up to the full request without sending or removing it.";
+                line = line.child(
+                    button(
+                        target.button_id(),
+                        "Use in draft",
+                        true,
+                        cx.listener(move |p, _, w, cx| p.use_held(&target, w, cx)),
+                    )
+                    .debug_selector(|| "use-held".into())
+                    .aria_description(hint)
+                    .tooltip(tip(hint))
+                    .px(px(5.))
+                    .flex_none(),
+                );
+            }
             if let Some(target) = Target::new(model, task, queued) {
                 line = line.child(
                     button(
@@ -553,10 +655,20 @@ impl<P: Port> WorkingPage<P> {
             .flex_none()
             .child(line)
             .when(queued.held, |s| {
-                let recovery = if model.supports_queue() && self.here.queue_edit.is_none() {
-                    " Copy before removing to keep the text."
-                } else {
+                let draft = &self.here.draft;
+                let staged = !draft.follow_up
+                    && draft.bound_to(task)
+                    && draft.text.strip_prefix(&task.text)
+                        .and_then(|tail| tail.strip_prefix(FOLLOW_UP_SEPARATOR))
+                        == Some(queued.text.as_str());
+                let recovery = if !model.supports_queue() || self.here.queue_edit.is_some() {
                     ""
+                } else if staged {
+                    " In your unsent draft. Choose Remove to clear the held copy, then review the request."
+                } else if task.phase == Phase::Stopped && !draft.follow_up && !draft.has_edits(task) {
+                    " The held message stays until you choose Remove."
+                } else {
+                    " Copy before removing to keep the text."
                 };
                 s.child(
                     note(format!(
