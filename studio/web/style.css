@@ -831,6 +831,8 @@ dialog:has(.request-scroll) { scrollbar-gutter: stable }
 .drawer .sheet-head { padding-top: max(12px, env(safe-area-inset-top)) }
 @media (max-width: 1023px) {
   .workspace { grid-template-columns: minmax(0, 1fr) }
+  /* Keep the rail out of the grid without dropping focus before syncRail runs. */
+  .workspace > .rail { position: fixed; clip-path: inset(50%) }
   .top { padding-inline: 12px }
   .top .brand { width: auto; padding: 0; margin: 0 8px 0 0; border: 0; background: transparent }
   .top .brand span { display: none }
