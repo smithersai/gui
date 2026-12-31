@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Entity, TestAppContext, VisualTestContext, size};
+use gpui::{Entity, TestAppContext, VisualTestContext, WindowVisibility, size};
 use std::cell::Cell;
 use std::task::{Poll, Waker};
 use studio_wire::{HostFrame, Json, Proto, Row};
@@ -12,10 +12,15 @@ const WITHOUT_FOLLOW_UP: &[&str] = &["task.layout", "task.queue"];
 const WITH_FOLLOW_UP: &[&str] = &["task.layout", "task.queue", "task.followup"];
 
 fn catalog(door: Door, payer: &str) -> Model {
-    catalog_with(door, payer, &["task.layout"])
+    catalog_with(door, payer, &["task.layout"], None)
 }
 
-fn catalog_with(door: Door, payer: &str, capabilities: &[&str]) -> Model {
+fn catalog_with(
+    door: Door,
+    payer: &str,
+    capabilities: &[&str],
+    model_issue: Option<&str>,
+) -> Model {
     let row = |table: &str, id: &str, fields: &[(&str, Json)]| Row {
         table: table.into(),
         id: id.into(),
@@ -52,8 +57,8 @@ fn catalog_with(door: Door, payer: &str, capabilities: &[&str]) -> Model {
             ("payer", payer.into()),
             ("destination", "US".into()),
             ("role", "build".into()),
-            ("ready", true.into()),
-            ("reason", Json::Null),
+            ("ready", model_issue.is_none().into()),
+            ("reason", model_issue.map_or(Json::Null, Json::from)),
         ],
     );
     let mut live = Model::default();
@@ -86,25 +91,26 @@ fn with_task(revision: u64, route: &str, applied: bool) -> Model {
 }
 
 fn task_with_text(id: &str, revision: u64, route: &str, applied: bool, text: &str) -> Model {
-    task_on(WITHOUT_FOLLOW_UP, id, revision, route, applied, text)
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, None);
+    task_on(live, id, revision, route, applied, text)
 }
 
 /// Task t1 after the host accepted each message as its own revision.
 fn followed_up(capabilities: &[&str], messages: &[&str]) -> Model {
     let revision = messages.len() as u64;
     let text = messages.join(FOLLOW_UP_SEPARATOR);
-    task_on(capabilities, "t1", revision, "builder", false, &text)
+    let live = catalog_with(Door::Person, "Personal", capabilities, None);
+    task_on(live, "t1", revision, "builder", false, &text)
 }
 
 fn task_on(
-    capabilities: &[&str],
+    mut live: Model,
     id: &str,
     revision: u64,
     route: &str,
     applied: bool,
     text: &str,
 ) -> Model {
-    let mut live = catalog_with(Door::Person, "Personal", capabilities);
     let example = include_str!("../../../protocol/TASKS.md")
         .split_once("```row\n")
         .unwrap()
@@ -415,6 +421,14 @@ fn focused() -> Target {
 /// The Refresh button is always there. Only longer text can tell a person to use it.
 fn says_refresh(shown: &str) -> bool {
     shown.matches("Refresh").count() > shown.matches("\"Refresh\"").count()
+}
+
+#[track_caller]
+fn awaiting_foreground(cx: &mut VisualTestContext) {
+    let waiting = tree(cx);
+    assert!(waiting.contains("Bring Studio forward"));
+    assert!(!waiting.contains("Access active") && !waiting.contains("Access off"));
+    assert!(!waiting.contains("for 1 hour") && !waiting.contains("Open ChatGPT"));
 }
 
 /// Allowing access inspects nothing, so it says nothing about the host's age.
@@ -846,6 +860,51 @@ fn checks_only_change_on_inspection_and_end_with_the_grant(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn an_unready_task_model_points_to_models_without_offering_access(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let live = catalog_with(Door::Person, "Personal", WITHOUT_FOLLOW_UP, Some("Offline"));
+    let task = task_on(live, "t1", 2, "builder", false, "Fix the search box");
+    f.select_task(cx, "t1", task);
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    let shown = tree(cx);
+    assert!(shown.contains("Access off") && shown.contains("Open Models"));
+    assert!(!shown.contains("for 1 hour") && !shown.contains("Open ChatGPT"));
+    f.calls(&[Request::Status]);
+}
+
+#[gpui::test]
+fn a_hidden_voice_sheet_checks_once_when_studio_is_active_and_visible(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    cx.deactivate_window();
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    f.show_task_voice(cx);
+    f.publish(cx, with_task(2, "builder", false));
+
+    // Activation can arrive before the window is visible.
+    cx.update(|w, _| w.activate_window());
+    awaiting_foreground(cx);
+    f.calls(&[]);
+
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    let offered = f.names_task(cx, "Fix the search box", 2);
+    assert!(offered.contains("Access off") && offered.contains("Allow this task for 1 hour"));
+    assert!(!offered.contains("Open ChatGPT"));
+    f.calls(&[Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[gpui::test]
+fn dismissing_a_hidden_voice_sheet_cancels_the_check(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    f.show_task_voice(cx);
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    cx.run_until_parked();
+    f.calls(&[]);
+}
+
+#[gpui::test]
 fn reopening_inspects_again_and_older_hosts_never_imply_no_check(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, Door::Person);
     f.port.borrow_mut().desktop_available = false;
@@ -1021,6 +1080,29 @@ fn reopening_during_a_read_waits_for_a_fresh_inspection(cx: &mut TestAppContext)
     let reopened = tree(cx);
     assert!(reopened.contains("No status check") && !reopened.contains("handled a status check"));
     f.calls(&[Request::Status, Request::Status, Request::Status]);
+}
+
+#[gpui::test]
+fn a_reopened_voice_sheet_waits_for_activation_when_the_old_read_finishes(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(focused()));
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    let hold = f.hold_return(cx);
+    cx.deactivate_window();
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    f.port.borrow().active.take();
+    hold.release();
+    awaiting_foreground(cx);
+    f.calls(&[Request::Status, Request::Status]);
+
+    cx.update(|w, _| w.activate_window());
+    assert!(tree(cx).contains("Access off"));
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
 }
 
 #[gpui::test]
