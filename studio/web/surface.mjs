@@ -1810,20 +1810,51 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       }, null)
       return
     }
-    const revision = task.revision
-    const version = state.version
-    const dialog = openSheet(`Replace request r${revision}?`)
+    const { revision, plan } = task
+    const { version } = state
+    const repo = repos.get(state.repo)
+    const route = routes.get(state.route)
+    const repoStamp = choiceOf(repo)
+    const routeStamp = choiceOf(route)
+    const hints = new Map()
+    const sizes = new ResizeObserver(entries => {
+      for (const { target } of entries) {
+        const overflow = target.scrollHeight > target.clientHeight
+        hints.get(target).hidden = !overflow
+        target.tabIndex = overflow ? 0 : -1
+      }
+    })
+    const dialog = openSheet(`Replace request r${revision}?`, () => sizes.disconnect())
+    dialog.dialog.classList.add("correction-review")
     dialog.body.append(
-      node("h3", "", "Current request"), node("div", "prose", task.text),
-      node("h3", "", "Complete replacement"), node("div", "prose", state.draft.text),
-      node("p", "", "This withdraws the current work and any open branch decision. A new worker receives the complete replacement."),
-      node("div", "meta", `${task.plan.repo} · ${routeLabel(routes.get(state.route))}`),
-      node("div", "meta", destination(routes.get(state.route)))
+      node("p", "", task.phase === "stopped" ?
+        `A new worker starts r${revision + 1} with the full replacement.` :
+        "This withdraws any active work and closes any open branch decision. A new worker gets the full replacement."),
+      facts([
+        ["Repository", `${repo.name} (${repo.id}) · ${repo.where}`],
+        ["Worker", routeLabel(route)],
+        ["Account", `${route.provider} · ${route.account}`],
+        ["Paid by", route.payer],
+        ["Destination", route.destination]
+      ])
     )
+    for (const [label, text] of [["Current request", task.text], ["Complete replacement", state.draft.text]]) {
+      const hint = node("span", "meta end", "Scroll to read")
+      hint.hidden = true
+      const wording = node("div", "prose", text)
+      wording.setAttribute("role", "region")
+      wording.setAttribute("aria-label", label)
+      const heading = node("div", "row", node("h3", "", label), hint)
+      dialog.body.append(node("div", "stack", heading, wording))
+      hints.set(wording, hint)
+      sizes.observe(wording)
+    }
     const confirm = button("Send correction", () => {
       dialog.close()
       const latest = tasks.get(state.id)
-      if (current !== state || version !== state.version || latest?.revision !== revision || obstacle()) {
+      if (current !== state || version !== state.version || latest?.revision !== revision ||
+          latest.plan.repo !== repo.id || latest.plan.base !== plan.base ||
+          choiceOf(repos.get(state.repo)) !== repoStamp || choiceOf(routes.get(state.route)) !== routeStamp || obstacle()) {
         state.error = "The request or destination changed. Review it again."
         draw()
         return

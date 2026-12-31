@@ -815,6 +815,21 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-actions { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line) }
 .sheet-body input { width: 100% }
 .sheet-body .prose { max-height: 28dvh; overflow: auto; padding: 12px; background: var(--wash); border-radius: 6px }
+/* Keep the destination and both requests ahead of the action, even on a short screen. */
+.correction-review { width: 580px; max-width: calc(100% - 24px); max-height: calc(100dvh - 24px) }
+.correction-review .sheet-head { padding-block: 6px }
+.correction-review .sheet-body { grid-template-columns: minmax(0, 1fr); padding-block: 12px; gap: 12px }
+.correction-review .facts { grid-template-columns: max-content minmax(0, 1fr); gap: 2px 8px }
+.correction-review .facts dd { margin: 0; font-family: inherit }
+.correction-review .stack { gap: 4px }
+.correction-review .prose { max-height: max(9lh, 22dvh); padding: 8px 10px; overflow-wrap: anywhere }
+.correction-review .sheet-actions { position: static; padding-block: 8px }
+@media (max-height: 640px) {
+  .correction-review .sheet-body { padding-block: 8px; gap: 8px }
+  .correction-review .facts { row-gap: 0; line-height: 1.4 }
+  .correction-review h3 { font-size: 14px }
+  .correction-review .prose { padding-block: 6px; font-size: 14px; line-height: 1.4 }
+}
 dialog:has(.request-scroll) { scrollbar-gutter: stable }
 .sheet-body:has(> .request-scroll) {
   grid-template-columns: minmax(0, 1fr);
