@@ -19,6 +19,12 @@ fn layout(version: u64, blocks: &str, previous: Option<&str>, suggestion: Option
 }
 
 fn host(task: Row, view: Option<Row>) -> Model {
+    let mut rows = vec![task, built_in_pair("b")];
+    rows.extend(view);
+    with_layout(rows)
+}
+
+fn with_layout(rows: Vec<Row>) -> Model {
     let hello = HostFrame::Welcome {
         proto: Proto,
         door: Door::Person,
@@ -28,8 +34,6 @@ fn host(task: Row, view: Option<Row>) -> Model {
             state: CapabilityState::Proven,
         }],
     };
-    let mut rows = vec![task, built_in_pair("b")];
-    rows.extend(view);
     projection(hello, rows)
 }
 
@@ -73,6 +77,175 @@ fn accepted(ticket: u64) -> Event<u64> {
         ticket,
         task: "a".into(),
     }
+}
+
+fn ask_attention(f: &Fixture, cx: &mut VisualTestContext) {
+    f.page.update_in(cx, |p, w, cx| {
+        p.voice_intent(
+            studio_model::spoken::Intent::Attention,
+            "Smithers, what needs me?".into(),
+            p.editor.token(cx),
+            w,
+            cx,
+        );
+    });
+}
+
+fn queued(id: &str, held: bool) -> Row {
+    let mut row = task(id, if held { "stopped" } else { "working" });
+    let mut queued = Json::Null;
+    queued["id"] = "q1".into();
+    queued["text"] = "Private follow-up".into();
+    queued["held"] = held.into();
+    row.row.insert("queued".into(), queued);
+    row
+}
+
+#[gpui::test]
+fn layout_only_updates_reach_work_and_attention_while_editing_elsewhere(cx: &mut TestAppContext) {
+    let model = with_layout(vec![queued("a", false), task("b", "stopped")]);
+    let (f, cx) = Fixture::mount(cx, model);
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    let draft = f.page.update_in(cx, |p, w, cx| {
+        p.go(Some("b".into()), w, cx);
+        assert!(p.editor.append(&p.editor.token(cx), " Unsent edit", w, cx));
+        p.changed(cx);
+        p.here.draft.clone()
+    });
+    ask_attention(&f, cx);
+    assert!(accessible(cx).contains("Nothing needs your attention."));
+
+    let change = |cx: &mut VisualTestContext, rev, suggestion| {
+        let row = layout(rev, "request", None, suggestion);
+        f.port
+            .borrow_mut()
+            .model
+            .apply(HostFrame::Delta {
+                epoch: "e1".into(),
+                from: format!("c{rev}"),
+                to: format!("c{}", rev + 1),
+                changes: vec![studio_wire::Change {
+                    table: row.table,
+                    id: row.id,
+                    rev,
+                    row: Some(row.row),
+                }],
+            })
+            .unwrap();
+        f.event(cx, Event::Updated);
+    };
+    change(cx, 1, Some("branch,runs"));
+    let tree: Json = accessible(cx).parse().unwrap();
+    assert_eq!(aria(&tree, "needs")["label"], "Needs you · 1");
+    for id in ["task-a", "voice-answer"] {
+        let label = aria(&tree, id)["label"].as_str().unwrap();
+        assert!(
+            label.contains("Working · Queued · View suggestion"),
+            "{label}"
+        );
+    }
+    assert!(
+        !aria(&tree, "task-b")["label"]
+            .as_str()
+            .unwrap()
+            .contains("suggestion")
+    );
+    let cue = cx.debug_bounds("view-suggestion").unwrap();
+    let row = cx.debug_bounds("task-a").unwrap();
+    assert!(cue.left() > row.left() && cue.right() <= row.right());
+    f.page.update_in(cx, |p, w, cx| {
+        assert!(p.editor.focused(w, cx) && !p.needs_you);
+        assert_eq!(p.key.as_deref(), Some("b"));
+        assert!(p.here.draft == draft);
+    });
+    click(cx, "needs");
+    assert!(cx.debug_bounds("task-a").is_some());
+    assert!(cx.debug_bounds("task-b").is_none());
+    assert!(f.port.borrow().actions.is_empty());
+
+    // Only an explicit overview request may speak. The branch, prompt, queue
+    // and suggested blocks never reach playback, even in the Work sheet.
+    f.page
+        .update_in(cx, |p, w, cx| p.show(Some(Sheet::Work), w, cx));
+    cx.run_until_parked();
+    press(cx, "shift-f8");
+    let read = Action::Read(
+        f.playing(cx).unwrap(),
+        "One task needs your attention. One task is in progress.".into(),
+    );
+    change(cx, 2, None);
+    assert_eq!(f.port.borrow().actions, [read, Action::Silence]);
+    assert!(cx.debug_bounds("task-a").is_none());
+    f.page.update_in(cx, |p, w, cx| {
+        p.show(None, w, cx);
+        assert!(p.needs_you && p.waiting == 0);
+        assert_eq!(p.key.as_deref(), Some("b"));
+        assert!(p.here.draft == draft && p.editor.text(cx) == draft.text);
+    });
+    let tree = accessible(cx);
+    assert!(tree.contains("Nothing needs your attention.") && !tree.contains("View suggestion"));
+}
+
+#[gpui::test]
+fn suggestions_never_hide_decisions_failures_or_held_follow_ups(cx: &mut TestAppContext) {
+    let mut held_view = layout(1, "", None, Some("branch"));
+    held_view.id = "d".into();
+    held_view.row.insert("id".into(), "d".into());
+    let model = with_layout(vec![
+        task("a", "working"),
+        task("b", "deciding"),
+        task("c", "failed"),
+        queued("d", true),
+        layout(1, "", None, Some("activity")),
+        held_view,
+    ]);
+    assert_eq!(
+        Summary::read(&model, None).words(),
+        "4 tasks need your attention. One task is in progress."
+    );
+    let (f, cx) = Fixture::mount(cx, model);
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    ask_attention(&f, cx);
+    let tree: Json = accessible(cx).parse().unwrap();
+    assert_eq!(aria(&tree, "needs")["label"], "Needs you · 4");
+    let answer = aria(&tree, "voice-answer")["label"].as_str().unwrap();
+    assert!(answer.contains("Decision needed") && answer.contains("Work failed"));
+    assert!(answer.contains("Stopped · Held · View suggestion"));
+    assert!(answer.ends_with("1 more in Needs you.") && !answer.contains("Working"));
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn retained_layouts_need_a_live_supported_host_to_offer_a_suggestion(cx: &mut TestAppContext) {
+    let rows = || vec![task("a", "working"), layout(1, "", None, Some("branch"))];
+    let (f, cx) = Fixture::mount(cx, with_layout(rows()));
+    cx.simulate_resize(gpui::size(px(1110.), px(930.)));
+    ask_attention(&f, cx);
+    assert!(accessible(cx).contains("View suggestion"));
+    let check_hidden = |cx: &mut VisualTestContext| {
+        f.event(cx, Event::Updated);
+        assert!(f.port.borrow().model.layout("a").is_some());
+        let tree = accessible(cx);
+        assert!(!tree.contains("View suggestion") && tree.contains("Needs you · 0"));
+        assert!(cx.debug_bounds("view-suggestion").is_none());
+    };
+    f.port
+        .borrow_mut()
+        .model
+        .apply(HostFrame::Resync {
+            reason: "gap".into(),
+        })
+        .unwrap();
+    check_hidden(cx);
+    f.port.borrow_mut().model.disconnect();
+    check_hidden(cx);
+    f.port.borrow_mut().model = live(rows());
+    check_hidden(cx);
+    assert_eq!(
+        Summary::read(&f.port.borrow().model, None).words(),
+        "No tasks need your attention. One task is in progress."
+    );
+    assert!(f.port.borrow().actions.is_empty());
 }
 
 #[gpui::test]
@@ -490,21 +663,23 @@ fn says(tree: &Json, text: &str) -> bool {
     nodes.values().any(|node| node["aria"]["value"] == text)
 }
 
+#[track_caller]
+fn aria<'a>(tree: &'a Json, id: &'static str) -> &'a Json {
+    let id = format!("{:?}", gpui::ElementId::from(id));
+    let mut nodes = tree["nodes"].as_object().unwrap().values();
+    let node = nodes.find(|node| node["element_id"] == id);
+    &node.unwrap_or_else(|| panic!("missing {id}"))["aria"]
+}
+
 /// Reads the two elements by id. Work already has the right title, so a search
 /// of the whole page would pass with the wrong request beside the revision.
 #[track_caller]
 fn names_request(cx: &mut VisualTestContext, title: &str, revision: u64) -> Json {
     let tree: Json = accessible(cx).parse().unwrap();
-    let aria = |id: &'static str| {
-        let id = format!("{:?}", gpui::ElementId::from(id));
-        let mut nodes = tree["nodes"].as_object().unwrap().values();
-        let node = nodes.find(|node| node["element_id"] == id);
-        &node.unwrap_or_else(|| panic!("missing {id}"))["aria"]
-    };
-    let work = aria("task-a")["label"].as_str().unwrap();
+    let work = aria(&tree, "task-a")["label"].as_str().unwrap();
     assert!(work.starts_with(&format!("{title}, ")), "{work}");
     assert!(says(&tree, &format!("r{revision}")));
-    assert_eq!(aria("reader-request")["value"], title);
+    assert_eq!(aria(&tree, "reader-request")["value"], title);
     tree
 }
 

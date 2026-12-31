@@ -2,7 +2,9 @@
 //! builder or worker route. It only uses the same readers as the visible controls.
 
 use super::*;
-use crate::controls::{DIM, INK, WASH, button, phase, row, small, waits};
+use crate::controls::{
+    Attention, DIM, INK, VIEW_SUGGESTION, WASH, button, phase, queue_suffix, row, small, waits,
+};
 use gpui::{Div, Role as Aria, px, rgb};
 use studio_model::{Status, spoken::Intent as Voice};
 
@@ -196,18 +198,30 @@ impl<P: Port> WorkingPage<P> {
 // Keep a spoken question from switching the task or changing the sidebar filter.
 // Branch labels are display-only. They must never reach the status reader.
 fn attention(model: &Model) -> String {
-    let mut waiting = model.tasks().iter().filter(|t| waits(t));
+    let attention = Attention::new(model);
+    // Optional suggestions must not displace decisions from the three visible rows.
+    let tasks = model.tasks();
+    let required = tasks
+        .iter()
+        .filter(|t| waits(t))
+        .map(|t| (t, attention.suggested(t)));
+    let optional = tasks
+        .iter()
+        .filter(|t| !waits(t) && attention.suggested(t))
+        .map(|t| (t, true));
+    let mut waiting = required.chain(optional);
     let mut text = String::new();
-    for task in waiting.by_ref().take(3) {
+    for (task, suggested) in waiting.by_ref().take(3) {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&format!(
-            "{} · {} · r{}",
-            phase(task),
-            task.branch,
-            task.revision
-        ));
+        text.push_str(phase(task));
+        text.push_str(queue_suffix(task));
+        if suggested {
+            text.push_str(" · ");
+            text.push_str(VIEW_SUGGESTION);
+        }
+        text.push_str(&format!(" · {} · r{}", task.branch, task.revision));
     }
     match waiting.count() {
         0 if text.is_empty() => "Nothing needs your attention.".into(),

@@ -31,6 +31,8 @@ const executable = route => route.role === "build" || route.role === "ui"
 const keyFor = id => id == null ? "new" : `task/${id}`
 const turnKey = id => `followup/${id}`
 const suggestionTitle = item => item.queueEdit ? "Unsaved queue edit" : "Transcript to review"
+const viewSuggestion = "View suggestion"
+const liveLayouts = view => view?.status === "online" ? view.layouts : undefined
 const dirty = state => state?.editing && (!state.followup || Boolean(state.draft.text))
 const canFollow = task => task && !incompleteScope(task) && !task.stopRequested && !task.decision &&
   !(task.candidate && task.applied?.candidate === task.candidate.digest) &&
@@ -381,7 +383,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     announce,
     layoutReady(id, revision, version) {
       return !signal.aborted && !document.hidden && !app && !source && !capture && !composing &&
-        !root.querySelector("dialog[open]") && view.status === "online" && view.layouts !== undefined &&
+        !root.querySelector("dialog[open]") && liveLayouts(view) !== undefined &&
         current.id === id && tasks.get(id)?.revision === revision && (layouts.get(id)?.rev ?? 0) === version
     },
     returnToRequest(entry) {
@@ -887,8 +889,10 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
           dirty(state) ? `Unsent${state.followup ? " follow-up" : ""} · r${state.draft.revision}` :
           task.phase === "stopping" ? phaseName(task) : taskProblem(task)?.what ?? phaseName(task)
         const queued = task.queued?.held ? "Follow-up held · " : task.queued ? "Queued · " : ""
-        const subtitle = (duplicate ? `${task.id.slice(0, 8)} · ` : "") + queued + detail
-        item.lastChild.classList.toggle("clip", !duplicate)
+        const proposed = layouts.get(task.id)?.suggestion
+        const subtitle = (duplicate ? `${task.id.slice(0, 8)} · ` : "") + queued + detail +
+          (proposed ? ` · ${viewSuggestion}` : "")
+        item.lastChild.classList.toggle("clip", !duplicate && !proposed)
         put(item.lastChild, subtitle)
         item.title = `${name} · ${subtitle}`
         item.dataset.phase = task.phase
@@ -972,7 +976,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
 
   function syncMyView() {
     const task = tasks.get(current.id)
-    const enabled = task && view.status === "online" && view.layouts !== undefined
+    const enabled = task && liveLayouts(view) !== undefined
     if (!enabled && review.personal.opened && review.focused && !app) review.focusPanel("", false)
     review.personal.update(task, layouts.get(current.id), enabled ? current.layout : null, Boolean(capture))
   }
@@ -2033,7 +2037,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   }
 
   function requiresAttention(task, state) {
-    return needsAttention(task) || dirty(state) || state?.suggestions.length
+    return needsAttention(task) || dirty(state) || state?.suggestions.length || Boolean(layouts.get(task.id)?.suggestion)
   }
 
   function spokenSummary(recap = false) {
@@ -2235,18 +2239,23 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function attentionAnswer() {
     if (view.status !== "online") return [spoken.spokenStatus({ kind: view.status })]
     const lines = []
+    const suggestions = []
     let count = 0
     for (const task of view.tasks) {
       const state = sessions.get(keyFor(task.id))
       if (!requiresAttention(task, state)) continue
       count++
-      if (count > 3) continue
+      if (lines.length === 3) continue
       const why = task.decision ? `Branch decision ${task.decision.id}` :
         task.queued?.held ? "Follow-up held" :
         state?.suggestions.length ? suggestionTitle(state.suggestions[0]) :
-        dirty(state) && !needsAttention(task) ? state.followup ? "Unsent follow-up" : "Unsent correction" : phaseName(task)
-      lines.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why}`)
+        needsAttention(task) ? phaseName(task) :
+        dirty(state) ? state.followup ? "Unsent follow-up" : "Unsent correction" : null
+      // A view suggestion alone never displaces a decision, problem or draft.
+      const group = why ? lines : suggestions
+      if (group.length < 3) group.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why || viewSuggestion}`)
     }
+    lines.push(...suggestions.slice(0, 3 - lines.length))
     if (count > lines.length) lines.push(`See ${count - lines.length} more in Needs you.`)
     return [count === 0 ? "No tasks need you." : count === 1 ? "1 task needs you." : `${count} tasks need you.`,
       lines.join("\n")]
@@ -2619,20 +2628,22 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const previous = view
     const previousTask = tasks.get(current?.id)
     view = nextView
+    const layoutsChanged = liveLayouts(previous) !== liveLayouts(view)
+    const workChanged = previous?.tasks !== view.tasks || layoutsChanged
     if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
-    if (previous?.layouts !== view.layouts) layouts = new Map(view.layouts?.map(row => [row.id, row]))
+    if (layoutsChanged) layouts = new Map(liveLayouts(view)?.map(row => [row.id, row]))
     if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)
     resumeTask()
     if (speaker?.active && (micBusy() || previous?.status !== view.status ||
-        (current.id == null ? previous?.tasks !== view.tasks : previousTask?.rev !== tasks.get(current.id)?.rev)))
+        (current.id == null ? workChanged : previousTask?.rev !== tasks.get(current.id)?.rev)))
       speaker.stop()
     if (view.status === "online" && previous?.status !== "online") {
       // The visible editor waits for composition or dictation to finish in draw().
       for (const state of sessions.values()) if (state !== current) restoreDraft(state)
     }
-    if (reply && (previous?.status !== view.status || previous?.tasks !== view.tasks)) {
+    if (reply && (previous?.status !== view.status || workChanged)) {
       if (reply.intent === "status") put(answer, spoken.spokenStatus(spokenSummary()))
       // Retire a stale answer, never replace it with counts from a new patch.
       if (reply.intent === "recap" && (previous?.status !== view.status || voiceSubject(reply.state) !== reply.subject)) {
@@ -2660,7 +2671,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (composing) return
     settle()
     draw()
-    if (previous?.tasks !== view.tasks || previous?.repos !== view.repos ||
+    if (workChanged || previous?.repos !== view.repos ||
         (!view.tasks.length && previous?.status !== view.status)) scheduleList()
     if (first) {
       first = false

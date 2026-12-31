@@ -511,7 +511,7 @@ impl<P: Port> WorkingPage<P> {
         })
         .detach();
         cx.on_release(|page, _| page.interrupt()).detach();
-        let page = Self {
+        let mut page = Self {
             port,
             local_draft: None,
             here,
@@ -548,6 +548,7 @@ impl<P: Port> WorkingPage<P> {
             whole: false,
             earlier_turns: false,
         };
+        page.filter(cx);
         page.load_editor(window, cx);
         page.editor.focus(window, cx);
         page
