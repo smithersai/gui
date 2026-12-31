@@ -144,6 +144,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   let listFrame = 0
   let pageSize = 60
   let filter = false
+  let attentionCount = 0
   let lastRepoRows
   let lastRouteRows
   let lastTitle
@@ -787,6 +788,18 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     navigate(from.pop(), false)
   }
 
+  function syncAttention() {
+    const label = `Needs you · ${attentionCount}`
+    put(attention.lastChild, label)
+    if (rail.hidden && attentionCount) {
+      workButton.setAttribute("aria-description", label)
+      workButton.title = `Show work · ${label}`
+    } else {
+      workButton.removeAttribute("aria-description")
+      workButton.title = rail.hidden ? "Show work" : "Hide work"
+    }
+  }
+
   function syncRail() {
     // Capture focus before hiding either side of the responsive navigation.
     const focused = document.activeElement
@@ -794,7 +807,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     workspace.classList.toggle("alone", !inline)
     rail.hidden = !drawer && !inline
     workButton.setAttribute("aria-expanded", String(!rail.hidden))
-    workButton.title = rail.hidden ? "Show work" : "Hide work"
+    syncAttention()
     attention.hidden = !view.tasks.length
     if (signal.aborted) return
     if (rail.hidden && rail.contains(focused)) workButton.focus({ preventScroll: true })
@@ -857,7 +870,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (!groups.has(task.plan.repo)) groups.set(task.plan.repo, [])
       groups.get(task.plan.repo).push(task)
     }
-    put(attention.lastChild, `Needs you · ${count}`)
+    attentionCount = count
+    syncAttention()
     attention.setAttribute("aria-pressed", String(filter))
     const existing = new Map(Array.from(taskList.children, el => [el.dataset.key, el]))
     const rows = []
