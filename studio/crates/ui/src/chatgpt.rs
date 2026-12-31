@@ -117,6 +117,7 @@ pub(super) struct Panel {
     grant_route: Option<Route>,
     grant_inspected: bool,
     inspection: Option<Inspection>,
+    access_sequence: u64,
     copied: bool,
     opening: Option<gpui::Task<()>>,
     open_failed: bool,
@@ -143,14 +144,10 @@ impl Panel {
         };
     }
 
-    pub(super) fn check_host(&mut self, model: &Model) {
-        let changed = self.epoch.as_deref() != epoch(model);
-        if changed {
-            self.choice = None;
-        }
+    fn stale_grant(&self, model: &Model) -> bool {
         // The host ends access when the head moves or the route disappears.
         // Never put a green indicator on a replacement model under the same id.
-        let stale = self.grant().is_some_and(|grant| {
+        self.grant().is_some_and(|grant| {
             let target = &grant.target;
             self.epoch.is_none()
                 || model
@@ -174,8 +171,15 @@ impl Panel {
                             })
                         })
                 })
-        });
-        if changed || stale {
+        })
+    }
+
+    pub(super) fn check_host(&mut self, model: &Model) {
+        let changed = self.epoch.as_deref() != epoch(model);
+        if changed {
+            self.choice = None;
+        }
+        if changed || self.stale_grant(model) {
             if matches!(
                 self.inspection,
                 Some(Inspection::Initial | Inspection::Refresh | Inspection::Reopen)
@@ -394,6 +398,7 @@ impl<P: Port> WorkingPage<P> {
             }
             self.chatgpt.replace(State::Pending(label));
         }
+        self.chatgpt.access_sequence += 1;
         let reply = access.request(request);
         cx.notify();
         cx.spawn_in(w, async move |page, cx| {
@@ -506,6 +511,56 @@ impl<P: Port> WorkingPage<P> {
         )
     }
 
+    fn voice_task_link(&self, model: &Model, cx: &App) -> Option<(&Target, SystemTime, u64)> {
+        let panel = &self.chatgpt;
+        let grant = panel.grant()?;
+        let focus = grant.target.focus.as_ref()?;
+        if !matches!(self.sheet, Some(Sheet::ChatGpt))
+            || self.key.as_ref() == Some(&focus.task)
+            || self.local_draft.is_some()
+            || self.recording.is_some()
+            || self.here.queue_edit.is_some()
+            || self.editing_phrase(cx)
+            || self.port.borrow().chatgpt_voice().is_none()
+            || panel.inspection.is_some()
+            || panel.grant_route.is_none()
+            || !panel.active()
+            || panel.epoch.as_deref() != epoch(model)
+            || panel.stale_grant(model)
+        {
+            return None;
+        }
+        Some((&grant.target, grant.expires, panel.access_sequence))
+    }
+
+    fn voice_task_button(&self, model: &Model, cx: &Cx<P>) -> Option<Stateful<Div>> {
+        let (target, expires, sequence) = self.voice_task_link(model, cx)?;
+        let target = target.clone();
+        let id = target.focus.as_ref()?.task.clone();
+        // A redraw between press and release must not adopt a new inspection.
+        // Later turns on the same grant keep this link.
+        Some(
+            button(
+                ("chatgpt-show-task", sequence),
+                "Show task",
+                true,
+                cx.listener(move |page, _, w, cx| {
+                    if w.is_window_active()
+                        && w.is_visible()
+                        && page.voice_task_link(page.port.borrow().model(), cx)
+                            == Some((&target, expires, sequence))
+                    {
+                        page.go(Some(id.clone()), w, cx);
+                    }
+                }),
+            )
+            .debug_selector(|| "chatgpt-show-task".into())
+            .aria_description("View this task in Studio and keep your current draft.")
+            .border_color(rgb(EDGE))
+            .flex_none(),
+        )
+    }
+
     fn open_chatgpt(&mut self, w: &Window, cx: &mut Cx<P>) {
         let live = self.port.borrow();
         self.chatgpt.check_host(live.model());
@@ -583,9 +638,55 @@ impl<P: Port> WorkingPage<P> {
             })
     }
 
+    /// Use the grant's task, even when a different draft is open behind the sheet.
+    fn voice_next_step(model: &Model, task: &Task) -> &'static str {
+        if task.phase != Phase::Applied
+            && let Some(queued) = &task.queued
+        {
+            if !queued.held {
+                return "Ask “Did the queued follow-up start?” before adding another.";
+            }
+            // Only the task editor knows if an unchanged draft can take the message.
+            return if !model.supports_queue() {
+                "Review the held follow-up in Studio. It won’t start on its own."
+            } else if task.phase == Phase::Stopped {
+                "To keep the held follow-up, choose Use in draft if shown, or Copy before removing it."
+            } else {
+                "In Studio, copy the held follow-up before removing it. It won’t run on its own."
+            };
+        }
+        match task.phase {
+            Phase::Starting | Phase::Working | Phase::Checking | Phase::Review
+                if follow_up_room(task, MAX_TEXT_BYTES) == 0 =>
+            {
+                "The request is full. Shorten it in Studio before adding more."
+            }
+            Phase::Starting | Phase::Working | Phase::Checking if model.allows_queue(task) => {
+                "Say “Queue this for after the current work” and give the next instruction."
+            }
+            Phase::Starting | Phase::Working | Phase::Checking => {
+                "Ask “Wait for this task and tell me what needs attention.”"
+            }
+            Phase::Review if model.allows_follow_up(task) => {
+                "Ask “What did Studio check?” or give a follow-up on this task."
+            }
+            Phase::Review => "Ask “What did Studio check?” and review the changes in Studio.",
+            Phase::Deciding => "Review the change and decide about the branch in Studio.",
+            Phase::Applying => "Ask “Has Studio finished creating the branch?”",
+            Phase::Stopping => "Wait for the task to stop before changing the request in Studio.",
+            Phase::Stopped => "Review the stopped task in Studio before sending a revised request.",
+            Phase::Failed if files::incomplete_scope(task) => {
+                "Review the source references in Studio before trying again."
+            }
+            Phase::Failed => "Check the failure in Studio before trying again.",
+            Phase::Unknown => "The outcome is unknown. Check Studio and avoid retrying.",
+            Phase::Applied => "Ask “Which branch and commit did Studio record?”",
+        }
+    }
+
     /// Only the host's latest inspection is evidence. Opening an app or allowing
     /// access says nothing about whether a client has checked status.
-    fn chatgpt_check(&self, grant: &Grant, applied: bool, cx: &Cx<P>) -> Div {
+    fn chatgpt_check(&self, grant: &Grant, model: &Model, task: Option<&Task>, cx: &Cx<P>) -> Div {
         let (check, detail) = match grant.status_checked {
             Some(true) => (
                 "Studio handled a status check after you allowed access",
@@ -616,7 +717,22 @@ impl<P: Port> WorkingPage<P> {
                     .child(check),
             )
             .child(note(detail));
+        let checked = grant.status_checked == Some(true);
+        let next = match task {
+            Some(task) if checked => format!(
+                "If the reply matches, keep the same chat. {}",
+                Self::voice_next_step(model, task)
+            ),
+            Some(_) => "Match the reply to the task above. Keep using the same chat.".into(),
+            None if grant.target.focus.is_some() => {
+                "Check the task in Studio before continuing.".into()
+            }
+            None => "Check the repository and task in the reply. Use the same chat to start or continue work.".into(),
+        };
         let mut check = column().gap(px(8.));
+        if checked {
+            check = check.child(words(&next));
+        }
         let desktop = self
             .port
             .borrow()
@@ -626,19 +742,21 @@ impl<P: Port> WorkingPage<P> {
         if desktop {
             let opening = self.chatgpt.opening.is_some();
             let ready = !opening && self.chatgpt.inspection.is_none();
-            let hint = if grant.status_checked == Some(true) {
-                "Opens a fresh local chat with an unsent status draft."
+            let hint = if checked {
+                "Optional. Opens a fresh local chat with an unsent status draft."
             } else {
                 "Opens a fresh local chat with an unsent status draft. Send it or use Voice, then switch back to Studio."
             };
             let label = if opening {
                 "Opening…"
+            } else if checked {
+                "Open ChatGPT · New chat"
             } else {
                 "Open ChatGPT"
             };
             let launch = cx.listener(|page, _: &gpui::ClickEvent, w, cx| page.open_chatgpt(w, cx));
             // After a check, leave the current conversation as the natural next step.
-            let open = if grant.status_checked == Some(true) {
+            let open = if checked {
                 button("open-chatgpt", label, ready, launch)
                     .flex_none()
                     .border_color(rgb(EDGE))
@@ -663,19 +781,16 @@ impl<P: Port> WorkingPage<P> {
             ));
         }
         if !desktop || self.chatgpt.open_failed {
-            check = check.child(words(
-                "In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.” Then switch back to Studio.",
-            ));
-        }
-        check
-            .child(words(if applied {
-                "Match the reply to the task above. Ask “Which branch and commit did Studio record?”"
-            } else if grant.target.focus.is_some() {
-                "Match the reply to the task above. In the same chat, ask “What changed?” or give the next step."
+            check = check.child(words(if checked {
+                "Need to start over? In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.”"
             } else {
-                "Check the repository and task in the reply. Keep using the same chat to start or steer work."
-            }))
-            .child(receipt)
+                "In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.” Then switch back to Studio."
+            }));
+        }
+        if !checked {
+            check = check.child(words(next));
+        }
+        check.child(receipt)
     }
 
     fn voice_model_action(&mut self, picked: Option<&Route>, w: &mut Window, cx: &mut Cx<P>) {
@@ -888,16 +1003,21 @@ impl<P: Port> WorkingPage<P> {
                 column()
                     .gap(px(2.))
                     .child(
-                        div()
-                            .id("chatgpt-task")
-                            .debug_selector(|| "chatgpt-task".into())
-                            .role(Aria::Heading)
-                            .aria_level(2)
-                            .aria_label(title.to_owned())
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(shown),
+                        row()
+                            .child(
+                                div()
+                                    .id("chatgpt-task")
+                                    .debug_selector(|| "chatgpt-task".into())
+                                    .role(Aria::Heading)
+                                    .aria_level(2)
+                                    .aria_label(title.to_owned())
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(shown),
+                            )
+                            .children(self.voice_task_button(model, cx)),
                     )
                     .child(note(format!(
                         "Revision {} · One task only · {}",
@@ -922,7 +1042,7 @@ impl<P: Port> WorkingPage<P> {
                     ))),
             );
             if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
-                access = access.child(self.chatgpt_check(current, applied, cx));
+                access = access.child(self.chatgpt_check(current, model, focused_task, cx));
             }
             if grant.is_none() || remaining.is_some() {
                 let permissions = column().gap(px(5.)).when(grant.is_some(), |s| {
@@ -965,10 +1085,20 @@ impl<P: Port> WorkingPage<P> {
                 } else {
                     "Only you can approve a branch in Studio."
                 };
+                let pending_view = remaining.is_some()
+                    && model.supports_layout()
+                    && focused_task
+                        .and_then(|task| model.layout(&task.id))
+                        .is_some_and(|view| view.suggestion.is_some());
                 access = access.child(
                     permissions
                         .debug_selector(|| "chatgpt-permissions".into())
-                        .child(note(approval)),
+                        .child(note(approval))
+                        .when(pending_view, |s| {
+                            s.child(note(
+                                "View suggestion pending. In this task, open My view. Choose Preview when available, then Use view or Dismiss.",
+                            ))
+                        }),
                 );
             }
         }

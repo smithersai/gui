@@ -4,6 +4,127 @@ use std::cell::Cell;
 use std::task::{Poll, Waker};
 use studio_wire::{HostFrame, Json, Proto, Row};
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn show_task_follows_later_turns_and_back_restores_new_work(cx: &mut TestAppContext) {
+    let turns = ["Fix search", "Keep shortcuts", "Add tests"];
+    let (f, cx) = Fixture::mount_with(cx, followed_up(WITH_FOLLOW_UP, &turns[..2]));
+    f.port.borrow().active.replace(Some(focused()));
+    f.page
+        .update_in(cx, |p, w, cx| assert!(p.editor.focused(w, cx)));
+    cx.simulate_input("An unrelated draft 🌱");
+    cx.run_until_parked();
+    press(cx, "left");
+    let draft = f.page.update(cx, |p, _| p.here.draft.clone());
+    assert_eq!(draft.text, "An unrelated draft 🌱");
+    click(cx, "chatgpt-voice");
+    cx.simulate_resize(size(px(390.), px(544.)));
+    assert!(f.names_task(cx, "Keep shortcuts", 2).contains("Show task"));
+    f.publish(cx, followed_up(WITH_FOLLOW_UP, &turns));
+    f.names_task(cx, "Add tests", 3);
+    fits_narrow_sheet(cx, "chatgpt-show-task");
+    for _ in 0..4 {
+        press(cx, "tab"); // Back, Refresh, Disconnect, Show task.
+    }
+    press(cx, "enter");
+    f.page.update_in(cx, |p, w, cx| {
+        assert_eq!(p.key.as_deref(), Some("t1"));
+        assert_eq!(p.here.draft.revision, Some(3));
+        assert!(p.sheet.is_none() && p.editor.focused(w, cx));
+        assert!(p.chatgpt.active());
+        p.travel(true, w, cx);
+        assert!(p.key.is_none() && p.here.draft == draft);
+        assert!(p.editor.focused(w, cx) && p.editor.text(cx) == draft.text);
+    });
+    f.calls(&[Request::Status]);
+    assert_eq!(*f.port.borrow().active.borrow(), Some(focused()));
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn show_task_navigates_from_another_task_only_once(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    let both = task_on(
+        with_task(2, "builder", true),
+        "t2",
+        1,
+        "builder",
+        false,
+        "Other work",
+    );
+    f.select_task(cx, "t2", both);
+    f.port.borrow().active.replace(Some(focused()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("Show task"));
+    click(cx, "chatgpt-show-task");
+    f.page.update_in(cx, |p, w, cx| {
+        assert!(p.sheet.is_none());
+        assert_eq!(p.key.as_deref(), Some("t1"));
+        p.show_chatgpt(w, cx);
+    });
+    let same = tree(cx);
+    assert!(same.contains("One task only · t1") && !same.contains("Show task"));
+    f.calls(&[Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn show_task_rechecks_the_grant_and_host_on_release(cx: &mut TestAppContext) {
+    let model = || with_task(2, "builder", false);
+    let (f, cx) = Fixture::mount_with(cx, model());
+    f.port.borrow().active.replace(Some(focused()));
+    click(cx, "chatgpt-voice");
+    let point = cx.debug_bounds("chatgpt-show-task").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    let hold = f.hold_return(cx);
+    assert!(!tree(cx).contains("Show task"));
+    hold.release();
+    assert!(tree(cx).contains("Show task"));
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    f.page.update(cx, |p, _| assert!(p.key.is_none()));
+
+    let mut offline = model();
+    offline.disconnect();
+    for changed in [
+        offline,
+        catalog(Door::Person, "Personal"),
+        with_task(1, "builder", false),
+        with_task(2, "another", false),
+        task_on(
+            catalog(Door::Person, "Other"),
+            "t1",
+            2,
+            "builder",
+            false,
+            "Fix search",
+        ),
+    ] {
+        // The model may already have changed before Studio observes the update.
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        f.port.borrow_mut().model = changed;
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        f.page.update(cx, |p, _| {
+            assert!(p.key.is_none() && matches!(p.sheet, Some(Sheet::ChatGpt)));
+        });
+        f.publish(cx, model());
+        assert!(tree(cx).contains("Show task"));
+    }
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    f.page.update(cx, |p, _| {
+        let State::Known(status) = &mut p.chatgpt.state else {
+            panic!("missing grant")
+        };
+        status.grant.as_mut().unwrap().expires = SystemTime::UNIX_EPOCH;
+    });
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    assert!(tree(cx).contains("Access expired"));
+    f.page.update(cx, |p, _| assert!(p.key.is_none()));
+    f.calls(&[Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMAND: &str = "registration command from the native adapter";
 const PATCH: &str = "diff --git a/find b/find\n--- a/find\n+++ b/find\n@@ -1 +1 @@\n-old\n+new\n";
@@ -148,8 +269,10 @@ fn task_on(
         .lines()
         .next()
         .unwrap();
+    let from = &live.resume().unwrap().cursor;
+    let next = live.tasks().len() + 2;
     let mut delta = studio_wire::decode_host(format!(
-        r#"{{"changes":[{{"id":"t1","rev":5,"row":{example},"table":"task"}}],"epoch":"e1","from":"c1","t":"delta","to":"c2"}}"#
+        r#"{{"changes":[{{"id":"t1","rev":5,"row":{example},"table":"task"}}],"epoch":"e1","from":"{from}","t":"delta","to":"c{next}"}}"#
     ))
     .unwrap();
     let HostFrame::Delta { changes, .. } = &mut delta else {
@@ -642,6 +765,51 @@ fn voice_names_the_latest_instruction_as_follow_ups_advance_a_grant(cx: &mut Tes
     f.publish(cx, followed_up(WITH_FOLLOW_UP, &messages));
     let elsewhere = f.names_task(cx, "Add tests", 4);
     assert!(elsewhere.contains("Access active") && !elsewhere.contains("Revision 3"));
+    f.calls(&[Request::Status, Request::Open(focused()), Request::Status]);
+}
+
+#[gpui::test]
+fn voice_points_to_a_pending_view_only_for_the_active_task_grant(cx: &mut TestAppContext) {
+    let suggestion = |id: &str| {
+        let mut model = with_task(2, "builder", false);
+        let fields = [
+            ("id", Json::from(id)),
+            ("rev", 1.into()),
+            ("blocks", "activity,runs".into()),
+            ("previous", Json::Null),
+            ("suggestion", "changes,branch".into()),
+        ];
+        model
+            .apply(HostFrame::Delta {
+                epoch: "e1".into(),
+                from: "c2".into(),
+                to: "c3".into(),
+                changes: vec![studio_wire::Change {
+                    table: "layouts".into(),
+                    id: id.into(),
+                    rev: 1,
+                    row: Some(fields.into_iter().map(|(k, v)| (k.into(), v)).collect()),
+                }],
+            })
+            .unwrap();
+        model
+    };
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.select_task(cx, "t1", suggestion("t1"));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(!tree(cx).contains("My view"));
+    let active = f.access(cx, Request::Open(focused()));
+    assert!(active.contains("Only you can accept") && active.contains("View suggestion pending"));
+    assert!(!active.contains("changes,branch") && !active.contains("activity,runs"));
+
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    assert!(tree(cx).contains("My view. Choose Preview when available, then Use view or Dismiss"));
+    f.publish(cx, suggestion("t2"));
+    let other = tree(cx);
+    assert!(other.contains("Access active") && !other.contains("My view"));
     f.calls(&[Request::Status, Request::Open(focused()), Request::Status]);
 }
 
@@ -1604,4 +1772,89 @@ fn a_late_click_cannot_open_chatgpt_after_expiry(cx: &mut TestAppContext) {
         Request::Status,
         Request::Close,
     ]);
+}
+
+#[gpui::test]
+fn voice_guidance_follows_the_granted_task_after_a_check(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.show_task_voice(cx);
+    cx.run_until_parked();
+    let opened = f.access(cx, Request::Open(focused()));
+    assert!(opened.contains("Match the reply") && !opened.contains("decide about the branch"));
+    let unchecked = f.access(cx, Request::Status);
+    assert!(unchecked.contains("Send it or use Voice") && !unchecked.contains("New chat"));
+
+    // A status check says nothing about the task selected behind the sheet.
+    f.port.borrow().checked.set(Some(true));
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    let checked = tree(cx);
+    assert!(checked.contains("same chat") && checked.contains("decide about the branch in Studio"));
+    assert!(
+        checked.contains("Open ChatGPT · New chat") && !checked.contains("Send it or use Voice")
+    );
+    assert!(checked.contains("past activity") && !checked.contains("start or continue work"));
+
+    f.publish(cx, with_task(2, "builder", true));
+    let created = tree(cx);
+    explains_branch(&created);
+    assert!(created.contains("Which branch and commit did Studio record?"));
+    assert!(!created.contains("decide about the branch"));
+    assert_eq!(f.port.borrow().launches.get(), 0);
+    f.calls(&[
+        Request::Status,
+        Request::Open(focused()),
+        Request::Status,
+        Request::Status,
+    ]);
+}
+
+#[test]
+fn voice_guidance_respects_queue_capacity_and_held_message_recovery() {
+    let model = followed_up(WITH_FOLLOW_UP, &["Fix the search box"]);
+    let next = |task: &Task| WorkingPage::<Fake>::voice_next_step(&model, task);
+    let mut task = model.task("t1").unwrap().clone();
+    task.decision = None;
+    task.phase = Phase::Review;
+    assert!(next(&task).contains("give a follow-up on this task"));
+    task.phase = Phase::Working;
+    task.runs.push(studio_model::Run {
+        id: "run".into(),
+        flow: studio_model::Flow::Attempt,
+        revision: task.revision,
+        candidate: None,
+        reference: None,
+        status: studio_model::RunStatus::Acknowledged,
+        withdrawn: false,
+        at: 1,
+    });
+    assert!(next(&task).contains("Queue this"));
+    let older = catalog(Door::Person, "Personal");
+    assert!(WorkingPage::<Fake>::voice_next_step(&older, &task).contains("Wait for this task"));
+    task.text = "x".repeat(MAX_TEXT_BYTES - FOLLOW_UP_SEPARATOR.len());
+    assert!(next(&task).contains("request is full"));
+
+    task.text = "Fix the search box".into();
+    task.queued = Some(studio_model::Queued {
+        id: "q1".into(),
+        text: "Private instruction".into(),
+        held: false,
+    });
+    assert!(next(&task).contains("Did the queued follow-up start?"));
+    task.queued.as_mut().unwrap().held = true;
+    task.runs.clear();
+    task.phase = Phase::Stopped;
+    let held = next(&task);
+    assert!(held.contains("Use in draft if shown") && held.contains("Copy before removing"));
+    assert!(!held.contains("Private instruction"));
+    assert!(!WorkingPage::<Fake>::voice_next_step(&older, &task).contains("Use in draft"));
+
+    task.phase = Phase::Failed;
+    assert!(next(&task).contains("held follow-up") && !next(&task).contains("Use in draft"));
+    task.queued = None;
+    assert!(next(&task).contains("failure in Studio"));
+    task.problem = Some("reference_incomplete".into());
+    assert!(next(&task).contains("source references"));
 }
