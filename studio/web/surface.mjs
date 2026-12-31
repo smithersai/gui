@@ -2101,9 +2101,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         const task = tasks.get(current.id)
         if (source) return ["Return to the request to inspect this work."]
         if (!task) return ["Open a task to inspect its work."]
-        if (!task.candidate) return ["This task has no sealed change yet."]
+        if (!task.candidate) return ["No changes to review yet."]
         review.focusPanel(intent)
-        return [`${intent === "changes" ? "Sealed change" : "Evidence"} · r${task.revision}`]
+        return [`${intent === "changes" ? "All task changes" : "Evidence"} · r${task.revision}`]
       }
       case "files":
         if (source) return ["Files are already open."]
