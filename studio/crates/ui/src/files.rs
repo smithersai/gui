@@ -99,21 +99,39 @@ pub(super) fn needs_scope_edit(task: &Task, draft: &Draft) -> bool {
         return true;
     }
     if !draft.text.contains("[Source ") {
-        // Don't mistake a partially erased reference for removing all of them.
-        return draft
-            .text
-            .contains(&format!("· {}@{}", task.plan.repo, task.plan.base))
-            || draft
-                .text
-                .split("[Source")
-                .skip(1)
-                .any(|s| s.starts_with(char::is_whitespace));
+        return source_marker(&draft.text);
     }
     let mut added = false;
     let complete = preview_references(&draft.text, |path| {
         added |= !task.text.contains(&format!("[Source {path}:"));
     });
     complete.is_none() || !added
+}
+
+fn reference_repo(repo: &str) -> bool {
+    repo.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+fn reference_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Match REMNANT in host/src/context.ts only in prose outside complete tokens.
+fn source_marker(text: &str) -> bool {
+    // JavaScript \s includes the BOM and excludes NEXT LINE.
+    let space = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}');
+    text.split("[Source").skip(1).any(|s| s.starts_with(space))
+        || text.split('·').skip(1).any(|s| {
+            s.trim_start_matches(space)
+                .split_once('@')
+                .is_some_and(|(repo, base)| {
+                    reference_repo(repo) && base.get(..40).is_some_and(reference_hex)
+                })
+        })
 }
 
 /// Only abbreviate complete source tokens. An incomplete edit leaves the entire
@@ -127,6 +145,10 @@ fn preview_references(text: &str, mut visit: impl FnMut(&str)) -> Option<String>
     let mut rest = text;
     let mut out = String::new();
     while let Some((before, token)) = rest.split_once(OPEN) {
+        // The host replaces each complete reference with a line break.
+        if before.ends_with("[Source") || source_marker(before) {
+            return None;
+        }
         let (path, tail) = token.split_once(':')?;
         let (line, tail) = tail.split_once(" · ")?;
         let (repo, tail) = tail.split_once('@')?;
@@ -136,14 +158,9 @@ fn preview_references(text: &str, mut visit: impl FnMut(&str)) -> Option<String>
             || line.starts_with('0')
             || !line.bytes().all(|b| b.is_ascii_digit())
             || line.parse::<u64>().ok()? > 9_007_199_254_740_991
-            || !repo.as_bytes().first()?.is_ascii_alphanumeric()
-            || !repo
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            || !reference_repo(repo)
             || !matches!(base.len(), 40 | 64)
-            || !base
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !reference_hex(base)
         {
             return None;
         }
@@ -152,7 +169,7 @@ fn preview_references(text: &str, mut visit: impl FnMut(&str)) -> Option<String>
         out.push_str(&format!("[{path}:{line} · {repo}@{}…]", &base[..8]));
         rest = after;
     }
-    if out.is_empty() {
+    if out.is_empty() || source_marker(rest) {
         return None;
     }
     out.push_str(rest);

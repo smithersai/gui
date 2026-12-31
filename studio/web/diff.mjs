@@ -28,6 +28,7 @@ export function requestSize(text) {
 }
 
 const bytes = new TextEncoder()
+export const sourceMarker = /\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/
 const reference = /^([^:]+):([1-9]\d{0,15}) · ([a-zA-Z0-9][a-zA-Z0-9_.:-]*)@([0-9a-f]{40}(?:[0-9a-f]{24})?)\]/
 const unsafePath = /[\p{Cc}\p{Cs}\\\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u
 
@@ -39,15 +40,19 @@ const unsafePath = /[\p{Cc}\p{Cs}\\\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\
 export function compactReferences(text) {
   const parts = text.split("[Source ")
   if (parts.length === 1) return null
+  // Like host/src/context.ts, check for damaged references only between whole tokens.
+  const prose = [parts[0]]
   for (let i = 1; i < parts.length; i++) {
     const match = reference.exec(parts[i])
     if (!match) return null
     const [token, path, line, repo, base] = match
     if (bytes.encode(path).length > 512 || unsafePath.test(path) || !Number.isSafeInteger(Number(line)) ||
         path.split("/").some(part => !part || part.startsWith(".") || part !== part.trim())) return null
-    parts[i] = "[" + path + ":" + line + " · " + repo + "@" + base.slice(0, 8) + "…]" + parts[i].slice(token.length)
+    const rest = parts[i].slice(token.length)
+    prose.push(rest)
+    parts[i] = "[" + path + ":" + line + " · " + repo + "@" + base.slice(0, 8) + "…]" + rest
   }
-  return parts.join("")
+  return sourceMarker.test(prose.join("\n")) ? null : parts.join("")
 }
 
 /**

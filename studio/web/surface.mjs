@@ -1,7 +1,7 @@
 import {
   node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine, turnSeparator
 } from "./review.mjs"
-import { compactReferences, matchingFiles, visibleSource } from "./diff.mjs"
+import { compactReferences, matchingFiles, sourceMarker, visibleSource } from "./diff.mjs"
 
 const encoder = new TextEncoder()
 const limit = 16384
@@ -10,7 +10,6 @@ const sourceScope = correction => correction ?
   "Only referenced files are in scope. The worker cannot create new files."
 const incompleteScope = task => task?.phase === "failed" && task.problem === "reference_incomplete"
 const editScope = "Reference every file changed earlier, or remove all references to use all approved files."
-const sourceMarker = /\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/
 function needsScopeEdit(task, state) {
   if (!incompleteScope(task)) return false
   const { text } = state.draft
@@ -2812,7 +2811,7 @@ function showSource(parent, target, path, text, back, reference, checklist, edit
   return {
     enable(value, followup) {
       insert.disabled = followup || !value || !lines.length
-      put(hint, followup ? "Follow-ups keep the current file scope. Choose Edit request to insert a reference." :
+      put(hint, followup ? "Follow-ups keep the current file scope. Edit the full request to insert a reference." :
         "Inserting references limits the worker to those files and prevents file creation.")
       app?.refresh()
     },

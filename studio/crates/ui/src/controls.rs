@@ -2139,6 +2139,7 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
+        let mut notices = Vec::new();
         let submit = if self.local_draft.is_some() {
             let mac = cx.platform_info().is_mac();
             let setup = control(
@@ -2170,6 +2171,19 @@ impl<P: Port> WorkingPage<P> {
         {
             let expected = task.binding();
             let enabled = self.can_switch_composer(cx) && self.here.queue_edit.is_none();
+            let hint = if enabled && draft.follow_up && !draft.text.is_empty() {
+                let warning = "Editing references adds this follow-up to the full draft. Discarding edits removes it too.";
+                notices.push(note(warning));
+                warning
+            } else if enabled {
+                files::EDIT_SCOPE
+            } else if self.sheet.is_some() {
+                "Close the open panel first."
+            } else if self.files_marked(cx) {
+                "Finish editing this phrase."
+            } else {
+                blocked.unwrap_or("Finish the current edit first.")
+            };
             let edit = control(
                 "edit-references",
                 "Edit references",
@@ -2183,8 +2197,8 @@ impl<P: Port> WorkingPage<P> {
                     }
                 }),
             )
-            .aria_description(files::EDIT_SCOPE)
-            .tooltip(tip(files::EDIT_SCOPE));
+            .when(enabled, |s| s.aria_description(hint.to_owned()))
+            .tooltip(tip(hint.to_owned()));
             primary(edit, enabled)
         } else {
             let label = match task {
@@ -2333,7 +2347,6 @@ impl<P: Port> WorkingPage<P> {
         body = body
             .child(frame.child(bar))
             .child(self.request_details(model, &mic, narrow, cx));
-        let mut notices = Vec::new();
         if !draft.follow_up && draft.text.contains("[Source ") && blocked != Some(files::EDIT_SCOPE)
         {
             notices.push(note(
@@ -2475,6 +2488,7 @@ impl<P: Port> WorkingPage<P> {
         self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
+        reveal_focus(w, cx);
         self.save(&self.key.clone());
         cx.notify();
     }
@@ -2511,6 +2525,7 @@ impl<P: Port> WorkingPage<P> {
         self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
+        reveal_focus(w, cx);
         self.save(&self.key.clone());
         cx.notify();
     }
