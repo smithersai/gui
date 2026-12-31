@@ -69,7 +69,9 @@ The sealed change must meet these conditions.
 
 Without references, the model receives every approved file, including those that an earlier turn created. It can also create files as the settings allow.
 
-With references, every path in the sealed change must also be referenced. Otherwise the attempt ends as `reference_incomplete`, because the model could neither see nor take back the other edits. The base commit lacks a file that an earlier turn created, so no reference can name it. To correct such a change, choose **Edit request** and remove every reference.
+If a request refers to only some of the files in the earlier change, Studio stops before it calls a worker. Choose **Edit references** and include every file from the earlier change. Changing a line number or sending another message leaves the missing file out.
+
+If an earlier turn created a file, the base commit has no line to reference for it. To continue, remove every reference from the full request. Review the scope before sending. This lets the worker read all approved source files.
 
 A reference always names a line of the base commit, also on a correction. Studio checks the line and quotes its text from that commit. An earlier turn may have moved or changed the line in `CURRENT FILES`, and the prompt tells the model so. To point at newer text, describe it in the request.
 

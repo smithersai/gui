@@ -60,6 +60,10 @@ const REPLACE = "Only if the person explicitly asks to replace it, call task__qu
 const KEEP = "A message already waits on this task and stays there. Read the status and follow its nextStep. Never discard " +
   "the message on your own. Replace it only if the person explicitly asks for that and nextStep offers it.";
 const REMOVE = "A follow-up already waits on this task. Remove it before you change anything else.";
+/** How the advice for every failed source reference ends. */
+const SCOPE_RISK = "Warn them that without references the model can receive all approved source, and leave that choice to " +
+  "them. Do not send a message or start another attempt for this.";
+const EDIT_WAITS = "That edit is possible only once the queued message is gone.";
 /** How a finished change begins when only the queued message holds it back. */
 const FINISHED = "The change is finished, but no branch is possible while a message is queued.";
 const UNEXPLAINED = "The queued message did not start although no required check failed, for example because the repository " +
@@ -2557,7 +2561,7 @@ test("an earlier change is told only in a focus without a current one, and only 
   }
 });
 
-test("references that leave out the earlier change send the person to Edit request, because no message can fix them", async () => {
+test("references that leave out the earlier change send the person to Edit references, because no message can fix them", async () => {
   // The first turn makes a change. The host refuses the references of every later one before it asks a model.
   const { asked, enact, finish } = paced(async (launch, ...rest) => {
     if (launch.flow === "attempt" && launch.revision > 1) {
@@ -2593,17 +2597,16 @@ test("references that leave out the earlier change send the person to Edit reque
   const none = "This revision has no change. The problem says why.";
   const record = "An earlier change is on record for revision 1.";
   const edit = "The earlier change touches files that the request does not reference, and no message can change that. Tell " +
-    "the person to choose Edit request in Studio and review the full request and its scope. They can reference every file " +
-    "of the earlier change or remove every reference. A file that the earlier change added cannot be referenced, so then " +
-    "only removing them all works. Without references the model can receive all approved source, so leave that choice to " +
-    "the person. Do not send a message or start another attempt for this.";
+    "the person to choose Edit references in Studio and review the full request. They can reference every file of the " +
+    "earlier change or remove every reference. If that change added a file, only removing them all works, because no " +
+    `reference can name an added file. ${SCOPE_RISK}`;
   const waiting = await link.call("task__wait", { task });
   expect(await link.call("task__status")).toEqual(waiting);
   const [stuck] = waiting.tasks;
   expect(stuck).toMatchObject({
     task, phase: "failed", blocked: "no_candidate", problem: "reference_incomplete", candidate: null, queued: { held: true },
     priorChange: { revision: 1, changedFiles: { total: 2, ...changedFiles } },
-    nextStep: `${none} ${record} ${edit} That edit is possible only once the queued message is gone. ${HELD}`,
+    nextStep: `${none} ${record} ${edit} ${EDIT_WAITS} ${HELD}`,
   });
 
   // Once the message is gone, the same advice stands alone. No permission turns it into another attempt.
@@ -2639,6 +2642,62 @@ test("references that leave out the earlier change send the person to Edit reque
   // Nothing ran again by itself, and neither a path nor any words of the person left.
   expect(app.flows).toEqual(["attempt", "check", "attempt"]);
   for (const secret of [path, "Private words"]) expect(JSON.stringify(heard)).not.toContain(secret);
+});
+
+test("a reference that does not hold sends the person to the full request and names no button", async () => {
+  const refused: WorkspaceEnact = async ({ run, task }) =>
+    ({ t: "settled", task, run, outcome: "ended", code: "bad_reference" });
+  const app = await open(refused);
+  app.start();
+  const may: Grant["may"] = ["start", "followup", "revise", "queue", "unqueue"];
+  const link = await attach(app, { may });
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Private words [Source src/private.ts" });
+  await app.idle();
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const focus = row.id;
+
+  // The host takes no message that joins a damaged reference, so the advice must not ask for one.
+  expect(await link.call("task__followup", { key: "follow-0001", task, text: "Drop that reference" }))
+    .toMatchObject({ code: "invalid_payload", outcome: "refused" });
+  expect(app.tasks()).toEqual([row]);
+
+  const priorChange = () => ({ revision: 1, changedFiles: { added: 0, modified: 2, deleted: 0 } });
+  const heard: unknown[] = [];
+  const read = async (changes: Partial<Grant>, state: Partial<Task>): Promise<string> => {
+    const tasks = scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...state }) }] }), GRANT);
+    const answer = await (await attach(app, changes, { priorChange, tasks })).call("task__status");
+    heard.push(answer);
+    return answer.tasks[0].nextStep;
+  };
+  const again = "remove it or insert it again from the source reader";
+  const cases: ReadonlyArray<readonly [problem: string, fault: string, fix: string]> = [
+    ["bad_reference", "cannot be read", again],
+    ["reference_denied", "names a path that the settings do not allow", "remove it or reference an allowed file"],
+    ["reference_line", "names a line that its file does not have", again],
+    ["reference_missing", "names a file that the starting commit does not have", "remove it or reference a file from that commit"],
+    ["reference_moved", "names another commit than the one this task starts from", again],
+    ["reference_repository", "names another repository", "remove it or reference a file from this repository"],
+  ];
+  const none = "There is no change. The problem says why.";
+  const callers: ReadonlyArray<Grant["may"]> = [[], ["followup"], ["revise"], may, [...PERMISSIONS]];
+  for (const [problem, fault, fix] of cases) {
+    const edit = `A source reference in the request ${fault}, and no message can change that. Tell the person to correct ` +
+      `the full request in Studio. They can ${fix}. ${SCOPE_RISK}`;
+    for (const allowed of callers) expect(await read({ may: allowed }, { problem })).toBe(`${none} ${edit}`);
+    // A held message still comes first, and an earlier change stays on record without advice to build on it.
+    expect(await read({ may }, { problem, queued: { id: "ticket-1", text: "Private words", held: true } }))
+      .toBe(`${none} ${edit} ${EDIT_WAITS} ${HELD}`);
+    expect(await read({ may, focus }, { problem, revision: 2, seed: CANDIDATE.digest })).toBe(
+      `This revision has no change. The problem says why. An earlier change is on record for revision 1. ${edit}`,
+    );
+    expect(edit).not.toMatch(/Edit re|task__|follow-up|can build on it/);
+  }
+
+  // A failure that a message can correct keeps its advice.
+  expect(await read({ may }, { problem: "no_change" })).toBe(`${none} Call task__followup to say what to correct.`);
+  expect(app.flows).toEqual(["attempt"]);
+  for (const secret of ["src/private.ts", "Private words"]) expect(JSON.stringify(heard)).not.toContain(secret);
 });
 
 test("the default check of a real host is reported as a scan and not as a test run", async () => {

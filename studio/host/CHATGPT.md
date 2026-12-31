@@ -216,7 +216,8 @@ Here revision 3 is the current one and has no change. Revision 1 made the change
 | The current work | What `nextStep` adds |
 |---|---|
 | Failed | This revision has no change, and a new follow-up can build on the earlier one |
-| Failed as `reference_incomplete` | This revision has no change, and you have to [edit the request](#if-the-request-leaves-out-changed-files) |
+| Failed as `reference_incomplete` | This revision has no change, and you have to [edit the references](#if-the-request-leaves-out-changed-files) |
+| Failed because of another reference | This revision has no change, and you have to [correct the request](#if-a-reference-does-not-hold) |
 | Was stopped | This revision has no confirmed result, and a new attempt can build on the earlier one. A stopped task takes no follow-up, so change the request in Studio |
 | Is starting or running | This revision has no confirmed result. A follow-up would replace this work and can build on the earlier change |
 | Is stopping, or ended in a way that nobody can prove | This revision has no confirmed result, and an earlier change is on record. ChatGPT gets no advice to build on it |
@@ -226,17 +227,32 @@ Here revision 3 is the current one and has no change. Revision 1 made the change
 - The revision number comes from the saved evidence. Studio never works it out from the current number, and several failed attempts can lie between the two.
 - A missing field does not mean that a change was lost. Studio leaves it out when there was no earlier change, when it cannot confirm one and when the request names an older revision. ChatGPT is told not to guess then.
 - It never appears together with the counts of a current change.
-- Repository-wide access and agents from `settings.json` never get this field. If a follow-up fails there after an earlier change, they hear only that this revision has no change. After `reference_incomplete` they also hear that you have to edit the request.
+- Repository-wide access and agents from `settings.json` never get this field. If a follow-up fails there after an earlier change, they hear only that this revision has no change. If a reference caused the failure, they also hear that you have to edit the request.
 
 #### If the request leaves out changed files
 
 A request with [source references](CONTEXT.md#what-a-correction-can-reach) must reference every file of the earlier change. Otherwise the work ends as `reference_incomplete` before a model starts. A follow-up keeps the same references, so ChatGPT is told not to send one and to send you to Studio instead.
 
 1. If a queued message is held, decide about it first. Studio takes no edited request while it is there.
-2. Choose **Edit request** and review the whole request.
+2. Choose **Edit references** and review the whole request. Studio shows this button only for this failure.
 3. Reference every file of the earlier change, or remove every reference. If the earlier change added a file, only removing them all works, because no reference can name that file.
 
 Without references, the model can receive every file that your settings approve. Check that scope before you send the request.
+
+#### If a reference does not hold
+
+One reference that Studio cannot use also ends the work before a model starts. A follow-up cannot change it, so ChatGPT is told to send you to the full request in Studio. If a queued message is held, decide about it first.
+
+| `problem` | The reference | What you can do |
+|---|---|---|
+| `bad_reference` | Cannot be read | Remove it, or insert it again from the source reader |
+| `reference_repository` | Names another repository | Remove it, or reference a file from this repository |
+| `reference_moved` | Names another commit than the one this task starts from | Remove it, or insert it again from the source reader |
+| `reference_denied` | Names a path that your settings do not allow | Remove it, or reference an allowed file |
+| `reference_missing` | Names a file that the starting commit does not have | Remove it, or reference a file from that commit |
+| `reference_line` | Names a line that its file does not have | Remove it, or insert it again from the source reader |
+
+If you remove the last reference, the model can receive every file that your settings approve.
 
 ### Ask for another view
 

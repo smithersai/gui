@@ -1911,8 +1911,8 @@ impl<P: Port> WorkingPage<P> {
             line = line.child(detail);
         }
         if let Some(task) = task {
-            if draft.bound_to(task) {
-                let changed = draft.has_edits(task);
+            let changed = draft.has_edits(task);
+            if draft.bound_to(task) && (changed || !files::incomplete_scope(task)) {
                 let revision = task.revision;
                 let expected = task.binding();
                 if changed {
@@ -2139,6 +2139,7 @@ impl<P: Port> WorkingPage<P> {
                     ),
             );
         }
+        let mut notices = Vec::new();
         let submit = if self.local_draft.is_some() {
             let mac = cx.platform_info().is_mac();
             let setup = control(
@@ -2165,12 +2166,47 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 primary(setup, true)
             }
+        } else if let Some(task) =
+            task.filter(|t| draft.bound_to(t) && files::needs_scope_edit(t, draft))
+        {
+            let expected = task.binding();
+            let enabled = self.can_switch_composer(cx) && self.here.queue_edit.is_none();
+            let hint = if enabled && draft.follow_up && !draft.text.is_empty() {
+                let warning = "Editing references adds this follow-up to the full draft. Discarding edits removes it too.";
+                notices.push(note(warning));
+                warning
+            } else if enabled {
+                files::EDIT_SCOPE
+            } else if self.sheet.is_some() {
+                "Close the open panel first."
+            } else if self.files_marked(cx) {
+                "Finish editing this phrase."
+            } else {
+                blocked.unwrap_or("Finish the current edit first.")
+            };
+            let edit = control(
+                "edit-references",
+                "Edit references",
+                enabled,
+                cx.listener(move |p, _, w, cx| {
+                    if p.here.draft.follow_up {
+                        p.switch_composer(&expected, false, w, cx);
+                    } else {
+                        p.editor.focus(w, cx);
+                        reveal_focus(w, cx);
+                    }
+                }),
+            )
+            .when(enabled, |s| s.aria_description(hint.to_owned()))
+            .tooltip(tip(hint.to_owned()));
+            primary(edit, enabled)
         } else {
             let label = match task {
                 Some(_) if after.is_some() => "Send now",
                 Some(_) if draft.follow_up => "Send follow-up",
                 Some(t)
                     if t.text == draft.text
+                        && !files::incomplete_scope(t)
                         && matches!(t.phase, Phase::Stopped | Phase::Failed) =>
                 {
                     "Retry work"
@@ -2311,8 +2347,8 @@ impl<P: Port> WorkingPage<P> {
         body = body
             .child(frame.child(bar))
             .child(self.request_details(model, &mic, narrow, cx));
-        let mut notices = Vec::new();
-        if !draft.follow_up && draft.text.contains("[Source ") {
+        if !draft.follow_up && draft.text.contains("[Source ") && blocked != Some(files::EDIT_SCOPE)
+        {
             notices.push(note(
                 "Source references limit edits to the named files. Keep each reference complete.",
             ));
@@ -2375,6 +2411,8 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "Adds to this request using the same model and file scope."
             }));
+        } else if task.is_some_and(files::incomplete_scope) && !draft.text.contains("[Source ") {
+            notices.push(note("The full request will use all approved files."));
         } else if task.is_some() {
             notices.push(note(
                 "Replaces the full instruction and stops earlier runs.",
@@ -2414,21 +2452,43 @@ impl<P: Port> WorkingPage<P> {
                 return;
             };
             let draft = &self.here.draft;
+            let keep_turn = draft.follow_up && files::incomplete_scope(task);
             if task.binding() != *expected
                 || !draft.bound_to(task)
-                || draft.has_edits(task)
+                || (draft.has_edits(task) && !keep_turn)
                 || draft.follow_up == follow_up
-                || (follow_up && !model.can_draft_follow_up(task))
+                || (follow_up
+                    && (files::incomplete_scope(task) || !model.can_draft_follow_up(task)))
             {
                 return;
             }
-            Draft::for_mode(task, model, follow_up)
+            let next = Draft::for_mode(task, model, follow_up);
+            if keep_turn
+                && next.text.len() + FOLLOW_UP_SEPARATOR.len() + draft.text.len()
+                    > studio_composer::MAX_BYTES
+            {
+                self.here.message = Some("Shorten the follow-up to fit the full request.".into());
+                cx.notify();
+                return;
+            }
+            next
         };
         self.interrupt();
+        let previous = std::mem::take(&mut self.here.draft.text);
         self.here.fill(next);
+        if !follow_up && !previous.is_empty() {
+            // Edit references explicitly opens the combined text for review.
+            // Keep the original instruction as the baseline for Discard edits.
+            let draft = &mut self.here.draft;
+            draft.text.push_str(FOLLOW_UP_SEPARATOR);
+            draft.text.push_str(&previous);
+            let end = draft.text.encode_utf16().count();
+            draft.selection = end..end;
+        }
         self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
+        reveal_focus(w, cx);
         self.save(&self.key.clone());
         cx.notify();
     }
@@ -2465,6 +2525,7 @@ impl<P: Port> WorkingPage<P> {
         self.here.message = None;
         self.editor.load(&self.here.draft, w, cx);
         self.editor.focus(w, cx);
+        reveal_focus(w, cx);
         self.save(&self.key.clone());
         cx.notify();
     }

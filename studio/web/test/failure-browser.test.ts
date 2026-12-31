@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Chrome, type Tab } from "../../host/test/support/chrome.ts";
 import { branches, launch, makePlace } from "../../host/test/support/hosts.ts";
-import { Peer } from "../../host/test/support/scripted.ts";
+import { git, Peer } from "../../host/test/support/scripted.ts";
 import { failureExcerpt } from "../failure.ts";
 
 const proof = `[...document.querySelectorAll(".proof")].find(row =>
@@ -10,14 +12,27 @@ const add = `${proof}.querySelector(".failure-action button")`;
 const field = 'document.querySelector("#request")';
 const draft = (tab: Tab) => tab.read(`["value","selectionStart","selectionEnd","selectionDirection"].map(k => ${field}[k])`);
 
-async function enter(tab: Tab, selector: string) {
+async function pair(tab: Tab, token: string) {
+  await tab.click("Connect host");
+  await tab.type("#pairing-token", token);
+  await tab.click("Connect");
+  await tab.until("paired with Orchard", `
+    !document.querySelector("dialog[open]") && document.querySelector(".online")?.checkVisibility() &&
+    document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
+    document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
+  `);
+}
+
+const CONTROL = 2, COMMAND = 4;
+
+async function enter(tab: Tab, selector: string, modifiers = 0) {
   await tab.until("keyboard target is visible", `${selector}?.checkVisibility()`);
   await tab.read(`${selector}.focus()`);
   expect(await tab.read(`document.activeElement === ${selector}`)).toBe(true);
   for (const type of ["keyDown", "keyUp"]) {
     await tab.call("Input.dispatchKeyEvent", {
-      type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13,
-      text: type === "keyDown" ? "\r" : undefined,
+      type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers,
+      text: type === "keyDown" && !modifiers ? "\r" : undefined,
     });
   }
 }
@@ -110,14 +125,7 @@ test("a real merge-marker failure becomes a draft, and only the approved correct
     const chrome = await Chrome.open();
     cleanup.push(chrome.close);
     const tab = await chrome.visit(host.url);
-    await tab.click("Connect host");
-    await tab.type("#pairing-token", host.tokens.web);
-    await tab.click("Connect");
-    await tab.until("paired with Orchard", `
-      !document.querySelector("dialog[open]") && document.querySelector(".online")?.checkVisibility() &&
-      document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
-      document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
-    `);
+    await pair(tab, host.tokens.web);
     // Observe only the names of explicitly submitted commands, after pairing.
     await tab.read(`(() => {
       window.repairCommands = []
@@ -282,14 +290,7 @@ test("a person who returns to ended work learns of an earlier change only when t
     const chrome = await Chrome.open();
     cleanup.push(chrome.close);
     const tab = await chrome.visit(host.url);
-    await tab.click("Connect host");
-    await tab.type("#pairing-token", host.tokens.web);
-    await tab.click("Connect");
-    await tab.until("paired with Orchard", `
-      !document.querySelector("dialog[open]") && document.querySelector(".online")?.checkVisibility() &&
-      document.querySelector('select[aria-label="Repository"]')?.value === "orchard" &&
-      document.querySelector('select[aria-label="Model for this request"]')?.value === "builder"
-    `);
+    await pair(tab, host.tokens.web);
     const request = "append src/slug.ts export const kept = 1";
     await tab.type("#request", request);
     await tab.click("Start");
@@ -319,6 +320,99 @@ test("a person who returns to ended work learns of an earlier change only when t
     }
     for (const text of [next, announced]) expect(text).toContain(earlier);
     await everyEnding(tab);
+    expect(tab.problems).toEqual([]);
+  } finally {
+    for (const action of cleanup.reverse()) await action();
+  }
+}, 90_000);
+
+test("a correction that leaves out files changed earlier stays blocked until its references change", async () => {
+  const place = makePlace();
+  const cleanup: Array<() => unknown> = [place.remove];
+  try {
+    // With three changed files, a request that references two of them can also shrink to one.
+    const [slug, other, third] = ["src/slug.ts", "src/other.ts", "src/third.ts"] as const;
+    writeFileSync(join(place.project, third), "export const third = 1\n");
+    git(place.project, "add", "--", third);
+    git(place.project, "commit", "-qm", "Third file", "--", third);
+    const base = git(place.project, "rev-parse", "HEAD");
+    const refer = (path: string) => `[Source ${path}:1 · orchard@${base}]`;
+
+    const host = await launch(place.home, place.project, 0);
+    cleanup.push(host.kill);
+    // Only observes. Every command below comes from the page.
+    const peer = await Peer.native(host.socket, host.tokens.native);
+    cleanup.push(() => peer.close());
+    const chrome = await Chrome.open();
+    cleanup.push(chrome.close);
+    const tab = await chrome.visit(host.url);
+    await pair(tab, host.tokens.web);
+    const first = [slug, other, third].map(path => `append ${path} export const kept = 1`).join("\n");
+    await tab.type("#request", first);
+    await tab.click("Start");
+    await peer.until(() => peer.tasks()[0]?.phase === "review");
+    const sealed = peer.tasks()[0]!;
+    const prompts = place.prompts();
+    await tab.shows("Ready for review");
+
+    const plain = `${first}\nappend ${slug} export const next = 2`;
+    const failed = `${plain}\n${refer(slug)} ${refer(other)}`;
+    await tab.click("Edit request");
+    await tab.type("#request", failed);
+    await tab.click("Review correction");
+    await tab.click("Send correction");
+    await peer.until(() => peer.task(sealed.id).phase === "failed");
+    expect(peer.task(sealed.id)).toMatchObject({
+      revision: 2, text: failed, problem: "reference_incomplete", candidate: null, seed: sealed.candidate!.digest,
+    });
+
+    await tab.shows("Edit references");
+    expect(await tab.read('Boolean(document.querySelector("#followup")?.checkVisibility())')).toBe(false);
+    await tab.click("Edit references");
+    const guidance = "Reference every file changed earlier, or remove all references to use all approved files.";
+    await tab.shows(guidance);
+    expect(await tab.read("document.activeElement.id")).toBe("request");
+    const gate = () => tab.read(`[${field}.value, document.querySelector("#request-state").innerText,
+      [...document.querySelectorAll(".editor-footer button")].find(b => b.textContent === "Review correction")?.disabled,
+      Boolean(document.querySelector("dialog[open]"))]`);
+    expect(await gate()).toEqual([failed, guidance, true, false]);
+    for (const text of [
+      failed,
+      `Keep the style of each file.\n${failed}`,
+      failed.replace(`${slug}:1`, `${slug}:2`),
+      `${failed} ${refer(slug)}`,
+      `${plain}\n${refer(slug)}`,
+    ]) {
+      await tab.type("#request", text);
+      for (const modifiers of [CONTROL, COMMAND]) await enter(tab, field, modifiers);
+      expect(await gate()).toEqual([text, guidance, true, false]);
+    }
+
+    // The same shortcut opens the review once no reference is left.
+    await tab.type("#request", plain);
+    await enter(tab, field, CONTROL);
+    await tab.click("Keep editing");
+    expect(await tab.text()).not.toContain(guidance);
+    await tab.type("#request", failed);
+    expect(await gate()).toEqual([failed, guidance, true, false]);
+    expect(peer.task(sealed.id).revision).toBe(2);
+    expect(place.prompts()).toEqual(prompts);
+
+    // The source reader adds the missing file.
+    await tab.click("Open file");
+    await tab.type(".file-picker input", third);
+    await tab.until("one matching file", 'document.querySelectorAll(".source-option").length === 1');
+    await tab.click("Open");
+    await tab.click("Insert reference");
+    const fixed = `${failed} ${refer(third)}`;
+    expect(await tab.read(`${field}.value`)).toBe(fixed);
+    await enter(tab, field, COMMAND);
+    await tab.click("Send correction");
+    await peer.until(() => peer.task(sealed.id).revision === 3 && peer.task(sealed.id).phase === "review");
+    expect(peer.task(sealed.id)).toMatchObject({ text: fixed, problem: null, blocked: null });
+    await tab.shows("Files (3)");
+    await tab.until("follow-ups are offered again", 'document.querySelector("#followup")?.checkVisibility()');
+    expect(await tab.text()).not.toContain("Edit references");
     expect(tab.problems).toEqual([]);
   } finally {
     for (const action of cleanup.reverse()) await action();

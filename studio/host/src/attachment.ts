@@ -70,6 +70,7 @@ import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import type { CheckLimits } from "./checks.ts";
+import type { ContextErrorCode } from "./context.ts";
 import {
   isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
@@ -625,14 +626,41 @@ const REPLACE_STEP = " Only if the person explicitly asks to replace it, call ta
   "ticket nor a discard.";
 
 /**
- * What to do about `reference_incomplete`. A new message keeps the references of the request, so only an edit of the whole
- * request helps. It can share more source with the model, so the person makes it, whatever the harness may do.
+ * Ends the advice for every failed reference. A new message keeps the references of the request, so only an edit of the
+ * whole request helps. It can share more source with the model, so the person makes it, whatever the harness may do.
  */
+const SCOPE_RISK = "Warn them that without references the model can receive all approved source, and leave that choice to " +
+  "them. Do not send a message or start another attempt for this.";
+/** What to do about `reference_incomplete`. Studio shows a button with this name for no other failure. */
 const EDIT_REFERENCES = "The earlier change touches files that the request does not reference, and no message can change that. " +
-  "Tell the person to choose Edit request in Studio and review the full request and its scope. They can reference every file " +
-  "of the earlier change or remove every reference. A file that the earlier change added cannot be referenced, so then only " +
-  "removing them all works. Without references the model can receive all approved source, so leave that choice to the " +
-  "person. Do not send a message or start another attempt for this.";
+  "Tell the person to choose Edit references in Studio and review the full request. They can reference every file of the " +
+  "earlier change or remove every reference. If that change added a file, only removing them all works, because no " +
+  `reference can name an added file. ${SCOPE_RISK}`;
+/**
+ * What is wrong with a reference that does not hold, and how the person can correct it. `context_too_large` is missing,
+ * because it says nothing about a single reference and also comes without any.
+ */
+const BROKEN_REFERENCES: Readonly<
+  Record<Exclude<ContextErrorCode, "context_too_large" | "reference_incomplete">, readonly [fault: string, fix: string]>
+> = {
+  bad_reference: ["cannot be read", "remove it or insert it again from the source reader"],
+  reference_denied: ["names a path that the settings do not allow", "remove it or reference an allowed file"],
+  reference_line: ["names a line that its file does not have", "remove it or insert it again from the source reader"],
+  reference_missing: ["names a file that the starting commit does not have", "remove it or reference a file from that commit"],
+  reference_moved: [
+    "names another commit than the one this task starts from", "remove it or insert it again from the source reader",
+  ],
+  reference_repository: ["names another repository", "remove it or reference a file from this repository"],
+};
+/** The advice by problem. It names no button, because the full request may already be open. */
+const REFERENCE_STEPS: ReadonlyMap<string | null, string> = new Map([
+  ["reference_incomplete", EDIT_REFERENCES],
+  ...Object.entries(BROKEN_REFERENCES).map(([problem, [fault, fix]]): [string, string] => [
+    problem,
+    `A source reference in the request ${fault}, and no message can change that. Tell the person to correct the full ` +
+    `request in Studio. They can ${fix}. ${SCOPE_RISK}`,
+  ]),
+]);
 /** The host refuses an edited request as well while a message is queued. */
 const EDIT_WAITS = "That edit is possible only once the queued message is gone.";
 
@@ -744,11 +772,12 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
     case "failed": {
       // With a seed, an earlier revision had a change. So only this one may be called empty, whoever asks.
       const none = seed === null ? "There is no change." : "This revision has no change.";
-      if (problem === "reference_incomplete") {
-        // The record stays without its advice to build on it, because the same request would only fail again.
+      const edit = REFERENCE_STEPS.get(problem);
+      if (edit !== undefined) {
+        // The record stays without its advice to build on it, because the same references would only fail again.
         const record = prior === null ? "" : onRecord(prior);
         const wait = queue === null ? "" : ` ${EDIT_WAITS}${pending}`;
-        return `${none} The problem says why.${record} ${EDIT_REFERENCES}${wait}`;
+        return `${none} The problem says why.${record} ${edit}${wait}`;
       }
       return `${none} The problem says why.${earlier} ${correct}`;
     }

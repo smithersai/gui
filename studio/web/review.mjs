@@ -1442,8 +1442,13 @@ function createMyView(article, port, actions, inspect, recap) {
         "Live preview · Save for this task only" : ""))
     proposal.hidden = !row.suggestion || Boolean(editing || warning || pending)
     if (!proposal.hidden) {
-      proposal.append(node("strong", "grow", preview ? "Preview · Not saved" : "ChatGPT Voice suggested a view"))
-      if (!preview) proposal.append(control("Preview suggestion", () => begin(row.suggestion, true), null, "small"))
+      if (preview) {
+        proposal.append(node("div", "grow", node("strong", "", "Preview · Not saved"),
+          node("div", "view-order", order.map(kind => blockNames[kind]).join(" · "))))
+      } else {
+        proposal.append(node("strong", "grow", "ChatGPT suggested a view"),
+          control("Preview suggestion", () => begin(row.suggestion, true), null, "small"))
+      }
       proposal.append(control("Dismiss", () => save(row.blocks, "Suggestion dismissed.")))
     }
     render = []
