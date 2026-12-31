@@ -2225,6 +2225,10 @@ impl<P: Port> WorkingPage<P> {
             )
             .debug_selector(move || id.into())
             .when(enabled, |s| s.aria_description(hint.to_owned()))
+            .when(!enabled, |s| {
+                // Don't let the page take focus while the follow-up needs shortening.
+                s.on_mouse_down(gpui::MouseButton::Left, |_, w, _| w.prevent_default())
+            })
             .tooltip(tip(hint.to_owned()));
             primary(edit, enabled)
         } else {

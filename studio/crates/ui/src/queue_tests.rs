@@ -449,18 +449,37 @@ mod editing {
     fn a_paste_must_fit_the_full_editor_before_switching(cx: &mut TestAppContext) {
         let (f, cx, request) = with_follow_up_room(cx, 0);
         let fits = "y".repeat(studio_composer::MAX_BYTES - MAX_TEXT_BYTES);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{fits}!")));
+        let pasted = format!("{fits}!");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.clone()));
         press(cx, "cmd-v");
         assert!(accessible(cx).contains("64 KiB"));
         click(cx, "edit-request");
         assert!(accessible(cx).contains("Follow-up message"));
+        f.page.update_in(cx, |p, w, cx| {
+            assert!(p.editor.focused(w, cx));
+            assert!(p.here.draft.follow_up && p.here.draft.text == pasted);
+            assert!(p.editor.text(cx) == pasted);
+        });
 
         press(cx, "backspace");
+        let tree = accessible(cx);
+        assert!(tree.contains("Edit request") && !tree.contains("64 KiB"));
+        f.page.update(cx, |p, cx| {
+            assert!(p.here.draft.follow_up && p.here.draft.text == fits);
+            assert!(p.editor.text(cx) == fits);
+        });
+
         click(cx, "edit-request");
-        assert_eq!(
-            copy_all(cx),
-            format!("{request}{FOLLOW_UP_SEPARATOR}{fits}")
-        );
+        assert!(accessible(cx).contains("Correction to running work"));
+        let combined = format!("{request}{FOLLOW_UP_SEPARATOR}{fits}");
+        assert_eq!(combined.len(), studio_composer::MAX_BYTES);
+        f.page.update_in(cx, |p, w, cx| {
+            assert!(p.editor.focused(w, cx));
+            assert!(!p.here.draft.follow_up && p.here.draft.text == combined);
+            assert!(p.editor.text(cx) == combined);
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+        assert!(copy_all(cx) == combined);
         assert!(f.port.borrow().actions.is_empty());
     }
 
