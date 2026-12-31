@@ -121,7 +121,7 @@ impl Editor {
         self.0.read(cx).edit_token()
     }
 
-    pub fn load(&self, draft: &Draft, window: &mut Window, cx: &mut App) {
+    pub fn load(&self, draft: &Draft, full: bool, window: &mut Window, cx: &mut App) {
         let selection = if draft.reversed {
             Selection {
                 anchor: draft.selection.end,
@@ -134,7 +134,9 @@ impl Editor {
             }
         };
         let (mode, hint) = if draft.follow_up {
-            let hint = if controls::browser(cx) {
+            let hint = if full {
+                "No room for a follow-up"
+            } else if controls::browser(cx) {
                 "Write a follow-up…"
             } else {
                 "Dictate or type a follow-up…"

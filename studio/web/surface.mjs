@@ -41,10 +41,18 @@ const canDefer = task => running(task) && canFollow(task) && !task.problem &&
   task.runs.some(run => !run.withdrawn && run.revision === task.revision) &&
   !task.proofs.some(proof => proof.verdict === "failed" || proof.verdict === "consistent")
 const canQueue = task => canDefer(task) && !task.queued
-function followupIssue(task, text) {
+const noFollowupRoom = "Use Edit request to make room within 16 KiB."
+const draftBytes = text => !text ? 0 : text.length > limit ? Infinity : encoder.encode(text).length
+// Task rows are immutable. Measure the accepted request once, even while dictating.
+const followupCapacity = new WeakMap()
+function followupIssue(task, text, bytes = draftBytes(text)) {
   if (sourceMarker.test(text))
     return "Use Edit request to change source references."
-  if (text.length > limit || encoder.encode(task.text + turnSeparator + text).length > limit)
+  if (!followupCapacity.has(task))
+    followupCapacity.set(task, limit - encoder.encode(task.text + turnSeparator).length)
+  const room = followupCapacity.get(task)
+  if (room <= 0) return noFollowupRoom
+  if (bytes > room)
     return "The full request would exceed 16 KiB. Shorten your follow-up or edit the request."
   return ""
 }
@@ -1656,7 +1664,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (task?.phase === "unknown") return "A run has no confirmed outcome. Changes to this task are on hold."
     if (task?.runs.some(run => run.flow === "apply")) return "Wait for the branch operation to settle."
     if (!defer && task && task.runs.length >= 24) return "Earlier workers are still stopping. Wait for them to finish."
-    if (state.draft.text.length > limit || encoder.encode(state.draft.text).length > limit) return "The request exceeds 16 KiB. Shorten it before sending."
+    const bytes = draftBytes(state.draft.text)
+    if (bytes > limit) return "The request exceeds 16 KiB. Shorten it before sending."
     if (view.status === "unpaired") return state.awaitingDraft ?
       "Connect to restore drafts saved in this browser and start work." :
       "Connect to start work and to see saved drafts."
@@ -1672,7 +1681,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (task.plan.route.id !== state.route || route?.provider !== task.plan.route.provider)
         return "The original model route changed. Edit the request to review the destination."
       if (defer && repo?.base !== task.plan.base) return "The repository changed. Review the destination before continuing."
-      const issue = followupIssue(task, state.draft.text)
+      const issue = followupIssue(task, state.draft.text, bytes)
       if (issue) return issue
     }
     if (lost(state)) return lost(state)
@@ -2223,7 +2232,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     lastSelection = `${state.key}/${state.suggestions.length}/${voiceSubject(state)}/${Boolean(capture)}/${state.editing}`
   }
 
-  function drawVoice() {
+  function drawVoice(noRoom) {
     const voice = view.voice
     const active = capture?.state === current
     const listening = voice.state === "listening"
@@ -2240,10 +2249,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       voice.state === "requesting" || permissionPending ? "Requesting access…" :
       voice.state === "unavailable" ? "Mic unavailable" : "Dictate")
     mic.disabled = Boolean(ending || permissionPending || (!capture && !ready && voice.state !== "off"))
-    mic.classList.toggle("primary", !mic.disabled && !capture && !current.draft.text.trim())
+    mic.classList.toggle("primary", !noRoom && !mic.disabled && !capture && !current.draft.text.trim())
     mic.classList.toggle("quiet", !mic.classList.contains("primary"))
     mic.classList.toggle("listening", listening)
     field.placeholder = listening ? "Listening on this device…" :
+      noRoom ? "No room for a follow-up" :
       current.followup ? (ready ? "Dictate or type a follow-up…" : "Add a follow-up…") :
       ready ? "Dictate or type a request…" : "What should change?"
     hold.hidden = !ready && capture?.mode !== "pointer" && capture?.mode !== "key"
@@ -2359,11 +2369,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     closed.hidden = fresh || state.editing
     edit.disabled = !task || Boolean(op || capture)
     const fixScope = incompleteScope(task)
-    for (const action of [edit, replace]) {
-      put(action.lastChild, fixScope ? "Edit references" : "Edit request")
-      action.classList.toggle("primary", fixScope)
-    }
-    replace.classList.toggle("quiet", !fixScope)
+    for (const action of [edit, replace]) put(action.lastChild, fixScope ? "Edit references" : "Edit request")
+    edit.classList.toggle("primary", fixScope)
     put(correctionHint, known ? `r${known.revision} · ${phaseName(known)}` : "")
     editorLabel.hidden = !state.editing
     editorLabel.classList.toggle("sr", fresh)
@@ -2426,11 +2433,15 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       connected ? (op.tag === "task.stop" ? "Stop sent · Awaiting host confirmation" : "Waiting for host acceptance") :
       "Interrupted · Host acceptance unknown. Reconnect before taking further action."
     if (missing) status = "This work is missing from the current host view. Earlier information may be stale."
+    const noRoom = turn && status === noFollowupRoom
+    replace.classList.toggle("primary", fixScope || noRoom)
+    replace.classList.toggle("quiet", !fixScope && !noRoom)
+    if (noRoom && state.draft.text) status += " Your follow-up stays separate."
     message(stateLine, state.editing || op || missing ? status : "")
     statusRow.hidden = stateLine.hidden && !(fresh && !connected)
     stateLine.classList.toggle("stale", stale || missing)
     message(problem, state.error)
-    drawVoice()
+    drawVoice(noRoom)
     paintPreview()
     paintReader()
     if (restored || swapped) loadEditor()

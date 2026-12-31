@@ -1810,7 +1810,14 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
-    fn request_details(&self, model: &Model, mic: &Microphone, narrow: bool, cx: &Cx<P>) -> Div {
+    fn request_details(
+        &self,
+        model: &Model,
+        mic: &Microphone,
+        narrow: bool,
+        edit_in_bar: bool,
+        cx: &Cx<P>,
+    ) -> Div {
         let draft = &self.here.draft;
         let task = self.current(model);
         let mut summary = String::from("Details");
@@ -1912,7 +1919,7 @@ impl<P: Port> WorkingPage<P> {
         }
         if let Some(task) = task {
             let changed = draft.has_edits(task);
-            if draft.bound_to(task) && (changed || !files::incomplete_scope(task)) {
+            if draft.bound_to(task) && (changed || !edit_in_bar) {
                 let revision = task.revision;
                 let expected = task.binding();
                 if changed {
@@ -1930,6 +1937,7 @@ impl<P: Port> WorkingPage<P> {
                                 self.recording.is_none() && !self.busy(),
                                 cx.listener(move |p, _, w, cx| p.resolve(&expected, false, w, cx)),
                             )
+                            .debug_selector(|| "restore".into())
                             .h(px(25.))
                             .px(px(4.))
                             .text_size(px(12.))
@@ -2035,8 +2043,16 @@ impl<P: Port> WorkingPage<P> {
         let task = self.current(model);
         let draft = &self.here.draft;
         let blocked = self.blocked(model, Delivery::Now, cx);
-        let after = task
-            .filter(|t| self.here.queue_edit.is_none() && draft.follow_up && model.allows_queue(t));
+        let limit = self.follow_up_limit(model);
+        let edit = task.filter(|t| {
+            draft.bound_to(t) && (limit.is_some() || files::needs_scope_edit(t, draft))
+        });
+        let after = task.filter(|t| {
+            edit.is_none()
+                && self.here.queue_edit.is_none()
+                && draft.follow_up
+                && model.allows_queue(t)
+        });
         let mut body = column().gap(px(5.)).w_full().flex_none();
         if let Some(task) = task
             && let Some(queued) = &task.queued
@@ -2166,12 +2182,22 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 primary(setup, true)
             }
-        } else if let Some(task) =
-            task.filter(|t| draft.bound_to(t) && files::needs_scope_edit(t, draft))
-        {
+        } else if let Some(task) = edit {
             let expected = task.binding();
-            let enabled = self.can_switch_composer(cx) && self.here.queue_edit.is_none();
-            let hint = if enabled && draft.follow_up && !draft.text.is_empty() {
+            let references = files::incomplete_scope(task);
+            let (id, action) = if references {
+                ("edit-references", "Edit references")
+            } else {
+                ("edit-request", "Edit request")
+            };
+            let enabled = self.can_switch_composer(cx) && limit != Some(EDITOR_LIMIT);
+            let hint = if enabled && !references {
+                if draft.text.is_empty() {
+                    "Open the full request without sending."
+                } else {
+                    "Open both together without sending. Discarding edits removes this follow-up too."
+                }
+            } else if enabled && draft.follow_up && !draft.text.is_empty() {
                 let warning = "Editing references adds this follow-up to the full draft. Discarding edits removes it too.";
                 notices.push(note(warning));
                 warning
@@ -2185,8 +2211,8 @@ impl<P: Port> WorkingPage<P> {
                 blocked.unwrap_or("Finish the current edit first.")
             };
             let edit = control(
-                "edit-references",
-                "Edit references",
+                id,
+                action,
                 enabled,
                 cx.listener(move |p, _, w, cx| {
                     if p.here.draft.follow_up {
@@ -2197,6 +2223,7 @@ impl<P: Port> WorkingPage<P> {
                     }
                 }),
             )
+            .debug_selector(move || id.into())
             .when(enabled, |s| s.aria_description(hint.to_owned()))
             .tooltip(tip(hint.to_owned()));
             primary(edit, enabled)
@@ -2344,9 +2371,13 @@ impl<P: Port> WorkingPage<P> {
             }
             frame = frame.child(status);
         }
-        body = body
-            .child(frame.child(bar))
-            .child(self.request_details(model, &mic, narrow, cx));
+        body = body.child(frame.child(bar)).child(self.request_details(
+            model,
+            &mic,
+            narrow,
+            edit.is_some(),
+            cx,
+        ));
         if !draft.follow_up && draft.text.contains("[Source ") && blocked != Some(files::EDIT_SCOPE)
         {
             notices.push(note(
@@ -2384,6 +2415,7 @@ impl<P: Port> WorkingPage<P> {
             // The placeholder and connection banner already explain the empty
             // and offline states. Keep every blocker on the action itself.
             let needs_detail = self.busy()
+                || limit.is_some()
                 || self.editor.marked(cx)
                 || draft.line.is_some()
                 || draft.text.len() > MAX_TEXT_BYTES
@@ -2426,6 +2458,7 @@ impl<P: Port> WorkingPage<P> {
 
     fn can_switch_composer(&self, cx: &App) -> bool {
         self.sheet.is_none()
+            && self.here.queue_edit.is_none()
             && !self.busy()
             && self.recording.is_none()
             && self.here.transcript.is_none()
@@ -2452,7 +2485,8 @@ impl<P: Port> WorkingPage<P> {
                 return;
             };
             let draft = &self.here.draft;
-            let keep_turn = draft.follow_up && files::incomplete_scope(task);
+            let keep_turn = draft.follow_up
+                && (files::incomplete_scope(task) || self.follow_up_limit(model).is_some());
             if task.binding() != *expected
                 || !draft.bound_to(task)
                 || (draft.has_edits(task) && !keep_turn)
@@ -2462,31 +2496,26 @@ impl<P: Port> WorkingPage<P> {
             {
                 return;
             }
-            let next = Draft::for_mode(task, model, follow_up);
-            if keep_turn
-                && next.text.len() + FOLLOW_UP_SEPARATOR.len() + draft.text.len()
-                    > studio_composer::MAX_BYTES
-            {
-                self.here.message = Some("Shorten the follow-up to fit the full request.".into());
-                cx.notify();
+            if keep_turn && draft.text.len() > follow_up_room(task, studio_composer::MAX_BYTES) {
                 return;
             }
-            next
+            Draft::for_mode(task, model, follow_up)
         };
         self.interrupt();
-        let previous = std::mem::take(&mut self.here.draft.text);
+        let previous = std::mem::take(&mut self.here.draft);
         self.here.fill(next);
-        if !follow_up && !previous.is_empty() {
-            // Edit references explicitly opens the combined text for review.
-            // Keep the original instruction as the baseline for Discard edits.
+        if !follow_up && !previous.text.is_empty() {
+            // Keep the terms reviewed with these words, even if the catalog
+            // reused the route ID. Leave the original instruction in given.
             let draft = &mut self.here.draft;
+            draft.route = previous.route;
             draft.text.push_str(FOLLOW_UP_SEPARATOR);
-            draft.text.push_str(&previous);
+            draft.text.push_str(&previous.text);
             let end = draft.text.encode_utf16().count();
             draft.selection = end..end;
         }
         self.here.message = None;
-        self.editor.load(&self.here.draft, w, cx);
+        self.load_editor(w, cx);
         self.editor.focus(w, cx);
         reveal_focus(w, cx);
         self.save(&self.key.clone());
@@ -2523,7 +2552,7 @@ impl<P: Port> WorkingPage<P> {
             self.here.fill(given);
         }
         self.here.message = None;
-        self.editor.load(&self.here.draft, w, cx);
+        self.load_editor(w, cx);
         self.editor.focus(w, cx);
         reveal_focus(w, cx);
         self.save(&self.key.clone());

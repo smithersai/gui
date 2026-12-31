@@ -32,6 +32,15 @@ fn checking_row(rev: u64, held: Option<bool>) -> Row {
 }
 
 fn queue_model(row: Row, queue: CapabilityState) -> Model {
+    queue_projection(row, queue, CapabilityState::Proven, "Plan")
+}
+
+fn queue_projection(
+    row: Row,
+    queue: CapabilityState,
+    follow_up: CapabilityState,
+    payer: &str,
+) -> Model {
     let route = Row {
         id: "opus".into(),
         rev: 1,
@@ -43,7 +52,7 @@ fn queue_model(row: Row, queue: CapabilityState) -> Model {
             ("model".into(), "opus".into()),
             ("effort".into(), "high".into()),
             ("account".into(), "Main".into()),
-            ("payer".into(), "Plan".into()),
+            ("payer".into(), payer.into()),
             ("destination".into(), "US".into()),
             ("role".into(), "build".into()),
             ("ready".into(), true.into()),
@@ -56,7 +65,7 @@ fn queue_model(row: Row, queue: CapabilityState) -> Model {
     if let HostFrame::Welcome { capabilities, .. } = &mut hello {
         capabilities.push(Capability {
             id: studio_model::FOLLOW_UP_CAPABILITY.into(),
-            state: CapabilityState::Proven,
+            state: follow_up,
         });
         capabilities.push(Capability {
             id: studio_model::QUEUE_CAPABILITY.into(),
@@ -302,6 +311,157 @@ mod editing {
         assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(544.));
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    fn with_follow_up_room(
+        cx: &mut TestAppContext,
+        bytes: usize,
+    ) -> (Fixture, &mut VisualTestContext, String) {
+        let request = "x".repeat(MAX_TEXT_BYTES - FOLLOW_UP_SEPARATOR.len() - bytes);
+        let mut row = checking_row(5, None);
+        row.row.insert("text".into(), request.clone().into());
+        let (f, cx) = Fixture::mount(cx, queue_model(row, CapabilityState::Proven));
+        cx.simulate_resize(gpui::size(px(1280.), px(544.)));
+        click(cx, "task-a");
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        (f, cx, request)
+    }
+
+    fn copy_all(cx: &mut VisualTestContext) -> String {
+        press(cx, "cmd-a");
+        press(cx, "cmd-c");
+        cx.read_from_clipboard().and_then(|c| c.text()).unwrap()
+    }
+
+    #[gpui::test]
+    fn no_room_after_the_separator_offers_edit_before_typing(cx: &mut TestAppContext) {
+        let (f, cx, request) = with_follow_up_room(cx, 0);
+        let tree = accessible(cx);
+        assert!(tree.contains("No room for a follow-up") && tree.contains("Edit request"));
+        assert!(!tree.contains("Send now") && !tree.contains("After this"));
+        click(cx, "edit-request");
+        assert!(accessible(cx).contains("Correction to running work"));
+        assert_eq!(copy_all(cx), request);
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn one_byte_fits_but_a_multibyte_follow_up_needs_the_full_draft(cx: &mut TestAppContext) {
+        let (f, cx, request) = with_follow_up_room(cx, 1);
+        cx.simulate_input("e");
+        let tree = accessible(cx);
+        assert!(tree.contains("Send now") && tree.contains("After this"));
+        assert!(!tree.contains("Edit request"));
+
+        press(cx, "cmd-a");
+        cx.simulate_input("é");
+        let tree = accessible(cx);
+        assert!(tree.contains("Edit request") && tree.contains("16 KiB"));
+        assert!(!tree.contains("Send now") && !tree.contains("After this"));
+        press(cx, "cmd-enter");
+        press(cx, "cmd-shift-enter");
+        click(cx, "edit-request");
+        assert!(accessible(cx).contains("Correction to running work"));
+        assert_eq!(copy_all(cx), format!("{request}{FOLLOW_UP_SEPARATOR}é"));
+        click(cx, "restore");
+        let tree = accessible(cx);
+        assert!(tree.contains("Follow-up message") && !tree.contains("Discard edits"));
+        assert_eq!(f.port.borrow().model.task("a").unwrap().text, request);
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn carrying_a_follow_up_does_not_accept_a_new_payer_for_the_same_route(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cx, request) = with_follow_up_room(cx, 1);
+        cx.simulate_input("ab");
+        cx.run_until_parked();
+        let mut row = checking_row(6, None);
+        row.row.insert("text".into(), request.clone().into());
+        f.port.borrow_mut().model = queue_projection(
+            row,
+            CapabilityState::Proven,
+            CapabilityState::Proven,
+            "Another plan",
+        );
+        f.event(cx, Event::Updated);
+        click(cx, "edit-request");
+        press(cx, "backspace");
+        cx.run_until_parked();
+        f.page.update(cx, |p, cx| {
+            let model = &f.port.borrow().model;
+            assert_eq!(p.here.given.text, request);
+            assert_eq!(
+                p.here.draft.text,
+                format!("{request}{FOLLOW_UP_SEPARATOR}a")
+            );
+            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Plan");
+            assert_eq!(model.route("opus").unwrap().payer, "Another plan");
+            assert_eq!(
+                p.blocked(model, Delivery::Now, cx),
+                Some("Choose a ready model for implementation or interface work.")
+            );
+        });
+        press(cx, "cmd-enter");
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn queue_only_follow_up_can_still_be_recovered_when_checks_finish(cx: &mut TestAppContext) {
+        let queue_only = |row| {
+            queue_projection(
+                row,
+                CapabilityState::Proven,
+                CapabilityState::Configured,
+                "Plan",
+            )
+        };
+        let request = "x".repeat(MAX_TEXT_BYTES - FOLLOW_UP_SEPARATOR.len() - 1);
+        let mut row = checking_row(5, None);
+        row.row.insert("text".into(), request.clone().into());
+        let (f, cx) = Fixture::mount(cx, queue_only(row));
+        cx.simulate_resize(gpui::size(px(390.), px(544.)));
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        cx.run_until_parked();
+        assert!(accessible(cx).contains("After this"));
+        cx.simulate_input("ab");
+        cx.run_until_parked();
+
+        let mut review = task("a", "review");
+        review.rev = 6;
+        review.row.insert("rev".into(), 6.into());
+        review.row.insert("decision".into(), Json::Null);
+        review.row.insert("text".into(), request.clone().into());
+        f.port.borrow_mut().model = queue_only(review);
+        f.event(cx, Event::Updated);
+        let tree = accessible(cx);
+        assert!(tree.contains("Edit request") && !tree.contains("After this"));
+        press(cx, "cmd-enter");
+        press(cx, "cmd-shift-enter");
+        click(cx, "edit-request");
+        assert_eq!(copy_all(cx), format!("{request}{FOLLOW_UP_SEPARATOR}ab"));
+        assert!(f.port.borrow().actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_paste_must_fit_the_full_editor_before_switching(cx: &mut TestAppContext) {
+        let (f, cx, request) = with_follow_up_room(cx, 0);
+        let fits = "y".repeat(studio_composer::MAX_BYTES - MAX_TEXT_BYTES);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{fits}!")));
+        press(cx, "cmd-v");
+        assert!(accessible(cx).contains("64 KiB"));
+        click(cx, "edit-request");
+        assert!(accessible(cx).contains("Follow-up message"));
+
+        press(cx, "backspace");
+        click(cx, "edit-request");
+        assert_eq!(
+            copy_all(cx),
+            format!("{request}{FOLLOW_UP_SEPARATOR}{fits}")
+        );
+        assert!(f.port.borrow().actions.is_empty());
     }
 
     fn open(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext, Draft) {
