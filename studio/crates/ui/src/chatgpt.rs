@@ -65,6 +65,7 @@ pub trait Desktop {
 enum State {
     #[default]
     Idle,
+    AwaitingForeground,
     Pending(&'static str),
     Unknown,
     Known(Status),
@@ -144,11 +145,11 @@ impl Panel {
         if changed || stale {
             if matches!(
                 self.inspection,
-                Some(Inspection::Initial | Inspection::Refresh)
+                Some(Inspection::Initial | Inspection::Refresh | Inspection::Reopen)
             ) {
                 self.inspection = Some(Inspection::Discard);
                 self.replace(State::Unknown);
-            } else if matches!(self.state, State::Known(_)) {
+            } else if matches!(self.state, State::Known(_) | State::AwaitingForeground) {
                 self.replace(State::Unknown);
             }
         }
@@ -263,24 +264,32 @@ impl<P: Port> WorkingPage<P> {
             {
                 return; // An explicit open or close still owns the result.
             }
+            // Pin the host alongside the reviewed choice, even if the window
+            // isn't ready or a previous sheet still owns the read slot.
+            self.chatgpt.epoch = epoch(self.port.borrow().model()).map(str::to_owned);
             if self.chatgpt.inspection.is_some() {
                 self.chatgpt.inspection = Some(Inspection::Reopen);
                 self.chatgpt.replace(State::Unknown);
                 return;
             }
-            self.chatgpt.replace(State::Idle);
-            self.voice_access(Request::Status, w, cx);
+            self.inspect_chatgpt_on_entry(w, cx);
         }
     }
 
+    fn inspect_chatgpt_on_entry(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.chatgpt.replace(State::AwaitingForeground);
+        self.refresh_chatgpt_on_return(w, cx);
+    }
+
     pub(super) fn refresh_chatgpt_on_return(&mut self, w: &mut Window, cx: &mut Cx<P>) {
-        if matches!(self.sheet, Some(Sheet::ChatGpt)) && self.chatgpt.active() {
-            self.chatgpt.check_host(self.port.borrow().model());
-            if self.chatgpt.active() {
-                self.voice_access(Request::Status, w, cx);
-            } else {
-                cx.notify();
-            }
+        if !matches!(self.sheet, Some(Sheet::ChatGpt)) || self.chatgpt.inspection.is_some() {
+            return;
+        }
+        self.chatgpt.check_host(self.port.borrow().model());
+        if matches!(self.chatgpt.state, State::AwaitingForeground) || self.chatgpt.active() {
+            self.voice_access(Request::Status, w, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -326,7 +335,12 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 Some(Inspection::Initial)
             };
-            self.chatgpt.epoch = epoch(live.model()).map(str::to_owned);
+            let host = epoch(live.model());
+            if self.chatgpt.epoch.as_deref() != host {
+                // A manual refresh can arrive before the host update event.
+                self.chatgpt.choice = None;
+                self.chatgpt.epoch = host.map(str::to_owned);
+            }
             self.chatgpt.replace(State::Pending(label));
         }
         let reply = access.request(request);
@@ -343,7 +357,7 @@ impl<P: Port> WorkingPage<P> {
                             return;
                         }
                         Some(Inspection::Reopen) => {
-                            page.voice_access(Request::Status, w, cx);
+                            page.inspect_chatgpt_on_entry(w, cx);
                             return;
                         }
                         Some(Inspection::Refresh) => {
@@ -618,6 +632,7 @@ impl<P: Port> WorkingPage<P> {
         let remaining = grant.and_then(|g| countdown(g.expires, SystemTime::now()));
         let (status, color) = match &self.chatgpt.state {
             State::Idle => ("Check access".into(), DIM),
+            State::AwaitingForeground => ("Bring Studio forward to check access.".into(), DIM),
             State::Pending(label) => ((*label).to_owned(), DIM),
             State::Unknown if self.chatgpt.inspection == Some(Inspection::Reopen) => {
                 ("Checking access…".into(), DIM)
@@ -638,7 +653,10 @@ impl<P: Port> WorkingPage<P> {
                     "chatgpt-refresh",
                     "Refresh",
                     self.chatgpt.inspection.is_none()
-                        && !matches!(self.chatgpt.state, State::Pending(_)),
+                        && !matches!(
+                            self.chatgpt.state,
+                            State::AwaitingForeground | State::Pending(_)
+                        ),
                     cx.listener(|page, _, w, cx| page.voice_access(Request::Status, w, cx)),
                 )
                 .debug_selector(|| "chatgpt-refresh".into())
@@ -803,11 +821,17 @@ impl<P: Port> WorkingPage<P> {
                         .child(note("First time? Set up below.")),
                 );
             } else {
-                let message = if self
-                    .current(model)
-                    .is_some_and(|t| t.phase == Phase::Applied)
-                {
+                let task = self.current(model);
+                let message = if task.is_some_and(|t| t.phase == Phase::Applied) {
                     "This task already has a branch. Check the repository and model, then reopen ChatGPT Voice."
+                } else if let Some(task) = task
+                    && model.is_live()
+                    && self.here.draft.bound_to(task)
+                    && let Some(route) = model.route(&task.plan.route.id)
+                    && route.provider == task.plan.route.provider
+                    && !route.ready
+                {
+                    "This task’s model isn’t ready. Open Models to see why, then reopen ChatGPT Voice."
                 } else if self.key.is_some() {
                     "Check this task’s revision, repository and model. Reopen ChatGPT Voice when the model is ready."
                 } else {

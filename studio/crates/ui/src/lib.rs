@@ -479,7 +479,9 @@ impl<P: Port> WorkingPage<P> {
         })
         .detach();
         cx.observe_window_visibility(window, |page, visibility, window, cx| {
-            if !visibility.is_visible() {
+            if visibility.is_visible() {
+                page.refresh_chatgpt_on_return(window, cx);
+            } else {
                 page.deactivate(window, cx);
             }
         })
