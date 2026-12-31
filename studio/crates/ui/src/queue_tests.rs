@@ -90,34 +90,63 @@ fn open_models(f: &Fixture, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn mount_models(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext, Draft) {
+    let model = models("Plan");
+    let original = Draft {
+        route: Some(model.route("opus").unwrap().clone()),
+        ..Draft::default()
+    };
+    let (f, cx) = Fixture::mount(cx, model);
+    // New work selects the sole ready model without saving a draft.
+    f.event(cx, Event::Updated);
+    open_models(&f, cx);
+    let tree = accessible(cx);
+    assert!(tree.contains("Plan pays") && tree.contains("Selected"));
+    assert_model_unchanged(&f, cx, &original);
+    (f, cx, original)
+}
+
+fn assert_model_unchanged(f: &Fixture, cx: &mut VisualTestContext, original: &Draft) {
+    f.page.update(cx, |p, _| {
+        assert!(matches!(p.sheet, Some(Sheet::Models)));
+        assert!(p.here.draft == *original);
+        assert!(p.here.storage.is_none());
+        assert_eq!(p.sequence, 0);
+    });
+}
+
+fn assert_model_saved(f: &Fixture, cx: &mut VisualTestContext, mut expected: Draft, payer: &str) {
+    expected.route.as_mut().unwrap().payer = payer.into();
+    f.page.update(cx, |p, _| {
+        assert!(p.sheet.is_none());
+        assert!(p.here.draft == expected);
+        assert_eq!(p.sequence, 1);
+        assert!(matches!(p.here.storage, Some((1, Storage::Queued))));
+    });
+}
+
 #[gpui::test]
 fn models_cancels_enter_and_space_when_the_payer_changes(cx: &mut TestAppContext) {
-    let (f, cx) = Fixture::mount(cx, models("Plan"));
     for (key, payer) in [("enter", "Team"), ("space", "Work")] {
-        open_models(&f, cx);
+        let (f, cx, original) = mount_models(cx);
         press(cx, "tab"); // Back
-        press(cx, "tab"); // Use this model
+        press(cx, "tab"); // Selected
         down(cx, key, false);
         f.port.borrow_mut().model = models(payer);
         f.event(cx, Event::Updated);
-        assert!(accessible(cx).contains(&format!("{payer} pays")));
+        let tree = accessible(cx);
+        assert!(tree.contains(&format!("{payer} pays")) && tree.contains("Use this model"));
         cx.simulate_event(KeyUpEvent {
             keystroke: Keystroke::parse(key).unwrap(),
         });
-        f.page.update(cx, |p, _| {
-            assert!(matches!(p.sheet, Some(Sheet::Models)));
-            assert!(p.here.draft.route.is_none() && p.here.storage.is_none());
-        });
-    }
+        assert_model_unchanged(&f, cx, &original);
 
-    open_models(&f, cx);
-    press(cx, "tab");
-    press(cx, "tab");
-    press(cx, "space");
-    f.page.update(cx, |p, _| {
-        assert!(p.sheet.is_none() && p.here.storage.is_some());
-        assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Work");
-    });
+        open_models(&f, cx); // Return focus to the heading after the row changed.
+        press(cx, "tab"); // Back
+        press(cx, "tab"); // Use this model
+        press(cx, key);
+        assert_model_saved(&f, cx, original, payer);
+    }
 }
 
 fn browser(cx: &mut TestAppContext) {
@@ -360,30 +389,25 @@ mod editing {
 
     #[gpui::test]
     fn models_rejects_a_replacement_payer_before_and_after_redraw(cx: &mut TestAppContext) {
-        let (f, cx) = Fixture::mount(cx, models("Plan"));
+        let (f, cx, original) = mount_models(cx);
         cx.simulate_resize(gpui::size(px(390.), px(544.)));
-        open_models(&f, cx);
-        assert!(accessible(cx).contains("Plan pays"));
+        cx.run_until_parked();
         for (payer, redraw) in [("Team", true), ("Work", false)] {
             let point = cx.debug_bounds("choose-opus").unwrap().center();
             cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
             f.port.borrow_mut().model = models(payer);
             if redraw {
                 f.event(cx, Event::Updated);
-                assert_eq!(cx.debug_bounds("choose-opus").unwrap().center(), point);
+                // "Use this model" is wider than "Selected". Release over the new button.
+                assert!(cx.debug_bounds("choose-opus").unwrap().contains(&point));
             }
             cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
-            f.page.update(cx, |p, _| {
-                assert!(matches!(p.sheet, Some(Sheet::Models)));
-                assert!(p.here.draft.route.is_none() && p.here.storage.is_none());
-            });
-            assert!(accessible(cx).contains(&format!("{payer} pays")));
+            assert_model_unchanged(&f, cx, &original);
+            let tree = accessible(cx);
+            assert!(tree.contains(&format!("{payer} pays")) && tree.contains("Use this model"));
         }
         click(cx, "choose-opus");
-        f.page.update(cx, |p, _| {
-            assert!(p.sheet.is_none() && p.here.storage.is_some());
-            assert_eq!(p.here.draft.route.as_ref().unwrap().payer, "Work");
-        });
+        assert_model_saved(&f, cx, original, "Work");
     }
 
     fn with_follow_up_room(
