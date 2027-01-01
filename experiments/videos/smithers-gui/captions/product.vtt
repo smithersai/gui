@@ -1,0 +1,61 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.961
+Close a terminal window and its shell usually dies. Smithers GUI keeps it alive.
+
+2
+00:00:06.041 --> 00:00:12.025
+This is a real run of its two session tools on Linux. The Mac app itself was not run.
+
+3
+00:00:13.005 --> 00:00:16.021
+Build the core library with Zig 0.15.2.
+
+4
+00:00:16.101 --> 00:00:21.246
+You get two tools: a daemon that owns shells, and a client for each tab.
+
+5
+00:00:22.226 --> 00:00:27.952
+Start the daemon, then ask it for a shell that counts upward four times a second.
+
+6
+00:00:28.032 --> 00:00:33.242
+The reply gives an id and a process number. The shell is already running.
+
+7
+00:00:34.222 --> 00:00:37.948
+Open a tab by passing that id to the connect tool.
+
+8
+00:00:38.028 --> 00:00:42.463
+It first replays what you missed, then shows new output live.
+
+9
+00:00:43.443 --> 00:00:47.234
+Now close the tab. The session changes to detached.
+
+10
+00:00:47.314 --> 00:00:51.555
+The shell keeps counting, and the daemon saves its output.
+
+11
+00:00:52.535 --> 00:00:57.358
+Open a second tab with the same id. The saved steps appear at once.
+
+12
+00:00:57.438 --> 00:01:00.583
+Then the live count carries on, up to 28.
+
+13
+00:01:01.563 --> 00:01:08.321
+Check three things: the same process number, the expected states and a count that never restarts.
+
+14
+00:01:08.401 --> 00:01:14.450
+Also note the gap. Steps 5 to 12 went only to the first tab, so they are not replayed.
+
+15
+00:01:15.430 --> 00:01:21.155
+The capture script in this bundle repeats the whole run and records what it sees.

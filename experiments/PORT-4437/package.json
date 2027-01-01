@@ -1,0 +1,25 @@
+{
+  "name": "@experiments/port-4437",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc",
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "demo": "node scripts/serve.mjs 4437",
+    "bench": "node bench/run.mjs"
+  },
+  "dependencies": {
+    "@pierre/diffs": "1.5.2",
+    "@smthrs/repo-view": "workspace:*",
+    "@smthrs/ui": "workspace:*",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "shiki": "4.8.2",
+    "vite": "8.3.4"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.18",
+    "typescript": "~5.9.3"
+  }
+}

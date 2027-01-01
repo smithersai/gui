@@ -1,0 +1,61 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.187
+Opening a tab on a running shell takes one request. Let's follow it.
+
+2
+00:00:06.167 --> 00:00:11.957
+The Mac app builds a command. The client sends one line, and the daemon routes it.
+
+3
+00:00:12.037 --> 00:00:17.312
+The session copies its saved output, changes state and sends back a reply.
+
+4
+00:00:18.292 --> 00:00:23.308
+Under a lock, the session copies its history and marks itself running.
+
+5
+00:00:23.388 --> 00:00:28.597
+Then it waits for its own reader to pause, so two readers do not compete.
+
+6
+00:00:29.577 --> 00:00:34.271
+The reply carries the open terminal itself, as a file descriptor.
+
+7
+00:00:34.351 --> 00:00:38.335
+From then on, keystrokes and output bypass the daemon.
+
+8
+00:00:39.315 --> 00:00:44.654
+We measured the replay. The daemon returns all saved output, up to 256 KiB.
+
+9
+00:00:44.734 --> 00:00:50.008
+The shipped client shows it only up to about 26 KiB. Beyond that, nothing.
+
+10
+00:00:50.988 --> 00:00:55.875
+The client receives once, but Linux delivers a long reply in pieces.
+
+11
+00:00:55.955 --> 00:01:00.519
+With the end missing, it skips the replay and reports no error.
+
+12
+00:01:01.499 --> 00:01:07.419
+Repeated connections exposed a second fault: cleanup reads memory it has just freed.
+
+13
+00:01:07.499 --> 00:01:11.612
+All 5 test daemons crashed within 234 short connections.
+
+14
+00:01:12.592 --> 00:01:18.382
+The hand-off works. Two small trial edits removed both faults in every repeat run.
+
+15
+00:01:18.462 --> 00:01:22.833
+The existing tests all pass, so each fault needs a new test.
