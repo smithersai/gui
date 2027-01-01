@@ -1,0 +1,8 @@
+.{
+    .name = .port_4235_liveview,
+    .version = "0.0.0",
+    .fingerprint = 0xd97c72555cd1fb72,
+    .minimum_zig_version = "0.15.2",
+    .paths = .{ "build.zig", "build.zig.zon", "include", "src", "host", "swift", "README.md" },
+    .dependencies = .{},
+}

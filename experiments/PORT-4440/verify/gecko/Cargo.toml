@@ -1,0 +1,17 @@
+# Stylo, the style engine Firefox and Servo share, as published on crates.io, asked for colours only.
+[package]
+name = "gecko-colour"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+stylo = "=0.26.0"
+stylo_traits = "=0.26.0"
+cssparser = "0.38"
+url = "2.5"
+
+[profile.release]
+debug = false
+
+[workspace]

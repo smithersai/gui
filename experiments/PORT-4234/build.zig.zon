@@ -1,0 +1,8 @@
+.{
+    .name = .port_4234,
+    .version = "0.0.0",
+    .fingerprint = 0xc31f7c2e5a94e907,
+    .minimum_zig_version = "0.15.2",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "include" },
+    .dependencies = .{},
+}

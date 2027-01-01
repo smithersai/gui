@@ -1,0 +1,5 @@
+module LiveViewC {
+    header "../include/liveview.h"
+    link "liveview"
+    export *
+}
