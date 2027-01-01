@@ -70,6 +70,9 @@ pub enum Mode {
     Search,
     /// Search the files in the current repository.
     FileSearch,
+    Commands,
+    FindFile,
+    FindTerminal,
     /// Jump within a file using a one-based line number.
     LineNumber,
     /// Local client login. Return requests a review and never grants access.
@@ -78,7 +81,15 @@ pub enum Mode {
 
 impl Mode {
     fn search(self) -> bool {
-        matches!(self, Self::Search | Self::FileSearch | Self::LineNumber)
+        matches!(
+            self,
+            Self::Search
+                | Self::Commands
+                | Self::FindFile
+                | Self::FindTerminal
+                | Self::FileSearch
+                | Self::LineNumber
+        )
     }
 
     fn field(self) -> bool {
@@ -104,6 +115,9 @@ impl Mode {
             Self::FollowUp => "Follow-up message",
             Self::Search => "Search work",
             Self::FileSearch => "Search files",
+            Self::Commands => "Search commands",
+            Self::FindFile => "Find in file",
+            Self::FindTerminal => "Find in terminal",
             Self::LineNumber => "Go to line",
             Self::Email => "Claude Max email",
         }
@@ -716,7 +730,11 @@ impl Render for Composer {
             .key_context("StudioComposer")
             .track_focus(&self.focus)
             .role(match self.mode {
-                Mode::Search | Mode::FileSearch => Role::SearchInput,
+                Mode::Search
+                | Mode::Commands
+                | Mode::FindFile
+                | Mode::FindTerminal
+                | Mode::FileSearch => Role::SearchInput,
                 Mode::Email => Role::EmailInput,
                 Mode::LineNumber => Role::TextInput,
                 Mode::Request | Mode::Correction | Mode::FollowUp => Role::MultilineTextInput,

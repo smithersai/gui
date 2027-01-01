@@ -319,6 +319,11 @@ fn said(error: SendError) -> String {
 impl Port for Live {
     type Ticket = Ticket;
 
+    fn terminal_directory(&self) -> Option<studio_ui::TerminalDirectory> {
+        let host = self.host.clone();
+        Some(Arc::new(move |repo| host.checkout(repo)))
+    }
+
     fn model(&self) -> &Model {
         self.session.model()
     }

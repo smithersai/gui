@@ -14,3 +14,6 @@ studio-wire = { path = "../wire" }
 
 [target.'cfg(unix)'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dependencies]
+studio-terminal = { path = "../terminal" }

@@ -1274,3 +1274,6 @@ fn empty_recap_is_visible_without_a_speaker_and_focus_loss_prevents_playback(
             .any(|a| matches!(a, Action::Read(..)))
     );
 }
+
+#[path = "terminal_tests.rs"]
+mod terminal_tests;

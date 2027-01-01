@@ -26,6 +26,37 @@ The default check looks for new merge markers. To run your own tests, [configure
 
 Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
 
+## Local terminal and commands on Mac
+
+Open **View → Command Palette** (⇧⌘P). Type part of a command, use ↑ and ↓ to choose one, and press Return. Escape cancels. Studio offers commands for the current view, including **Open terminal in file directory** when reading a source file.
+
+Choose the terminal icon beside the repository or press **Control + `**. Run `pwd` and `stty size`. Expect your selected checkout and the terminal’s row and column counts. Choose **Expand** and run `stty size` again to see the new dimensions. Without a repository, a new shell starts in your home folder. If a checkout is unavailable, check its path in Studio settings and open a fresh tab.
+
+**Commands run as you on this Mac.** A shell works on the actual checkout, including uncommitted files. Commands can change files immediately, outside task review and project checks. The source reader continues to show the pinned commit. Studio does not send terminal input or output to the host, a model, or a paired browser.
+
+| While using the terminal | Shortcut |
+|---|---|
+| Hide or show the panel and keep sessions running | Control + ` |
+| Start a shell in a new tab | Control + Shift + ` or ⌘T |
+| Split with a new shell | ⌘D |
+| Next or previous tab | Control + Tab or Control + Shift + Tab |
+| Expand or restore the panel | ⌘Return |
+| Find in scrollback | ⌘F, then Return or the arrow buttons |
+| Navigate scrollback with Vi keys | Control + Shift + Space |
+| Select all, copy selection, paste | ⌘A, ⌘C, ⌘V |
+| Interrupt the foreground command | Control + C |
+| Scroll a page or jump to either end | Shift + Page Up/Down or ⌘↑/↓ |
+| Increase, decrease or reset terminal text size | ⌘+, ⌘−, ⌘0 |
+| Clear the screen and scrollback | ⌘K |
+| Focus the request | ⌘L |
+| Close the focused terminal | ⌘W |
+
+In Vi mode, move with h, j, k and l. Press v to select, y to copy or Escape to return to the shell.
+
+Drag to select text, double-click a word or triple-click a line. **Single** hides the second pane and keeps its tab. Tabs keep their starting repository when you switch work. Use `exit` to leave a shell and keep its last output visible. Closing a tab ends the session. Quitting Studio closes all tabs. Rebuilding the app requires no settings migration.
+
+In **Open files** (⌘P), type a name or a location like `src/slug.ts:12`. **Find** (⌘F) searches the open file for literal text. Return or ⌘G advances to the next matching row, ⇧⌘G goes back, and Escape closes Find. Outside Find, ⌘G goes to a line. Copy the relative path with ⇧⌘C or the path and line with ⌥⌘C. These commands leave the draft unchanged.
+
 ## Voice and local drafts
 
 To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Choose **Open ChatGPT**. Studio asks the desktop app to [start a new local chat](https://learn.chatgpt.com/docs/app/commands) with a draft that asks for task status. You decide when to send it or [use Voice](https://learn.chatgpt.com/docs/features/voice).

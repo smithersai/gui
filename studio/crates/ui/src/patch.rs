@@ -266,6 +266,25 @@ impl Diff {
         self.starts.len()
     }
 
+    /// Search the original file so a match may cross a visual wrap. Return one stop
+    /// per matching row, including a match that starts at its first byte.
+    pub fn matching_rows(&self, query: &str) -> Vec<usize> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        for (byte, _) in self.text.match_indices(query) {
+            let row = self
+                .starts
+                .partition_point(|start| *start as usize <= byte)
+                .saturating_sub(1);
+            if rows.last() != Some(&row) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
     pub fn piece(&self, row: usize) -> Option<&str> {
         self.starts.get(row)?;
         Some(line_at(&self.text, &self.starts, row, self.text.len()))

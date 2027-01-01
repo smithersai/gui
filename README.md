@@ -4,7 +4,7 @@
 
 Choose a repository, speak or type a request, and inspect the proposed change. You can start with a draft before connecting a model. If you approve a change, Studio creates a local branch and leaves your checkout alone.
 
-[Build Studio for Mac](studio/README.md#build-the-app-bundle) · [Try a first task](studio/README.md#first-task) · [Connect a browser or agent](studio/README.md#run-the-host)
+[Build Studio for Mac](studio/README.md#build-the-app-bundle) · [Try a first task](studio/README.md#first-task) · [Use the local terminal](studio/README.md#local-terminal-and-commands-on-mac) · [Connect a browser or agent](studio/README.md#run-the-host)
 
 **Studio is available from source.** The DMG below belongs to the earlier SwiftUI app.
 

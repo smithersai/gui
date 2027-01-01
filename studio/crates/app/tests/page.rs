@@ -1086,13 +1086,32 @@ fn inspect_a_pinned_file_and_insert_only_a_reference_at_the_caret(cx: &mut TestA
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!app.page().contains("notes.md"));
-    app.cx.simulate_input("SLUG");
+    app.cx.simulate_input("SLUG:2");
     app.press("enter");
     app.reach("Committed source lines");
     let source = app.page();
     assert!(
         source.contains("const two = 2") && !source.contains("unfinished private work"),
         "{source}"
+    );
+    assert_eq!(app.text(), "DraftX");
+    assert!(source.contains("Insert reference to line 2"));
+    app.choose("Find");
+    app.cx.simulate_input("const one");
+    assert!(app.page().contains("1 of 1"));
+    app.press("escape");
+    app.reach("Insert reference to line 1");
+    let location = if app.cx.update(|_, cx| cx.platform_info().is_mac()) {
+        "cmd-alt-c"
+    } else {
+        "ctrl-alt-c"
+    };
+    app.press(location);
+    assert_eq!(
+        app.cx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .as_deref(),
+        Some("src/slug.ts:1")
     );
     assert_eq!(app.text(), "DraftX");
     app.choose("Go to line");

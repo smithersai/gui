@@ -22,7 +22,7 @@ const SELECTED_HOVER: u32 = 0xdad9cf;
 const SHEET: u32 = 0xfffefa;
 pub(super) const GOLD: u32 = 0x8b5604;
 const RAIL_WIDTH: f32 = 236.;
-const RAIL_MIN: f32 = 940.;
+pub(super) const RAIL_MIN: f32 = 940.;
 const TITLE_HEIGHT: f32 = 44.;
 const LIGHTS: f32 = if cfg!(target_os = "macos") { 82. } else { 14. };
 
@@ -514,6 +514,7 @@ impl<P: Port> Render for WorkingPage<P> {
             .when(live.can_speak() || self.reading.is_some(), |s| {
                 s.capture_key_down(cx.listener(Self::status_keys))
             })
+            .on_action(cx.listener(|page, _: &OpenCommands, w, cx| page.open_commands(w, cx)))
             .on_key_down(cx.listener(Self::keys))
             .on_key_up(cx.listener(|page, ev: &KeyUpEvent, _, cx| {
                 if ev.keystroke.key == "f8" && page.recording.as_ref().is_some_and(|r| r.held) {
@@ -521,6 +522,10 @@ impl<P: Port> Render for WorkingPage<P> {
                     cx.notify();
                 }
             }));
+        #[cfg(unix)]
+        if self.terminal.available() && self.sheet.is_none() {
+            page = page.capture_key_down(cx.listener(Self::terminal_shortcuts));
+        }
         if let Some(sheet) = &self.sheet {
             return page.child(self.sheet_view(sheet, model, cx));
         }
@@ -533,6 +538,10 @@ impl<P: Port> Render for WorkingPage<P> {
             .h_full()
             .gap_0()
             .child(self.header(model, available, rail, cx));
+        #[cfg(unix)]
+        if self.terminal.expanded() {
+            return page.child(pane.child(self.terminal_panel(viewport.height, available, cx)));
+        }
         if self.local_draft.is_none() && !model.is_live() {
             let status = match model.status() {
                 Status::Syncing => "Syncing · Read only",
@@ -694,12 +703,16 @@ impl<P: Port> Render for WorkingPage<P> {
                     ),
             );
         }
+        #[cfg(unix)]
+        if self.terminal.visible {
+            pane = pane.child(self.terminal_panel(viewport.height, available, cx));
+        }
         page.child(pane)
     }
 }
 
 impl<P: Port> WorkingPage<P> {
-    fn toggle_rail(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+    pub(super) fn toggle_rail(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.rail_focus.is_focused(w) {
             self.editor.focus(w, cx);
         }
@@ -892,6 +905,24 @@ impl<P: Port> WorkingPage<P> {
         } else {
             line = line.child(context.ml(px(4.)));
         }
+        #[cfg(unix)]
+        if self.terminal.available() {
+            let toggle = tool(
+                "terminal-toggle",
+                "Toggle terminal",
+                Glyph::Terminal,
+                true,
+                cx.listener(|p, _, w, cx| p.toggle_terminal(w, cx)),
+            )
+            .aria_keyshortcuts("Control+`")
+            .when(self.terminal.visible, |s| s.bg(rgb(SELECTED)))
+            .tooltip(tip("Toggle local terminal  ⌃`"));
+            if narrow {
+                second = second.child(toggle);
+            } else {
+                line = line.child(toggle);
+            }
+        }
         let route = self.here.draft.chosen(model);
         let name = route.map_or_else(
             || {
@@ -996,7 +1027,12 @@ impl<P: Port> WorkingPage<P> {
         // release may finish a hold, never a toggle or a button-initiated capture.
         let hold = key == "f8" && !m.alt && !m.platform && !m.control && !m.shift;
         let toggle = key == "m" && m.shift && m.secondary(cx) && m.number_of_modifiers() == 2;
-        if key == "tab" && !m.alt && !m.platform && !m.control {
+        if self.sheet.is_none() && m.secondary(cx) && m.shift && !m.alt && key == "p" && !e.is_held
+        {
+            self.open_commands(w, cx);
+        } else if matches!(self.sheet, Some(Sheet::Commands(_))) && self.command_key(e, w, cx) {
+            // The search field leaves arrow navigation to the palette.
+        } else if key == "tab" && !m.alt && !m.platform && !m.control {
             if m.shift {
                 w.focus_prev(cx);
             } else {
@@ -1502,6 +1538,7 @@ impl<P: Port> WorkingPage<P> {
         let title = match sheet {
             Sheet::Models | Sheet::VoiceModels => "Models",
             Sheet::Repos => "Choose repository",
+            Sheet::Commands(_) => "Command palette",
             Sheet::Work => "Work",
             Sheet::Permission => "Dictation on this device",
             Sheet::ChatGpt => "ChatGPT Voice",
@@ -1549,6 +1586,14 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         match sheet {
+            Sheet::Commands(palette) => {
+                return frame.child(
+                    body.flex_1()
+                        .min_h_0()
+                        .p(px(18.))
+                        .child(self.command_view(palette, model, cx)),
+                );
+            }
             Sheet::Models | Sheet::VoiceModels => {
                 let viewing = matches!(sheet, Sheet::VoiceModels);
                 let pinned = self.current(model).filter(|_| self.here.draft.follow_up);

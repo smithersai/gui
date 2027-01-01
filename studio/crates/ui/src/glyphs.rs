@@ -9,6 +9,8 @@ pub(crate) enum Glyph {
     Search,
     New,
     Sidebar,
+    #[cfg(unix)]
+    Terminal,
     Inbox,
     ChevronLeft,
     ChevronRight,
@@ -43,6 +45,10 @@ pub(crate) fn icon(glyph: Glyph) -> Svg {
         Glyph::Search => outline!(r#"<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>"#),
         Glyph::New => outline!(
             r#"<path d="M11 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6M9 15l1-4 9-9 3 3-9 9-4 1Zm8-11 3 3"/>"#
+        ),
+        #[cfg(unix)]
+        Glyph::Terminal => outline!(
+            r#"<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="m6.5 9 3 3-3 3M13 15h4"/>"#
         ),
         Glyph::Sidebar => {
             outline!(r#"<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M9 4v16"/>"#)

@@ -176,6 +176,18 @@ fn preview_references(text: &str, mut visit: impl FnMut(&str)) -> Option<String>
     Some(out)
 }
 
+/// Keep location parsing on the client. The host still resolves an actual listed path.
+fn location(text: &str) -> (&str, Option<&str>) {
+    match text.rsplit_once(':') {
+        Some((path, line))
+            if !path.is_empty() && !line.is_empty() && line.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            (path, Some(line))
+        }
+        _ => (text, None),
+    }
+}
+
 fn valid_filter(text: &str) -> bool {
     text.len() <= MAX_FILTER_BYTES && !text.chars().any(char::is_control)
 }
@@ -242,6 +254,8 @@ struct Source {
     cursor: usize,
     scroll: UniformListScrollHandle,
     jumping: bool,
+    finding: bool,
+    hits: Vec<usize>,
     checklist: Option<checklist::Choices>,
 }
 
@@ -258,6 +272,8 @@ impl Source {
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
             jumping: false,
+            finding: false,
+            hits: Vec::new(),
         })
     }
 
@@ -267,6 +283,23 @@ impl Source {
 
     fn line(&self) -> Option<usize> {
         (self.cursor < self.doc.len()).then(|| self.doc.logical(self.cursor).0 + 1)
+    }
+
+    fn find(&mut self, backwards: bool, include_current: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let count = self.hits.len();
+        let index = if backwards {
+            (self.hits.partition_point(|row| *row < self.cursor) + count - 1) % count
+        } else {
+            self.hits.partition_point(|row| {
+                *row < self.cursor || (!include_current && *row == self.cursor)
+            }) % count
+        };
+        self.cursor = self.hits[index];
+        self.scroll
+            .scroll_to_item_strict(self.cursor, ScrollStrategy::Center);
     }
 
     fn go_to(&mut self, input: &str) -> bool {
@@ -299,6 +332,7 @@ pub(super) struct Browser<T> {
     pin: Pin,
     input: Entity<Composer>,
     jump: Entity<Composer>,
+    find: Entity<Composer>,
     results_focus: FocusHandle,
     source_focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -323,6 +357,7 @@ impl<T> Browser<T> {
     fn owns_focus(&self, w: &Window, cx: &App) -> bool {
         self.input.focus_handle(cx).is_focused(w)
             || self.jump.focus_handle(cx).is_focused(w)
+            || self.find.focus_handle(cx).is_focused(w)
             || self.source_focus.is_focused(w)
             || self.results_focus.is_focused(w)
     }
@@ -336,9 +371,11 @@ impl<P: Port> WorkingPage<P> {
     }
 
     pub(super) fn files_marked(&self, cx: &App) -> bool {
-        self.files
-            .as_ref()
-            .is_some_and(|b| b.input.read(cx).is_composing() || b.jump.read(cx).is_composing())
+        self.files.as_ref().is_some_and(|b| {
+            b.input.read(cx).is_composing()
+                || b.jump.read(cx).is_composing()
+                || b.find.read(cx).is_composing()
+        })
     }
 
     fn file_field(
@@ -353,7 +390,7 @@ impl<P: Port> WorkingPage<P> {
             window,
             move |p, field, event: &ComposerEvent, w, cx| {
                 let Some(b) = &p.files else { return };
-                if field != &b.input && field != &b.jump {
+                if field != &b.input && field != &b.jump && field != &b.find {
                     return;
                 }
                 let text = field.read(cx);
@@ -361,6 +398,21 @@ impl<P: Port> WorkingPage<P> {
                     return;
                 }
                 match event {
+                    ComposerEvent::Changed(token)
+                        if field == &b.find && *token == text.edit_token() =>
+                    {
+                        let query = text.text();
+                        if let Some(src) = p
+                            .files
+                            .as_mut()
+                            .and_then(|b| b.source.as_mut())
+                            .filter(|s| s.finding)
+                        {
+                            src.hits = src.doc.matching_rows(query);
+                            src.find(false, true);
+                            cx.notify();
+                        }
+                    }
                     ComposerEvent::Changed(token)
                         if *token == text.edit_token() && field == &b.input =>
                     {
@@ -374,7 +426,9 @@ impl<P: Port> WorkingPage<P> {
                     ComposerEvent::SubmitRequested(token)
                         if *token == text.edit_token() && field.focus_handle(cx).is_focused(w) =>
                     {
-                        if field == &b.jump {
+                        if field == &b.find {
+                            p.next_result(false, cx);
+                        } else if field == &b.jump {
                             p.go_to_line(w, cx);
                         } else if let Some(path) = b.path(b.cursor).map(str::to_owned) {
                             p.read_file(path, w, cx);
@@ -424,13 +478,14 @@ impl<P: Port> WorkingPage<P> {
             self.query_files(cx);
             return;
         }
-        let input = Self::file_field(Mode::FileSearch, "Search by file name or folder", w, cx);
+        let input = Self::file_field(Mode::FileSearch, "File name, folder or path:line", w, cx);
         let jump = Self::file_field(Mode::LineNumber, "Line number", w, cx);
         w.focus(&input.focus_handle(cx), cx);
         self.files = Some(Browser {
             pin,
             input,
             jump,
+            find: Self::file_field(Mode::FindFile, "Find in file", w, cx),
             results_focus: cx.focus_handle().tab_stop(true),
             source_focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
@@ -500,12 +555,13 @@ impl<P: Port> WorkingPage<P> {
         if b.source.is_some() {
             return;
         }
-        let filter = b.input.read(cx).text();
+        let input = b.input.read(cx).text();
+        let (filter, _) = location(input);
         b.error = None;
         b.cursor = 0;
         b.rows.clear();
         b.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        if !valid_filter(filter) {
+        if !valid_filter(input) {
             b.error = Some("Use a single line up to 160 bytes.".into());
         } else if let Some(rows) = b.listing.as_ref().and_then(|list| list.matching(filter)) {
             b.pending = None;
@@ -573,7 +629,7 @@ impl<P: Port> WorkingPage<P> {
             return;
         };
         if let Lookup::Files { filter, .. } = &query
-            && filter != b.input.read(cx).text()
+            && filter != location(b.input.read(cx).text()).0
         {
             self.query_files(cx);
             return;
@@ -605,7 +661,13 @@ impl<P: Port> WorkingPage<P> {
                     text,
                 }),
             ) if path == returned => {
-                if let Some(source) = Source::new(path, text) {
+                if let Some(mut source) = Source::new(path, text) {
+                    if let (_, Some(line)) = location(b.input.read(cx).text())
+                        && !source.go_to(line)
+                    {
+                        b.error =
+                            Some("That line is outside this file. Showing the first line.".into());
+                    }
                     if b.owns_focus(w, cx) && self.sheet.is_none() {
                         w.focus(&b.source_focus, cx);
                     }
@@ -621,13 +683,65 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
-    fn jump_box(&mut self, show: bool, w: &mut Window, cx: &mut Cx<P>) {
+    pub(super) fn source_path(&self) -> Option<&str> {
+        self.files
+            .as_ref()?
+            .source
+            .as_ref()
+            .filter(|s| !s.in_checklist())
+            .map(|s| s.path.as_str())
+    }
+
+    pub(super) fn copy_path(&self, line: bool, cx: &mut App) {
+        let Some(src) = self.files.as_ref().and_then(|b| b.source.as_ref()) else {
+            return;
+        };
+        let mut text = src.path.clone();
+        if line && let Some(n) = src.line() {
+            text.push_str(&format!(":{n}"));
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    }
+
+    fn next_result(&mut self, backwards: bool, cx: &mut Cx<P>) {
+        if let Some(src) = self
+            .files
+            .as_mut()
+            .and_then(|b| b.source.as_mut())
+            .filter(|s| s.finding)
+        {
+            src.find(backwards, false);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn find_file(&mut self, show: bool, w: &mut Window, cx: &mut Cx<P>) {
+        if self.files_marked(cx) || self.editor.marked(cx) {
+            return;
+        }
+        let Some(b) = &mut self.files else { return };
+        let Some(src) = &mut b.source else { return };
+        src.finding = show;
+        src.jumping = false;
+        b.error = None;
+        if show {
+            src.hits = src.doc.matching_rows(b.find.read(cx).text());
+            src.find(false, true);
+            w.focus(&b.find.focus_handle(cx), cx);
+        } else {
+            w.focus(&b.source_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn jump_box(&mut self, show: bool, w: &mut Window, cx: &mut Cx<P>) {
         if self.files_marked(cx) || self.editor.marked(cx) {
             return;
         }
         let Some(b) = &mut self.files else { return };
         let Some(source) = &mut b.source else { return };
         b.error = None;
+        source.finding = false;
         source.jumping = show;
         if show {
             b.jump.update(cx, |field, cx| {
@@ -699,7 +813,9 @@ impl<P: Port> WorkingPage<P> {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
         if !e.is_held && ((key == "escape" && !m.modified()) || (key == "[" && m.secondary(cx))) {
-            if b.source.as_ref().is_some_and(|s| s.jumping) {
+            if b.source.as_ref().is_some_and(|s| s.finding) {
+                self.find_file(false, w, cx);
+            } else if b.source.as_ref().is_some_and(|s| s.jumping) {
                 self.jump_box(false, w, cx);
             } else {
                 self.leave_files(w, cx);
@@ -709,8 +825,18 @@ impl<P: Port> WorkingPage<P> {
         if b.source.as_ref().is_some_and(Source::in_checklist) {
             return b.checklist_key(e, w);
         }
-        if b.source.is_some() && m.secondary(cx) && !m.shift && !m.alt && key == "g" && !e.is_held {
-            self.jump_box(true, w, cx);
+        if let Some(src) = &b.source
+            && m.secondary(cx)
+            && !e.is_held
+        {
+            match (key, m.shift, m.alt) {
+                ("f", false, false) => self.find_file(true, w, cx),
+                ("g", backwards, false) if src.finding => self.next_result(backwards, cx),
+                ("g", false, false) => self.jump_box(true, w, cx),
+                ("c", true, false) => self.copy_path(false, cx),
+                ("c", false, true) => self.copy_path(true, cx),
+                _ => return false,
+            }
             return true;
         }
         if m.modified() {
@@ -965,6 +1091,26 @@ impl<P: Port> WorkingPage<P> {
                 )
                 .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+G")),
             )
+            .child(
+                button(
+                    "source-find",
+                    "Find",
+                    true,
+                    cx.listener(|p, _, w, cx| p.find_file(true, w, cx)),
+                )
+                .when(!browser(cx), |s| s.aria_keyshortcuts("Meta+F")),
+            )
+            .when(wide, |bar| {
+                bar.child(
+                    button(
+                        "source-copy-path",
+                        "Copy path",
+                        true,
+                        cx.listener(|p, _, _, cx| p.copy_path(false, cx)),
+                    )
+                    .tooltip(tip("Copy relative path  ⇧⌘C")),
+                )
+            })
             .when(src.checklist.is_some(), |bar| {
                 bar.child(
                     button(
@@ -1008,6 +1154,51 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         let mut panel = column().flex_1().min_h_0().gap_0().child(tools);
+        if src.finding {
+            let total = src.hits.len();
+            let status = if b.find.read(cx).text().is_empty() {
+                String::new()
+            } else if total == 0 {
+                "No match".to_owned()
+            } else if let Ok(i) = src.hits.binary_search(&src.cursor) {
+                format!("{} of {total}", i + 1)
+            } else {
+                format!("{total} rows")
+            };
+            panel = panel.child(
+                row()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .gap(px(4.))
+                    .flex_none()
+                    .child(div().min_w_0().flex_1().child(b.find.clone()))
+                    .child(note(status))
+                    .child(
+                        button(
+                            "source-prev",
+                            "↑",
+                            total > 0,
+                            cx.listener(|p, _, _, cx| p.next_result(true, cx)),
+                        )
+                        .aria_label("Previous matching row"),
+                    )
+                    .child(
+                        button(
+                            "source-next",
+                            "↓",
+                            total > 0,
+                            cx.listener(|p, _, _, cx| p.next_result(false, cx)),
+                        )
+                        .aria_label("Next matching row"),
+                    )
+                    .child(button(
+                        "source-done",
+                        "Done",
+                        true,
+                        cx.listener(|p, _, w, cx| p.find_file(false, w, cx)),
+                    )),
+            );
+        }
         if src.jumping {
             panel = panel.child(
                 row()
@@ -1167,6 +1358,30 @@ impl<P: Port> WorkingPage<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_numeric_line_suffix_never_becomes_a_host_path() {
+        assert_eq!(location("src/slug.ts:42"), ("src/slug.ts", Some("42")));
+        assert_eq!(location("name:other"), ("name:other", None));
+        assert_eq!(location("src/one:two:3"), ("src/one:two", Some("3")));
+        assert_eq!(location(":8"), (":8", None));
+    }
+
+    #[test]
+    fn find_crosses_wrapped_rows_and_wraps_around_in_both_directions() {
+        let text = format!("{}abc abc\nabc\nnone", "x".repeat(767));
+        let mut src = Source::new("src/file.rs".into(), text).unwrap();
+        assert!(src.doc.matching_rows("").is_empty());
+        src.hits = src.doc.matching_rows("abc");
+        assert_eq!(src.hits, [0, 1, 2]);
+        src.find(true, false);
+        assert_eq!(src.line(), Some(2));
+        src.find(false, false);
+        assert_eq!(src.cursor, 0);
+        src.find(false, false);
+        assert_eq!(src.cursor, 1);
+        assert_eq!(src.line(), Some(1));
+    }
 
     #[test]
     fn reference_preview_keeps_prose_scope_and_unicode_paths() {

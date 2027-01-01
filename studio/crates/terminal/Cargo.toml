@@ -1,0 +1,11 @@
+[package]
+name = "studio-terminal"
+version = "0.1.0"
+description = "Local interactive shells for Smithers Studio"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+async-channel = "=2.5.0"

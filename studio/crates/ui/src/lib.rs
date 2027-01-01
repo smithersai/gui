@@ -11,9 +11,15 @@ pub mod chatgpt;
 mod controls;
 mod editor;
 mod files;
+mod palette;
+pub use palette::OpenCommands;
 mod patch;
 mod review;
 mod spoken;
+#[cfg(unix)]
+mod terminal;
+#[cfg(unix)]
+pub use terminal::{CloseTerminal, TerminalDirectory};
 mod voice;
 mod workspace;
 pub use review::{code, evidence, runs, summary_of_model};
@@ -40,6 +46,12 @@ pub trait Port: 'static {
     type Ticket: Copy + Eq;
 
     fn model(&self) -> &Model;
+
+    /// Only the native app can resolve local shell directories. Called on a worker.
+    #[cfg(unix)]
+    fn terminal_directory(&self) -> Option<TerminalDirectory> {
+        None
+    }
     /// Validate with the live Model::command and queue once on the person session.
     fn send(&mut self, command: Command<'_>) -> Result<Self::Ticket, String>;
     fn read_text(&mut self, digest: &str) -> Result<Self::Ticket, String>;
@@ -336,6 +348,7 @@ fn runnable(route: &Route) -> bool {
 }
 
 enum Sheet {
+    Commands(palette::Palette),
     Work,
     Repos,
     Models,
@@ -434,6 +447,8 @@ pub struct WorkingPage<P: Port> {
     rail: UniformListScrollHandle,
     rail_cursor: usize,
     rail_hidden: bool,
+    #[cfg(unix)]
+    terminal: terminal::Dock,
     waiting: usize,
     workspace: Workspace<P::Ticket>,
     files: Option<files::Browser<P::Ticket>>,
@@ -511,7 +526,11 @@ impl<P: Port> WorkingPage<P> {
         })
         .detach();
         cx.on_release(|page, _| page.interrupt()).detach();
+        #[cfg(unix)]
+        let terminal = terminal::Dock::new(port.borrow().terminal_directory());
         let mut page = Self {
+            #[cfg(unix)]
+            terminal,
             port,
             local_draft: None,
             here,
@@ -713,7 +732,8 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn editing_phrase(&self, cx: &App) -> bool {
-        self.files_marked(cx)
+        matches!(&self.sheet, Some(Sheet::Commands(p)) if p.field.read(cx).is_composing())
+            || self.files_marked(cx)
             || self.editor.marked(cx)
             || self.search.marked(cx)
             || self.here.queue_edit.as_ref().is_some_and(|e| e.marked(cx))
@@ -737,6 +757,7 @@ impl<P: Port> WorkingPage<P> {
         self.sheet = sheet;
         match self.sheet {
             Some(Sheet::Work) => self.search.focus(window, cx),
+            Some(Sheet::Commands(ref palette)) => window.focus(&palette.field.focus_handle(cx), cx),
             Some(_) => window.focus(&self.heading, cx),
             None => {
                 if let Some(edit) = &self.here.queue_edit {

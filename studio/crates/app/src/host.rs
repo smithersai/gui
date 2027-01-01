@@ -44,7 +44,33 @@ struct Identity {
     native: String,
 }
 
+#[derive(Deserialize)]
+struct Settings {
+    repositories: Vec<Checkout>,
+}
+
+#[derive(Deserialize)]
+struct Checkout {
+    id: String,
+    path: PathBuf,
+}
+
 impl Host {
+    /// Resolve only locally configured IDs, never a path supplied by a task or a peer.
+    pub(crate) fn checkout(&self, repo: Option<&str>) -> Option<PathBuf> {
+        let Some(id) = repo else {
+            return env::home_dir();
+        };
+        let file = self.home.join("settings.json");
+        if !file.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let settings: Settings = read(&file)?;
+        let mut matches = settings.repositories.into_iter().filter(|r| r.id == id);
+        let path = matches.next()?.path;
+        (matches.next().is_none() && path.is_absolute() && path.is_dir()).then_some(path)
+    }
+
     /// Whether the last host ended without closing. A host that a person stops removes this file.
     pub fn crashed(&self) -> bool {
         self.home.join("run/session.json").exists()

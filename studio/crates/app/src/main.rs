@@ -179,10 +179,16 @@ mod app {
         });
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-shift-p", studio_ui::OpenCommands, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-w", studio_ui::CloseTerminal, Some("Terminal")),
         ]);
         cx.set_menus([
             Menu::new("Smithers").items([MenuItem::action("Quit Smithers", Quit)]),
+            Menu::new("View").items([MenuItem::action(
+                "Command Palette…",
+                studio_ui::OpenCommands,
+            )]),
             Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
         ]);
     }

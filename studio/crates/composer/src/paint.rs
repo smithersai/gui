@@ -316,7 +316,11 @@ impl Surface {
                     // Keep the correction and its actions together on small windows.
                     Mode::Correction | Mode::FollowUp => 3,
                     Mode::Request | Mode::Search | Mode::FileSearch => MAX_ROWS,
-                    Mode::Email | Mode::LineNumber => 2,
+                    Mode::Email
+                    | Mode::Commands
+                    | Mode::FindFile
+                    | Mode::FindTerminal
+                    | Mode::LineNumber => 2,
                 },
             )
     }

@@ -126,3 +126,24 @@ fn without_settings_or_a_program_the_person_learns_what_to_do() {
     host.program = None;
     assert_eq!(problem(&host), "The Studio host is not running.");
 }
+
+#[test]
+fn terminal_resolves_a_local_repository_id_without_using_it_as_a_path() {
+    let folder = Folder::new();
+    let host = host(&folder, "");
+    let settings = host.home.join("settings.json");
+    let entry = serde_json::json!({"id":"test", "path":folder.0, "name":"Test"});
+    let configure = |rows| {
+        fs::write(
+            &settings,
+            serde_json::json!({"repositories":rows}).to_string(),
+        )
+        .unwrap()
+    };
+    configure(vec![entry.clone()]);
+    assert_eq!(host.checkout(Some("test")), Some(folder.0.clone()));
+    assert_eq!(host.checkout(Some("/tmp")), None);
+    assert_eq!(host.checkout(None), std::env::home_dir());
+    configure(vec![entry.clone(), entry]);
+    assert_eq!(host.checkout(Some("test")), None);
+}
