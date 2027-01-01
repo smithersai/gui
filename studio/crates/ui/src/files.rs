@@ -536,6 +536,7 @@ impl<P: Port> WorkingPage<P> {
                 self.editor.focus(w, cx);
             }
             self.files = None;
+            self.working.browse.clear();
             if let Some(recording) = &mut self.recording {
                 recording.moved = true;
             }
@@ -566,9 +567,165 @@ impl<P: Port> WorkingPage<P> {
             return true;
         }
         self.files = None;
+        self.working.browse.clear();
         self.editor.focus(w, cx);
         cx.notify();
         true
+    }
+
+    /// Whether the file list or an open file holds focus.
+    pub(super) fn files_focused(&self, w: &Window, cx: &App) -> bool {
+        self.files.as_ref().is_some_and(|b| b.owns_focus(w, cx))
+    }
+
+    /// The filter of the file list, the paths it shows, its cursor and whether the listing was
+    /// cut short. `None` while a file is open.
+    fn listed(&self, cx: &App) -> Option<(String, Vec<String>, usize, bool)> {
+        let b = self.files.as_ref()?;
+        if b.source.is_some() {
+            return None;
+        }
+        let (filter, _) = location(b.input.read(cx).text());
+        let paths = (0..b.rows.len())
+            .filter_map(|i| b.path(i).map(str::to_owned))
+            .collect();
+        let more = b.listing.as_ref().is_some_and(|l| l.more);
+        Some((filter.to_owned(), paths, b.cursor, more))
+    }
+
+    /// Multi-select in the file list that ⌘P and `@` open. Space on the list toggles the cursor
+    /// row and moves down. ⇧↑ and ⇧↓ select a range from the list or its search field, ⌘I
+    /// inverts the visible rows and ⌘↩ adds the selection to the Tray in order, or the folder
+    /// that the filter names. The selection survives a new filter. Return still opens one file,
+    /// and a reference is still inserted from the open file. Keys count only while the list or
+    /// its search field has focus. Tab and ⇧Tab are never taken here. They always move focus,
+    /// so a keyboard or screen reader user reaches the list, the Tray buttons and every other
+    /// control in order, and moving focus never changes the selection.
+    pub(super) fn files_multi_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) -> bool {
+        use working_set::picker::Command as Pick;
+        let Some(b) = &self.files else { return false };
+        let list = b.results_focus.is_focused(w);
+        if b.source.is_some()
+            || b.pending.is_some()
+            || !(list || b.input.focus_handle(cx).is_focused(w))
+            || self.editor.marked(cx)
+            || self.files_marked(cx)
+        {
+            return false;
+        }
+        let name = working_set::view::chord_name(&e.keystroke, cx.platform_info().is_mac());
+        // Space types in the search field, so it toggles only on the list.
+        let command = match name.as_str() {
+            "space" if list => Pick::Toggle,
+            "shift-up" => Pick::ExtendUp,
+            "shift-down" => Pick::ExtendDown,
+            "cmd-i" => Pick::InvertVisible,
+            "cmd-enter" => Pick::Gather,
+            _ => return false,
+        };
+        let Some((_, paths, _, _)) = self.listed(cx) else {
+            return false;
+        };
+        // A filter that lists nothing still hides a selection, and ⌘↩ adds it.
+        let hidden = command == Pick::Gather && !self.working.browse.selection().is_empty();
+        if paths.is_empty() && !hidden {
+            return false;
+        }
+        if e.is_held && !matches!(command, Pick::ExtendUp | Pick::ExtendDown) {
+            return true;
+        }
+        self.files_pick(command, w, cx);
+        true
+    }
+
+    /// Applies one selection gesture to the file list and keeps its cursor where the picker's is.
+    fn files_pick(
+        &mut self,
+        command: working_set::picker::Command,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        use working_set::picker::{Command as Pick, Outcome};
+        let Some((filter, paths, cursor, more)) = self.listed(cx) else {
+            return;
+        };
+        let folder = command == Pick::Gather
+            && self.working.browse.selection().is_empty()
+            && filter.ends_with('/')
+            && filter.len() > 1;
+        let picker = &mut self.working.browse;
+        picker.show(&filter, &paths);
+        working_set::view::align(picker, cursor);
+        let outcome = picker.apply(command);
+        let at = picker.cursor();
+        if let Some(b) = &mut self.files
+            && at < b.rows.len()
+        {
+            b.cursor = at;
+            b.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+        }
+        match outcome {
+            Outcome::Gather(_) if folder => {
+                self.files_gather(&[], Some((filter.as_str(), paths.as_slice(), more)), w, cx);
+            }
+            Outcome::Gather(chosen) => self.files_gather(&chosen, None, w, cx),
+            Outcome::Full => {
+                if let Some(b) = &mut self.files {
+                    b.error =
+                        Some("The Tray holds 256 files, so the selection stops there.".into());
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Adds the chosen files, or the listed folder, to the Tray as references. An `@query` that
+    /// opened the list leaves the draft, because the Tray now carries those files. Nothing is
+    /// sent, and the draft keeps every other word.
+    fn files_gather(
+        &mut self,
+        paths: &[String],
+        folder: Option<(&str, &[String], bool)>,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        let (added, message) = self.working_add_paths(paths, folder);
+        if added == 0 {
+            if let Some(b) = &mut self.files {
+                b.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        let mention = self.files.as_mut().and_then(|b| b.mention.take());
+        self.leave_files(w, cx);
+        if let Some(mention) = mention
+            && mention.replace(&self.editor, "", w, cx)
+        {
+            self.changed(cx);
+        }
+        self.here.message = Some(message);
+        cx.notify();
+    }
+
+    /// Opens the Tray's picker with this list's filter and selection, for longer picking beside
+    /// a preview. The list closes and its `@query` moves with it.
+    pub(super) fn files_to_tray(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let Some((filter, paths, cursor, _)) = self.listed(cx) else {
+            return;
+        };
+        let mention = self.files.as_mut().and_then(|b| b.mention.take());
+        let mut picker = std::mem::take(&mut self.working.browse);
+        picker.show(&filter, &paths);
+        working_set::view::align(&mut picker, cursor);
+        self.leave_files(w, cx);
+        self.working_from_browser(&filter, picker, mention, w, cx);
     }
 
     fn query_files(&mut self, cx: &mut Cx<P>) {
@@ -599,7 +756,70 @@ impl<P: Port> WorkingPage<P> {
                 Err(message) => b.error = Some(message),
             }
         }
+        // What the filter hides is counted for the new rows at once, not at the next key.
+        if !self.working.browse.selection().is_empty()
+            && let Some((filter, paths, cursor, _)) = self.listed(cx)
+        {
+            self.working.browse.show(&filter, &paths);
+            working_set::view::align(&mut self.working.browse, cursor);
+        }
         cx.notify();
+    }
+
+    /// Opens the file browser filtered to one committed path, and the file itself once it is
+    /// listed. A Surface uses this through `studio.openFile`, with the same checks as a person.
+    pub(super) fn open_path(&mut self, path: &str, w: &mut Window, cx: &mut Cx<P>) {
+        self.open_path_at(path, None, w, cx);
+    }
+
+    /// The repository and base that the person's file reads use now. The Working Set reads
+    /// Tray files and previews only through these, so a read never crosses to another revision.
+    pub(super) fn reading_pin(&self) -> Option<(String, String)> {
+        let pin = Pin::current(&self.key, &self.here.draft, self.port.borrow().model())?;
+        Some((pin.repo, pin.base))
+    }
+
+    /// The open file and the one-based line of its cursor, for the jumplist.
+    pub(super) fn source_place(&self) -> Option<(String, Option<usize>)> {
+        let src = self
+            .files
+            .as_ref()?
+            .source
+            .as_ref()
+            .filter(|s| !s.in_checklist())?;
+        Some((src.path.clone(), src.line()))
+    }
+
+    /// Opens a committed path at a one-based line, the way Go and the jumplist return to a place.
+    pub(super) fn open_path_at(
+        &mut self,
+        path: &str,
+        line: Option<u32>,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        self.show_files(w, cx);
+        let Some(b) = &self.files else { return };
+        let input = b.input.clone();
+        let wanted = match line {
+            Some(line) if line > 0 => format!("{path}:{line}"),
+            _ => path.to_owned(),
+        };
+        input.update(cx, |input, cx| {
+            let _ = input.load_draft(
+                &wanted,
+                Selection::caret(wanted.encode_utf16().count()),
+                w,
+                cx,
+            );
+        });
+        self.query_files(cx);
+        let listed = self.files.as_ref().is_some_and(|b| {
+            b.pending.is_none() && (0..b.rows.len()).any(|i| b.path(i) == Some(path))
+        });
+        if listed {
+            self.read_file(path.to_owned(), w, cx);
+        }
     }
 
     fn read_file(&mut self, path: String, w: &mut Window, cx: &mut Cx<P>) {
@@ -1018,12 +1238,72 @@ impl<P: Port> WorkingPage<P> {
                     }))
                 }),
         );
+        // Several files at once go to the Tray. One file still opens with Return, and a line
+        // reference is still inserted from the open file.
+        if count > 0 || !self.working.browse.selection().is_empty() {
+            let picked = self.working.browse.selection().len();
+            let folder = {
+                let (filter, _) = location(b.input.read(cx).text());
+                (picked == 0 && filter.len() > 1 && filter.ends_with('/'))
+                    .then(|| filter.to_owned())
+            };
+            let hint = self.working.browse.summary().unwrap_or_else(|| {
+                if browser(cx) {
+                    "Space on the list selects several · Shift+Up or Down a range · Ctrl+I inverts · Ctrl+Enter adds to the Tray".into()
+                } else {
+                    "Space on the list selects several · ⇧↑ ⇧↓ a range · ⌘I inverts · ⌘↩ adds to the Tray".into()
+                }
+            });
+            let add = match (&folder, picked) {
+                (Some(folder), _) => format!("Add @{folder} to Tray"),
+                (None, 0) => "Add to Tray".to_owned(),
+                (None, 1) => "Add 1 file to Tray".to_owned(),
+                (None, n) => format!("Add {n} files to Tray"),
+            };
+            picker = picker.child(
+                row()
+                    .id("files-selection")
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .role(Aria::Status)
+                    .aria_label(hint.clone())
+                    .child(note(hint).min_w_0().flex_1())
+                    .child(
+                        button(
+                            "files-add-tray",
+                            add,
+                            !pending && (count > 0 || picked > 0),
+                            cx.listener(|p, _, w, cx| {
+                                p.files_pick(working_set::picker::Command::Gather, w, cx);
+                            }),
+                        )
+                        .tooltip(tip(
+                            "Add the selection, or this file, to the Tray. Nothing is sent.",
+                        )),
+                    )
+                    .child(
+                        button(
+                            "files-select-tray",
+                            "Select in Tray…",
+                            !pending,
+                            cx.listener(|p, _, w, cx| p.files_to_tray(w, cx)),
+                        )
+                        .tooltip(tip(
+                            "Keep picking in the Tray with a preview and this filter",
+                        )),
+                    ),
+            );
+        }
         let active_pin = Rc::new(b.pin.clone());
         let list = div()
             .id("source-results")
             .track_focus(&b.results_focus)
             .role(Aria::List)
             .aria_label("Matching files")
+            .when(count > 0, |s| {
+                s.aria_description("Space selects or clears a file. Return opens it.")
+            })
             .flex_1()
             .min_h_0()
             .overflow_hidden();
@@ -1040,10 +1320,15 @@ impl<P: Port> WorkingPage<P> {
                         && (b.results_focus.is_focused(w)
                             || b.input.focus_handle(cx).is_focused(w));
                     let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
+                    let chosen = p.working.browse.is_selected(&path);
                     let line = row()
                         .id(("source-path", i))
                         .role(Aria::ListItem)
-                        .aria_label(path.clone())
+                        .aria_label(if chosen {
+                            format!("{path} · selected")
+                        } else {
+                            path.clone()
+                        })
                         .aria_selected(active)
                         .aria_position_in_set(i + 1)
                         .aria_size_of_set(count)
@@ -1053,7 +1338,7 @@ impl<P: Port> WorkingPage<P> {
                         .rounded(px(5.))
                         .when(active, |s| s.bg(rgb(WASH)))
                         .when(focused, |s| s.bg(rgb(SELECTED)).aria_active_descendant())
-                        .child(icon(Glyph::File))
+                        .child(icon(if chosen { Glyph::Check } else { Glyph::File }))
                         .child(
                             div()
                                 .min_w_0()

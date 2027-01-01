@@ -1,0 +1,18 @@
+{
+  "view": 1,
+  "id": "status",
+  "title": "Local checklist",
+  "root": {
+    "type": "gauge",
+    "value": { "$len": { "$state": "/lanes/2/cards" } },
+    "max": { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+    "label": {
+      "$concat": [
+        "Local checklist ",
+        { "$len": { "$state": "/lanes/2/cards" } },
+        "/",
+        { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } }
+      ]
+    }
+  }
+}

@@ -17,7 +17,9 @@ use studio_wire::Token;
 use crate::drafts::Drafts;
 use crate::host::Host;
 use crate::read_aloud::{self, ReadAloud};
+use crate::surfaces::Surfaces;
 use crate::voice::{Limits, Report, Voice};
+use crate::working_set::WorkingSet;
 
 const BUILD: &str = concat!("native-", env!("CARGO_PKG_VERSION"));
 /// Waits before each automatic try. After the last one the person decides.
@@ -44,12 +46,21 @@ pub enum Message {
         id: u64,
         result: Result<(), String>,
     },
+    /// News about Surfaces from a worker, the state writer or the runner.
+    Surface(crate::surfaces::Inbound),
+    /// Answers to a Surface request wait in the port, so the page gets them after its call.
+    SurfaceReady,
+    /// Working Set news from its writer or its watcher.
+    WorkingSet(crate::working_set::Inbound),
 }
 
 pub struct Live {
     session: Session,
     host: Host,
     drafts: Drafts,
+    surfaces: Surfaces,
+    working_set: WorkingSet,
+    ready: Events,
     voice: Voice,
     /// From an accepted start to the final words or the failure.
     dictating: bool,
@@ -105,10 +116,15 @@ impl Live {
                 let _ = spoken.try_send(Message::Spoken { id, result });
             }),
         );
+        let surfaces = Surfaces::open(folder.join("surfaces"), host.clone(), inbox.clone())?;
+        let working_set = WorkingSet::open(&folder, host.clone(), inbox.clone())?;
         let live = Self {
             session: Session::default(),
             host,
             drafts,
+            surfaces,
+            working_set,
+            ready: Vec::new(),
             voice,
             dictating: false,
             aloud,
@@ -145,6 +161,8 @@ impl Live {
         let _ = self.session.disconnect();
         self.voice.close();
         self.drafts.close();
+        self.surfaces.close();
+        self.working_set.close();
     }
 
     fn look(&mut self, wait: Duration) {
@@ -197,6 +215,9 @@ impl Live {
                 self.aloud.accept(id);
                 (vec![Event::Spoken { id, result }], None)
             }
+            Message::Surface(inbound) => (self.surfaces.handle(inbound), None),
+            Message::SurfaceReady => (std::mem::take(&mut self.ready), None),
+            Message::WorkingSet(inbound) => (self.working_set.handle(inbound), None),
         }
     }
 
@@ -409,6 +430,34 @@ impl Port for Live {
 
     fn silence(&mut self) {
         self.aloud.silence();
+    }
+
+    fn surfaces(&self) -> studio_ui::surface::Catalog {
+        self.surfaces.catalog()
+    }
+
+    fn surface_state(&self, instance: &str) -> Option<studio_ui::surface::Stored> {
+        self.surfaces.state(instance)
+    }
+
+    fn surface(&mut self, request: studio_ui::surface::Request) -> Result<(), String> {
+        let events = self.surfaces.request(request)?;
+        if !events.is_empty() {
+            self.ready.extend(events);
+            let _ = self.inbox.try_send(Message::SurfaceReady);
+        }
+        Ok(())
+    }
+
+    fn working_set(&self) -> studio_ui::working_set::port::Snapshot {
+        self.working_set.snapshot()
+    }
+
+    fn working_set_request(
+        &mut self,
+        request: studio_ui::working_set::port::Request,
+    ) -> Result<(), String> {
+        self.working_set.request(request)
     }
 }
 

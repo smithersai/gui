@@ -10,7 +10,7 @@ Speak or type a coding request, inspect the proposed change, and create a local 
 | `web/` | The browser surface that the host serves, and the [optional GPUI page](#build-the-gpui-page-for-the-browser) |
 | `crates/` | The native app and its Rust libraries, which also compile for `wasm32` |
 | `mac/` | The [dictation helper](mac/README.md) for macOS |
-| `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md) and shared test vectors |
+| `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md), [window layouts](protocol/SURFACES.md) and shared test vectors |
 | `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
 
 ## First task
@@ -136,6 +136,18 @@ Open **Evidence** to see the candidates, inputs, logs and verdicts. A passing ch
 [Project handoff](protocol/APPS.md#install-an-app) collects the request, branch, running work and checks for a single task. After you install it, choose **Apps** on the task. Follow a link into the diff or evidence, then return to your draft. With nothing installed the button stays hidden.
 
 Studio uses the Smithers plugin manifest. The supported views describe blocks of live task data and navigation. They run no plugin code and cannot send prompts, edit a draft or approve a branch.
+
+## Change the layout of the window
+
+Choose **Layout** in the title row. Studio's own coding layout is one choice. The others arrange the window around views of their own: a local release checklist beside the conversation with a terminal, a game, a focus gauge or a bug intake form. The checklist's test runs in the repository's checkout on this Mac, never in a proposal's own checkout. Preview any of them with no grants, install the ones you want, then use one for this task or for new work, as the default for a repository or everywhere. **Reset to Studio layout** in the command palette, or holding ⌥ while Studio opens, always returns the window to Studio's layout until you choose **Leave safe layout**.
+
+A layout is data that Studio draws. It never runs code. An agent can draft one in `.smithers/surfaces/<name>/` of your repository. It appears under **Drafts in** your repository in Layout, and nothing in it is read until you choose **Preview**. Installing shows the exact hash, every grant and every command the layout can ask for. Each command still asks you before it runs in a local terminal. While previewing a draft, choose **Develop from folder…** to see each saved change at once. [Rules for layouts](protocol/SURFACES.md)
+
+The [layout reference](protocol/SURFACES.md#try-every-path) walks through the release board from preview to a declined and an approved run, and shows how to write your own from an example. Layouts, their state and their grants stay on this Mac. The paired browser keeps its usual page.
+
+## Gather, find and return with the Working Set
+
+Press ⌥⌘F for the Working Set, or find its commands in the palette. **Lists** collect what needs you: decisions, failures and finished work from every task, review notes (press c on a changed line) and rows captured from the terminal (⌥⌘K). F2 and ⇧F2 step through them, ⇧⌘U jumps to the most urgent unread one, and Esc returns to where you were. ⌃− and ⌃⇧− walk back and forward. The **Tray** (⌥⌘T) holds exactly what your next send adds: files with roles, gathered items, review notes and matching rules, with an approximate token budget and **Fit**. **Recipes** fill the draft from `/name args` and Tab. **Compare** lists what two tasks changed and where they overlap. **Aside** (⌥⌘/) saves a side question as a draft in New work. In the file list that ⌘P or `@` opens, Space on the list or ⇧↑ and ⇧↓ select several files across filters and ⌘↩ adds them to the Tray. Tab still moves between the search field, the list and the other controls. ⌥⌘F inside the terminal floats it above the page, and again puts it back. **Layout** hides, pins and reorders the entries of the request, the rail and other slots. Nothing in the Working Set sends, approves or runs. Its state stays private on this Mac. [Working Set reference](protocol/SURFACES.md#working-set)
 
 ## Reuse a request
 
@@ -370,4 +382,5 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
 - Project tests require an explicit file list and a Cloudflare sandbox. You can include [specific build files](host/CHECKS.md#send-a-build-file) by digest. Projects that need installed dependencies or a full checkout may still need a separate CI run.
 - The `wasm32` check compiles code without running it.
+- Window layouts apply to the Mac app only. The paired browser does not show them, and a layout's flows can only read the task, read listed files and ask to run listed commands.
 - The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.

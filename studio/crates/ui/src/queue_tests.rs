@@ -400,6 +400,7 @@ fn queue_receipts_do_not_clear_new_edits_or_treat_progress_as_a_ticket(cx: &mut 
             intent: Intent::Queue(Box::new(p.here.draft.clone())),
             rev: Some(5),
             accepted: None,
+            tray: None,
         });
     });
     f.port.borrow_mut().model = checking(6, CapabilityState::Proven, None);
@@ -603,6 +604,7 @@ mod editing {
                 intent: Intent::Queue(Box::new(p.here.draft.clone())),
                 rev: Some(5),
                 accepted: None,
+                tray: None,
             });
         });
         f.port.borrow_mut().model = stopped(7, Some("q1"), "Changed");
@@ -1176,4 +1178,46 @@ fn option_up_only_opens_the_queued_edit_at_the_start_of_the_request(cx: &mut Tes
     f.page
         .update(cx, |p, cx| assert_eq!(p.editor.text(cx), "Unsent text"));
     assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
+fn send_later_waits_for_the_tray_with_the_same_reason_as_send(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, None));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    cx.simulate_input("Private next step");
+    cx.run_until_parked();
+    assert!(accessible(cx).contains("After this"));
+    let reason = f.page.update(cx, |p, cx| {
+        assert!(p.here.draft.follow_up, "a follow-up carries the Tray");
+        let key = p.key.clone();
+        let tray = p.working.desk.tray_mut(&key);
+        tray.set_budget(Some(4_000)).unwrap();
+        tray.add_file("src/big.rs", crate::working_set::tray::Role::Editable)
+            .unwrap();
+        tray.feed("src/big.rs", "x".repeat(20_000)).unwrap();
+        cx.notify();
+        p.working_held()
+            .expect("the Tray holds Send and Send later")
+    });
+    assert!(reason.contains("over by"), "{reason}");
+    let tree = accessible(cx);
+    assert!(tree.contains("After this") && tree.contains("Send now"));
+    // Neither key nor the disabled button sends, and the draft stays as typed.
+    press(cx, "cmd-enter");
+    press(cx, "cmd-shift-enter");
+    #[cfg(debug_assertions)]
+    {
+        let bounds = cx
+            .debug_bounds("after-this")
+            .expect("Send later stays visible");
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+    assert!(f.port.borrow().actions.is_empty(), "nothing was sent");
+    f.page.update(cx, |p, cx| {
+        p.changed(cx);
+        assert_eq!(p.here.draft.text, "Private next step");
+        assert!(p.requests.is_empty());
+    });
 }

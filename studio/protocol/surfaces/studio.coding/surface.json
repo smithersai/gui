@@ -1,0 +1,103 @@
+{
+  "surface": 1,
+  "id": "studio.coding",
+  "version": "1.0.0",
+  "title": "Studio",
+  "description": "Work, the conversation with its request, and the local terminal.",
+  "instance": "global",
+  "state": {
+    "schemaVersion": 1,
+    "schema": { "type": "object" },
+    "initial": {}
+  },
+  "layouts": {
+    "compact": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          { "kind": "part", "part": "conversation", "props": { "composer": "dock" } },
+          { "kind": "part", "part": "terminal", "size": "auto", "summonable": true }
+        ]
+      }
+    },
+    "regular": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          { "kind": "part", "part": "conversation", "props": { "composer": "dock" } },
+          { "kind": "part", "part": "terminal", "size": "auto", "summonable": true }
+        ]
+      }
+    },
+    "wide": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          { "kind": "part", "part": "conversation", "props": { "composer": "dock" } },
+          { "kind": "part", "part": "terminal", "size": "auto", "summonable": true }
+        ]
+      }
+    }
+  },
+  "commands": [
+    { "id": "next-item", "title": "Next item that needs you", "key": "f2", "on": [{ "do": "studio.list.next" }] },
+    { "id": "previous-item", "title": "Previous item that needs you", "key": "shift-f2", "on": [{ "do": "studio.list.previous" }] },
+    { "id": "unread-item", "title": "Most urgent unread item", "key": "cmd-shift-u", "on": [{ "do": "studio.list.unread" }] },
+    { "id": "defer-item", "title": "Defer current item", "key": "cmd-alt-u", "on": [{ "do": "studio.list.defer" }] },
+    { "id": "older-list", "title": "Previous list", "key": "cmd-alt-[", "on": [{ "do": "studio.list.older" }] },
+    { "id": "newer-list", "title": "Next list", "key": "cmd-alt-]", "on": [{ "do": "studio.list.newer" }] },
+    { "id": "jump-back", "title": "Jump back", "key": "ctrl-minus", "on": [{ "do": "studio.reach.back" }] },
+    { "id": "jump-forward", "title": "Jump forward", "key": "ctrl-shift-minus", "on": [{ "do": "studio.reach.forward" }] },
+    { "id": "show-labels", "title": "Show labels", "key": "cmd-;", "on": [{ "do": "studio.reach.labels" }] },
+    { "id": "float-working-set", "title": "Show Working Set", "key": "cmd-alt-f", "on": [{ "do": "studio.reach.float" }] },
+    { "id": "open-tray", "title": "Open Tray", "key": "cmd-alt-t", "on": [{ "do": "studio.tray.open" }] },
+    { "id": "gather-notes", "title": "Gather review notes into Tray", "key": "cmd-alt-enter", "on": [{ "do": "studio.notes.send" }] },
+    { "id": "insert-recipe", "title": "Insert recipe…", "key": "cmd-alt-r", "on": [{ "do": "studio.recipe.insert" }] },
+    { "id": "capture-terminal", "title": "Capture from terminal…", "key": "cmd-alt-k", "on": [{ "do": "studio.capture.open" }] },
+    { "id": "ask-aside", "title": "Ask an aside…", "key": "cmd-alt-/", "on": [{ "do": "studio.aside.open" }] },
+    { "id": "compare-task", "title": "Compare with task…", "on": [{ "do": "studio.compare.open" }] }
+  ],
+  "lists": [
+    { "id": "attention", "title": "Needs you", "sources": ["attention"], "dismiss": "click" },
+    { "id": "notes", "title": "Notes", "sources": ["note"], "dismiss": "manual" }
+  ],
+  "captures": [
+    {
+      "id": "compiler-errors",
+      "title": "Compiler errors",
+      "template": "--> {path}:{line:int}:{col:int}",
+      "key": ["path", "line", "col"],
+      "severity": "error"
+    },
+    {
+      "id": "failing-tests",
+      "title": "Failing tests",
+      "template": "test {name} ... FAILED",
+      "key": ["name"],
+      "display": "{name}",
+      "rerun": ["cargo", "test", "{name}", "--", "--exact"]
+    },
+    {
+      "id": "file-line",
+      "title": "path:line: message",
+      "template": "{path}:{line:int}: {message}",
+      "key": ["path", "line"],
+      "severity": "warning"
+    }
+  ],
+  "sequences": [
+    { "keys": "ctrl-x n", "command": "next-item" },
+    { "keys": "ctrl-x p", "command": "previous-item" },
+    { "keys": "ctrl-x t", "command": "open-tray" },
+    { "keys": "ctrl-x r", "command": "insert-recipe" },
+    { "keys": "ctrl-x k", "command": "capture-terminal" },
+    { "keys": "ctrl-x c", "command": "compare-task" },
+    { "keys": "ctrl-x f", "command": "float-working-set" }
+  ]
+}

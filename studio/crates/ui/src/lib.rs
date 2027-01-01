@@ -18,11 +18,15 @@ mod prompts;
 pub use prompts::valid_stash;
 mod review;
 mod spoken;
+/// Surfaces: configurable layouts, views and workflows. See `protocol/SURFACES.md`.
+pub mod surface;
 #[cfg(unix)]
 mod terminal;
 #[cfg(unix)]
 pub use terminal::{CloseTerminal, TerminalDirectory};
 mod voice;
+/// The Working Set: lists, the Tray, recipes and reach. See `protocol/SURFACES.md`.
+pub mod working_set;
 mod workspace;
 pub use review::{code, evidence, runs, summary_of_model};
 pub mod window;
@@ -116,6 +120,36 @@ pub trait Port: 'static {
 
     /// Interrupt local speech, including startup. Repeated calls are harmless.
     fn silence(&mut self) {}
+
+    /// Installed Surfaces and the person's defaults. A client without Surfaces keeps Studio's
+    /// compiled coding layout, which is itself the Surface `studio.coding`.
+    fn surfaces(&self) -> surface::Catalog {
+        surface::Catalog::default()
+    }
+
+    /// Committed state of one Surface instance, read from private local storage.
+    fn surface_state(&self, _instance: &str) -> Option<surface::Stored> {
+        None
+    }
+
+    /// Queue one Surface request and return at once. Answer with Event::Surface. Surface flows
+    /// never travel on the host wire. Only the native app's own runner performs them.
+    fn surface(&mut self, _request: surface::Request) -> Result<(), String> {
+        Err("Layouts other than Studio's are unavailable in this client.".into())
+    }
+
+    /// The person's Working Set: its durable state and the rule and recipe files found for the
+    /// current repository. Memory only, so call it at any time, and again after Event::Updated.
+    /// A client without private storage keeps the default, which reports it unavailable.
+    fn working_set(&self) -> working_set::port::Snapshot {
+        working_set::port::Snapshot::default()
+    }
+
+    /// Queue one Working Set request and return at once. Saves are coalesced and written
+    /// atomically, and discovery answers with Event::Updated. No request sends, runs or approves.
+    fn working_set_request(&mut self, _request: working_set::port::Request) -> Result<(), String> {
+        Err("The Working Set is unavailable in this client.".into())
+    }
 }
 
 /// Restorable instruction or follow-up. Offsets are ordered UTF-16 code unit offsets.
@@ -194,6 +228,8 @@ pub enum Event<T> {
     },
     /// One sentence for the person. The words after `Run: ` are a command, which the page can copy.
     Notice(String),
+    /// An answer about Surfaces: the catalog, a preview, a flow's request or its result.
+    Surface(surface::Reply),
 }
 
 type Key = Option<String>;
@@ -290,6 +326,21 @@ fn follow_up_room(task: &Task, limit: usize) -> usize {
     limit.saturating_sub(task.text.len() + FOLLOW_UP_SEPARATOR.len())
 }
 
+/// The bytes that a send carrying the Tray may hold, decided from the same key and task that
+/// choose its command. Only new work and a follow-up of a listed task carry the Tray. An edit of
+/// a task's full request sends the person's words alone, and a task that is no longer listed
+/// gets no send, so neither may take a Tray that would then count as sent.
+fn tray_room(key: &Key, task: Option<&Task>, follow_up: bool) -> Result<usize, &'static str> {
+    match (key, task) {
+        (None, _) => Ok(MAX_TEXT_BYTES),
+        (Some(id), Some(task)) if follow_up && task.id == *id => {
+            Ok(follow_up_room(task, MAX_TEXT_BYTES))
+        }
+        (Some(_), None) => Err("This task is no longer listed."),
+        (Some(_), Some(_)) => Err(working_set::view::TRAY_NEEDS_FOLLOW_UP),
+    }
+}
+
 const EDITOR_LIMIT: &str = "Shorten the follow-up to fit both in the 64 KiB editor.";
 
 impl Draft {
@@ -377,6 +428,12 @@ enum Sheet {
     ChatGpt,
     VoiceModels,
     Confirm(Box<Confirmation>),
+    /// Choose, preview, install or reset the layout of this window.
+    Layouts,
+    SurfaceInstall(Box<surface::page::Install>),
+    /// A Surface flow asks to run one command. Only Run starts it.
+    SurfaceAsk(Box<surface::page::Ask>),
+    SurfaceProblems,
 }
 
 struct Recording {
@@ -436,6 +493,9 @@ struct Pending<T> {
     intent: Intent,
     rev: Option<u64>,
     accepted: Option<String>,
+    /// What this send took from the Tray and the exact text it carried. It settles only once
+    /// the host accepts the send.
+    tray: Option<Box<(working_set::desk::Carried, String)>>,
 }
 
 // Only first-run drafts have an entry point to the platform's setup view.
@@ -489,6 +549,8 @@ pub struct WorkingPage<P: Port> {
     /// The person opened the folded request of this task.
     whole: bool,
     earlier_turns: bool,
+    surfaces: surface::page::Surfaces,
+    working: working_set::view::Working<P::Ticket>,
 }
 
 impl<P: Port> WorkingPage<P> {
@@ -550,7 +612,13 @@ impl<P: Port> WorkingPage<P> {
         cx.on_release(|page, _| page.interrupt()).detach();
         #[cfg(unix)]
         let terminal = terminal::Dock::new(port.borrow().terminal_directory());
+        // Holding Option while Studio opens starts in Studio's own layout.
+        let surfaces =
+            surface::page::Surfaces::new(port.borrow().surfaces(), window.modifiers().alt);
+        let working = Self::working_new(&port.borrow(), window, cx);
         let mut page = Self {
+            surfaces,
+            working,
             #[cfg(unix)]
             terminal,
             port,
@@ -663,6 +731,7 @@ impl<P: Port> WorkingPage<P> {
             cx.notify();
             return;
         }
+        let refresh = matches!(event, Event::Updated | Event::Surface(_));
         match event {
             Event::Updated => {
                 self.filter(cx);
@@ -670,6 +739,12 @@ impl<P: Port> WorkingPage<P> {
                 self.check_context(window, cx);
                 self.check_playback();
                 self.chatgpt.check_host(self.port.borrow().model());
+            }
+            Event::Found { ticket, result } if self.working.owns(ticket) => {
+                self.working_found(ticket, result, window, cx);
+            }
+            Event::Text { ticket, result } if self.working.owns(ticket) => {
+                self.working_read_text(ticket, result, cx);
             }
             Event::Accepted { ticket, task } => {
                 if let Some(pending) = self.requests.iter_mut().find(|p| p.ticket == ticket) {
@@ -710,6 +785,10 @@ impl<P: Port> WorkingPage<P> {
             Event::Speech { id, event } => self.speech(id, event, window, cx),
             Event::Spoken { id, result } => self.spoken(id, result),
             Event::Notice(message) => self.notice = Some(message),
+            Event::Surface(reply) => self.surface_event(reply, window, cx),
+        }
+        if refresh {
+            self.working_refresh(cx);
         }
         cx.notify();
     }
@@ -775,11 +854,19 @@ impl<P: Port> WorkingPage<P> {
         }
         self.interrupt();
         if matches!(sheet, Some(Sheet::Repos)) {
+            // The list's selection belongs to this repository, so it closes with the list.
             self.files = None;
+            self.working.browse.clear();
         }
         self.workspace.clear_request();
         self.workspace.cancel_loading_apps();
         self.dialog = ScrollHandle::new();
+        // Another sheet can cover a request to run a command. It waits for the person again.
+        if let Some(Sheet::SurfaceAsk(ask)) =
+            self.sheet.take_if(|s| matches!(s, Sheet::SurfaceAsk(_)))
+        {
+            self.surfaces.asks.push_front(*ask);
+        }
         self.sheet = sheet;
         match self.sheet {
             Some(Sheet::Work) => self.search.focus(window, cx),
@@ -1193,6 +1280,37 @@ impl<P: Port> WorkingPage<P> {
         let Some((repo, base)) = &draft.target else {
             return;
         };
+        // The Tray rides with new work and follow-ups, after the person's own words. An empty
+        // Tray leaves the text exactly as typed.
+        let (text, tray) = match self.working_compose(&draft.text) {
+            Ok(composed) => composed,
+            Err(reason) => {
+                self.here.message = Some(reason);
+                return;
+            }
+        };
+        if tray.is_some() {
+            // An edit of a task's full request carries no Tray. A follow-up whose request
+            // already fills the limit has no room, which is the size sentence.
+            let room = {
+                let live = self.port.borrow();
+                tray_room(&self.key, self.current(live.model()), draft.follow_up)
+            };
+            let room = match room {
+                Ok(room) => room,
+                Err(why) => {
+                    self.here.message = Some(why.into());
+                    return;
+                }
+            };
+            if text.len() > room {
+                self.here.message = Some(
+                    "With the Tray this request is over 16 KiB. Use Fit or exclude files.".into(),
+                );
+                return;
+            }
+        }
+        let before = self.requests.len();
         if delivery == Delivery::After {
             let (Some(task), Some(revision), true) = (&self.key, draft.revision, draft.follow_up)
             else {
@@ -1205,11 +1323,12 @@ impl<P: Port> WorkingPage<P> {
                         revision,
                     },
                     route: &route.id,
-                    text: &draft.text,
+                    text: &text,
                 },
                 Intent::Queue(Box::new(draft.clone())),
                 cx,
             );
+            self.attach_tray(before, tray, text);
             return;
         }
         let command = if let (Some(task), Some(revision)) = (&self.key, draft.revision) {
@@ -1221,7 +1340,7 @@ impl<P: Port> WorkingPage<P> {
                 Command::FollowUp {
                     expect,
                     route: &route.id,
-                    text: &draft.text,
+                    text: &text,
                 }
             } else if self
                 .current(self.port.borrow().model())
@@ -1230,7 +1349,12 @@ impl<P: Port> WorkingPage<P> {
                 self.review_correction(window, cx);
                 return;
             } else {
-                // Only an unchanged retry can bypass the review sheet.
+                // Only an unchanged retry can bypass the review sheet. It sends the full request
+                // alone, so it never leaves with a Tray that would then count as sent.
+                if tray.is_some() {
+                    self.here.message = Some(working_set::view::TRAY_NEEDS_FOLLOW_UP.into());
+                    return;
+                }
                 Command::Revise {
                     expect,
                     route: &route.id,
@@ -1242,12 +1366,29 @@ impl<P: Port> WorkingPage<P> {
                 repo,
                 base,
                 route: &route.id,
-                text: &draft.text,
+                text: &text,
             }
         } else {
             return;
         };
         self.enqueue(command, Intent::Submit(Box::new(draft.clone())), cx);
+        self.attach_tray(before, tray, text);
+    }
+
+    /// Remembers what a send carried from the Tray, so it settles only after the host accepts.
+    /// A send that the port refused at once made no request, so its Tray stays as it was.
+    fn attach_tray(
+        &mut self,
+        before: usize,
+        tray: Option<working_set::desk::Carried>,
+        text: String,
+    ) {
+        if let Some(carried) = tray
+            && self.requests.len() > before
+            && let Some(pending) = self.requests.last_mut()
+        {
+            pending.tray = Some(Box::new((carried, text)));
+        }
     }
 
     fn enqueue(&mut self, command: Command<'_>, intent: Intent, cx: &mut Cx<P>) {
@@ -1277,6 +1418,7 @@ impl<P: Port> WorkingPage<P> {
                     intent,
                     rev,
                     accepted: None,
+                    tray: None,
                 });
                 if !replacing {
                     self.here.message = None;
@@ -1380,6 +1522,11 @@ impl<P: Port> WorkingPage<P> {
                 next.route.clone_from(&sent.route);
             }
             drop(live);
+            // The host accepted this send, so what it carried from the Tray now counts as sent.
+            if let Some(carried) = pending.tray {
+                let (carried, text) = *carried;
+                self.working_sent(&pending.key, &id, &carried, &text);
+            }
             let current = self.key == pending.key;
             if current && (self.editor.marked(cx) || self.recording.is_some()) {
                 continue;

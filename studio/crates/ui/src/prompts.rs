@@ -59,7 +59,7 @@ pub(super) enum Trigger<'a> {
 impl Trigger<'_> {
     pub(super) fn hint(self) -> &'static str {
         match self {
-            Trigger::File(_) => "Tab  ·  Choose a file and line",
+            Trigger::File(_) => "Tab  ·  Choose a file and line, or several for the Tray",
             Trigger::Command(_) => "Tab  ·  Browse commands",
         }
     }
@@ -235,7 +235,9 @@ impl<P: Port> WorkingPage<P> {
         let m = e.keystroke.modifiers;
         if key == "tab" && !m.modified() && !e.is_held {
             self.changed(cx);
-            if !self.complete_prompt(w, cx) {
+            // A draft that is exactly `/name args` for a recipe opens its form. It only fills
+            // the draft.
+            if !self.working_slash(w, cx) && !self.complete_prompt(w, cx) {
                 return;
             }
         } else if key == "s" && m.secondary(cx) && !m.alt && !m.shift {

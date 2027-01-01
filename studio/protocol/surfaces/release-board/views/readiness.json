@@ -1,0 +1,35 @@
+{
+  "view": 1,
+  "id": "readiness",
+  "title": "Local checklist progress",
+  "root": {
+    "type": "row",
+    "gap": 8,
+    "wrap": true,
+    "children": [
+      {
+        "type": "gauge",
+        "value": { "$len": { "$state": "/lanes/2/cards" } },
+        "max": { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+        "label": {
+          "$concat": [
+            "Local checklist ",
+            { "$len": { "$state": "/lanes/2/cards" } },
+            "/",
+            { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } }
+          ]
+        }
+      },
+      {
+        "type": "sparkline",
+        "values": {
+          "$slice": {
+            "in": { "$state": "/history" },
+            "from": { "$max": [0, { "$sub": [{ "$len": { "$state": "/history" } }, 24] }] }
+          }
+        },
+        "label": "Local checklist items done after each change"
+      }
+    ]
+  }
+}

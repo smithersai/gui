@@ -8,9 +8,14 @@ publish.workspace = true
 
 [dependencies]
 gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.11.3"
 studio-composer = { path = "../composer" }
 studio-model = { path = "../model" }
 studio-wire = { path = "../wire" }
+# The `Instant` of GPUI's clock. It is the standard one everywhere but in the browser.
+web-time = "=1.1.0"
 
 [target.'cfg(unix)'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

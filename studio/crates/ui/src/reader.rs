@@ -319,13 +319,21 @@ impl<P: Port> WorkingPage<P> {
                                             active && p.workspace.file_focus.is_focused(w);
                                         let path = visible(&file.path);
                                         let digest = d.digest.clone();
+                                        // Only a badge. Review state never changes here.
+                                        let outside = p.working_outside(&file.path);
                                         Some(
                                             row()
                                                 .id(("file", i))
                                                 .role(Aria::ListItem)
                                                 .aria_label(format!(
-                                                    "{path}, {} added, {} removed",
-                                                    file.added, file.removed
+                                                    "{path}, {} added, {} removed{}",
+                                                    file.added,
+                                                    file.removed,
+                                                    if outside {
+                                                        ", outside declared edit set"
+                                                    } else {
+                                                        ""
+                                                    }
                                                 ))
                                                 .aria_selected(active)
                                                 .aria_position_in_set(i + 1)
@@ -346,6 +354,15 @@ impl<P: Port> WorkingPage<P> {
                                                 .child(
                                                     div().flex_1().min_w_0().truncate().child(path),
                                                 )
+                                                .when(outside, |s| {
+                                                    s.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(GOLD))
+                                                            .child("outside edit set"),
+                                                    )
+                                                })
                                                 .child(counts(file))
                                                 .on_click(cx.listener(move |p, _, w, cx| {
                                                     if p.here.reader.digest.as_ref()

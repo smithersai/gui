@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { makeProject } from "../host/test/support/scripted.ts"
 import { MINIMUM_SQLITE } from "../host/src/store.ts"
+import { canonicalHash, executionId, readBundle } from "../host/surfaces/runner.ts"
 
 setDefaultTimeout(60_000)
 
@@ -120,6 +121,36 @@ test("bundle.sh signs in a private folder beside the app and leaves only the app
   const app = lines.at(-1) ?? ""
   expect(app).toStartWith(`700 ${output}/.studio-build.`)
   expect(lines).toEqual([`${app}/Contents/Helpers/bun`, `${app}/Contents/Helpers/StudioDictation`, app, app])
+
+  // The app starts the runner of Surface flows from the same program, as the native app does, with nothing
+  // from this checkout. The flow engine and its store work from the single bundled file.
+  const home = join(root, "home")
+  const files = readBundle(join(import.meta.dir, "../protocol/surfaces/release-board"))
+  const hash = canonicalHash(files)
+  for (const [name, bytes] of files) {
+    const path = join(home, "app/surfaces/installed", hash, name)
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    writeFileSync(path, bytes, { mode: 0o600 })
+  }
+  const lock = { version: 1, surfaces: [{ id: "release-board", hash, grants: ["terminal.run"], develop: false }] }
+  writeFileSync(join(home, "app/surfaces/lock.json"), JSON.stringify(lock), { mode: 0o600 })
+  const instance = "release-board@home"
+  const call = {
+    t: "call", execution: executionId(instance, 0, 1), instance, surface: "release-board", hash, flow: "checks", base: 0, seq: 1,
+    input: { card: "checks", fromLane: 0, fromIndex: 0, greenAfter: 1 }, task: null, workspace: null
+  }
+  const runner = spawnSync(
+    join(contents, "Helpers/bun"),
+    ["--no-install", "--no-env-file", join(contents, "Resources/studio/host/src/main.js"), "surfaces", "--home", home],
+    { cwd: home, encoding: "utf8", env: environment(root), input: `${JSON.stringify(call)}\n` }
+  )
+  const said = runner.stdout.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as unknown)
+  expect([runner.status, runner.stderr, said[0]]).toEqual([0, "", { t: "ready" }])
+  // The input ended while the flow waited for a person. Nothing ran and no end was stored, so the
+  // same call asks again after the next start.
+  const ends = said.filter((m) => ["done", "refused"].includes(String((m as { t?: unknown }).t)))
+  expect(ends).toEqual([])
+  expect(existsSync(join(home, "app/surfaces/engine/state/engine.db"))).toBe(true)
 })
 
 test("bundle.sh leaves nothing behind when a signature fails", () => {

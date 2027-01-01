@@ -173,6 +173,19 @@ impl<T> Workspace<T> {
         }
     }
 
+    /// The route name that Surface bundles see in `$context`.
+    pub(super) fn route(&self) -> &'static str {
+        match self.view {
+            View::Thread => "thread",
+            View::Apps => "apps",
+            View::Personal => "personal",
+            View::Activity => "activity",
+            View::Change => "changes",
+            View::Evidence => "evidence",
+            View::Output => "output",
+        }
+    }
+
     pub fn close(&mut self) {
         self.view = View::Thread;
         self.apps = None;
@@ -895,7 +908,43 @@ impl<P: Port> WorkingPage<P> {
             // The task snapshot includes only outstanding runs. Leave finished runs out.
             work = work.child(self.running(task));
         }
-        work
+        work.children(self.surface_run_slot(cx))
+    }
+
+    /// The changes part of a Surface layout. It draws the same reader as Changes.
+    pub(super) fn changes_part(&self, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
+        let Some(task) = self.current(model) else {
+            return note("Changes appear here when work returns a change.");
+        };
+        match &self.diff {
+            Some(diff)
+                if task
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|c| c.diff == diff.digest) =>
+            {
+                self.change(diff, wide, false, cx)
+            }
+            _ if task.candidate.is_some() && self.blob.is_some() => note("Loading change…"),
+            _ if task.candidate.is_some() => note("Load the change from the conversation."),
+            _ => note("This task has no change yet."),
+        }
+    }
+
+    /// The My view part of a Surface layout, once the person opened My view for this task.
+    pub(super) fn my_view_part(&self, model: &Model, cx: &Cx<P>) -> Div {
+        let Some(task) = self.current(model) else {
+            return note("My view belongs to an open task.");
+        };
+        if self.workspace.view == View::Personal && self.workspace.layout.is_some() {
+            return self.personal_view(task, model, cx);
+        }
+        match self.layout_button(task, model, cx) {
+            Some(open) => column()
+                .child(note("Open My view to arrange this task."))
+                .child(row().child(open)),
+            None => note("This host does not keep a personal view."),
+        }
     }
 
     fn turn_history(&self, earlier: &str, previous: Option<&Turn>, cx: &Cx<P>) -> Div {

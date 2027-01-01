@@ -140,7 +140,8 @@ if [[ "$gpui" == 1 ]]; then
 fi
 cargo build --locked --release -p studio-app --target-dir "$target" &
 native=$!
-# One file each for the host and the browser client. The PostgreSQL driver is optional and unused.
+# One file each for the host and the browser client. The PostgreSQL driver is optional and unused. The host
+# file also holds the runner of Surface flows, which the app starts as `main.js surfaces`.
 "$bun" build host/src/main.ts --target=bun --external=@effect/sql-pg --external=pg-native \
   --outfile "$program" > "$work/host.log" 2>&1 &
 host=$!

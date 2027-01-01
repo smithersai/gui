@@ -506,13 +506,17 @@ impl<P: Port> WorkingPage<P> {
         let expected = task.binding();
         let token = self.editor.token(cx);
         let blocked = self.blocked(model, Delivery::After, cx);
+        // The Tray holds Send later for the same reason it holds Send, in the same words.
+        let held = blocked.is_none().then(|| self.working_held()).flatten();
+        let enabled = blocked.is_none() && held.is_none();
         let (key, aria) = send_key(cx, true);
-        let hint =
-            blocked.unwrap_or("Keep work running. Start this follow-up only after a clean result.");
+        let hint = blocked.map(str::to_owned).or(held).unwrap_or_else(|| {
+            "Keep work running. Start this follow-up only after a clean result.".to_owned()
+        });
         button(
             "after-this",
             "After this",
-            blocked.is_none(),
+            enabled,
             cx.listener(move |p, _, w, cx| {
                 if p.key.as_ref() == Some(&expected.task)
                     && p.here.draft.revision == Some(expected.revision)
@@ -524,8 +528,8 @@ impl<P: Port> WorkingPage<P> {
         )
         .debug_selector(|| "after-this".into())
         .flex_none()
-        .border_color(rgb(if blocked.is_some() { RULE } else { EDGE }))
-        .aria_description(hint.to_owned())
+        .border_color(rgb(if enabled { EDGE } else { RULE }))
+        .aria_description(hint.clone())
         .aria_keyshortcuts(aria)
         .tooltip(tip(format!("{hint}   {key}")))
         .when(!narrow, |s| s.child(keycap(key)))

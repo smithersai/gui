@@ -1,0 +1,207 @@
+{
+  "surface": 1,
+  "id": "release-board",
+  "version": "1.0.0",
+  "title": "Release board",
+  "description": "A local release checklist beside the conversation. Test checkout asks you before it runs bun test in a terminal in the repository's checkout on this Mac. It never tests a proposal, which has its own checkout.",
+  "instance": "repo",
+  "grants": ["terminal.run"],
+  "state": {
+    "schemaVersion": 1,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lanes", "history"],
+      "properties": {
+        "lanes": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "cards"],
+            "properties": {
+              "id": { "type": "string", "maxLength": 40 },
+              "title": { "type": "string", "maxLength": 40 },
+              "cards": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "required": ["id", "title"],
+                  "properties": {
+                    "id": { "type": "string", "maxLength": 40 },
+                    "title": { "type": "string", "maxLength": 80 },
+                    "detail": { "type": "string", "maxLength": 200 },
+                    "log": { "type": "string", "maxLength": 256 },
+                    "reason": { "type": "string", "maxLength": 400 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "history": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "initial": {
+      "lanes": [
+        {
+          "id": "todo",
+          "title": "To do",
+          "cards": [
+            { "id": "checks", "title": "Test local checkout", "detail": "Local checkout only. Proposal untested here.", "log": "", "reason": "" },
+            { "id": "changelog", "title": "Update the changelog", "detail": "Summarize what people will notice", "log": "", "reason": "" },
+            { "id": "notes", "title": "Draft release notes", "detail": "Ask Smithers for a first draft", "log": "", "reason": "" }
+          ]
+        },
+        { "id": "running", "title": "Running", "cards": [] },
+        { "id": "green", "title": "Done", "cards": [] },
+        { "id": "blocked", "title": "Needs work", "cards": [] }
+      ],
+      "history": []
+    }
+  },
+  "layouts": {
+    "compact": {
+      "chrome": { "sidebar": false, "header": true, "rail": true },
+      "root": {
+        "kind": "tabs",
+        "children": [
+          { "kind": "view", "view": "board", "title": "Board" },
+          { "kind": "part", "part": "conversation", "title": "Conversation" },
+          { "kind": "part", "part": "terminal", "title": "Terminal", "props": { "height": 100 } }
+        ]
+      }
+    },
+    "regular": {
+      "chrome": { "sidebar": false, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          {
+            "kind": "split",
+            "axis": "row",
+            "children": [
+              { "kind": "view", "view": "board", "size": { "fr": 2 }, "min": 280 },
+              { "kind": "part", "part": "conversation", "size": { "fr": 3 } }
+            ]
+          },
+          { "kind": "part", "part": "terminal", "size": "auto" }
+        ]
+      }
+    },
+    "wide": {
+      "chrome": { "sidebar": false, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "row",
+        "children": [
+          { "kind": "view", "view": "board", "size": { "fr": 3 }, "min": 360 },
+          { "kind": "part", "part": "conversation", "size": { "fr": 3 } },
+          { "kind": "part", "part": "terminal", "size": { "fr": 2 }, "props": { "height": 100 } }
+        ]
+      }
+    }
+  },
+  "slots": [
+    { "slot": "header", "id": "readiness", "order": 850, "view": "status" },
+    { "slot": "run", "id": "release", "order": 100, "view": "readiness" },
+    {
+      "slot": "rail",
+      "id": "board",
+      "order": 100,
+      "label": "Board",
+      "icon": "layers",
+      "on": [{ "do": "studio.focusPart", "target": "view:board" }]
+    },
+    {
+      "slot": "composer",
+      "id": "ship",
+      "order": 250,
+      "label": "Draft notes",
+      "icon": "file",
+      "on": [
+        {
+          "do": "studio.sendToComposer",
+          "text": {
+            "$concat": [
+              "Draft the changelog and release notes from the merged work. My local checklist has ",
+              { "$len": { "$state": "/lanes/2/cards" } },
+              " of ",
+              { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+              " items done. It tracks my local checkout only, not any proposal."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "id": "run-checks",
+      "title": "Release: test local checkout",
+      "key": "cmd-shift-r",
+      "when": { "mounted": "view:board" },
+      "on": [
+        {
+          "do": "local.move",
+          "from": {
+            "$path": [
+              "lanes",
+              { "$indexOf": { "in": { "$state": "/lanes" }, "where": { "$any": { "in": { "$it": "/cards" }, "where": { "$eq": [{ "$it": "/id" }, "checks"] } } } } },
+              "cards"
+            ]
+          },
+          "index": {
+            "$indexOf": {
+              "in": {
+                "$get": [
+                  {
+                    "$get": [
+                      { "$state": "/lanes" },
+                      { "$indexOf": { "in": { "$state": "/lanes" }, "where": { "$any": { "in": { "$it": "/cards" }, "where": { "$eq": [{ "$it": "/id" }, "checks"] } } } } }
+                    ]
+                  },
+                  "cards"
+                ]
+              },
+              "where": { "$eq": [{ "$it": "/id" }, "checks"] }
+            }
+          },
+          "into": "/lanes/1/cards",
+          "at": 0
+        },
+        {
+          "do": "flow.checks",
+          "input": {
+            "card": "checks",
+            "fromLane": { "$indexOf": { "in": { "$state": "/lanes" }, "where": { "$any": { "in": { "$it": "/cards" }, "where": { "$eq": [{ "$it": "/id" }, "checks"] } } } } },
+            "fromIndex": {
+              "$indexOf": {
+                "in": {
+                  "$get": [
+                    {
+                      "$get": [
+                        { "$state": "/lanes" },
+                        { "$indexOf": { "in": { "$state": "/lanes" }, "where": { "$any": { "in": { "$it": "/cards" }, "where": { "$eq": [{ "$it": "/id" }, "checks"] } } } } }
+                      ]
+                    },
+                    "cards"
+                  ]
+                },
+                "where": { "$eq": [{ "$it": "/id" }, "checks"] }
+              }
+            },
+            "greenAfter": {
+              "$add": [
+                { "$len": { "$state": "/lanes/2/cards" } },
+                { "$if": [{ "$any": { "in": { "$state": "/lanes/2/cards" }, "where": { "$eq": [{ "$it": "/id" }, "checks"] } } }, 0, 1] }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

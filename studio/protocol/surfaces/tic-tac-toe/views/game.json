@@ -1,0 +1,118 @@
+{
+  "view": 1,
+  "id": "game",
+  "title": "Game",
+  "root": {
+    "type": "stack",
+    "gap": 14,
+    "children": [
+      {
+        "type": "row",
+        "align": "between",
+        "children": [
+          {
+            "type": "text",
+            "size": "title",
+            "text": {
+              "$if": [
+                { "$eq": [{ "$state": "/winner" }, "draw"] },
+                "Draw",
+                {
+                  "$if": [
+                    { "$state": "/winner" },
+                    { "$concat": [{ "$state": "/winner" }, " wins"] },
+                    { "$concat": [{ "$state": "/turn" }, " to move"] }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "type": "button",
+            "label": "New game",
+            "on": [
+              { "do": "local.set", "path": "/cells", "value": ["", "", "", "", "", "", "", "", ""] },
+              { "do": "local.set", "path": "/turn", "value": "X" },
+              { "do": "local.set", "path": "/winner", "value": "" }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "cellgrid",
+        "label": "Tic-tac-toe board",
+        "cells": { "$state": "/cells" },
+        "columns": 3,
+        "size": 72,
+        "glyph": { "$item": "" },
+        "color": {
+          "$if": [
+            { "$eq": [{ "$item": "" }, "X"] },
+            "gold",
+            { "$if": [{ "$eq": [{ "$item": "" }, "O"] }, "green", "paper"] }
+          ]
+        },
+        "onClick": [
+          {
+            "do": "local.when",
+            "if": { "$and": [{ "$eq": [{ "$state": "/winner" }, ""] }, { "$eq": [{ "$event": "/cell" }, ""] }] },
+            "then": [
+              { "do": "local.set", "path": { "$path": ["cells", { "$event": "/index" }] }, "value": { "$state": "/turn" } },
+              {
+                "do": "local.set",
+                "path": "/winner",
+                "value": {
+                  "$if": [
+                    {
+                      "$any": {
+                        "in": [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]],
+                        "where": {
+                          "$and": [
+                            { "$ne": [{ "$get": [{ "$state": "/cells" }, { "$it": "/0" }] }, ""] },
+                            { "$eq": [{ "$get": [{ "$state": "/cells" }, { "$it": "/0" }] }, { "$get": [{ "$state": "/cells" }, { "$it": "/1" }] }] },
+                            { "$eq": [{ "$get": [{ "$state": "/cells" }, { "$it": "/1" }] }, { "$get": [{ "$state": "/cells" }, { "$it": "/2" }] }] }
+                          ]
+                        }
+                      }
+                    },
+                    { "$state": "/turn" },
+                    { "$if": [{ "$all": { "in": { "$state": "/cells" }, "where": { "$ne": [{ "$it": "" }, ""] } } }, "draw", ""] }
+                  ]
+                }
+              },
+              {
+                "do": "local.when",
+                "if": { "$state": "/winner" },
+                "then": [{ "do": "local.inc", "path": { "$path": ["score", { "$state": "/winner" }] } }],
+                "else": [{ "do": "local.set", "path": "/turn", "value": { "$if": [{ "$eq": [{ "$state": "/turn" }, "X"] }, "O", "X"] } }]
+              }
+            ]
+          }
+        ],
+        "onKey": [
+          {
+            "do": "local.when",
+            "if": { "$eq": [{ "$event": "/key" }, "n"] },
+            "then": [
+              { "do": "local.set", "path": "/cells", "value": ["", "", "", "", "", "", "", "", ""] },
+              { "do": "local.set", "path": "/turn", "value": "X" },
+              { "do": "local.set", "path": "/winner", "value": "" }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "tone": "dim",
+        "text": {
+          "$concat": [
+            "X ", { "$state": "/score/X" },
+            " · O ", { "$state": "/score/O" },
+            " · Draws ", { "$state": "/score/draw" }
+          ]
+        }
+      },
+      { "type": "text", "tone": "dim", "size": "small", "text": "Arrow keys move, Return places a mark and N starts a new game." }
+    ]
+  }
+}

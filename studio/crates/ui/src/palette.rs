@@ -1,8 +1,10 @@
-//! A local command palette. The list is fixed by Studio and filtered to actions
-//! available on the current surface. Neither typing nor opening it dispatches work.
+//! A local command palette. Studio's commands are fixed and filtered to actions available on the
+//! current surface. The active layout can add its own commands, which run its declared steps.
+//! Neither typing nor opening the palette dispatches work. Reset to Studio layout is always here.
 use super::*;
 use crate::controls::*;
-use gpui::{Div, Entity, KeyDownEvent, div, px, rgb};
+use crate::surface::slots::{self, Content, SlotName};
+use gpui::{Div, Entity, KeyDownEvent, SharedString, div, px, rgb};
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
 use workspace::View;
 
@@ -46,13 +48,34 @@ enum Action {
     Zoom,
     #[cfg(unix)]
     Quote,
+    Layouts,
+    /// Reserved. No layout can hide or rebind it.
+    ResetLayout,
+    LeaveSafe,
+    /// A command of the active layout, by its place in the list of active commands.
+    SurfaceCommand(u16),
+    /// A palette slot entry of the active layout.
+    SurfaceEntry(u16),
+    /// A Working Set verb. None of them sends.
+    Working(crate::working_set::Verb),
+    /// A recipe, by its place in the list of recipes here.
+    Recipe(u16),
+    /// Floats or docks a summonable part, by its place in the list of floatable parts here.
+    Float(u16),
+    /// A slot button the person moved to More, by its place in the list of those.
+    Hidden(u16),
 }
 
-#[derive(Clone, Copy)]
-struct Item(Action, &'static str, &'static str);
+#[derive(Clone)]
+struct Item(Action, SharedString, SharedString);
+
+fn item(action: Action, label: &'static str, key: &'static str) -> Item {
+    Item(action, label.into(), key.into())
+}
 
 pub(super) struct Palette {
-    wide: bool,
+    /// The active layout offers the sidebar toggle in this window, as ⌘B and the header do.
+    sidebar: bool,
     completion: Option<prompts::Completion>,
     pub(super) field: Entity<Composer>,
     cursor: usize,
@@ -121,7 +144,7 @@ impl<P: Port> WorkingPage<P> {
                     if *token == input.edit_token() && field.focus_handle(cx).is_focused(w) =>
                 {
                     let index = palette.cursor;
-                    let selected = p.commands(p.port.borrow().model(), cx).get(index).copied();
+                    let selected = p.commands(p.port.borrow().model(), cx).get(index).cloned();
                     if let Some(item) = selected {
                         p.choose_command(item.0, w, cx);
                     }
@@ -133,7 +156,7 @@ impl<P: Port> WorkingPage<P> {
         self.show(
             Some(Sheet::Commands(Palette {
                 completion: None,
-                wide: w.viewport_size().width >= px(controls::RAIL_MIN),
+                sidebar: self.sidebar_toggles(w.viewport_size().width),
                 field,
                 cursor: 0,
                 scroll: ScrollHandle::new(),
@@ -150,21 +173,21 @@ impl<P: Port> WorkingPage<P> {
         };
         let query = palette.field.read(cx).text().trim().to_lowercase();
         let mut commands = vec![
-            Item(Work, "Search work", "⌘K"),
-            Item(New, "New work", "⌘N"),
-            Item(Draft, "Focus request", "⌘L"),
-            Item(Models, "Choose model", ""),
+            item(Work, "Search work", "⌘K"),
+            item(New, "New work", "⌘N"),
+            item(Draft, "Focus request", "⌘L"),
+            item(Models, "Choose model", ""),
         ];
         if palette.completion.is_none()
             && let Some(label) = self.stash_action()
         {
-            commands.push(Item(Stash, label, "⌘S"));
+            commands.push(item(Stash, label, "⌘S"));
         }
         if self.waiting > 0 {
-            commands.push(Item(Waiting, "Next task that needs you", ""));
+            commands.push(item(Waiting, "Next task that needs you", ""));
         }
         if let Some(task) = self.current(model) {
-            commands.push(Item(
+            commands.push(item(
                 Pin,
                 if self.pinned.contains(&task.id) {
                     "Unpin task"
@@ -173,73 +196,219 @@ impl<P: Port> WorkingPage<P> {
                 },
                 "",
             ));
-            commands.push(Item(TaskId, "Copy task ID", ""));
+            commands.push(item(TaskId, "Copy task ID", ""));
             if !task.branch.is_empty() {
-                commands.push(Item(Branch, "Copy branch name", ""));
+                commands.push(item(Branch, "Copy branch name", ""));
             }
             if task.queued.as_ref().is_some_and(|q| !q.held)
                 && model.allows_replace_queued(task)
                 && self.here.queue_edit.is_none()
             {
-                commands.push(Item(EditQueue, "Edit queued follow-up", "⌥↑"));
+                commands.push(item(EditQueue, "Edit queued follow-up", "⌥↑"));
             }
         }
         if self.key.is_none() {
-            commands.push(Item(Repos, "Choose repository", ""));
+            commands.push(item(Repos, "Choose repository", ""));
         }
         if self.can_show_files(model) {
-            commands.push(Item(Files, "Open files", "⌘P"));
+            commands.push(item(Files, "Open files", "⌘P"));
         }
         if !self.back.is_empty() {
-            commands.push(Item(Back, "Go back", "⌘["));
+            commands.push(item(Back, "Go back", "⌘["));
         }
         if !self.forward.is_empty() {
-            commands.push(Item(Forward, "Go forward", "⌘]"));
+            commands.push(item(Forward, "Go forward", "⌘]"));
         }
-        if palette.wide {
-            commands.push(Item(Sidebar, "Toggle sidebar", "⌘B"));
+        if palette.sidebar {
+            commands.push(item(Sidebar, "Toggle sidebar", "⌘B"));
         }
         if self.current(model).is_some() && self.files.is_none() {
             commands.extend([
-                Item(Activity, "Show activity", ""),
-                Item(Evidence, "Show evidence", "⇧⌘E"),
+                item(Activity, "Show activity", ""),
+                item(Evidence, "Show evidence", "⇧⌘E"),
             ]);
             if self.diff.is_some() {
-                commands.push(Item(Changes, "Show changes", "⇧⌘D"));
-                commands.push(Item(FindChanges, "Find in changes", "⌘F"));
+                commands.push(item(Changes, "Show changes", "⇧⌘D"));
+                commands.push(item(FindChanges, "Find in changes", "⌘F"));
                 if self.review_location().is_some() {
-                    commands.push(Item(ReviewNote, "Add review note", "⌥⌘M"));
+                    commands.push(item(ReviewNote, "Add review note", "⌥⌘M"));
                 }
             }
         }
         if self.source_path().is_some() {
             commands.extend([
-                Item(Find, "Find in file", "⌘F"),
-                Item(Line, "Go to line", "⌘G"),
-                Item(Path, "Copy relative path", "⇧⌘C"),
-                Item(Location, "Copy path and line", "⌥⌘C"),
+                item(Find, "Find in file", "⌘F"),
+                item(Line, "Go to line", "⌘G"),
+                item(Path, "Copy relative path", "⇧⌘C"),
+                item(Location, "Copy path and line", "⌥⌘C"),
             ]);
         }
         #[cfg(unix)]
         if self.terminal.available() {
             commands.extend([
-                Item(Terminal, "Toggle terminal", "⌃`"),
-                Item(NewTerminal, "New terminal", "⌃~"),
+                item(Terminal, "Toggle terminal", "⌃`"),
+                item(NewTerminal, "New terminal", "⌃~"),
             ]);
             if self.terminal.visible {
                 commands.extend([
-                    Item(Split, "Split terminal", "⌘D"),
-                    Item(Zoom, "Toggle terminal zoom", "⌘↵"),
-                    Item(Quote, "Quote terminal selection in draft", "⇧⌘L"),
+                    item(Split, "Split terminal", "⌘D"),
+                    item(Zoom, "Toggle terminal zoom", "⌘↵"),
+                    item(Quote, "Quote terminal selection in draft", "⇧⌘L"),
                 ]);
             }
             if self.source_path().is_some() {
-                commands.push(Item(Folder, "Open terminal in file directory", ""));
+                commands.push(item(Folder, "Open terminal in file directory", ""));
             }
         }
-        commands.retain(|item| score(item.1, &query).is_some());
-        commands.sort_by_key(|item| score(item.1, &query));
+        commands.push(item(Layouts, "Change layout…", ""));
+        if self.surfaces.safe {
+            commands.push(item(LeaveSafe, "Leave safe layout", ""));
+        } else {
+            commands.push(item(ResetLayout, "Reset to Studio layout", ""));
+        }
+        use crate::working_set::Verb;
+        use crate::working_set::view::sole_verb;
+        let bundle = self.surfaces.bundle().clone();
+        let active = slots::active(&bundle, &self.surfaces.mounted);
+        let mac = cx.platform_info().is_mac();
+        // One entry per Working Set verb. A Surface command or palette button that only runs a
+        // verb stands in for Studio's own entry, under its title and key, and none of them is
+        // offered while the verb cannot act here. Indices stay places in the Surface's lists.
+        let mut verbs: std::collections::BTreeMap<(Verb, Option<&str>), usize> = Default::default();
+        for (i, command) in active.commands.iter().enumerate() {
+            let key: SharedString = active
+                .keys
+                .iter()
+                .find(|(_, c)| c.id == command.id)
+                .map(|(chord, _)| chord.label(mac))
+                .unwrap_or_default()
+                .into();
+            if let Some(sole) = sole_verb(&command.on) {
+                if !self.working_verb_available(sole.0) {
+                    continue;
+                }
+                if let Some(&at) = verbs.get(&sole) {
+                    // Another command for the same verb lends the first one its key.
+                    if commands[at].2.is_empty() {
+                        commands[at].2 = key;
+                    }
+                    continue;
+                }
+                verbs.insert(sole, commands.len());
+            }
+            commands.push(Item(
+                SurfaceCommand(i as u16),
+                command.title.clone().into(),
+                key,
+            ));
+        }
+        for (i, entry) in active.slot(SlotName::Palette).iter().enumerate() {
+            if let Content::Button { label, on, .. } = &entry.content {
+                if let Some(sole) = sole_verb(on) {
+                    if !self.working_verb_available(sole.0) || verbs.contains_key(&sole) {
+                        continue;
+                    }
+                    verbs.insert(sole, commands.len());
+                }
+                commands.push(Item(
+                    SurfaceEntry(i as u16),
+                    label.clone().into(),
+                    SharedString::default(),
+                ));
+            }
+        }
+        // Studio's entry for a verb the Surface does not bind. No Surface key runs it alone, so
+        // it shows none.
+        for verb in Verb::ALL {
+            if verbs.contains_key(&(verb, None)) || !self.working_verb_available(verb) {
+                continue;
+            }
+            commands.push(Item(
+                Working(verb),
+                verb.title().into(),
+                SharedString::default(),
+            ));
+        }
+        for (i, entry) in self
+            .working
+            .catalog
+            .list(self.source_path())
+            .iter()
+            .enumerate()
+            .take(200)
+        {
+            let label = if entry.title.is_empty() {
+                format!("Recipe /{} · {}", entry.name, entry.badge)
+            } else {
+                format!("Recipe /{} · {} · {}", entry.name, entry.title, entry.badge)
+            };
+            commands.push(Item(
+                Recipe(i as u16),
+                label.into(),
+                SharedString::default(),
+            ));
+        }
+        for (i, (key, title)) in self
+            .palette_floatable(model)
+            .into_iter()
+            .enumerate()
+            .take(32)
+        {
+            let verb = if self.working.floating.is_open(&key) {
+                "Dock"
+            } else {
+                "Float"
+            };
+            commands.push(Item(
+                Float(i as u16),
+                format!("{verb} {title}").into(),
+                SharedString::default(),
+            ));
+        }
+        for (i, entry) in self
+            .working_hidden_entries()
+            .into_iter()
+            .enumerate()
+            .take(64)
+        {
+            if let Content::Button { label, on, .. } = &entry.content {
+                if sole_verb(on).is_some_and(|(verb, _)| !self.working_verb_available(verb)) {
+                    continue;
+                }
+                commands.push(Item(
+                    Hidden(i as u16),
+                    format!("{label} · in More").into(),
+                    SharedString::default(),
+                ));
+            }
+        }
+        commands.retain(|item| score(&item.1, &query).is_some());
+        commands.sort_by_key(|item| score(&item.1, &query));
         commands
+    }
+
+    /// The open palette's entries as `(title, key)`, in the order drawn.
+    #[cfg(test)]
+    pub(crate) fn palette_entries(&self, cx: &App) -> Vec<(String, String)> {
+        self.commands(self.port.borrow().model(), cx)
+            .into_iter()
+            .map(|item| (item.1.to_string(), item.2.to_string()))
+            .collect()
+    }
+
+    /// The summonable parts of the layout drawn now. Safe layout floats nothing.
+    fn palette_floatable(&self, model: &Model) -> Vec<(String, String)> {
+        if self.surfaces.safe {
+            return Vec::new();
+        }
+        let (width, height) = self.surfaces.viewport;
+        let frame = self.surface_frame(
+            model,
+            px(width),
+            px(height),
+            crate::surface::layout::TITLE + 1.,
+        );
+        self.working_floatable(&frame)
     }
 
     fn choose_command(&mut self, action: Action, w: &mut Window, cx: &mut Cx<P>) {
@@ -261,6 +430,41 @@ impl<P: Port> WorkingPage<P> {
             }
             self.changed(cx);
         }
+        // Resolve a layout command before the palette closes, while the same list is mounted.
+        let bundle = self.surfaces.bundle().clone();
+        let surface_trigger = {
+            let active = slots::active(&bundle, &self.surfaces.mounted);
+            match action {
+                SurfaceCommand(i) => active
+                    .commands
+                    .get(usize::from(i))
+                    .map(|c| crate::surface::Trigger::Command { id: c.id.clone() }),
+                SurfaceEntry(i) => active.slot(SlotName::Palette).get(usize::from(i)).map(|e| {
+                    crate::surface::Trigger::Entry {
+                        slot: SlotName::Palette,
+                        id: e.id.clone(),
+                    }
+                }),
+                _ => None,
+            }
+        };
+        // Floats and buttons in More resolve now too, while the same lists are drawn.
+        let floated = match action {
+            Float(i) => self
+                .palette_floatable(self.port.borrow().model())
+                .get(usize::from(i))
+                .map(|(key, _)| key.clone()),
+            _ => None,
+        };
+        let hidden = match action {
+            Hidden(i) => self.working_hidden_entries().get(usize::from(i)).map(|e| {
+                crate::surface::Trigger::Entry {
+                    slot: e.slot,
+                    id: e.id.clone(),
+                }
+            }),
+            _ => None,
+        };
         self.show(None, w, cx);
         #[cfg(unix)]
         if self.terminal.expanded()
@@ -315,6 +519,38 @@ impl<P: Port> WorkingPage<P> {
             Zoom => self.zoom_terminal(w, cx),
             #[cfg(unix)]
             Quote => self.quote_terminal(w, cx),
+            Layouts => self.open_layouts(w, cx),
+            ResetLayout => self.surface_reset(cx),
+            LeaveSafe => self.surface_leave_safe(cx),
+            SurfaceCommand(_) | SurfaceEntry(_) => {
+                if let Some(trigger) = surface_trigger {
+                    self.surface_dispatch(trigger, serde_json::json!({}), w, cx);
+                }
+            }
+            Working(verb) => self.working_verb(verb, None, w, cx),
+            Recipe(i) => {
+                let name = self
+                    .working
+                    .catalog
+                    .list(self.source_path())
+                    .get(usize::from(i))
+                    .map(|e| e.name.clone());
+                self.working_verb(crate::working_set::Verb::Recipe, name.as_deref(), w, cx);
+            }
+            Float(_) => {
+                if let Some(key) = floated {
+                    if self.working.floating.is_open(&key) {
+                        self.working_dock_leaf(&key, w, cx);
+                    } else {
+                        self.working_float_leaf(&key, w, cx);
+                    }
+                }
+            }
+            Hidden(_) => {
+                if let Some(trigger) = hidden {
+                    self.surface_dispatch(trigger, serde_json::json!({}), w, cx);
+                }
+            }
         }
     }
 
@@ -346,17 +582,18 @@ impl<P: Port> WorkingPage<P> {
                 s.child(note("No matching commands"))
             })
             .children(commands.into_iter().enumerate().map(|(i, item)| {
+                let action = item.0;
                 button(
                     ("command", i),
-                    item.1,
+                    item.1.to_string(),
                     true,
-                    cx.listener(move |p, _, w, cx| p.choose_command(item.0, w, cx)),
+                    cx.listener(move |p, _, w, cx| p.choose_command(action, w, cx)),
                 )
                 .justify_start()
                 .flex_none()
                 .when(i == palette.cursor, |s| s.bg(rgb(0xffefb6)))
                 .child(div().flex_1())
-                .when(!item.2.is_empty(), |s| s.child(note(item.2)))
+                .when(!item.2.is_empty(), |s| s.child(note(item.2.to_string())))
             }));
         column()
             .min_h_0()

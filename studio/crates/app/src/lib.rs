@@ -15,7 +15,9 @@ mod host;
 mod live;
 mod read_aloud;
 pub mod setup;
+mod surfaces;
 mod voice;
+mod working_set;
 
 #[cfg(test)]
 mod testing;

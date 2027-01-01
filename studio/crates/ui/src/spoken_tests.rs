@@ -1280,3 +1280,9 @@ mod terminal_tests;
 
 #[path = "workflow_tests.rs"]
 mod workflow_tests;
+
+#[path = "surface_tests.rs"]
+mod surface_tests;
+
+#[path = "working_set_tests.rs"]
+mod working_set_tests;

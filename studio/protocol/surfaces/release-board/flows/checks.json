@@ -1,0 +1,31 @@
+{
+  "flow": 1,
+  "id": "checks",
+  "title": "Test the local checkout",
+  "input": {
+    "type": "object",
+    "required": ["card", "fromLane", "fromIndex", "greenAfter"],
+    "properties": {
+      "card": { "type": "string", "maxLength": 40 },
+      "fromLane": { "type": "integer", "minimum": 0, "maximum": 7 },
+      "fromIndex": { "type": "integer", "minimum": 0, "maximum": 63 },
+      "greenAfter": { "type": "integer", "minimum": 0 }
+    }
+  },
+  "steps": [
+    { "id": "tests", "run": "terminal.run", "title": "Test the local checkout, not the proposal", "command": ["bun", "test"] }
+  ],
+  "success": [
+    { "op": "test", "path": "/lanes/1/cards/0/id", "value": { "$input": "/card" } },
+    { "op": "add", "path": "/lanes/1/cards/0/log", "value": { "$concat": ["Local checkout passed · ", { "$step": "/tests/log" }] } },
+    { "op": "add", "path": "/lanes/1/cards/0/reason", "value": "" },
+    { "op": "move", "from": "/lanes/1/cards/0", "path": "/lanes/2/cards/0" },
+    { "op": "add", "path": "/history/-", "value": { "$input": "/greenAfter" } }
+  ],
+  "failure": [
+    { "op": "test", "path": "/lanes/{input.fromLane}/cards/{input.fromIndex}/id", "value": { "$input": "/card" } },
+    { "op": "add", "path": "/lanes/{input.fromLane}/cards/{input.fromIndex}/reason", "value": { "$concat": [{ "$error": "" }] } },
+    { "op": "add", "path": "/lanes/{input.fromLane}/cards/{input.fromIndex}/log", "value": { "$concat": [{ "$step": "/tests/log" }] } },
+    { "op": "move", "from": "/lanes/{input.fromLane}/cards/{input.fromIndex}", "path": "/lanes/3/cards/0" }
+  ]
+}

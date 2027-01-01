@@ -1,0 +1,183 @@
+{
+  "view": 1,
+  "id": "board",
+  "title": "Board",
+  "root": {
+    "type": "scroll",
+    "children": [
+      {
+        "type": "stack",
+        "gap": 12,
+        "children": [
+          {
+            "type": "row",
+            "align": "between",
+            "wrap": true,
+            "children": [
+              { "type": "text", "text": "Release board", "size": "title" },
+              {
+                "type": "row",
+                "gap": 8,
+                "children": [
+                  {
+                    "type": "text",
+                    "tone": "dim",
+                    "size": "small",
+                    "text": {
+                      "$concat": [
+                        "Local checklist · ",
+                        { "$len": { "$state": "/lanes/2/cards" } },
+                        " of ",
+                        { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+                        " done"
+                      ]
+                    }
+                  },
+                  {
+                    "type": "button",
+                    "label": "Reset board",
+                    "enabled": {
+                      "$gt": [
+                        { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+                        { "$len": { "$state": "/lanes/0/cards" } }
+                      ]
+                    },
+                    "on": [
+                      {
+                        "do": "local.set",
+                        "path": "/lanes",
+                        "value": [
+                          {
+                            "id": "todo",
+                            "title": "To do",
+                            "cards": [
+                              { "id": "checks", "title": "Test local checkout", "detail": "Local checkout only. Proposal untested here.", "log": "", "reason": "" },
+                              { "id": "changelog", "title": "Update the changelog", "detail": "Summarize what people will notice", "log": "", "reason": "" },
+                              { "id": "notes", "title": "Draft release notes", "detail": "Ask Smithers for a first draft", "log": "", "reason": "" }
+                            ]
+                          },
+                          { "id": "running", "title": "Running", "cards": [] },
+                          { "id": "green", "title": "Done", "cards": [] },
+                          { "id": "blocked", "title": "Needs work", "cards": [] }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "progress",
+            "value": { "$len": { "$state": "/lanes/2/cards" } },
+            "max": { "$sum": { "in": { "$state": "/lanes" }, "of": { "$len": { "$it": "/cards" } } } },
+            "label": "Local checklist"
+          },
+          {
+            "type": "board",
+            "label": "Local release checklist",
+            "lanes": { "$state": "/lanes" },
+            "detail": {
+              "$if": [
+                { "$item": "/reason" },
+                { "$concat": ["Needs work · ", { "$item": "/reason" }] },
+                { "$if": [{ "$item": "/log" }, { "$item": "/log" }, { "$item": "/detail" }] }
+              ]
+            },
+            "onMove": [
+              {
+                "do": "local.move",
+                "from": { "$path": ["lanes", { "$event": "/fromLane" }, "cards"] },
+                "index": { "$event": "/fromIndex" },
+                "into": { "$path": ["lanes", { "$event": "/toLane" }, "cards"] },
+                "at": { "$event": "/toIndex" }
+              }
+            ],
+            "actions": [
+              {
+                "label": "Test checkout",
+                "when": { "$and": [{ "$eq": [{ "$item": "/id" }, "checks"] }, { "$ne": [{ "$it": "/id" }, "running"] }] },
+                "on": [
+                  {
+                    "do": "local.move",
+                    "from": { "$path": ["lanes", { "$event": "/lane" }, "cards"] },
+                    "index": { "$event": "/index" },
+                    "into": "/lanes/1/cards",
+                    "at": 0
+                  },
+                  {
+                    "do": "flow.checks",
+                    "input": {
+                      "card": { "$event": "/item/id" },
+                      "fromLane": { "$event": "/lane" },
+                      "fromIndex": { "$event": "/index" },
+                      "greenAfter": {
+                        "$add": [
+                          { "$len": { "$state": "/lanes/2/cards" } },
+                          { "$if": [{ "$eq": [{ "$event": "/lane" }, 2] }, 0, 1] }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "label": "Mark done",
+                "when": { "$and": [{ "$ne": [{ "$item": "/id" }, "checks"] }, { "$ne": [{ "$it": "/id" }, "green"] }] },
+                "on": [
+                  {
+                    "do": "local.move",
+                    "from": { "$path": ["lanes", { "$event": "/lane" }, "cards"] },
+                    "index": { "$event": "/index" },
+                    "into": "/lanes/2/cards",
+                    "at": 0
+                  },
+                  { "do": "local.set", "path": { "$path": ["lanes", 2, "cards", 0, "reason"] }, "value": "" },
+                  { "do": "local.push", "path": "/history", "value": { "$len": { "$state": "/lanes/2/cards" } } }
+                ]
+              },
+              {
+                "label": "Reopen",
+                "when": { "$or": [{ "$eq": [{ "$it": "/id" }, "green"] }, { "$eq": [{ "$it": "/id" }, "blocked"] }] },
+                "on": [
+                  {
+                    "do": "local.move",
+                    "from": { "$path": ["lanes", { "$event": "/lane" }, "cards"] },
+                    "index": { "$event": "/index" },
+                    "into": "/lanes/0/cards"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "commands": [
+    {
+      "id": "reset-board",
+      "title": "Release: move every card back to To do",
+      "on": [
+        {
+          "do": "local.set",
+          "path": "/lanes",
+          "value": [
+            {
+              "id": "todo",
+              "title": "To do",
+              "cards": [
+                { "id": "checks", "title": "Test local checkout", "detail": "Local checkout only. Proposal untested here.", "log": "", "reason": "" },
+                { "id": "changelog", "title": "Update the changelog", "detail": "Summarize what people will notice", "log": "", "reason": "" },
+                { "id": "notes", "title": "Draft release notes", "detail": "Ask Smithers for a first draft", "log": "", "reason": "" }
+              ]
+            },
+            { "id": "running", "title": "Running", "cards": [] },
+            { "id": "green", "title": "Done", "cards": [] },
+            { "id": "blocked", "title": "Needs work", "cards": [] }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 /**
- * The command line of Studio. The native app starts `serve` and everything else is for people.
+ * The command line of Studio. The native app starts `serve` and `surfaces`, and everything else is for
+ * people. `surfaces` runs declared Surface flows for the app over standard input and output. It never
+ * listens on a socket, so no peer and no page can reach it. See ../../protocol/SURFACES.md.
  *
  *   bun src/main.ts init --repo PATH      writes a settings file to review
  *   bun src/main.ts check                 explains the settings and tests every account
@@ -33,6 +35,7 @@ import { parseArgs } from "node:util"
 import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
 import { loadBrowser } from "./assets.ts"
 import { LOOPBACK } from "./server.ts"
+import { serveSurfaces } from "../surfaces/runner.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
 import { askVoice, bridgeVoice, registration } from "./voice-client.ts"
 import { VoiceError } from "./voice-session.ts"
@@ -312,6 +315,7 @@ async function main(): Promise<number> {
       case "init": init(home, values.repo); break
       case "check": await check(home); break
       case "serve": await serve(home); break
+      case "surfaces": await serveSurfaces(home); break
       case "pair": await pair(home); break
       case "mcp": await mcp(home, name ?? ""); break
       case "status": await status(home); break

@@ -3,6 +3,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::Location;
 
 use super::*;
+use crate::surface::render::{SlotItem, header_fit, text_room};
+use crate::surface::slots::{Entry, SlotName};
 use gpui::{
     ClickEvent, ClipboardItem, Div, ElementId, FontWeight, KeyDownEvent, KeyUpEvent, Role as Aria,
     ScrollStrategy, Stateful, Text, div, img, px, rgb, uniform_list,
@@ -21,10 +23,14 @@ const SELECTED: u32 = 0xe3e2d9;
 const SELECTED_HOVER: u32 = 0xdad9cf;
 const SHEET: u32 = 0xfffefa;
 pub(super) const GOLD: u32 = 0x8b5604;
-const RAIL_WIDTH: f32 = 236.;
-pub(super) const RAIL_MIN: f32 = 940.;
-const TITLE_HEIGHT: f32 = 44.;
+// The Surface solver shares these, so a Surface layout and this page agree to the pixel.
+const RAIL_WIDTH: f32 = crate::surface::layout::SIDEBAR;
+const TITLE_HEIGHT: f32 = crate::surface::layout::TITLE;
 const LIGHTS: f32 = if cfg!(target_os = "macos") { 82. } else { 14. };
+/// A title-row tool and the gap after it.
+const TOOL_ROOM: f32 = 32.;
+/// The icon of Models. The layout switcher beside it uses a different one.
+pub(super) const MODELS_GLYPH: Glyph = Glyph::Layers;
 
 pub(super) const PAPER: u32 = 0xfaf9f6;
 pub(super) const INK: u32 = 0x20211e;
@@ -139,7 +145,7 @@ pub(super) fn scrolling(panel: Stateful<Div>, scroll: &ScrollHandle) -> Stateful
 
 /// The shape and behavior of every button. GPUI allows one hover style for each element, so
 /// [`button`] and [`primary`] each add their own.
-fn hit(
+pub(super) fn hit(
     id: impl Into<ElementId>,
     label: impl Into<String>,
     enabled: bool,
@@ -382,7 +388,7 @@ fn brand() -> Div {
 
 /// Only the empty stretch and the wordmark initiate a drag. Keep the native
 /// traffic lights, and avoid AppKit delaying clicks on header controls.
-fn drag_area() -> Div {
+pub(super) fn drag_area() -> Div {
     row()
         .h_full()
         .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
@@ -416,9 +422,9 @@ pub(super) fn tip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> 
     move |_, cx| cx.new(|_| Help(text.clone())).into()
 }
 
-fn tool(
-    id: &'static str,
-    label: &'static str,
+pub(super) fn tool(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
     symbol: Glyph,
     enabled: bool,
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -503,13 +509,17 @@ impl<P: Port> Render for WorkingPage<P> {
             // No hidden editor shortcuts, focus targets or accessibility nodes.
             return div().id("draft-setup").size_full().child(setup.clone());
         }
+        self.surface_prepare(window, cx);
         let live = self.port.borrow();
         let model = live.model();
         let viewport = window.viewport_size();
-        let rail = viewport.width >= px(RAIL_MIN) && !self.rail_hidden;
+        // The active Surface decides the layout. Studio's own layout is the Surface studio.coding.
+        let frame = self.surface_frame(model, viewport.width, viewport.height, TITLE_HEIGHT + 1.);
+        let rail = frame.sidebar;
+        // A layout without sidebar chrome offers no sidebar toggle at any width.
+        let toggles = self.sidebar_toggles(viewport.width);
         let available = viewport.width - px(if rail { RAIL_WIDTH } else { 0. });
         let narrow = available < px(646.);
-        let margin = available > px(800.);
         let mut page = row()
             .id("studio")
             .role(Aria::Application)
@@ -529,6 +539,8 @@ impl<P: Port> Render for WorkingPage<P> {
             })
             .on_action(cx.listener(|page, _: &OpenCommands, w, cx| page.open_commands(w, cx)))
             .capture_key_down(cx.listener(Self::prompt_keys))
+            .capture_key_down(cx.listener(Self::working_keys))
+            .capture_key_down(cx.listener(Self::surface_keys))
             .on_key_down(cx.listener(Self::keys))
             .on_key_up(cx.listener(|page, ev: &KeyUpEvent, _, cx| {
                 if ev.keystroke.key == "f8" && page.recording.as_ref().is_some_and(|r| r.held) {
@@ -544,17 +556,37 @@ impl<P: Port> Render for WorkingPage<P> {
             return page.child(self.sheet_view(sheet, model, cx));
         }
         if rail {
+            self.surfaces
+                .drawn
+                .borrow_mut()
+                .insert(crate::surface::layout::Part::Sidebar);
             page = page.child(self.rail_view(model, false, cx));
         }
-        let mut pane = column()
-            .flex_1()
-            .min_h_0()
-            .h_full()
-            .gap_0()
-            .child(self.header(model, available, rail, cx));
+        // The title row is reserved. Without a header it still keeps the traffic lights,
+        // the drag area and the layout switcher.
+        let title = if frame.header {
+            self.header(model, available, rail, toggles, cx)
+        } else {
+            self.title_row(available, rail, cx)
+        };
+        let mut pane = column().flex_1().min_h_0().h_full().gap_0().child(title);
         #[cfg(unix)]
         if self.terminal.expanded() {
-            return page.child(pane.child(self.terminal_panel(viewport.height, available, cx)));
+            // A zoomed terminal fills the pane in every layout, also one without a terminal
+            // part, where it would otherwise dock below. The Working Set's keys still work over
+            // it, so what they open is drawn above it too. The terminal is drawn here, so a
+            // floated terminal says where it is instead of drawing it twice.
+            self.surfaces
+                .drawn
+                .borrow_mut()
+                .insert(crate::surface::layout::Part::Terminal);
+            if let Some(banner) = self.surface_banner(cx) {
+                pane = pane.child(banner);
+            }
+            let layers = self.working_layers(&frame, model, cx);
+            return page
+                .child(pane.child(self.terminal_panel(None, available, cx)))
+                .children(layers);
         }
         if self.local_draft.is_none() && !model.is_live() {
             let status = match model.status() {
@@ -626,11 +658,91 @@ impl<P: Port> Render for WorkingPage<P> {
                     ),
             );
         }
-        let mic = if browser(cx) {
+        if let Some(banner) = self.surface_banner(cx) {
+            pane = pane.child(banner);
+        }
+        // The Working Set floats above the page. With nothing open, nothing is added.
+        let layers = self.working_layers(&frame, model, cx);
+        pane = pane.child(self.surface_body(&frame, model, viewport, cx));
+        // The layout, a view's embed or a float drew the terminal, or none did. Without a place
+        // for it, the terminal that ⌃` or Terminal opened docks below the layout as it always
+        // did, so the toggle never does nothing. It is not zoomed here, since a zoomed terminal
+        // filled the pane above.
+        #[cfg(unix)]
+        if self.terminal.visible
+            && self.terminal.available()
+            && self
+                .surfaces
+                .drawn
+                .borrow_mut()
+                .insert(crate::surface::layout::Part::Terminal)
+        {
+            pane = pane.child(self.terminal_panel(Some(viewport.height * 0.38), available, cx));
+        }
+        page.child(pane).children(layers)
+    }
+}
+
+impl<P: Port> WorkingPage<P> {
+    /// The reserved title row when a layout hides the header: drag area, lights and switcher.
+    fn title_row(&self, width: gpui::Pixels, rail: bool, cx: &Cx<P>) -> Div {
+        row()
+            .flex_none()
+            .h(px(TITLE_HEIGHT))
+            .pl(px(if rail { 10. } else { LIGHTS }))
+            .pr(px(10.))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .when(!rail, |s| s.child(brand()))
+            .child(drag_area().min_w(px(16.)).flex_1())
+            .child(self.surface_switcher(width < px(646.), cx))
+    }
+
+    fn microphone_state(&self, cx: &App) -> Microphone {
+        if browser(cx) {
             Microphone::Unavailable(String::new())
         } else {
-            live.microphone()
-        };
+            self.port.borrow().microphone()
+        }
+    }
+
+    /// The request, docked below open work. A layout can also place it as its own part.
+    pub(crate) fn composer_part(
+        &self,
+        model: &Model,
+        available: gpui::Pixels,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &Cx<P>,
+    ) -> Stateful<Div> {
+        let narrow = available < px(646.);
+        let inset = px(if available > px(800.) { 24. } else { 14. });
+        let dock = self.composer(model, self.microphone_state(cx), narrow, cx);
+        scrolling(column().id("dock"), &self.here.dock)
+            .flex_none()
+            .max_h(viewport.height * 0.46)
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .items_center()
+            .px(inset)
+            .py(px(9.))
+            .child(column().flex_none().w_full().max_w(px(1200.)).child(dock))
+    }
+
+    /// The conversation part: open work with the request docked below it, or the opening page
+    /// with the request in the middle. `dock` is false when the layout places the request itself.
+    pub(crate) fn conversation_part(
+        &self,
+        model: &Model,
+        available: gpui::Pixels,
+        viewport: gpui::Size<gpui::Pixels>,
+        dock: bool,
+        cx: &Cx<P>,
+    ) -> Div {
+        let narrow = available < px(646.);
+        let margin = available > px(800.);
+        let mut pane = column().flex_1().min_h_0().gap_0();
+        let mic = self.microphone_state(cx);
         let invitation = match (&mic, &self.recording) {
             (_, Some(r)) if r.stopping => "Finishing dictation",
             (_, Some(r)) if r.listening => "Listening",
@@ -641,25 +753,17 @@ impl<P: Port> Render for WorkingPage<P> {
             _ => "New work",
         };
         let show_voice = matches!(mic, Microphone::Ready | Microphone::NeedsPermission);
-        let dock = self.composer(model, mic, narrow, cx);
         let inset = px(if margin { 24. } else { 14. });
         let active = self.files_surface(model, margin, cx).or_else(|| {
             self.current(model)
                 .map(|t| self.review(t, model, margin, cx))
         });
         if let Some(work) = active {
-            pane = pane.child(work).child(
-                scrolling(column().id("dock"), &self.here.dock)
-                    .flex_none()
-                    .max_h(viewport.height * 0.46)
-                    .border_t_1()
-                    .border_color(rgb(RULE))
-                    .items_center()
-                    .px(inset)
-                    .py(px(9.))
-                    .child(column().flex_none().w_full().max_w(px(1200.)).child(dock)),
-            );
+            pane = pane.child(work).when(dock, |s| {
+                s.child(self.composer_part(model, available, viewport, cx))
+            });
         } else {
+            let dock = dock.then(|| self.composer(model, mic, narrow, cx));
             // Anchor to the viewport rather than the editor's current height.
             // Typing or receiving a transcript never shifts the insertion point.
             let short = viewport.height < px(565.);
@@ -713,20 +817,36 @@ impl<P: Port> Render for WorkingPage<P> {
                                     )
                                 },
                             )
-                            .child(dock),
+                            .children(dock),
                     ),
             );
         }
-        #[cfg(unix)]
-        if self.terminal.visible {
-            pane = pane.child(self.terminal_panel(viewport.height, available, cx));
-        }
-        page.child(pane)
+        pane
     }
 }
 
 impl<P: Port> WorkingPage<P> {
+    /// True when the active layout offers the sidebar toggle in a window this wide: its chrome
+    /// has a sidebar and the window is wide enough. It is the same decision the solver makes.
+    pub(super) fn sidebar_toggles(&self, width: gpui::Pixels) -> bool {
+        use crate::surface::layout::{self, Chrome, Class};
+        let width = f32::from(width);
+        let chrome = self
+            .surfaces
+            .bundle()
+            .manifest
+            .layouts
+            .pick(Class::of(width))
+            .map_or_else(Chrome::default, |(l, _)| l.chrome);
+        layout::sidebar_toggles(chrome, width)
+    }
+
+    /// Shows or hides the sidebar. Where the layout has no sidebar this changes nothing, so the
+    /// choice the person made for other layouts is kept.
     pub(super) fn toggle_rail(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if !self.sidebar_toggles(w.viewport_size().width) {
+            return;
+        }
         if self.rail_focus.is_focused(w) {
             self.editor.focus(w, cx);
         }
@@ -734,7 +854,15 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
-    fn header(&self, model: &Model, width: gpui::Pixels, rail: bool, cx: &Cx<P>) -> Div {
+    /// `toggles` says the layout offers the sidebar toggle at this window width.
+    fn header(
+        &self,
+        model: &Model,
+        width: gpui::Pixels,
+        rail: bool,
+        toggles: bool,
+        cx: &Cx<P>,
+    ) -> Div {
         let narrow = width < px(646.);
         let task = self.current(model);
         let native = !browser(cx);
@@ -744,7 +872,12 @@ impl<P: Port> WorkingPage<P> {
             .pr(px(10.))
             .h(px(TITLE_HEIGHT))
             .flex_none();
-        if rail || width >= px(RAIL_MIN) {
+        // What Studio's own controls take of the title line, guessed generously. A Surface's
+        // header entries get only the rest, so they never crowd the reserved controls.
+        let inset = if rail { 10. } else { LIGHTS };
+        let mut claimed = inset + 10.;
+        if rail || toggles {
+            claimed += TOOL_ROOM;
             let title = if rail { "Hide sidebar" } else { "Show sidebar" };
             line = line.child(
                 tool(
@@ -759,6 +892,7 @@ impl<P: Port> WorkingPage<P> {
             );
         }
         if !rail {
+            claimed += TOOL_ROOM;
             line = line.child(
                 tool(
                     "work",
@@ -789,6 +923,7 @@ impl<P: Port> WorkingPage<P> {
                 }),
             );
             if self.can_show_files(model) {
+                claimed += TOOL_ROOM;
                 line = line.child(
                     tool(
                         "files",
@@ -803,6 +938,7 @@ impl<P: Port> WorkingPage<P> {
                 );
             }
             if width >= px(390.) {
+                claimed += TOOL_ROOM;
                 line = line.child(
                     tool(
                         "new",
@@ -817,6 +953,7 @@ impl<P: Port> WorkingPage<P> {
             }
         }
         if !self.back.is_empty() || !self.forward.is_empty() {
+            claimed += 2. * TOOL_ROOM;
             line = line
                 .child(
                     tool(
@@ -842,10 +979,19 @@ impl<P: Port> WorkingPage<P> {
         let mut context = row()
             .gap(px(5.))
             .max_w(if narrow { px(480.) } else { width * 0.55 });
+        // The context's guess counts up to 120 points of the branch, which may truncate.
+        let mut context_room = 0.;
         if let Some(task) = task {
             let name = model
                 .repo(&task.plan.repo)
                 .map_or(&task.plan.repo, |r| &r.name);
+            context_room = 16.
+                + 5.
+                + text_room(name, 13.).min(170.)
+                + 5.
+                + 14.
+                + 5.
+                + text_room(&task.branch, 12.).min(120.);
             context = context
                 .child(icon(Glyph::Folder).text_color(rgb(DIM)))
                 .child(
@@ -870,6 +1016,8 @@ impl<P: Port> WorkingPage<P> {
             let target = self.here.draft.target.as_ref();
             let repo = target.and_then(|(id, _)| model.repo(id));
             let label = repo.map_or_else(|| "Choose repository".into(), repo_label);
+            let shown = repo.map_or("Choose repository", |r| r.name.as_str());
+            context_room = 18. + 16. + 6. + text_room(shown, 13.).min(180.) + 6. + 12. + 2.;
             let mut select = hit(
                 "repo",
                 label.clone(),
@@ -884,6 +1032,7 @@ impl<P: Port> WorkingPage<P> {
                 })
             })
             .tooltip(tip(label))
+            .debug_selector(|| "repo".into())
             .hover(|s| s.bg(rgb(WASH)))
             .child(icon(Glyph::Folder).text_color(rgb(DIM)))
             .child(
@@ -891,14 +1040,15 @@ impl<P: Port> WorkingPage<P> {
                     .flex_none()
                     .max_w(px(if narrow { 148. } else { 180. }))
                     .truncate()
-                    .child(
-                        repo.map_or("Choose repository", |r| r.name.as_str())
-                            .to_owned(),
-                    ),
+                    .child(shown.to_owned()),
             );
             if let Some(repo) = repo
                 && repo.base.bytes().any(|digit| digit != b'0')
             {
+                context_room += 6.
+                    + 14.
+                    + 6.
+                    + text_room(repo.branch.as_deref().unwrap_or("Detached"), 12.).min(120.);
                 select = select
                     .child(icon(Glyph::Branch).size(px(14.)).text_color(rgb(DIM)))
                     .child(
@@ -917,6 +1067,7 @@ impl<P: Port> WorkingPage<P> {
         if narrow {
             second = second.child(context);
         } else {
+            claimed += 4. + context_room + 2.;
             line = line.child(context.ml(px(4.)));
         }
         #[cfg(unix)]
@@ -934,6 +1085,7 @@ impl<P: Port> WorkingPage<P> {
             if narrow {
                 second = second.child(toggle);
             } else {
+                claimed += TOOL_ROOM;
                 line = line.child(toggle);
             }
         }
@@ -963,19 +1115,84 @@ impl<P: Port> WorkingPage<P> {
             s.aria_description("Choose a repository first, then connect your models.")
         })
         .tooltip(tip(model_label))
+        .debug_selector(|| "models".into())
         .max_w(px(if narrow { 185. } else { 250. }))
         .hover(|s| s.bg(rgb(WASH)))
-        .child(icon(Glyph::Layers).text_color(rgb(DIM)))
+        .child(icon(MODELS_GLYPH).text_color(rgb(DIM)))
         .child(div().min_w_0().truncate().child(name.to_owned()))
         .child(icon(Glyph::ChevronDown).size(px(12.)).text_color(rgb(DIM)));
-        line = line
-            .child(drag_area().min_w(px(16.)).flex_1())
-            .child(models);
+        claimed += (18. + 16. + 6. + text_room(name, 13.) + 6. + 12.).min(if narrow {
+            185.
+        } else {
+            250.
+        }) + 2.;
+        line = line.child(drag_area().min_w(px(16.)).flex_1());
+        claimed += 16. + 2.;
+        let compact_switcher = width < px(1000.);
+        claimed += self.surface_switcher_room(compact_switcher);
+        let stop = task.is_some_and(|task| {
+            task.runs.iter().any(|r| !r.withdrawn)
+                && !task.stop_requested
+                && task.phase != Phase::Applying
+        });
+        if let Some(task) = task
+            && !narrow
+        {
+            claimed += 10. + 15. + 4. + text_room(phase(task), 12.) + 2.;
+            if stop {
+                claimed += 4. + 18. + text_room("Stop work", 13.) + 5. + 13. + 2.;
+            }
+        }
+        // The switcher is reserved. A Surface's header entries merge with the built-ins by order.
+        // Below 1000 px it is an icon, and it always sits in the first line. That line is as tall
+        // as the title row anyway, so a narrow window's second line, and the work below it, keep
+        // their height. Entries stay in the title line only while the room that Studio's own
+        // controls leave fits them. Narrow windows keep none there. The rest wait under More,
+        // which sits right before the switcher, or in the second line of a narrow header so the
+        // first line keeps its room. Open, it shows them in a row under the header.
+        let items = self.surface_slot_items(
+            SlotName::Header,
+            &[("switcher", 800), ("models", 900), ("state", 1000)],
+        );
+        let entries: Vec<&Entry> = items
+            .iter()
+            .filter_map(|item| match item {
+                SlotItem::Entry(entry) => Some(entry),
+                SlotItem::Builtin(_) => None,
+            })
+            .collect();
+        let fit = if narrow {
+            0
+        } else {
+            header_fit(f32::from(width) - claimed, entries.len())
+        };
+        let shown: Vec<String> = entries.iter().take(fit).map(|e| e.id.clone()).collect();
+        let hidden: Vec<Entry> = entries.iter().skip(fit).map(|e| (*e).clone()).collect();
+        let mut models = Some(models);
+        let mut late = Vec::new();
+        let mut after_state = false;
+        for item in items {
+            match item {
+                SlotItem::Builtin("state") => after_state = true,
+                SlotItem::Builtin("switcher") => {
+                    if !narrow && !hidden.is_empty() {
+                        line = line.child(self.surface_header_more(&hidden, cx));
+                    }
+                    line = line.child(self.surface_switcher(compact_switcher, cx));
+                }
+                SlotItem::Builtin(_) => line = line.children(models.take()),
+                SlotItem::Entry(entry) if !shown.contains(&entry.id) => {}
+                SlotItem::Entry(entry) if after_state => late.push(entry),
+                SlotItem::Entry(entry) => {
+                    line = line.child(self.surface_header_entry(&entry, false, cx));
+                }
+            }
+        }
+        if narrow && !hidden.is_empty() {
+            second = second.child(self.surface_header_more(&hidden, cx));
+        }
         if let Some(task) = task {
             let subject = task.binding();
-            let stop = task.runs.iter().any(|r| !r.withdrawn)
-                && !task.stop_requested
-                && task.phase != Phase::Applying;
             let mut state = row().gap(px(4.)).flex_none();
             if !narrow || !stop {
                 state = state
@@ -1016,6 +1233,11 @@ impl<P: Port> WorkingPage<P> {
                 line = line.child(state.ml(px(10.)));
             }
         }
+        for entry in late {
+            line = line.child(self.surface_header_entry(&entry, false, cx));
+        }
+        let tray = (self.surfaces.header_more && !hidden.is_empty())
+            .then(|| self.surface_header_tray(&hidden, cx));
         column()
             .gap_0()
             .flex_none()
@@ -1023,6 +1245,7 @@ impl<P: Port> WorkingPage<P> {
             .border_color(rgb(RULE))
             .child(line)
             .when(narrow, |s| s.child(second))
+            .children(tray)
     }
 
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) {
@@ -1059,8 +1282,17 @@ impl<P: Port> WorkingPage<P> {
             if !e.is_held {
                 self.back_from_sheet(w, cx);
             }
-        } else if matches!(self.sheet, Some(Sheet::VoiceModels | Sheet::Confirm(_)))
-            && !m.modified()
+        } else if matches!(
+            self.sheet,
+            Some(
+                Sheet::VoiceModels
+                    | Sheet::Confirm(_)
+                    | Sheet::Layouts
+                    | Sheet::SurfaceInstall(_)
+                    | Sheet::SurfaceAsk(_)
+                    | Sheet::SurfaceProblems
+            )
+        ) && !m.modified()
         {
             // Read-only rows and long requests need keyboard scrolling between tab stops.
             let mut offset = self.dialog.offset();
@@ -1136,7 +1368,7 @@ impl<P: Port> WorkingPage<P> {
                     reveal_focus(w, cx);
                 }
                 "n" => self.go(None, w, cx),
-                "b" if w.viewport_size().width >= px(RAIL_MIN) => self.toggle_rail(w, cx),
+                "b" if self.sidebar_toggles(w.viewport_size().width) => self.toggle_rail(w, cx),
                 "[" | "]" => self.travel(key == "[", w, cx),
                 _ => return,
             }
@@ -1282,7 +1514,7 @@ impl<P: Port> WorkingPage<P> {
         model.tasks().get(ix)
     }
 
-    fn rail_view(&self, model: &Model, sheet: bool, cx: &Cx<P>) -> Div {
+    pub(super) fn rail_view(&self, model: &Model, sheet: bool, cx: &Cx<P>) -> Div {
         let count = self.rail_count(model);
         let mut rail = column()
             .min_h_0()
@@ -1494,6 +1726,8 @@ impl<P: Port> WorkingPage<P> {
                                             label.push_str(" · ");
                                             label.push_str(VIEW_SUGGESTION);
                                         }
+                                        // The Working Set's unread count and top reason.
+                                        let badge = page.working_badge(&id, cx);
                                         Some(
                                             row()
                                                 .id(format!("task-{id}"))
@@ -1544,6 +1778,22 @@ impl<P: Port> WorkingPage<P> {
                                                                 .child(detail),
                                                         ),
                                                 )
+                                                .children(badge.map(|(unread, reason)| {
+                                                    div()
+                                                        .id(format!("badge-{id}"))
+                                                        .flex_none()
+                                                        .rounded(px(8.))
+                                                        .px(px(6.))
+                                                        .text_size(px(11.))
+                                                        .line_height(px(16.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .bg(rgb(0xffe7a3))
+                                                        .text_color(rgb(INK))
+                                                        .tooltip(tip(format!(
+                                                            "{unread} unread · {reason}"
+                                                        )))
+                                                        .child(words(unread.to_string()))
+                                                }))
                                                 .on_click(cx.listener(move |page, _, w, cx| {
                                                     page.rail_cursor = ix;
                                                     page.go(Some(id.clone()), w, cx);
@@ -1610,7 +1860,10 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn back_from_sheet(&mut self, w: &mut Window, cx: &mut Cx<P>) {
-        if matches!(self.sheet, Some(Sheet::VoiceModels)) {
+        if matches!(self.sheet, Some(Sheet::SurfaceAsk(_))) {
+            // Leaving a request to run a command declines it, so no flow waits unseen.
+            self.surface_answer(false, w, cx);
+        } else if matches!(self.sheet, Some(Sheet::VoiceModels)) {
             // Check access again without replacing the reviewed task or terms.
             self.show(Some(Sheet::ChatGpt), w, cx);
             self.inspect_chatgpt_on_entry(w, cx);
@@ -1642,6 +1895,10 @@ impl<P: Port> WorkingPage<P> {
             Sheet::Permission => "Dictation on this device",
             Sheet::ChatGpt => "ChatGPT Voice",
             Sheet::Confirm(open) => open.title(),
+            Sheet::Layouts => "Layout",
+            Sheet::SurfaceInstall(_) => "Install layout",
+            Sheet::SurfaceAsk(_) => "Run a command?",
+            Sheet::SurfaceProblems => "Layout problems",
         };
         let frame = column().size_full().gap_0().items_center().child(
             drag_area()
@@ -1839,6 +2096,10 @@ impl<P: Port> WorkingPage<P> {
                     )));
             }
             Sheet::Confirm(open) => body = body.child(self.confirmation(open, model, cx)),
+            Sheet::Layouts => body = body.child(self.layouts_sheet(model, cx)),
+            Sheet::SurfaceInstall(install) => body = body.child(self.install_sheet(install, cx)),
+            Sheet::SurfaceAsk(ask) => body = body.child(self.ask_sheet(ask, model, cx)),
+            Sheet::SurfaceProblems => body = body.child(self.problems_sheet(cx)),
             Sheet::Work => {}
         }
         frame.child(
@@ -2544,7 +2805,9 @@ impl<P: Port> WorkingPage<P> {
                 Some(_) => "Review correction",
                 None => "Start",
             };
-            let enabled = blocked.is_none();
+            // A Tray that is over budget or still loading holds Send with its own reason.
+            let held = blocked.is_none().then(|| self.working_held()).flatten();
+            let enabled = blocked.is_none() && held.is_none();
             let (key, aria) = send_key(cx, false);
             let expected = task.map(Task::binding);
             let token = self.editor.token(cx);
@@ -2569,6 +2832,8 @@ impl<P: Port> WorkingPage<P> {
                 submit
                     .aria_description(reason.to_owned())
                     .tooltip(tip(reason.to_owned()))
+            } else if let Some(reason) = held {
+                submit.aria_description(reason.clone()).tooltip(tip(reason))
             } else {
                 submit.tooltip(tip(format!("{label}   {key}")))
             };
@@ -2582,12 +2847,76 @@ impl<P: Port> WorkingPage<P> {
             .w_full()
             .flex_wrap()
             .gap(px(4.))
-            .px(px(if narrow { 6. } else { 9. }))
-            .when(!browser(cx), |s| {
-                s.child(self.microphone_button(model, &mic, narrow, cx))
-            })
-            .children(self.speaker(cx, narrow && task.is_some()))
-            .children(self.chatgpt_button(model, narrow, cx));
+            .px(px(if narrow { 6. } else { 9. }));
+        // A Surface's composer entries merge with the built-in controls by order. Entries from 800
+        // sit beside the send button. An entry can add words to the draft and never sends it.
+        let mut late = Vec::new();
+        let builtins = [
+            ("mic", 100),
+            ("speaker", 200),
+            ("chatgpt", 300),
+            ("submit", 900),
+        ];
+        // The person's own arrangement applies on top. Without one this is the Surface's order.
+        let (items, overflow) = self.working_arrange(
+            self.surface_slot_items(SlotName::Composer, &builtins),
+            narrow,
+        );
+        for item in items {
+            match item {
+                SlotItem::Builtin("mic") if !browser(cx) => {
+                    bar = bar.child(self.microphone_button(model, &mic, narrow, cx));
+                }
+                SlotItem::Builtin("speaker") => {
+                    bar = bar.children(self.speaker(cx, narrow && task.is_some()));
+                }
+                SlotItem::Builtin("chatgpt") => {
+                    bar = bar.children(self.chatgpt_button(model, narrow, cx));
+                }
+                SlotItem::Builtin(_) => {}
+                SlotItem::Entry(entry) if entry.order >= 800 => late.push(entry),
+                SlotItem::Entry(entry) => bar = bar.child(self.surface_slot_entry(&entry, cx)),
+            }
+        }
+        let mut more = None;
+        if !overflow.is_empty() {
+            let open = self.working.overflow;
+            bar = bar.child(
+                button(
+                    "composer-more",
+                    if open { "Less" } else { "More" },
+                    true,
+                    cx.listener(move |p, _, _, cx| {
+                        p.working.overflow = !open;
+                        cx.notify();
+                    }),
+                )
+                .tooltip(tip(
+                    "Controls you moved to More. Arrange them in Working Set › Layout.",
+                )),
+            );
+            if open {
+                let mut line = row().mx(px(10.)).gap(px(4.)).flex_wrap();
+                for item in overflow {
+                    match item {
+                        SlotItem::Builtin("mic") if !browser(cx) => {
+                            line = line.child(self.microphone_button(model, &mic, narrow, cx));
+                        }
+                        SlotItem::Builtin("speaker") => {
+                            line = line.children(self.speaker(cx, narrow && task.is_some()));
+                        }
+                        SlotItem::Builtin("chatgpt") => {
+                            line = line.children(self.chatgpt_button(model, narrow, cx));
+                        }
+                        SlotItem::Builtin(_) => {}
+                        SlotItem::Entry(entry) => {
+                            line = line.child(self.surface_slot_entry(&entry, cx))
+                        }
+                    }
+                }
+                more = Some(line);
+            }
+        }
         if !browser(cx)
             && !narrow
             && task.is_none()
@@ -2602,6 +2931,9 @@ impl<P: Port> WorkingPage<P> {
             );
         } else {
             bar = bar.child(div().flex_1());
+        }
+        for entry in &late {
+            bar = bar.child(self.surface_slot_entry(entry, cx));
         }
         let submit = submit
             .when(narrow, |s| s.px(px(8.)))
@@ -2627,7 +2959,10 @@ impl<P: Port> WorkingPage<P> {
             .bg(rgb(SHEET))
             .border_1()
             .border_color(rgb(if self.recording.is_some() { RED } else { EDGE }))
-            .child(focus_target(div()).child(self.editor.element()));
+            .child(focus_target(div()).child(self.editor.element()))
+            // The Tray and Rules chips stay inside the request. An empty Tray draws nothing.
+            .children(self.working_chips(cx))
+            .children(more);
         if !browser(cx)
             && !self.editor.marked(cx)
             && let Some(trigger) = self.trigger(model)

@@ -1,0 +1,72 @@
+{
+  "surface": 1,
+  "id": "focus-gauge",
+  "version": "1.0.0",
+  "title": "Focus gauge",
+  "description": "A focus timer that floats over the conversation. Studio ticks it on this Mac.",
+  "instance": "global",
+  "state": {
+    "schemaVersion": 1,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["running", "elapsed", "goal", "sessions", "label"],
+      "properties": {
+        "running": { "type": "boolean" },
+        "elapsed": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "goal": { "type": "integer", "minimum": 300, "maximum": 3600 },
+        "sessions": { "type": "array", "maxItems": 24, "items": { "type": "integer", "minimum": 0 } },
+        "label": { "type": "string", "maxLength": 80 }
+      }
+    },
+    "initial": { "running": false, "elapsed": 0, "goal": 1500, "sessions": [], "label": "Deep work" }
+  },
+  "layouts": {
+    "compact": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "tabs",
+        "children": [
+          { "kind": "part", "part": "conversation", "title": "Conversation" },
+          { "kind": "view", "view": "focus", "title": "Focus" }
+        ]
+      }
+    },
+    "regular": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          {
+            "kind": "overlay",
+            "anchor": "top-right",
+            "width": 300,
+            "height": 360,
+            "base": { "kind": "part", "part": "conversation" },
+            "layer": { "kind": "view", "view": "focus" }
+          },
+          { "kind": "part", "part": "terminal", "size": "auto" }
+        ]
+      }
+    }
+  },
+  "slots": [
+    {
+      "slot": "header",
+      "id": "focus-toggle",
+      "order": 850,
+      "label": "Focus",
+      "icon": "clock",
+      "on": [{ "do": "local.toggle", "path": "/running" }]
+    }
+  ],
+  "commands": [
+    {
+      "id": "toggle",
+      "title": "Focus: start or pause",
+      "key": "cmd-alt-g",
+      "on": [{ "do": "local.toggle", "path": "/running" }]
+    }
+  ]
+}

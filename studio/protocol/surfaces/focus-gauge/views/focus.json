@@ -1,0 +1,90 @@
+{
+  "view": 1,
+  "id": "focus",
+  "title": "Focus",
+  "root": {
+    "type": "scroll",
+    "children": [
+      {
+        "type": "stack",
+        "gap": 10,
+        "children": [
+          {
+            "type": "timer",
+            "every": 1000,
+            "running": { "$state": "/running" },
+            "on": [
+              { "do": "local.inc", "path": "/elapsed", "max": 86400 },
+              {
+                "do": "local.when",
+                "if": { "$ge": [{ "$state": "/elapsed" }, { "$state": "/goal" }] },
+                "then": [
+                  { "do": "local.push", "path": "/sessions", "value": { "$state": "/elapsed" }, "limit": 24 },
+                  { "do": "local.set", "path": "/running", "value": false },
+                  { "do": "local.set", "path": "/elapsed", "value": 0 }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "align": "between",
+            "children": [
+              { "type": "text", "size": "title", "text": { "$default": [{ "$state": "/label" }, "Focus"] } },
+              { "type": "icon", "name": "clock", "tone": "dim" }
+            ]
+          },
+          {
+            "type": "gauge",
+            "value": { "$state": "/elapsed" },
+            "max": { "$state": "/goal" },
+            "label": {
+              "$concat": [
+                { "$floor": { "$div": [{ "$state": "/elapsed" }, 60] } },
+                ":",
+                { "$if": [{ "$lt": [{ "$mod": [{ "$state": "/elapsed" }, 60] }, 10] }, "0", ""] },
+                { "$mod": [{ "$state": "/elapsed" }, 60] },
+                " of ",
+                { "$floor": { "$div": [{ "$state": "/goal" }, 60] } },
+                " min"
+              ]
+            }
+          },
+          {
+            "type": "row",
+            "wrap": true,
+            "children": [
+              {
+                "type": "button",
+                "tone": "primary",
+                "label": { "$if": [{ "$state": "/running" }, "Pause", "Start"] },
+                "on": [{ "do": "local.toggle", "path": "/running" }]
+              },
+              {
+                "type": "button",
+                "label": "Log session",
+                "enabled": { "$gt": [{ "$state": "/elapsed" }, 0] },
+                "on": [
+                  { "do": "local.push", "path": "/sessions", "value": { "$state": "/elapsed" }, "limit": 24 },
+                  { "do": "local.set", "path": "/running", "value": false },
+                  { "do": "local.set", "path": "/elapsed", "value": 0 }
+                ]
+              },
+              {
+                "type": "button",
+                "label": "Reset",
+                "on": [
+                  { "do": "local.set", "path": "/running", "value": false },
+                  { "do": "local.set", "path": "/elapsed", "value": 0 }
+                ]
+              }
+            ]
+          },
+          { "type": "slider", "bind": "/goal", "label": "Goal in seconds", "min": 300, "max": 3600, "step": 300 },
+          { "type": "input", "bind": "/label", "label": "Focus on", "placeholder": "What are you working on?" },
+          { "type": "sparkline", "values": { "$state": "/sessions" }, "label": "Recent sessions in seconds" }
+        ]
+      }
+    ]
+  }
+}

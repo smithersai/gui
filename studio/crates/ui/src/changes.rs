@@ -9,6 +9,18 @@ pub(super) struct Search {
     hits: Vec<usize>,
 }
 
+/// A reviewed range of one changed file, as a Working Set note records it.
+pub(crate) struct Span {
+    pub(crate) path: String,
+    /// One-based new-side lines. Zero when the rows are only removals.
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// The rows as shown. File text, so it is never stored.
+    pub(crate) quote: String,
+    /// The verified patch digest.
+    pub(crate) patch: String,
+}
+
 impl<P: Port> WorkingPage<P> {
     pub(crate) fn change_marked(&self, cx: &App) -> bool {
         self.here
@@ -252,6 +264,37 @@ impl<P: Port> WorkingPage<P> {
             })
             .unwrap_or_default();
         Some(format!("Review {location}patch {} {lines} — ", diff.digest))
+    }
+
+    /// The changed file and new-side lines under the review cursor or selection, with the rows
+    /// as shown, for a Working Set note. `None` without a verified change on screen.
+    pub(crate) fn review_span(&self) -> Option<Span> {
+        let diff = self.diff.as_ref()?;
+        let reader = &self.here.reader;
+        let range = diff.range(reader.file, reader.exact);
+        if range.is_empty() || reader.digest.as_ref() != Some(&diff.digest) {
+            return None;
+        }
+        let cursor = self.here.diff_cursor.clamp(range.start, range.end - 1);
+        let anchor = reader.selection_start.unwrap_or(cursor);
+        let (first, last) = (anchor.min(cursor), anchor.max(cursor));
+        let file = diff.files.iter().rev().find(|f| f.first <= first)?;
+        let lines: Vec<u32> = (first..=last)
+            .map(|row| diff.numbers(row).new)
+            .filter(|n| *n != 0)
+            .collect();
+        let start = lines.iter().copied().min().unwrap_or(0);
+        let end = lines.iter().copied().max().unwrap_or(0);
+        let quote: Vec<&str> = (first..=last.min(first + 23))
+            .filter_map(|row| diff.piece(row))
+            .collect();
+        Some(Span {
+            path: file.path.clone(),
+            start,
+            end,
+            quote: quote.join("\n"),
+            patch: diff.digest.clone(),
+        })
     }
 
     pub(super) fn review_note_button(&self, cx: &Cx<P>) -> Option<Stateful<Div>> {

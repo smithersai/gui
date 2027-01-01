@@ -78,6 +78,8 @@ pub enum Mode {
     LineNumber,
     /// Local client login. Return requests a review and never grants access.
     Email,
+    /// A labelled field of a Surface view. Return submits it to the page.
+    Field,
 }
 
 impl Mode {
@@ -95,7 +97,7 @@ impl Mode {
     }
 
     fn field(self) -> bool {
-        self.search() || self == Self::Email
+        self.search() || matches!(self, Self::Email | Self::Field)
     }
 
     fn font_size(self) -> Pixels {
@@ -123,6 +125,7 @@ impl Mode {
             Self::FindChanges => "Find in changes",
             Self::LineNumber => "Go to line",
             Self::Email => "Claude Max email",
+            Self::Field => "Text field",
         }
     }
 }
@@ -147,6 +150,7 @@ pub struct Composer {
     buffer: Buffer,
     mode: Mode,
     placeholder: SharedString,
+    label: Option<SharedString>,
     surface: Surface,
     preview: Option<fn(&str) -> Option<String>>,
     previewing: bool,
@@ -177,11 +181,18 @@ impl Composer {
             buffer,
             mode,
             placeholder: placeholder.into(),
+            label: None,
             surface: Surface::default(),
             preview: None,
             previewing: false,
             dragging: false,
         }
+    }
+
+    /// Names the field for assistive technology instead of the name of its mode.
+    pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// Supply a paint-only preview for an idle draft. The editor, native input
@@ -752,10 +763,14 @@ impl Render for Composer {
                 | Mode::FindTerminal
                 | Mode::FileSearch => Role::SearchInput,
                 Mode::Email => Role::EmailInput,
-                Mode::LineNumber => Role::TextInput,
+                Mode::LineNumber | Mode::Field => Role::TextInput,
                 Mode::Request | Mode::Correction | Mode::FollowUp => Role::MultilineTextInput,
             })
-            .aria_label(self.mode.label())
+            .aria_label(
+                self.label
+                    .clone()
+                    .unwrap_or_else(|| self.mode.label().into()),
+            )
             .aria_placeholder(self.placeholder.clone())
             .when(self.mode.search(), |field| {
                 field.aria_description(if self.mode == Mode::LineNumber {

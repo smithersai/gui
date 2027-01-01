@@ -9,7 +9,7 @@ use gpui::{
 };
 use std::{path::PathBuf, sync::Arc};
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
-use studio_terminal::{BACKGROUND, Key, Scroll, Session, Size};
+use studio_terminal::{BACKGROUND, Key, Launch, Scroll, Session, Size};
 
 gpui::actions!(studio, [CloseTerminal]);
 
@@ -21,6 +21,10 @@ struct Tab {
     repo: Option<String>,
     screen: Entity<Screen>,
     _focus: gpui::Subscription,
+    /// The flow execution and step that a person approved this command for.
+    run: Option<(String, String)>,
+    reported: bool,
+    _watch: Option<gpui::Subscription>,
 }
 
 #[derive(Default)]
@@ -47,8 +51,12 @@ impl Dock {
     pub fn available(&self) -> bool {
         self.directory.is_some()
     }
+    /// Whether the terminal fills the pane below the title row. This is the one zoom decision.
+    /// It holds wherever the terminal was drawn before zooming: the layout's own place, a
+    /// view's embed, a float or the dock below a layout without a place for it. So Expand
+    /// always does what it says, and Restore always brings back where it was.
     pub fn expanded(&self) -> bool {
-        self.visible && self.zoom
+        self.visible && self.zoom && self.available()
     }
 
     fn activate(&mut self, id: usize) {
@@ -66,6 +74,16 @@ impl Dock {
 
     fn current(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active)
+    }
+
+    /// Whether a tab runs this approved step and has not reported its end yet.
+    pub(crate) fn runs(&self, execution: &str, step: &str) -> bool {
+        self.tabs.iter().any(|t| {
+            !t.reported
+                && t.run
+                    .as_ref()
+                    .is_some_and(|(e, s)| e == execution && s == step)
+        })
     }
 
     fn focus(&self, w: &mut Window, cx: &mut App) {
@@ -152,6 +170,106 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
+    /// Text for a Working Set capture from the active tab of this repository: its selection, or
+    /// its last `lines` lines. Nothing in the terminal changes.
+    pub(super) fn terminal_text(
+        &self,
+        selection: bool,
+        lines: usize,
+        cx: &App,
+    ) -> Result<String, &'static str> {
+        let tab = self.terminal.current().ok_or("Open a terminal first.")?;
+        let target = self.here.draft.target.as_ref().map(|(id, _)| id);
+        if tab.repo.as_ref() != target {
+            return Err("This tab opened in a different repository.");
+        }
+        let screen = tab.screen.read(cx);
+        let session = screen
+            .session
+            .as_ref()
+            .ok_or("The terminal is still starting.")?;
+        if selection {
+            session
+                .selected()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Select terminal text first.")
+        } else {
+            Ok(session.text(lines))
+        }
+    }
+
+    /// Pastes one line of quoted words into the active tab's input and focuses it. The caller
+    /// refused control characters, and no newline is added, so the person presses Return.
+    pub(super) fn terminal_paste(
+        &mut self,
+        line: &str,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) -> Result<(), &'static str> {
+        if line.chars().any(char::is_control) {
+            return Err("Studio will not paste control characters.");
+        }
+        let tab = self.terminal.current().ok_or("Open a terminal first.")?;
+        let target = self.here.draft.target.as_ref().map(|(id, _)| id);
+        if tab.repo.as_ref() != target {
+            return Err("This tab opened in a different repository.");
+        }
+        let screen = tab.screen.read(cx);
+        let session = screen
+            .session
+            .as_ref()
+            .ok_or("The terminal is still starting.")?;
+        session.paste(line);
+        self.terminal.visible = true;
+        self.terminal.focus(w, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Whether one of this window's terminal tabs holds focus.
+    pub(super) fn terminal_focused(&self, w: &Window, cx: &App) -> bool {
+        self.terminal
+            .tabs
+            .iter()
+            .any(|t| t.screen.read(cx).focus.is_focused(w))
+    }
+
+    /// Whether a focused terminal sends this key to its program. Only ⌘ chords on a Mac, and
+    /// the Super key elsewhere, stay with Studio.
+    pub(super) fn terminal_keeps(&self, e: &KeyDownEvent, w: &Window, cx: &App) -> bool {
+        self.terminal.visible && !e.keystroke.modifiers.platform && self.terminal_focused(w, cx)
+    }
+
+    /// Hands a key to the focused terminal exactly as its own handler would take it.
+    pub(super) fn terminal_forward(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) {
+        let screen = self
+            .terminal
+            .tabs
+            .iter()
+            .find(|t| t.screen.read(cx).focus.is_focused(w))
+            .map(|t| t.screen.clone());
+        if let Some(screen) = screen {
+            screen.update(cx, |screen, cx| screen.key_down(e, w, cx));
+        }
+    }
+
+    /// Focuses the active terminal tab.
+    pub(super) fn terminal_focus(&self, w: &mut Window, cx: &mut App) {
+        self.terminal.focus(w, cx);
+    }
+
+    /// Shows the terminal dock with its open tabs and focuses the active one. It never starts a
+    /// shell. Answers whether a tab took focus.
+    pub(super) fn terminal_show(&mut self, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        if self.terminal.tabs.is_empty() {
+            return false;
+        }
+        self.terminal.visible = true;
+        self.terminal.focus(w, cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.terminal.tabs.is_empty() {
             self.new_terminal(false, w, cx);
@@ -201,7 +319,7 @@ impl<P: Port> WorkingPage<P> {
             _ => format!("{id} · {name}"),
         };
         drop(port);
-        let screen = cx.new(|cx| Screen::new(directory, repo.clone(), folder, w, cx));
+        let screen = cx.new(|cx| Screen::new(directory, repo.clone(), folder, None, w, cx));
         let handle = screen.read(cx).focus.clone();
         let focus = cx.on_focus(&handle, w, move |page, _, cx| {
             page.terminal.activate(id);
@@ -217,10 +335,108 @@ impl<P: Port> WorkingPage<P> {
             repo,
             screen,
             _focus: focus,
+            run: None,
+            reported: false,
+            _watch: None,
         });
         dock.scroll.scroll_to_item(dock.tabs.len() - 1);
         w.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// Runs a command that the person approved for a Surface flow, in a tab of its own. Its
+    /// output stays in the terminal. Only its exit code and a short label return to the flow.
+    /// It runs in the checkout of the repository that the flow's call named, or it does not run:
+    /// there is no fallback to another folder.
+    pub(super) fn surface_run(
+        &mut self,
+        ask: &crate::surface::page::Ask,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        let (Some(directory), Some(_)) = (self.terminal.directory.clone(), ask.repo.as_ref())
+        else {
+            let answer = surface::Answer::Denied(
+                "The command has no repository checkout to run in, so it did not run.".into(),
+            );
+            self.surface_ran(ask.execution.clone(), ask.step.clone(), answer, cx);
+            return;
+        };
+        let dock = &mut self.terminal;
+        dock.serial += 1;
+        let id = dock.serial;
+        let line = crate::surface::ir::command_line(&ask.command);
+        let mut shown: String = line.chars().take(40).collect();
+        if shown.len() < line.len() {
+            shown.push('…');
+        }
+        let label = format!("{id} · {shown}");
+        let repo = ask.repo.clone();
+        let words = ask.command.clone();
+        let screen = cx.new(|cx| Screen::new(directory, repo.clone(), None, Some(words), w, cx));
+        let handle = screen.read(cx).focus.clone();
+        let focus = cx.on_focus(&handle, w, move |page, _, cx| {
+            page.terminal.activate(id);
+            cx.notify();
+        });
+        let started = std::time::Instant::now();
+        let watch = cx.observe(&screen, move |page, screen, cx| {
+            let Some(ended) = screen.read(cx).finished else {
+                return;
+            };
+            page.report_run(id, ended, started.elapsed().as_secs_f32(), cx);
+        });
+        let dock = &mut self.terminal;
+        dock.split = None;
+        dock.active = id;
+        dock.alert = None;
+        dock.visible = true;
+        dock.tabs.push(Tab {
+            id,
+            label,
+            repo,
+            screen,
+            _focus: focus,
+            run: Some((ask.execution.clone(), ask.step.clone())),
+            reported: false,
+            _watch: Some(watch),
+        });
+        dock.scroll.scroll_to_item(dock.tabs.len() - 1);
+        w.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Reports once per approved command, including when the person closes the tab first. Only a
+    /// program that ran to an end reports an exit. A command that never started, or whose tab
+    /// closed first, fails its step whatever the flow allows.
+    fn report_run(&mut self, id: usize, ended: Ended, seconds: f32, cx: &mut Cx<P>) {
+        let Some(tab) = self.terminal.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let Some((execution, step)) = tab.run.clone().filter(|_| !tab.reported) else {
+            return;
+        };
+        tab.reported = true;
+        let answer = match ended {
+            Ended::Exited(code) => {
+                let ending = match code {
+                    Some(code) => format!("exit {code}"),
+                    None => "ended without an exit code".into(),
+                };
+                let log = format!("Terminal {id} · {ending} · {seconds:.1} s");
+                surface::Answer::Ran {
+                    exit: code.unwrap_or(-1),
+                    log,
+                }
+            }
+            Ended::Failed(why) => {
+                surface::Answer::Denied(format!("The command could not start. {why}"))
+            }
+            Ended::Closed => {
+                surface::Answer::Denied("The terminal closed before the command finished.".into())
+            }
+        };
+        self.surface_ran(execution, step, answer, cx);
     }
 
     fn close_terminal(&mut self, w: &mut Window, cx: &mut Cx<P>) {
@@ -228,6 +444,17 @@ impl<P: Port> WorkingPage<P> {
         let Some(index) = dock.tabs.iter().position(|t| t.id == dock.active) else {
             return;
         };
+        let active = dock.active;
+        // A command that is still finding its program never starts after its tab closed.
+        dock.tabs[index].screen.read(cx).launch.cancel();
+        // A command that already ended reports that end, even if its tab closes before the report.
+        let ended = dock.tabs[index]
+            .screen
+            .read(cx)
+            .finished
+            .unwrap_or(Ended::Closed);
+        self.report_run(active, ended, 0., cx);
+        let dock = &mut self.terminal;
         dock.tabs.remove(index);
         if dock.tabs.is_empty() {
             dock.visible = false;
@@ -305,9 +532,10 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
+    /// `height` fixes the panel's height. Without it the panel fills its place in the layout.
     pub(super) fn terminal_panel(
         &self,
-        height: Pixels,
+        height: Option<Pixels>,
         width: Pixels,
         cx: &Cx<P>,
     ) -> impl IntoElement {
@@ -427,6 +655,7 @@ impl<P: Port> WorkingPage<P> {
             );
         column()
             .id("terminal")
+            .debug_selector(|| "terminal-panel".into())
             .key_context("Terminal")
             .on_action(cx.listener(|p, _: &CloseTerminal, w, cx| p.close_terminal(w, cx)))
             .border_t_1()
@@ -434,8 +663,10 @@ impl<P: Port> WorkingPage<P> {
             .bg(rgb(PAPER))
             .gap_0()
             .min_h_0()
-            .when(dock.zoom, |s| s.flex_1())
-            .when(!dock.zoom, |s| s.flex_none().h(height * 0.38))
+            .map(|s| match height {
+                Some(height) if !dock.zoom => s.flex_none().h(height),
+                _ => s.flex_1(),
+            })
             .child(bar)
             .children(dock.alert.map(|message| {
                 row()
@@ -460,10 +691,26 @@ impl<P: Port> WorkingPage<P> {
     }
 }
 
+/// How an approved command's tab ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// The program ran and ended, with its exit code if it had one.
+    Exited(Option<i32>),
+    /// The program never started, for the reason shown in the tab.
+    Failed(&'static str),
+    /// The person closed the tab while it ran.
+    Closed,
+}
+
 struct Screen {
     focus: FocusHandle,
+    /// Cancelled when the tab closes, so a command still starting never starts afterwards.
+    launch: Launch,
     session: Option<Session>,
     status: Option<&'static str>,
+    /// Set once a command tab has ended.
+    finished: Option<Ended>,
+    command: bool,
     search: Entity<Composer>,
     finding: bool,
     missing: bool,
@@ -473,15 +720,30 @@ struct Screen {
     font_size: f32,
 }
 
+impl Drop for Screen {
+    /// A tab released any other way, such as with its window, never starts its command either.
+    fn drop(&mut self) {
+        self.launch.cancel();
+    }
+}
+
 impl Screen {
     fn new(
         directory: TerminalDirectory,
         repo: Option<String>,
         folder: Option<PathBuf>,
+        command: Option<Vec<String>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let runs = command.is_some();
+        let launch = Launch::default();
+        let starting = launch.clone();
         let loading = cx.background_executor().spawn(async move {
+            // An approved command runs in its repository's checkout, never in the home folder.
+            if command.is_some() && repo.is_none() {
+                return Err("This command has no repository checkout to run in.");
+            }
             let root = directory(repo.as_deref())
                 .ok_or("Checkout unavailable. Check your repository settings.")?;
             let root = match folder {
@@ -495,9 +757,21 @@ impl Screen {
                     path.ok_or("This folder is not available in the local checkout.")?
                 }
             };
-            Session::open(&root, Size::new(80, 24, 8, 18)).map_err(
-                |_| "Could not open the shell. Check the directory, login shell or SMITHERS_TERMINAL_SHELL.",
-            )
+            let size = Size::new(80, 24, 8, 18);
+            match &command {
+                // A program that is not on PATH never starts, so it fails its step instead of
+                // ending like a program that ran and exited with a failure.
+                Some(words) => Session::command(&root, size, words, &starting).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        "The program is not on the PATH of your login shell, so nothing ran."
+                    }
+                    std::io::ErrorKind::Interrupted => "The tab closed before the command started, so nothing ran.",
+                    _ => "The command could not start in its checkout.",
+                }),
+                None => Session::open(&root, size).map_err(
+                    |_| "Could not open the shell. Check the directory, login shell or SMITHERS_TERMINAL_SHELL.",
+                ),
+            }
         });
         cx.spawn(async move |screen, cx| {
             let result = loading.await;
@@ -511,6 +785,9 @@ impl Screen {
                     }
                     Err(message) => {
                         screen.status = Some(message);
+                        if screen.command {
+                            screen.finished = Some(Ended::Failed(message));
+                        }
                         None
                     }
                 }
@@ -522,7 +799,19 @@ impl Screen {
                 if screen
                     .update(cx, |screen, cx| {
                         if ended {
-                            screen.status = Some("Shell exited");
+                            screen.status = Some(if screen.command {
+                                "Command finished"
+                            } else {
+                                "Shell exited"
+                            });
+                            if screen.command {
+                                let code = screen
+                                    .session
+                                    .as_ref()
+                                    .and_then(Session::exit_code)
+                                    .flatten();
+                                screen.finished = Some(Ended::Exited(code));
+                            }
                         }
                         cx.notify();
                     })
@@ -557,8 +846,15 @@ impl Screen {
         .detach();
         Self {
             focus: cx.focus_handle().tab_stop(true),
+            launch,
             session: None,
-            status: Some("Starting shell…"),
+            status: Some(if runs {
+                "Starting command…"
+            } else {
+                "Starting shell…"
+            }),
+            finished: None,
+            command: runs,
             search,
             finding: false,
             missing: false,

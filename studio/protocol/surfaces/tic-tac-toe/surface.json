@@ -1,0 +1,107 @@
+{
+  "surface": 1,
+  "id": "tic-tac-toe",
+  "version": "1.0.0",
+  "title": "Tic-tac-toe",
+  "description": "A small game beside the conversation, for while work runs. It runs entirely on this Mac.",
+  "instance": "global",
+  "state": {
+    "schemaVersion": 1,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cells", "turn", "winner", "score"],
+      "properties": {
+        "cells": {
+          "type": "array",
+          "minItems": 9,
+          "maxItems": 9,
+          "items": { "type": "string", "enum": ["", "X", "O"] }
+        },
+        "turn": { "type": "string", "enum": ["X", "O"] },
+        "winner": { "type": "string", "enum": ["", "X", "O", "draw"] },
+        "score": {
+          "type": "object",
+          "required": ["X", "O", "draw"],
+          "properties": {
+            "X": { "type": "integer", "minimum": 0 },
+            "O": { "type": "integer", "minimum": 0 },
+            "draw": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "initial": {
+      "cells": ["", "", "", "", "", "", "", "", ""],
+      "turn": "X",
+      "winner": "",
+      "score": { "X": 0, "O": 0, "draw": 0 }
+    }
+  },
+  "layouts": {
+    "compact": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "tabs",
+        "children": [
+          { "kind": "part", "part": "conversation", "title": "Conversation" },
+          { "kind": "view", "view": "game", "title": "Game" }
+        ]
+      }
+    },
+    "regular": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          {
+            "kind": "split",
+            "axis": "row",
+            "children": [
+              { "kind": "part", "part": "conversation" },
+              { "kind": "view", "view": "game", "size": { "px": 320 } }
+            ]
+          },
+          { "kind": "part", "part": "terminal", "size": "auto" }
+        ]
+      }
+    },
+    "wide": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "column",
+        "children": [
+          {
+            "kind": "split",
+            "axis": "row",
+            "children": [
+              { "kind": "part", "part": "conversation" },
+              { "kind": "view", "view": "game", "size": { "px": 360 } }
+            ]
+          },
+          { "kind": "part", "part": "terminal", "size": "auto" }
+        ]
+      }
+    }
+  },
+  "slots": [
+    {
+      "slot": "palette",
+      "id": "new-game",
+      "label": "Tic-tac-toe: new game",
+      "on": [
+        { "do": "local.set", "path": "/cells", "value": ["", "", "", "", "", "", "", "", ""] },
+        { "do": "local.set", "path": "/turn", "value": "X" },
+        { "do": "local.set", "path": "/winner", "value": "" }
+      ]
+    },
+    {
+      "slot": "settings",
+      "id": "reset-scores",
+      "label": "Reset scores",
+      "on": [{ "do": "local.set", "path": "/score", "value": { "X": 0, "O": 0, "draw": 0 } }]
+    }
+  ]
+}

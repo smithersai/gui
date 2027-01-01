@@ -4,7 +4,7 @@ use gpui::{Styled, Svg, px, rgb, svg};
 
 use super::INK;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Search,
     New,
@@ -23,6 +23,10 @@ pub(crate) enum Glyph {
     File,
     Folder,
     Layers,
+    /// Panels of a window. The layout switcher uses it, so it never looks like Models.
+    Layout,
+    /// More items than the row has room for.
+    More,
     Device,
     ArrowUp,
     Check,
@@ -81,6 +85,12 @@ pub(crate) fn icon(glyph: Glyph) -> Svg {
         Glyph::Layers => {
             outline!(r#"<path d="M2 7 12 2l10 5-10 5ZM3 12l9 4.5 9-4.5M3 17l9 4.5 9-4.5"/>"#)
         }
+        Glyph::Layout => outline!(
+            r#"<rect x="3" y="3.5" width="7.5" height="17" rx="1.5"/><rect x="13.5" y="3.5" width="7.5" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7" rx="1.5"/>"#
+        ),
+        Glyph::More => outline!(
+            r#"<circle cx="5.5" cy="12" r="1.3" fill="black"/><circle cx="12" cy="12" r="1.3" fill="black"/><circle cx="18.5" cy="12" r="1.3" fill="black"/>"#
+        ),
         Glyph::Device => {
             outline!(r#"<path d="M4 17V6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v11M2 18h20l-1 1H3Z"/>"#)
         }

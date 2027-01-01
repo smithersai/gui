@@ -4885,10 +4885,14 @@ name = "studio-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "serde",
+ "serde_json",
+ "sha2",
  "studio-composer",
  "studio-model",
  "studio-terminal",
  "studio-wire",
+ "web-time",
 ]
 
 [[package]]

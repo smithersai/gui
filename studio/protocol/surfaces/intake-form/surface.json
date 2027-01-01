@@ -1,0 +1,79 @@
+{
+  "surface": 1,
+  "id": "intake-form",
+  "version": "1.0.0",
+  "title": "Bug intake",
+  "description": "A typed bug report form beside the conversation. Submitting adds a request to your draft and never sends it.",
+  "instance": "repo",
+  "state": {
+    "schemaVersion": 1,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["submitted"],
+      "properties": {
+        "intake": {
+          "type": "object",
+          "title": "Bug report",
+          "required": ["title", "severity"],
+          "properties": {
+            "title": { "type": "string", "title": "Title", "minLength": 1, "maxLength": 120 },
+            "severity": { "type": "string", "title": "Severity", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
+            "reproducible": { "type": "boolean", "title": "Reproduces every time" },
+            "steps": { "type": "string", "title": "Steps to reproduce", "maxLength": 2000, "format": "multiline" },
+            "estimate": { "type": "integer", "title": "Effort in hours", "minimum": 0, "maximum": 40, "default": 2 }
+          }
+        },
+        "submitted": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["title", "severity"],
+            "properties": {
+              "title": { "type": "string", "maxLength": 120 },
+              "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+              "reproducible": { "type": "boolean" },
+              "steps": { "type": "string", "maxLength": 2000 },
+              "estimate": { "type": "integer", "minimum": 0, "maximum": 40 }
+            }
+          }
+        }
+      }
+    },
+    "initial": { "submitted": [] }
+  },
+  "layouts": {
+    "compact": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "tabs",
+        "children": [
+          { "kind": "part", "part": "conversation", "title": "Conversation" },
+          { "kind": "slot", "slot": "beside", "title": "Report a bug" }
+        ]
+      }
+    },
+    "regular": {
+      "chrome": { "sidebar": true, "header": true, "rail": true },
+      "root": {
+        "kind": "split",
+        "axis": "row",
+        "children": [
+          { "kind": "part", "part": "conversation", "size": { "fr": 3 } },
+          { "kind": "slot", "slot": "beside", "size": { "fr": 2 }, "min": 280 }
+        ]
+      }
+    }
+  },
+  "slots": [
+    { "slot": "beside", "id": "intake", "order": 100, "view": "intake" }
+  ],
+  "commands": [
+    {
+      "id": "clear",
+      "title": "Bug intake: clear submitted reports",
+      "on": [{ "do": "local.set", "path": "/submitted", "value": [] }]
+    }
+  ]
+}

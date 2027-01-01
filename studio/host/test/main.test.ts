@@ -4,6 +4,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { dirname, isAbsolute, join } from "node:path"
+import { canonicalHash, executionId, readBundle } from "../surfaces/runner.ts"
 import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
 
 setDefaultTimeout(60_000)
@@ -302,6 +303,67 @@ test("stop never ends a program that got the process id of a dead host", async (
   const next = begin(home, "serve")
   await until(() => next.out().endsWith("\n"))
   expect((await studio(home, "stop")).code).toBe(0)
+})
+
+test("surfaces speaks JSON lines to the app and runs a shipped flow only after a person decides", async () => {
+  const { home } = place()
+  // Exactly what the app writes when a person installs the release board that ships with Studio.
+  const files = readBundle(join(import.meta.dir, "../../protocol/surfaces/release-board"))
+  const hash = canonicalHash(files)
+  const installed = join(home, "app/surfaces/installed", hash)
+  for (const [name, bytes] of files) {
+    mkdirSync(dirname(join(installed, name)), { recursive: true, mode: 0o700 })
+    writeFileSync(join(installed, name), bytes, { mode: 0o600 })
+  }
+  const lock = { version: 1, surfaces: [{ id: "release-board", hash, grants: ["terminal.run"], develop: false }] }
+  writeFileSync(join(home, "app/surfaces/lock.json"), JSON.stringify(lock), { mode: 0o600 })
+
+  const runner = begin(home, "surfaces")
+  const said = (): Array<Record<string, unknown>> =>
+    runner.out().split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, unknown>)
+  const heard = async (t: string, execution: string): Promise<Record<string, unknown> | undefined> => {
+    await until(() => said().some((m) => m.t === t && m.execution === execution))
+    return said().find((m) => m.t === t && m.execution === execution)
+  }
+  const write = (message: unknown): void => void runner.child.stdin?.write(`${JSON.stringify(message)}\n`)
+  const instance = "release-board@repo:orchard"
+  const call = (seq: number, fromLane: number) => ({
+    t: "call", execution: executionId(instance, 0, seq), instance, surface: "release-board", hash, flow: "checks", base: 0,
+    seq, input: { card: "checks", fromLane, fromIndex: 0, greenAfter: 1 }, task: null, workspace: null
+  })
+  await until(() => said().some((m) => m.t === "ready"))
+
+  const declined = call(1, 0)
+  write(declined)
+  expect(await heard("ask", declined.execution)).toEqual({
+    t: "ask", execution: declined.execution, step: "tests", title: "Test the local checkout, not the proposal", command: ["bun", "test"]
+  })
+  write({ t: "answer", execution: declined.execution, step: "tests", approved: false, reason: "You declined the command." })
+  expect(await heard("done", declined.execution)).toMatchObject({ ok: false, reason: "You declined the command." })
+
+  const approved = call(2, 3)
+  write(approved)
+  await heard("ask", approved.execution)
+  write({ t: "answer", execution: approved.execution, step: "tests", approved: true, exit: 0, log: "Terminal 1 · exit 0" })
+  expect(await heard("done", approved.execution)).toEqual({
+    t: "done", execution: approved.execution, ok: true, patch: [
+      { op: "test", path: "/lanes/1/cards/0/id", value: "checks" },
+      { op: "add", path: "/lanes/1/cards/0/log", value: "Local checkout passed · Terminal 1 · exit 0" },
+      { op: "add", path: "/lanes/1/cards/0/reason", value: "" },
+      { op: "move", from: "/lanes/1/cards/0", path: "/lanes/2/cards/0" },
+      { op: "add", path: "/history/-", value: 1 }
+    ]
+  })
+
+  // The same call again, as after a lost answer, replays the stored end and asks nobody.
+  write(approved)
+  await until(() => said().filter((m) => m.t === "done" && m.execution === approved.execution).length === 2)
+  expect(said().filter((m) => m.t === "ask")).toHaveLength(2)
+
+  // The app closes the input when it quits. The runner ends cleanly and printed nothing else.
+  runner.child.stdin?.end()
+  expect(await runner.result).toMatchObject({ code: 0, err: "" })
+  expect(existsSync(join(home, "app/surfaces/engine/state/engine.db"))).toBe(true)
 })
 
 test.if(APP !== undefined)("the app starts the host that it carries", async () => {

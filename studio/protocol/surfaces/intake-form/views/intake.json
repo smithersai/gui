@@ -1,0 +1,69 @@
+{
+  "view": 1,
+  "id": "intake",
+  "title": "Report a bug",
+  "root": {
+    "type": "scroll",
+    "children": [
+      {
+        "type": "stack",
+        "gap": 12,
+        "children": [
+          { "type": "text", "size": "title", "text": "Report a bug" },
+          {
+            "type": "markdown",
+            "text": "Fill in the report. **Add to request** keeps it in the list below and adds a request to your draft. Nothing is sent until you send it."
+          },
+          {
+            "type": "form",
+            "label": "Bug report",
+            "schema": "/properties/intake",
+            "fields": ["title", "severity", "reproducible", "steps", "estimate"],
+            "submit": "Add to request",
+            "reset": true,
+            "on": [
+              { "do": "local.push", "path": "/submitted", "value": { "$event": "/value" }, "limit": 50 },
+              {
+                "do": "studio.sendToComposer",
+                "text": {
+                  "$concat": [
+                    "Fix this bug: ",
+                    { "$event": "/value/title" },
+                    ". Severity ",
+                    { "$event": "/value/severity" },
+                    ". ",
+                    { "$if": [{ "$event": "/value/reproducible" }, "It reproduces every time. ", "It does not always reproduce. "] },
+                    { "$if": [{ "$event": "/value/steps" }, { "$concat": ["Steps: ", { "$event": "/value/steps" }] }, ""] }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "tone": "dim",
+            "size": "small",
+            "text": { "$concat": [{ "$len": { "$state": "/submitted" } }, " reports in this repository"] }
+          },
+          {
+            "type": "table",
+            "label": "Submitted reports",
+            "rows": { "$state": "/submitted" },
+            "height": 200,
+            "columns": [
+              { "title": "Title", "value": { "$item": "/title" } },
+              { "title": "Severity", "value": { "$item": "/severity" }, "width": 90 },
+              { "title": "Hours", "value": { "$item": "/estimate" }, "width": 64 }
+            ],
+            "on": [
+              {
+                "do": "studio.sendToComposer",
+                "text": { "$concat": ["Look at the bug report “", { "$event": "/item/title" }, "” again."] }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
