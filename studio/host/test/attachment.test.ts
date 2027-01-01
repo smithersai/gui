@@ -52,6 +52,18 @@ const WEAKER = because("the change edits its definition or it did not get every 
 const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. Tell " +
   "the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow " +
   "its nextStep.";
+/** What every harness is told before that once the task was stopped, because a discard loses the message. */
+const KEEP_WORDS = "To keep the words of the queued message, the person chooses Use in draft if Studio offers it. " +
+  "Otherwise they choose Copy before the message is removed, then Edit request, and paste them. You cannot see drafts, " +
+  "so tell them to check the text. The message may be removed only by their explicit decision, not by a permission " +
+  "alone, and must be gone before they choose Review correction. Nothing is sent until they submit the draft.";
+/** The way to a suggestion that waits and what each choice does. The tool and its refusal as busy both give it. */
+const FIND_SUGGESTION = [
+  "open Work if it is hidden", "Needs you", "the task marked View suggestion", "My view", "Use view saves it",
+  "Preview on Mac or Preview suggestion in the browser does not", "cannot see any draft, preview or saved view",
+];
+/** Each of them names the choice only once. */
+const CHOICE_TWICE = /choose Use view or Dismiss[\s\S]*choose Use view or Dismiss/;
 /** What a harness that may queue and discard is told besides, while the message still waits for running work. */
 const REPLACE = "Only if the person explicitly asks to replace it, call task__queue with queued.id as ticket and the complete " +
   "new message as text, then read the status again. If that is refused, tell the person and try neither another ticket nor " +
@@ -60,6 +72,19 @@ const REPLACE = "Only if the person explicitly asks to replace it, call task__qu
 const KEEP = "A message already waits on this task and stays there. Read the status and follow its nextStep. Never discard " +
   "the message on your own. Replace it only if the person explicitly asks for that and nextStep offers it.";
 const REMOVE = "A follow-up already waits on this task. Remove it before you change anything else.";
+/** What a harness that may add a message is told once the request can take none. */
+const NO_ROOM = "The request has no room for another message. If the person wants to continue, tell them to choose Edit " +
+  "request in Studio when it is available and shorten the whole request. An edit replaces work that still runs, so to " +
+  "keep that work they should let it finish first. Do not stop or restart work on your own.";
+/** What the same harness is told while little room is left. */
+const roomOf = (bytes: string): string => `The request has room for a message of at most ${bytes}.`;
+/** Follows the words of a payload refusal, and only for a new message. It never says that length was the reason. */
+const MAYBE_TOO_LONG = "Length is one possible reason. Together with the whole request, the new message must fit into 16384 " +
+  "UTF-8 bytes. The separator takes 13 of them. Read the status and follow its nextStep. Only if the message was too " +
+  "long and nextStep still offers this call, ask the person to approve the exact shorter wording. Use a new key only " +
+  "after they approve it. Never shorten or resend the message on your own.";
+/** Comes before that when the call named a ticket. */
+const OLD_STAYS = "This call left the queued message as it was, so the original could still run.";
 /** How the advice for every failed source reference ends. */
 const SCOPE_RISK = "Warn them that without references the model can receive all approved source, and leave that choice to " +
   "them. Do not send a message or start another attempt for this.";
@@ -921,7 +946,8 @@ test("a ticket reaches nothing once its message was replaced, discarded or held,
   await app.idle();
   await isTooLate("queue-0005", third);
   expect(queued()).toEqual({ id: third, text: "Add a test", held: true });
-  expect((await link.call("task__status", { task })).tasks[0].nextStep).toBe(`The task was stopped. ${HELD}`);
+  expect((await link.call("task__status", { task })).tasks[0].nextStep)
+    .toBe(`The task was stopped. ${KEEP_WORDS} ${HELD}`);
   expect(app.flows).toEqual(["attempt"]);
 });
 
@@ -1226,6 +1252,9 @@ test("a queued message is held after anything but a clean end, and only a discar
     expect(found.queued).toEqual({ id: expect.any(String), held: true });
     expect(found.nextStep).toStartWith(said);
     expect(found.nextStep).toEndWith(HELD);
+    // Only after a stop is the person told how to keep the words, and that comes before the discard.
+    expect(found.nextStep.includes(`${KEEP_WORDS} ${HELD}`)).toBe(phase === "stopped");
+    expect(found.nextStep.includes("Use in draft")).toBe(phase === "stopped");
     // Nothing sounds ready for a branch, and no other call is suggested, because the host would refuse it.
     expect(found.nextStep).not.toMatch(/\bready\b|approve a branch|task__(?:followup|queue|revise|recheck|propose|wait)/);
     expect(await link.call("task__followup", { key: "follow-0001", task, text: "Try again" }))
@@ -1426,12 +1455,20 @@ test("the next step offers the queue only where the host takes a message and onl
   // An older agent also learns of a message that the person queued, and it has no tool for it.
   expect(await nextStep(["followup", "queue"], { queued })).toBe(`${working} ${waits} The person can discard it in Studio.`);
   // Nobody can replace a held one.
-  expect(await nextStep([...PERMISSIONS], { queued: { ...queued, held: true }, stopRequested: true, runs: [] }))
-    .toBe(`The task was stopped. ${HELD}`);
-  expect(await nextStep(["followup", "revise"], { queued: { ...queued, held: true }, stopRequested: true, runs: [] })).toBe(
-    "The task was stopped. The queued message is held. It never starts by itself, and nothing else can be added while it " +
-    "is there. Tell the person, who can discard it in Studio.",
-  );
+  const heldAfterStop: Partial<Task> = { queued: { ...queued, held: true }, stopRequested: true, runs: [] };
+  for (const may of [[...PERMISSIONS], ["unqueue"]] satisfies Array<Grant["may"]>) {
+    expect(await nextStep(may, heldAfterStop)).toBe(`The task was stopped. ${KEEP_WORDS} ${HELD}`);
+  }
+  // Without the permission to discard it, the words can be kept in the same way and no tool is named.
+  for (const may of [["followup", "revise"], []] satisfies Array<Grant["may"]>) {
+    expect(await nextStep(may, heldAfterStop)).toBe(
+      `The task was stopped. ${KEEP_WORDS} The queued message is held. It never starts by itself, and nothing else can be ` +
+      "added while it is there. Tell the person, who can discard it in Studio.",
+    );
+  }
+  // Without a message there is nothing to keep.
+  expect(await nextStep(["revise"], { stopRequested: true, runs: [] }))
+    .toBe("The task was stopped. Call task__revise to try again.");
 
   // While checks run, one that failed or proved less already rules out a clean end.
   const checking = (verdict: Verdict | null): Partial<Task> => ({
@@ -1467,6 +1504,297 @@ test("the next step offers the queue only where the host takes a message and onl
   });
   expect(await nextStep(["followup", "queue"], applied(hex("0")))).toBe(`${working} ${both}`);
   expect(await nextStep(["followup", "queue"], { ...checking("passed"), ...applied(CANDIDATE.digest) })).toBe(checked);
+});
+
+test("the last byte of a request is counted in UTF-8, and a replacement gets the room of the message before it", async () => {
+  const { asked, enact, finish } = paced();
+  const app = await open(enact);
+  app.start();
+  const link = await attach(app, { may: ["start", "followup", "queue", "unqueue"] });
+  // 16,370 bytes in half as many letters. Studio puts 13 bytes before a new message, so exactly one byte is left.
+  const request = "é".repeat(8_185);
+  const { task } = await link.call("task__start", { key: "start-0001", text: request });
+  const id = app.tasks()[0]?.id ?? "";
+  await until(() => app.tasks()[0]?.phase === "working");
+  const nextStep = async (): Promise<string> => (await link.call("task__status")).tasks[0].nextStep;
+  const isRefused = async (name: string, args: object, hint: string): Promise<void> => {
+    const before = app.tasks();
+    const answer = await link.call(name, args);
+    expect(answer).toMatchObject({ code: "invalid_payload", outcome: "refused" });
+    expect(answer.detail).toEndWith(` ${hint}`);
+    expect(answer.detail).not.toContain("é");
+    expect(app.tasks()).toEqual(before);
+  };
+
+  const working = "The model is working. Call task__wait.";
+  const left = roomOf("1 UTF-8 byte");
+  expect(await nextStep()).toBe(
+    `${working} To correct this work now, call task__followup, which replaces it. To add something after this work, call ` +
+    `task__queue. ${left}`,
+  );
+  // One letter and two bytes
+  await isRefused("task__followup", { key: "follow-0001", task, text: "é" }, MAYBE_TOO_LONG);
+  await isRefused("task__queue", { key: "queue-0001", task, text: "é" }, MAYBE_TOO_LONG);
+  expect(await link.call("task__queue", { key: "queue-0002", task, text: "x" })).toEqual({ outcome: "accepted", task });
+
+  // The message that waits would fill the request. One in its place still has the same byte.
+  const ticket = app.tasks()[0]?.queued?.id ?? "";
+  expect(await nextStep()).toEndWith(`${REPLACE} ${left} The old message does not count.`);
+  await isRefused("task__queue", { key: "queue-0003", task, text: "é", ticket }, `${OLD_STAYS} ${MAYBE_TOO_LONG}`);
+  const change = { key: "queue-0004", task, text: "y", ticket };
+  expect(await link.call("task__queue", change)).toEqual({ outcome: "accepted", task });
+  // The old ticket is refused for what it is and not for any length.
+  const stale = await link.call("task__queue", { ...change, key: "queue-0005", text: "z" });
+  expect(stale).toMatchObject({ code: "stale_subject", outcome: "refused" });
+  expect(stale.detail).not.toContain(MAYBE_TOO_LONG);
+
+  finish();
+  await until(() => app.tasks()[0]?.revision === 2 && app.tasks()[0]?.phase === "working");
+  expect(asked).toEqual([request, `${request}\n\nFollow-up:\ny`]);
+  expect(await nextStep()).toBe(`${working} ${NO_ROOM}`);
+  // A repeat still gets its first answer, and the host alone refuses a new message.
+  expect(await link.call("task__queue", change)).toEqual({ outcome: "accepted", task });
+  await isRefused("task__followup", { key: "follow-0002", task: `${id}@2`, text: "z" }, MAYBE_TOO_LONG);
+  await isRefused("task__queue", { key: "queue-0006", task: `${id}@2`, text: "z" }, MAYBE_TOO_LONG);
+
+  finish();
+  await app.idle();
+  expect(await nextStep())
+    .toBe(`The change is ready and nothing is running. The person can create its branch in Studio. ${NO_ROOM}`);
+});
+
+test("a follow-up that fills the request and loses its reply can be repeated and is never refused for its length", async () => {
+  const app = await open();
+  app.start();
+  const may: Grant["may"] = ["start", "followup"];
+  const link = await attach(app, { may });
+  const request = "x".repeat(16_370);
+  const { task } = await link.call("task__start", { key: "start-0001", text: request });
+  await app.idle();
+
+  const real = app.frame(FRAME, GRANT.id);
+  const lossy = await attach(app, { may }, {
+    client: {
+      submit: async (frame) => {
+        await real.submit(frame);
+        throw new Error("lost");
+      },
+    },
+  });
+  const change = { key: "follow-0001", task, text: "y" };
+  const lost = await lossy.call("task__followup", change);
+  expect(lost).toMatchObject({ code: "unavailable", outcome: "unknown" });
+  expect(lost.detail).not.toContain(MAYBE_TOO_LONG);
+  await app.idle();
+
+  // The status already shows a full request. The repeat goes to the host all the same.
+  const revised = `${app.tasks()[0]?.id}@2`;
+  expect((await link.call("task__status", { task: revised })).tasks[0].nextStep)
+    .toBe(`The change is ready and nothing is running. The person can create its branch in Studio. ${NO_ROOM}`);
+  expect(await link.call("task__followup", change)).toEqual({ outcome: "accepted", task: revised });
+  const more = await link.call("task__followup", { ...change, key: "follow-0002", task: revised });
+  expect(more).toMatchObject({ code: "invalid_payload", outcome: "refused" });
+  expect(more.detail).toEndWith(` ${MAYBE_TOO_LONG}`);
+  await app.idle();
+  expect(app.tasks()).toMatchObject([{ revision: 2, phase: "review", text: `${request}\n\nFollow-up:\ny` }]);
+  expect(app.flows).toEqual(["attempt", "check", "attempt", "check"]);
+});
+
+test("the next step offers no message that a full request cannot take, and names the room only to who may use it", async () => {
+  const app = await open(paced().enact);
+  app.start();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  await until(() => app.tasks()[0]?.phase === "working");
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const read = async (may: Grant["may"], changes: Partial<Task> = {}, scope: Partial<Grant> = {}): Promise<any> => {
+    const link = await attach(app, { may, ...scope }, {
+      tasks: scopedTasks(() => ({ rows: [{ table: "task", row: taskRow({ ...row, ...changes }) }] }), GRANT),
+      priorChange: () => ({ revision: 1, changedFiles: { added: 0, modified: 1, deleted: 0 } }),
+    });
+    return (await link.call("task__status", { task: `${row.id}@${changes.revision ?? 1}` })).tasks[0];
+  };
+  /** A request that leaves this many bytes for a new message. */
+  const sized = (room: number): string => "x".repeat(16_371 - room);
+  const run = (flow: "attempt" | "check", status: "requested" | "unknown", withdrawn = false): Task["runs"] => [{
+    id: "run-1", flow, revision: 1, candidate: flow === "attempt" ? null : CANDIDATE.digest,
+    ref: flow === "attempt" ? null : "unit", status, withdrawn, at: NOW,
+  }];
+  const judged = (verdict: Verdict | null, runs: Task["runs"] = []): Partial<Task> => ({
+    candidate: CANDIDATE,
+    runs,
+    proofs: [{
+      id: "unit", kind: "check", independent: false, verdict, log: verdict === null ? null : hex("e"),
+      failures: verdict === "failed" ? 1 : 0,
+    }],
+  });
+
+  const working = "The model is working. Call task__wait.";
+  const checked = "The change is being checked. Call task__wait.";
+  const add = "To add something to the request, call task__followup.";
+  const correct = "Call task__followup to say what to correct.";
+  const both = "To correct this work now, call task__followup, which replaces it. To add something after this work, call " +
+    "task__queue.";
+  const states: ReadonlyArray<readonly [changes: Partial<Task>, said: string, offer: string]> = [
+    [{}, working, both],
+    [judged(null, run("check", "requested")), checked, both],
+    [{ ...judged(null, run("check", "requested")), problem: "worker_failed" }, checked, add],
+    [judged("passed"), "The change is ready and nothing is running. To ask the person for its branch, call task__propose with " +
+      "this candidate.", add],
+    [judged("passed", run("attempt", "requested", true)),
+      "The change is finished, and older work that it replaced is still ending. Call task__wait.", add],
+    [judged("failed"), FAILED, correct],
+    [judged(null), MISSING, add],
+    [{ runs: [], problem: "worker_failed" }, "There is no change. The problem says why.", correct],
+  ];
+  const others = PERMISSIONS.filter((name) => name !== "followup" && name !== "queue");
+  for (const [changes, said, offer] of states) {
+    const { nextStep, ...rest } = await read(PERMISSIONS, changes);
+    expect(nextStep).toBe(`${said} ${offer}`);
+    for (const [room, step] of [
+      [2_049, offer], [2_048, `${offer} ${roomOf("2048 UTF-8 bytes")}`], [1, `${offer} ${roomOf("1 UTF-8 byte")}`],
+      [0, NO_ROOM], [-13, NO_ROOM],
+    ] as const) {
+      // Only the advice differs, so no other field says anything about the length.
+      expect(await read(PERMISSIONS, { ...changes, text: sized(room) })).toEqual({ ...rest, nextStep: `${said} ${step}` });
+    }
+    // Who may not add a message learns nothing, whatever else is allowed.
+    const plain = await read(others, changes);
+    for (const room of [1, 0]) expect(await read(others, { ...changes, text: sized(room) })).toEqual(plain);
+  }
+
+  // Each of the two permissions counts only where it can add something.
+  expect((await read(["followup"], { text: sized(1) })).nextStep).toBe(`${working} ${add} ${roomOf("1 UTF-8 byte")}`);
+  expect((await read(["queue"], { text: sized(0) })).nextStep).toBe(`${working} ${NO_ROOM}`);
+  expect(await read(["queue"], { ...judged("passed"), text: sized(0) })).toEqual(await read(["queue"], judged("passed")));
+
+  // Where no message can be added for another reason, that reason stays the only one.
+  const waiting = { id: "ticket-1", text: "Private words", held: false };
+  const closed: ReadonlyArray<Partial<Task>> = [
+    { runs: [], stopRequested: true },
+    { runs: [], stopRequested: true, queued: { ...waiting, held: true } },
+    { runs: [], problem: "reference_incomplete" },
+    { runs: run("attempt", "unknown") },
+    { ...judged("passed"), problem: "host_lost" },
+    { ...judged("passed"), decision: { id: "decision-1", subject: hex("0"), by: "person-1", at: NOW } },
+    {
+      ...judged("passed"),
+      applied: { revision: 1, candidate: CANDIDATE.digest, branch: row.branch, commit: COMMIT, decision: "decision-1" },
+    },
+  ];
+  for (const changes of closed) {
+    const plain = await read(PERMISSIONS, changes);
+    for (const room of [1, 0]) expect(await read(PERMISSIONS, { ...changes, text: sized(room) })).toEqual(plain);
+  }
+
+  // A replacement has the room of the request alone, and only who may replace the message learns of it.
+  expect((await read(["queue", "unqueue"], { queued: waiting, text: sized(40) })).nextStep)
+    .toEndWith(`${REPLACE} ${roomOf("40 UTF-8 bytes")} The old message does not count.`);
+  for (const may of [["queue"], ["followup", "unqueue"]] satisfies Array<Grant["may"]>) {
+    expect(await read(may, { queued: waiting, text: sized(1) })).toEqual(await read(may, { queued: waiting }));
+  }
+  // The person cannot edit the request while a message waits, so nothing suggests that either.
+  expect((await read(PERMISSIONS, { queued: waiting, text: sized(0) })).nextStep)
+    .toEndWith("To discard it, call task__unqueue with queued.id as ticket.");
+
+  // An earlier change stays on record, but no follow-up can build on it any more.
+  const later: Partial<Task> = { revision: 2, updated: 2, seed: CANDIDATE.digest, text: sized(0) };
+  const record = "An earlier change is on record for revision 1.";
+  expect((await read(PERMISSIONS, later, { focus: row.id })).nextStep)
+    .toBe(`${working} This revision has no confirmed result. ${record} ${NO_ROOM}`);
+  expect((await read(PERMISSIONS, { ...later, runs: [], problem: "worker_failed" }, { focus: row.id })).nextStep)
+    .toBe(`This revision has no change. The problem says why. ${record} A new attempt can build on it. ${NO_ROOM}`);
+});
+
+test("a refused message hears of its length only as a possible reason, and every other answer stays as the host gave it", async () => {
+  const app = await open();
+  await app.person("start", "task.start", { text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const [row] = app.tasks();
+  if (row === undefined) throw new Error("expected a task");
+  const task = `${row.id}@1`;
+  let respond = ({ req }: SubmitFrame): Reply => ({ t: "accepted", req, run: row.id, seq: 1 });
+  const sent: SubmitFrame[] = [];
+  const link = await attach(app, { may: PERMISSIONS }, {
+    client: {
+      submit: async (frame) => {
+        sent.push(frame);
+        return respond(frame);
+      },
+    },
+    // As far as this connection can see, the request is full.
+    tasks: scopedTasks(
+      () => ({ rows: [{ table: "task", row: taskRow({ ...row, text: "x".repeat(16_384) }) }] }), GRANT,
+    ),
+  });
+  const change = { key: "message-01", task, text: "Document it" };
+  const messages = [
+    ["followup", change, MAYBE_TOO_LONG],
+    ["queue", change, MAYBE_TOO_LONG],
+    ["queue", { ...change, ticket: "ticket-1" }, `${OLD_STAYS} ${MAYBE_TOO_LONG}`],
+  ] as const;
+
+  // Any of these can be a repeat, so each one reaches the host.
+  for (const [name, args] of messages) {
+    expect(await link.call(`task__${name}`, args)).toMatchObject({ outcome: "accepted" });
+  }
+  expect(sent.map(({ tag }) => tag)).toEqual(["task.followup", "task.queue", "task.replace_queued"]);
+
+  const detail = "What the host says.";
+  respond = ({ req }) => ({ t: "refused", req, code: "invalid_payload", detail });
+  for (const [name, args, hint] of messages) {
+    expect(await link.call(`task__${name}`, args))
+      .toEqual({ code: "invalid_payload", operation: name, outcome: "refused", detail: `${detail} ${hint}` });
+  }
+  // These calls add no message, so the same code says nothing about one.
+  const { key, text } = change;
+  for (const [name, args] of [
+    ["start", { key, text }], ["revise", change], ["recheck", { key, task, candidate: CANDIDATE.digest }],
+  ] as const) {
+    expect(await link.call(`task__${name}`, args))
+      .toEqual({ code: "invalid_payload", operation: name, outcome: "refused", detail });
+  }
+  for (const code of ["stale_subject", "plan_mismatch", "forbidden", "unknown_tag"] as const) {
+    respond = ({ req }) => ({ t: "refused", req, code, detail });
+    for (const [name, args] of messages) {
+      expect(await link.call(`task__${name}`, args)).toEqual({ code, operation: name, outcome: "refused", detail });
+    }
+  }
+
+  // A message that is too long even alone never leaves. Other faults in the arguments are not about length.
+  sent.length = 0;
+  const rule = "text must hold 1 to 16384 bytes. candidate and ticket must be the values from the status.";
+  const long = "x".repeat(16_385);
+  for (const [name, args, hint] of messages) {
+    expect(await link.call(`task__${name}`, { ...args, text: long }))
+      .toEqual({ code: "invalid_payload", operation: name, outcome: "refused", detail: `${rule} ${hint}` });
+    expect(await link.call(`task__${name}`, { ...args, text: " " })).toMatchObject({ code: "invalid_payload", detail: rule });
+  }
+  expect(await link.call("task__queue", { ...change, ticket: "two words" }))
+    .toMatchObject({ code: "invalid_payload", detail: rule });
+  expect(await link.call("task__revise", { ...change, text: long })).toMatchObject({ code: "invalid_payload", detail: rule });
+  expect(sent).toEqual([]);
+});
+
+test("only the tools that send a new message explain how much the whole request can hold", async () => {
+  const app = await open();
+  const described = async (may: Grant["may"]): Promise<Map<string, string>> => {
+    const reply = await (await attach(app, { may })).send({ jsonrpc: "2.0", id: 8, method: "tools/list" });
+    return new Map<string, string>(reply?.result.tools.map(
+      ({ description, name }: { description: string; name: string }) => [name, description],
+    ));
+  };
+  const rule = "Together with the whole request, the new message must fit into 16384 UTF-8 bytes. The separator takes 13 of " +
+    "them. nextStep says when little or " +
+    "no room is left.";
+  const swap = "The old message takes no room from the new one.";
+  const all = await described(PERMISSIONS);
+  expect([...all].filter(([, description]) => description.includes(rule)).map(([name]) => name).sort())
+    .toEqual(["task__followup", "task__queue"]);
+  expect(all.get("task__queue")).toContain(swap);
+  // Without the second permission there is no replacement to explain.
+  const alone = await described(["queue"]);
+  expect(alone.get("task__queue")).toContain(rule);
+  expect(alone.get("task__queue")).not.toContain(swap);
 });
 
 test("a finished change says what really holds it back, and a wait goes on only while Studio does", async () => {
@@ -1587,13 +1915,14 @@ test("a failure, a missing result, a check and a review are never mistaken for e
       `The change is being checked. ${known} Call task__wait. ${HELD}`],
     ["unknown", "outcome_unknown", [[unit, "failed"], [types, null]], { queued, problem: "check_unknown", runs: run("check", "unknown") },
       `Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio. ${known} ${HELD}`],
-    ["stopped", "stopped", [[unit, "failed"], [types, null]], { queued, stopRequested: true }, `The task was stopped. ${known} ${HELD}`],
+    ["stopped", "stopped", [[unit, "failed"], [types, null]], { queued, stopRequested: true },
+      `The task was stopped. ${known} ${KEEP_WORDS} ${HELD}`],
     // Without a verdict nothing is called a failure there. That also holds for a check that failed before and runs again.
     ["checking", "busy", [[unit, "passed"], [types, null, 1]], { queued, runs: run("check", "requested") },
       `The change is being checked. Call task__wait. ${HELD}`],
     ["unknown", "outcome_unknown", [[unit, "passed"], [types, null]], { problem: "check_unknown", runs: run("check", "unknown") },
       "Studio cannot prove how the work ended. Do not repeat it. The person has to look at it in Studio."],
-    ["stopped", "stopped", [[unit, null]], { queued, stopRequested: true }, `The task was stopped. ${HELD}`],
+    ["stopped", "stopped", [[unit, null]], { queued, stopRequested: true }, `The task was stopped. ${KEEP_WORDS} ${HELD}`],
   ];
   for (const [phase, blocked, judged, changes, nextStep] of cases) {
     // An impossible task is dropped before it is read and fails the test.
@@ -3014,7 +3343,9 @@ test("a view can be suggested only in a focus, which no permission and no settin
     "It never touches the work", "do not send such a wish with task__followup", "the person sees proofs as Checks",
     "changes,proofs,evidence,runs,request", "You cannot read a view that the person saved", "choose Use view or Dismiss",
     "Nothing on the screen has moved", "do not repeat the call before the person has made it", "with the same key",
+    "That does not confirm that it was applied", "never stop work for it", ...FIND_SUGGESTION,
   ]) expect(suggest.description).toContain(rule);
+  expect(suggest.description).not.toMatch(CHOICE_TWICE);
   expect(await focused.call("task__suggest_view", suggestion))
     .toMatchObject({ code: "not_found", operation: "suggest_view", outcome: "refused" });
 });
@@ -3090,8 +3421,14 @@ test("a suggestion sends only its blocks, about the task in focus exactly as the
     respond = ({ req }) => ({ t: "refused", req, code, detail });
     const answer = await suggest(change);
     expect(answer).toMatchObject({ code, operation: "suggest_view", outcome });
-    if (code === "busy") expect(answer.detail).toContain("choose Use view or Dismiss");
-    else expect(answer.detail).toBe(detail);
+    expect(Object.keys(answer).sort()).toEqual(["code", "detail", "operation", "outcome"]);
+    if (code === "busy") {
+      // The host's words speak of work, so others stand in for them from start to end.
+      expect(answer.detail).toStartWith("An earlier suggestion still waits. ");
+      expect(answer.detail).toEndWith("Do not repeat the call before they have chosen, and never stop work for it.");
+      for (const rule of ["choose Use view or Dismiss", ...FIND_SUGGESTION]) expect(answer.detail).toContain(rule);
+      expect(answer.detail).not.toMatch(CHOICE_TWICE);
+    } else expect(answer.detail).toBe(detail);
   }
   respond = () => {
     throw new Error("lost at /private/place");

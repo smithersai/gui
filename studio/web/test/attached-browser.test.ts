@@ -210,6 +210,8 @@ test("a correction names what goes along, and nothing leaves once that is no lon
     // A phone shows the same, with the longest name on lines of its own. The press sends the words alone.
     await tab.read(`correctionFixture.show(${JSON.stringify({ trays: [{ ...row, rev: 4, sent }] })})`);
     await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 2 });
+    // The button still moves after the mobile metrics apply, so a press before that layout is painted hits the footer.
+    await tab.read("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
     await tab.click("Review correction");
     expect((await carried(tab))?.names).toEqual(names);
     expect(await tab.read(`(() => {

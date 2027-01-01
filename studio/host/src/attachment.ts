@@ -39,6 +39,8 @@
  *   work of a task. The harness learns its id and whether it is held, and never its words, not even with `text`.
  * - Who has both of them can also replace that message. `task__queue` then takes its id as `ticket`, and the host swaps
  *   the two messages in one step or changes nothing. This is no permission of its own and no other tool.
+ * - Who may follow up or queue also learns how many bytes the request can still take once that is little, or that it is
+ *   full. No other access learns this, and the length of a queued message stays with the person.
  * - `suggest_view` is no permission. It exists only in a grant with a `focus`, and it only proposes which blocks a
  *   person sees of that task. The person uses or dismisses it, and the harness never learns the saved view.
  * - A `focus` also brings `changedFiles` to the status of that task. It says how many files the current change adds,
@@ -72,7 +74,7 @@ import { AUTO_BRANCH, type FrameClient, type Reply } from "./catalog.ts";
 import type { CheckLimits } from "./checks.ts";
 import type { ContextErrorCode } from "./context.ts";
 import {
-  isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
+  continued, isCommand, isTask, LIMITS, type Phase, readCommand, TAG_PREFIX, type Task, TASK_TABLE, type TaskRow, taskRow,
 } from "./domain.ts";
 import { MERGE_MARKERS, type PriorChange } from "./enact.ts";
 import type { FileCounts } from "./evidence.ts";
@@ -273,6 +275,12 @@ const statusTool = (isFocused: boolean): Tool => ({
 });
 const FOCUSED_STATUS = statusTool(true);
 
+/** The host measures the whole request, so a message that is short enough alone can still be refused. */
+const FITS = `Together with the whole request, the new message must fit into ${LIMITS.textBytes} UTF-8 bytes. ` +
+  `The separator takes ${Buffer.byteLength(continued("", ""))} of them.`;
+/** Added to the two tools that send a new message. */
+const ROOM_RULE = `${FITS} nextStep says when little or no room is left.`;
+
 /** The harness never learns the old words, so only the person can say what the whole new message is. */
 const REPLACE_RULES = " ticket is only for replacing the queued message, and only when the person explicitly asks for that. " +
   "Read the status first. Then send queued.id as ticket and the complete message that they want instead as text. Studio " +
@@ -281,7 +289,7 @@ const REPLACE_RULES = " ticket is only for replacing the queued message, and onl
   "first. Read the status again afterwards, because the new message has its own id. A refusal leaves the old message as it " +
   "was. With ticket, stale_subject also means that this message has started, is held, is gone or was already replaced. " +
   "Tell the person. Never send the call again with a newer id and never discard a message instead, unless they ask for " +
-  "exactly that. A repeat after a lost reply keeps the old ticket.";
+  "exactly that. A repeat after a lost reply keeps the old ticket. The old message takes no room from the new one.";
 
 /** The one tool that depends on a second permission. Without it, a ticket is an unknown argument. */
 const queueTool = (replaces: boolean): Tool => ({
@@ -297,12 +305,21 @@ const queueTool = (replaces: boolean): Tool => ({
     (replaces
       ? "a second without ticket is refused as queue_pending. "
       : "a second is refused as queue_pending and the first one stays. Tell the person, who can discard it in Studio. ") +
+    `${ROOM_RULE} ` +
     "Any refusal means that nothing was queued. nothing_running says that the work had already ended, and " +
     `stale_subject that the task changed. Read the status then and follow its nextStep.${replaces ? REPLACE_RULES : ""}`,
   required: ["key", "task", "text"],
   optional: replaces ? ["ticket"] : [],
 });
 const REPLACING_QUEUE = queueTool(true);
+
+/**
+ * How the person finds a suggestion and decides about it, with the names that Studio shows. The tool and its `busy` refusal
+ * share these words. The harness sees no screen, so they also say what it must not assume.
+ */
+const FIND_SUGGESTION = "Tell the person to open Work if it is hidden, then Needs you, the task marked View " +
+  "suggestion and My view. There they choose Use view or Dismiss. Use view saves it. Preview on Mac or Preview " +
+  "suggestion in the browser does not. You cannot see any draft, preview or saved view, so do not assume one.";
 
 const TOOLS: readonly Tool[] = [
   statusTool(false),
@@ -345,7 +362,8 @@ const TOOLS: readonly Tool[] = [
       "same route, builds on the last finished change if there is one, and is checked again. The answer names the new " +
       "revision, so pass that name next. A stale_subject refusal means that the task changed and nothing was added, so " +
       "read the status first. It is also refused after a stop, while the person decides about a branch, after the " +
-      "person approved one, and as queue_pending while a message is queued.",
+      "person approved one, and as queue_pending while a message is queued. " +
+      ROOM_RULE,
     required: ["key", "task", "text"],
   },
   queueTool(false),
@@ -389,21 +407,35 @@ const TOOLS: readonly Tool[] = [
       "runs, proofs, changes, evidence and activity, and the person sees proofs as Checks. A name that you leave out is " +
       "not in the view. Without a view of their own the person sees proofs,changes,evidence,runs,request. To put " +
       "changes first, send changes,proofs,evidence,runs,request. You cannot read a view that the person saved, so ask " +
-      "what to keep if it matters. Accepted means that the suggestion waits in Studio. Nothing on the screen has moved, so " +
-      "tell the person to look at it there and choose Use view or Dismiss. A busy refusal means that an earlier " +
-      "suggestion still waits for that choice, so do not repeat the call before the person has made it. A stale_subject " +
-      "refusal means that the task changed and nothing was suggested, so read the status first.",
+      "what to keep if it matters. Accepted means that the suggestion waits in Studio. That does not confirm that it " +
+      `was applied. Nothing on the screen has moved. ${FIND_SUGGESTION} A busy refusal means that an earlier ` +
+      "suggestion still waits for that choice, so do not repeat the call before the person has made it, and never stop " +
+      "work for it. A stale_subject refusal means that the task changed and nothing was suggested, so read the status " +
+      "first.",
     required: ["key", "task", "blocks"],
   },
 ];
 /** Replaces the host's words for `busy`, which speak of work. Work must never be stopped to make room for a view. */
-const SUGGESTION_WAITS = "An earlier suggestion still waits. The person has to choose Use view or Dismiss in Studio first.";
+const SUGGESTION_WAITS = `An earlier suggestion still waits. ${FIND_SUGGESTION} Do not repeat the call before they ` +
+  "have chosen, and never stop work for it.";
 /**
  * Replaces the host's words for `queue_pending`, which ask to remove the message, for who may also replace it. It points
  * to `nextStep`, because that offers a replacement only while the host takes one and so never for a held message.
  */
 const MESSAGE_WAITS = "A message already waits on this task and stays there. Read the status and follow its nextStep. Never " +
   "discard the message on your own. Replace it only if the person explicitly asks for that and nextStep offers it.";
+
+/**
+ * Follows a payload refusal of a new message. The host does not say which of its rules failed, so this names length only
+ * as a possible reason. The status then shows whether the request is full and whether a message waits.
+ */
+function lengthHint(name: Change, ticket?: string): string {
+  if (name !== "followup" && name !== "queue") return "";
+  return (ticket === undefined ? "" : " This call left the queued message as it was, so the original could still run.") +
+    ` Length is one possible reason. ${FITS} Read the status and follow its nextStep. Only if the message was too long ` +
+    "and nextStep still offers this call, ask the person to approve the exact shorter wording. Use a new key only after " +
+    "they approve it. Never shorten or resend the message on your own.";
+}
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -620,6 +652,15 @@ function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permi
       : "Tell the person, who can discard it in Studio.");
 }
 
+/**
+ * Comes before the words of `queueStep` when a stopped task has a held message. A discard loses that message, so this first
+ * says how the person can keep its words. Every caller gets it, because no permission stands for the person's consent.
+ */
+const KEEP_HELD = " To keep the words of the queued message, the person chooses Use in draft if Studio offers it. " +
+  "Otherwise they choose Copy before the message is removed, then Edit request, and paste them. You cannot see drafts, " +
+  "so tell them to check the text. The message may be removed only by their explicit decision, not by a permission " +
+  "alone, and must be gone before they choose Review correction. Nothing is sent until they submit the draft.";
+
 /** A status that is read after a refusal shows this as well, so it also says what not to try then. */
 const REPLACE_STEP = " Only if the person explicitly asks to replace it, call task__queue with queued.id as ticket and the " +
   "complete new message as text, then read the status again. If that is refused, tell the person and try neither another " +
@@ -682,6 +723,17 @@ function priorStep(revision: number, phase: Phase, canFollowUp: boolean): string
   return `${result}${onRecord(revision)}${next}`;
 }
 
+/** From this many bytes down, an offer to add a message also says how many are left. */
+const LITTLE_ROOM = 2048;
+/** What one more message may hold in bytes, counted as the host does it. Zero or less means that none fits. */
+const roomFor = ({ text }: Task): number => LIMITS.textBytes - Buffer.byteLength(continued(text, ""));
+const roomLeft = (room: number): string =>
+  room > LITTLE_ROOM ? "" : ` The request has room for a message of at most ${room} UTF-8 ${room === 1 ? "byte" : "bytes"}.`;
+/** Stands in for every offer to add a message that cannot fit. Only the person sees the whole request and can shorten it. */
+const REQUEST_FULL = "The request has no room for another message. If the person wants to continue, tell them to choose " +
+  "Edit request in Studio when it is available and shorten the whole request. An edit replaces work that still runs, so " +
+  "to keep that work they should let it finish first. Do not stop or restart work on your own.";
+
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
 /**
@@ -708,20 +760,29 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
   // Both are named only where the host accepts them. A branch closes the change that it holds and no later one.
   const isOpen = queue === null && (applied === null || applied.candidate !== candidate?.digest);
   const canFollowUp = isOpen && may.includes("followup");
-  const correct = canFollowUp ? "Call task__followup to say what to correct." : revise;
-  const add = canFollowUp ? " To add something to the request, call task__followup." : "";
+  const room = roomFor(row);
+  const left = roomLeft(room);
+  // A full request takes no message at all, so every offer of one gives way to what the person can do.
+  const within = (offer: string): string => (room > 0 ? `${offer}${left}` : REQUEST_FULL);
+  const correct = canFollowUp ? within("Call task__followup to say what to correct.") : revise;
+  const add = canFollowUp ? ` ${within("To add something to the request, call task__followup.")}` : "";
   // Once a check failed, proved less or ended without a result, this work can no longer end well, and the host queues
   // nothing after it.
   const canQueue = isOpen && may.includes("queue") && problem === null &&
     proofs.every(({ verdict }) => verdict === null || verdict === "passed");
-  const replace = canFollowUp ? " To correct this work now, call task__followup, which replaces it." : "";
+  const replace = canFollowUp ? "To correct this work now, call task__followup, which replaces it. " : "";
   // The host replaces a message only while the work that it waits for still runs, and `steer` stands only there.
-  const swap = queued?.held === false && canReplace(may) ? REPLACE_STEP : "";
-  const steer = canQueue ? `${replace} To add something after this work, call task__queue.` : `${add}${pending}${swap}`;
+  // The new message takes the place of the old one, so it has the same room as if nothing waited.
+  const swap = queued?.held === false && canReplace(may) && room > 0
+    ? `${REPLACE_STEP}${left}${left === "" ? "" : " The old message does not count."}`
+    : "";
+  const steer = canQueue
+    ? ` ${within(`${replace}To add something after this work, call task__queue.`)}`
+    : `${add}${pending}${swap}`;
   // A verdict is final for its run, so work that still runs, was stopped or cannot be proven does not hide it.
   const failed = requiredWith("failed", row);
   const known = failed === "" ? "" : ` ${capitalized(failed)} already failed.${NO_CAUSE}`;
-  const earlier = prior === null ? "" : priorStep(prior, phase, canFollowUp);
+  const earlier = prior === null ? "" : priorStep(prior, phase, canFollowUp && room > 0);
   switch (phase) {
     case "starting":
     case "working":
@@ -768,7 +829,7 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
         (`${open}${pending}` || " Nothing is left to do.");
     }
     case "stopped":
-      return `The task was stopped.${known}${earlier} ${revise}`;
+      return `The task was stopped.${known}${earlier}${queued?.held === true ? KEEP_HELD : ""} ${revise}`;
     case "failed": {
       // With a seed, an earlier revision had a change. So only this one may be called empty, whoever asks.
       const none = seed === null ? "There is no change." : "This revision has no change.";
@@ -1013,7 +1074,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     if (isSuggestion ? !isBlocks(blocks) : readCommand(tag, payload, expect) === null) {
       return refuse(name, "invalid_payload", isSuggestion
         ? `blocks must hold different names from ${BLOCKS.join(",")} with a comma between them and no spaces.`
-        : `text must hold 1 to ${LIMITS.textBytes} bytes. candidate and ticket must be the values from the status.`);
+        : `text must hold 1 to ${LIMITS.textBytes} bytes. candidate and ticket must be the values from the status.` +
+          (Buffer.byteLength(text) > LIMITS.textBytes ? lengthHint(name, ticket) : ""));
     }
     // The tool is not part of the identity, so one key cannot name two different actions.
     const identity = createHash("sha256").update(JSON.stringify([grant.id, grant.caller, key])).digest("hex");
@@ -1040,6 +1102,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     let { detail } = reply;
     if (isSuggestion && reply.code === "busy") detail = SUGGESTION_WAITS;
     if (reply.code === "queue_pending" && canReplace(grant.may)) detail = MESSAGE_WAITS;
+    // The task can have changed since the host decided, so nothing here measures it to guess the reason.
+    if (reply.code === "invalid_payload") detail += lengthHint(name, ticket);
     return refuse(name, reply.code, detail, outcome);
   }
 

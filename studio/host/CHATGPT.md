@@ -180,6 +180,20 @@ While a model works on a task, say which of these you mean.
 - If the message has already started, it can no longer be discarded. Stop the task or correct it.
 - A message that Studio accepted stays in Studio when the conversation or access ends. You see its words in the task and can discard it there.
 
+### If the request is full
+
+Your request and all its follow-ups share 16,384 UTF-8 bytes. Each follow-up adds a 13-byte separator. An emoji can take several bytes. When space runs low, ask ChatGPT how much room is left.
+
+- **Shorten the follow-up.** Ask ChatGPT to show you the exact shorter text and wait for your approval before sending it.
+- **Shorten the whole request.** If even a short message won’t fit, choose **Edit request** when available. Let any work you want to keep finish first. Editing replaces running work.
+- **Check the queue.** If Studio refuses a replacement, the original message may still run. Discard it only if you no longer want it.
+
+### If a stopped task holds your message
+
+1. Choose **Use in draft** if offered. Otherwise choose **Copy** before removing the message, then **Edit request** and paste the words.
+2. Check the text. Saving a draft sends nothing.
+3. If you want to submit a correction, remove the held copy before choosing **Review correction**.
+
 ### Ask what became of a queued message
 
 Ask “Did the message that I queued start?” ChatGPT can compare two answers from Studio. This works with both kinds of access.
@@ -289,10 +303,11 @@ While access is [limited to one task](#limit-access-to-one-task), ChatGPT can su
 | “Suggest a view with changes first, then checks.” | `changes,proofs,evidence,runs,request` |
 | “Suggest a view with only checks and changes.” | `proofs,changes` |
 
-- Nothing moves until you open **My view** in Studio and choose **Use view**. **Dismiss** keeps the view that you have. You can also change the order there yourself.
+- Open **Work** if hidden, then **Needs you**. Choose the task marked **View suggestion** and open **My view**.
+- Try **Preview** on the Mac or **Preview suggestion** in the browser. Only **Use view** saves the suggestion. **Dismiss** keeps your current view. You can also reorder the view yourself.
 - A suggestion never stops, restarts or changes work, and you can ask for one while a model works. A follow-up does replace running work. If ChatGPT starts to send your wish as one, say “only suggest a view, do not change the task”.
 - `blocks` holds one to seven different names from `request`, `branch`, `runs`, `proofs`, `changes`, `evidence` and `activity`. Studio shows `proofs` as Checks. A name that is left out is not in the view.
-- ChatGPT cannot see your saved view, so tell it what to keep.
+- ChatGPT cannot see your draft, preview or saved view, so tell it what to keep.
 - One suggestion waits at a time. Until you use or dismiss it, Studio refuses another one as `busy`.
 - If the task changed since ChatGPT last looked, the suggestion is refused as `stale_subject`. ChatGPT reads the status and can suggest it again. One that already waits stays with the task through later revisions.
 
