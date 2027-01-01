@@ -121,13 +121,25 @@ pub struct Run {
     pub underline: bool,
 }
 
+fn login_shell(override_path: Option<String>, default: Option<String>) -> io::Result<String> {
+    match override_path.filter(|s| !s.is_empty()) {
+        Some(shell) if Path::new(&shell).is_absolute() => Ok(shell),
+        Some(_) => Err(io::Error::other(
+            "SMITHERS_TERMINAL_SHELL must be an absolute path",
+        )),
+        None => Ok(default
+            .filter(|s| Path::new(s).is_absolute())
+            .unwrap_or_else(|| "/bin/sh".into())),
+    }
+}
+
 impl Session {
     /// Call on a worker. The receiver closes once the PTY exits, including reader failures.
     pub fn open(root: &Path, size: Size) -> io::Result<(Self, Receiver<()>)> {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| Path::new(s).is_absolute())
-            .unwrap_or_else(|| "/bin/sh".into());
+        let shell = login_shell(
+            std::env::var("SMITHERS_TERMINAL_SHELL").ok(),
+            std::env::var("SHELL").ok(),
+        )?;
         Self::spawn(root, size, tty::Shell::new(shell, vec!["-l".into()]))
     }
 
@@ -530,5 +542,18 @@ mod tests {
     #[test]
     fn refuse_a_missing_root_instead_of_silently_using_studios_directory() {
         assert!(Session::open(Path::new("/dev/null"), Size::new(0, 0, 0, 0)).is_err());
+    }
+    #[test]
+    fn an_explicit_shell_is_a_single_absolute_path() {
+        assert!(login_shell(Some("fish".into()), Some("/bin/sh".into())).is_err());
+        assert_eq!(
+            login_shell(Some("/opt/bin/fish".into()), None).unwrap(),
+            "/opt/bin/fish"
+        );
+        assert_eq!(
+            login_shell(None, Some("/bin/zsh".into())).unwrap(),
+            "/bin/zsh"
+        );
+        assert_eq!(login_shell(None, None).unwrap(), "/bin/sh");
     }
 }

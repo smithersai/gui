@@ -170,3 +170,54 @@ fn a_failed_write_is_reported_and_the_next_one_works() {
         (None, 2, Ok(()))
     );
 }
+
+#[test]
+fn stashing_and_restoring_are_atomic_with_the_working_draft() {
+    let folder = Folder::new();
+    let key = Some("a".to_owned());
+    let stash = [
+        complete(),
+        Draft {
+            follow_up: true,
+            ..complete()
+        },
+    ];
+    let (mut drafts, saved) = open(&folder);
+    drafts
+        .save_with_stash(key.clone(), &Draft::default(), &stash, 1)
+        .unwrap();
+    assert_eq!(saved.recv().unwrap(), (key.clone(), 1, Ok(())));
+    drop(drafts);
+
+    let (mut drafts, saved) = open(&folder);
+    assert!(drafts.stash(&key) == stash);
+    assert!(drafts.stash(&None).is_empty());
+    drafts
+        .save_with_stash(key.clone(), &stash[1], &stash[..1], 2)
+        .unwrap();
+    assert_eq!(saved.recv().unwrap(), (key.clone(), 2, Ok(())));
+    drop(drafts);
+
+    let (drafts, _) = open(&folder);
+    assert!(drafts.get(&key).as_ref() == Some(&stash[1]));
+    assert!(drafts.stash(&key) == stash[..1]);
+}
+
+#[test]
+fn a_stash_cannot_cross_task_boundaries_on_reload() {
+    let folder = Folder::new();
+    let key = Some("a".to_owned());
+    let (mut drafts, saved) = open(&folder);
+    drafts
+        .save_with_stash(key.clone(), &complete(), &[complete()], 1)
+        .unwrap();
+    assert!(saved.recv().unwrap().2.is_ok());
+    drop(drafts);
+    let file = path(&folder.0.join("drafts"), &key);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value["stash"][0]["task"] = "b".into();
+    fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (drafts, _) = open(&folder);
+    assert!(drafts.stash(&key).is_empty());
+    assert!(drafts.stash(&Some("b".into())).is_empty());
+}

@@ -319,6 +319,7 @@ impl Surface {
                     Mode::Email
                     | Mode::Commands
                     | Mode::FindFile
+                    | Mode::FindChanges
                     | Mode::FindTerminal
                     | Mode::LineNumber => 2,
                 },

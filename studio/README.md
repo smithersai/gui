@@ -32,7 +32,7 @@ Open **View → Command Palette** (⇧⌘P). Type part of a command, use ↑ and
 
 Choose the terminal icon beside the repository or press **Control + `**. Run `pwd` and `stty size`. Expect your selected checkout and the terminal’s row and column counts. Choose **Expand** and run `stty size` again to see the new dimensions. Without a repository, a new shell starts in your home folder. If a checkout is unavailable, check its path in Studio settings and open a fresh tab.
 
-**Commands run as you on this Mac.** A shell works on the actual checkout, including uncommitted files. Commands can change files immediately, outside task review and project checks. The source reader continues to show the pinned commit. Studio does not send terminal input or output to the host, a model, or a paired browser.
+**Commands run as you on this Mac.** A shell works on the actual checkout, including uncommitted files. Commands can change files immediately, outside task review and project checks. The source reader continues to show the pinned commit. Terminal input and output stay in this window. Only text you explicitly copy into a request becomes part of the draft.
 
 | While using the terminal | Shortcut |
 |---|---|
@@ -48,14 +48,29 @@ Choose the terminal icon beside the repository or press **Control + `**. Run `pw
 | Scroll a page or jump to either end | Shift + Page Up/Down or ⌘↑/↓ |
 | Increase, decrease or reset terminal text size | ⌘+, ⌘−, ⌘0 |
 | Clear the screen and scrollback | ⌘K |
+| Quote selected output in the request | ⇧⌘L |
 | Focus the request | ⌘L |
 | Close the focused terminal | ⌘W |
+
+Select output and choose **Quote** to append up to 4 KiB as an editable, undoable paragraph. Use the command palette in a narrow window. Check the excerpt for private information before sending. Tabs opened for another repository cannot quote into the current request. To choose a different shell, set `SMITHERS_TERMINAL_SHELL` to one absolute executable path in the app’s environment before starting Studio. It applies to new local terminals only.
 
 In Vi mode, move with h, j, k and l. Press v to select, y to copy or Escape to return to the shell.
 
 Drag to select text, double-click a word or triple-click a line. **Single** hides the second pane and keeps its tab. Tabs keep their starting repository when you switch work. Use `exit` to leave a shell and keep its last output visible. Closing a tab ends the session. Quitting Studio closes all tabs. Rebuilding the app requires no settings migration.
 
 In **Open files** (⌘P), type a name or a location like `src/slug.ts:12`. **Find** (⌘F) searches the open file for literal text. Return or ⌘G advances to the next matching row, ⇧⌘G goes back, and Escape closes Find. Outside Find, ⌘G goes to a line. Copy the relative path with ⇧⌘C or the path and line with ⌥⌘C. These commands leave the draft unchanged.
+
+## Drafting and reviewing on Mac
+
+**Set a prompt aside.** Press ⌘S in the request or choose **Stash prompt** in the command palette. Type another request, then press ⌘S in the empty editor to restore the most recent stash. The counter under the editor also offers the next action. Each task and New work have separate stacks of up to eight prompts and 64 KiB total. A stash shares the local draft file and survives restart. It restores the original selection, project, revision, model and line reference. Review any changed terms before sending. Older builds cannot read drafts containing a stash. Restore those prompts before downgrading.
+
+**Reuse a prompt.** Press ↑ in an empty request to recall accepted requests from this window, then ↑ or ↓ to browse. Only the same task, repository base and message type appear. Typing ends recall. To change the pending follow-up without replacing your draft, put the caret at the start of the request and press ⌥↑. Review it and choose **Save change**.
+
+**Complete a command or file.** Type `/model` in an empty request and press Tab to filter commands. Choose one with Return or cancel with Escape. End a new request or full correction with a space and `@slug:12`, then press Tab to search committed files. Open a result and choose **Insert reference**. Studio replaces the mention with the pinned source reference in one undo step. Escape leaves the mention alone. Typing these shortcuts never starts a task. [Source references narrow the files available to the model](host/CONTEXT.md).
+
+**Find work.** Use the command palette to pin or unpin a task in this window, copy its ID or branch name, or open the next task that needs you. ⌘1 through ⌘9 open the first nine tasks in sidebar order, including the active filter. In ⌘K search, combine terms across the task ID, repository, branch and request. Double quotes keep a phrase together.
+
+**Review several changes together.** Open **Focus changes** (⇧⌘D) and press ⌘F. Find searches the loaded patch across all files, including headers in the exact patch. Use Return or ⌘G to advance, ⇧⌘G to go back and Escape to return to the patch. Extend a selection with ⇧↑ or ⇧↓. Choose **Add review note** (⌥⌘M) and type your comment after the location in the draft. Repeat for other changes and send when ready. Locations refer to the reviewed patch and do not add new source permissions.
 
 ## Voice and local drafts
 

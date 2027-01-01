@@ -447,6 +447,19 @@ fn keycap(shortcut: &'static str) -> Div {
         .child(shortcut)
 }
 
+// Terms can match different fields, while quoted phrases stay together.
+fn search_terms(query: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    for (i, part) in query.split('"').enumerate() {
+        if i % 2 == 0 {
+            terms.extend(part.split_whitespace());
+        } else if !part.trim().is_empty() {
+            terms.push(part.trim());
+        }
+    }
+    terms
+}
+
 fn phase_icon(task: &Task) -> gpui::Svg {
     let (glyph, color) = match task.phase {
         Phase::Review | Phase::Deciding => (Glyph::Review, GOLD),
@@ -515,6 +528,7 @@ impl<P: Port> Render for WorkingPage<P> {
                 s.capture_key_down(cx.listener(Self::status_keys))
             })
             .on_action(cx.listener(|page, _: &OpenCommands, w, cx| page.open_commands(w, cx)))
+            .capture_key_down(cx.listener(Self::prompt_keys))
             .on_key_down(cx.listener(Self::keys))
             .on_key_up(cx.listener(|page, ev: &KeyUpEvent, _, cx| {
                 if ev.keystroke.key == "f8" && page.recording.as_ref().is_some_and(|r| r.held) {
@@ -1081,9 +1095,33 @@ impl<P: Port> WorkingPage<P> {
                     Microphone::Requesting => {}
                 }
             }
+        } else if self.sheet.is_none()
+            && m.secondary(cx)
+            && !m.alt
+            && !m.shift
+            && !e.is_held
+            && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+        {
+            let index = usize::from(key.as_bytes()[0] - b'1');
+            let id = self
+                .rail_task(self.port.borrow().model(), index)
+                .map(|t| t.id.clone());
+            if let Some(id) = id {
+                self.rail_cursor = index;
+                self.rail.scroll_to_item(index, ScrollStrategy::Nearest);
+                self.go(Some(id), w, cx);
+            } else {
+                return;
+            }
         } else if self.sheet.is_none() && self.workspace_key(e, w, cx) {
             // Consumed by the focused surface. Suppress the platform default below.
-        } else if self.sheet.is_none() && m.secondary(cx) && !e.is_held && !m.alt && !m.shift {
+        } else if self.sheet.is_none()
+            && (m.secondary(cx) || m.platform)
+            && m.number_of_modifiers() == 1
+            && !e.is_held
+        {
+            // Accept the displayed Command bindings and the host's native
+            // shortcut modifier. Browser combinations already returned above.
             match key {
                 "o" if self.local_draft.is_some() => self.open_setup(w, cx),
                 "k" => self.show(Some(Sheet::Work), w, cx),
@@ -1146,27 +1184,81 @@ impl<P: Port> WorkingPage<P> {
             String::new()
         };
         self.waiting = 0;
-        self.filtered = (self.needs_you || !query.is_empty()).then(Vec::new);
+        let terms = search_terms(&query);
+        self.filtered =
+            (self.needs_you || !terms.is_empty() || !self.pinned.is_empty()).then(Vec::new);
         for (index, task) in model.tasks().iter().enumerate() {
             let needed = attention.needs_you(task);
             self.waiting += usize::from(needed);
             if let Some(rows) = &mut self.filtered
                 && (!self.needs_you || needed)
-                && (query.is_empty()
-                    || task.text.to_lowercase().contains(&query)
-                    || task.plan.repo.to_lowercase().contains(&query)
-                    || model
-                        .repo(&task.plan.repo)
-                        .is_some_and(|r| r.name.to_lowercase().contains(&query))
-                    || task.branch.to_lowercase().contains(&query))
+                && (terms.is_empty() || {
+                    let repo = model.repo(&task.plan.repo).map_or("", |r| r.name.as_str());
+                    let fields = [
+                        &task.id[..],
+                        &task.plan.repo,
+                        repo,
+                        &task.branch,
+                        &task.text,
+                    ]
+                    .map(str::to_lowercase);
+                    terms
+                        .iter()
+                        .all(|term| fields.iter().any(|s| s.contains(term)))
+                })
             {
                 rows.push(index);
             }
+        }
+        if !self.pinned.is_empty()
+            && let Some(rows) = &mut self.filtered
+        {
+            rows.sort_by_key(|&ix| !self.pinned.contains(&model.tasks()[ix].id));
         }
         self.rail_cursor = self
             .rail_cursor
             .min(self.rail_count(model).saturating_sub(1));
         cx.notify();
+    }
+
+    pub(super) fn toggle_pin(&mut self, cx: &mut Cx<P>) {
+        let Some(id) = self.key.clone() else {
+            return;
+        };
+        if !self.pinned.remove(&id) {
+            self.pinned.insert(id.clone());
+        }
+        self.filter(cx);
+        let live = self.port.borrow();
+        if let Some(index) = (0..self.rail_count(live.model()))
+            .find(|i| self.rail_task(live.model(), *i).is_some_and(|t| t.id == id))
+        {
+            self.rail_cursor = index;
+            self.rail.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+    }
+
+    pub(super) fn next_waiting(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let live = self.port.borrow();
+        let model = live.model();
+        let attention = Attention::new(model);
+        let count = self.rail_count(model);
+        let start = (0..count)
+            .find(|&i| {
+                self.rail_task(model, i)
+                    .is_some_and(|t| Some(&t.id) == self.key.as_ref())
+            })
+            .map_or(0, |i| i + 1);
+        let next = (start..count).chain(0..start).find_map(|i| {
+            let task = self.rail_task(model, i)?;
+            attention.needs_you(task).then(|| (i, task.id.clone()))
+        });
+        drop(live);
+        if let Some((i, id)) = next {
+            self.rail_cursor = i;
+            self.rail.scroll_to_item(i, ScrollStrategy::Nearest);
+            self.go(Some(id), w, cx);
+        }
     }
 
     pub(super) fn open_result(&mut self, w: &mut Window, cx: &mut Cx<P>) {
@@ -1387,8 +1479,15 @@ impl<P: Port> WorkingPage<P> {
                                             }
                                             _ => phase(task).into(),
                                         };
-                                        let detail =
-                                            format!("{repo} · {status}{}", queue_suffix(task));
+                                        let pinned = if page.pinned.contains(&id) {
+                                            "Pinned · "
+                                        } else {
+                                            ""
+                                        };
+                                        let detail = format!(
+                                            "{pinned}{repo} · {status}{}",
+                                            queue_suffix(task)
+                                        );
                                         let suggested = attention.suggested(task);
                                         let mut label = format!("{title}, {detail}");
                                         if suggested {
@@ -2529,6 +2628,40 @@ impl<P: Port> WorkingPage<P> {
             .border_1()
             .border_color(rgb(if self.recording.is_some() { RED } else { EDGE }))
             .child(focus_target(div()).child(self.editor.element()));
+        if !browser(cx)
+            && !self.editor.marked(cx)
+            && let Some(trigger) = self.trigger(model)
+        {
+            frame = frame.child(
+                small()
+                    .id("completion-hint")
+                    .role(Aria::Status)
+                    .aria_label(trigger.hint())
+                    .px(px(12.))
+                    .text_color(rgb(GOLD))
+                    .child(trigger.hint()),
+            );
+        }
+        if !self.here.stash.is_empty() {
+            let count = self.here.stash.len();
+            let action = self.stash_action().unwrap_or("Stash prompt");
+            frame = frame.child(
+                row()
+                    .mx(px(10.))
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(note(format!("{count} stashed")))
+                    .child(
+                        button(
+                            "stash-prompt",
+                            action,
+                            !self.busy() && self.recording.is_none(),
+                            cx.listener(|p, _, w, cx| p.stash_prompt(w, cx)),
+                        )
+                        .tooltip(tip(format!("{action}  ⌘S"))),
+                    ),
+            );
+        }
         if self
             .here
             .checklist_added

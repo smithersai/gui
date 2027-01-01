@@ -596,6 +596,7 @@ impl<P: Port> WorkingPage<P> {
         }
         drop(live);
         self.interrupt();
+        self.clear_review_range();
         self.here.diff_cursor = index;
         self.here.draft.line = Some(Reference {
             digest: digest.into(),

@@ -13,6 +13,12 @@ enum Action {
     Work,
     Files,
     Draft,
+    Stash,
+    Pin,
+    TaskId,
+    Branch,
+    Waiting,
+    EditQueue,
     New,
     Models,
     Repos,
@@ -22,6 +28,8 @@ enum Action {
     Activity,
     Evidence,
     Changes,
+    FindChanges,
+    ReviewNote,
     Find,
     Line,
     Path,
@@ -36,6 +44,8 @@ enum Action {
     Folder,
     #[cfg(unix)]
     Zoom,
+    #[cfg(unix)]
+    Quote,
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +53,7 @@ struct Item(Action, &'static str, &'static str);
 
 pub(super) struct Palette {
     wide: bool,
+    completion: Option<prompts::Completion>,
     pub(super) field: Entity<Composer>,
     cursor: usize,
     scroll: ScrollHandle,
@@ -65,6 +76,27 @@ fn score(label: &str, query: &str) -> Option<usize> {
 }
 
 impl<P: Port> WorkingPage<P> {
+    pub(super) fn slash_command(
+        &mut self,
+        query: &str,
+        completion: prompts::Completion,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        self.open_commands(w, cx);
+        if let Some(Sheet::Commands(palette)) = &mut self.sheet {
+            palette.completion = Some(completion);
+            palette.field.update(cx, |field, cx| {
+                let _ = field.load_draft(
+                    query,
+                    studio_composer::Selection::caret(query.encode_utf16().count()),
+                    w,
+                    cx,
+                );
+            });
+        }
+    }
+
     pub(super) fn open_commands(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.sheet.is_some() || self.editing_phrase(cx) || controls::browser(cx) {
             return;
@@ -100,6 +132,7 @@ impl<P: Port> WorkingPage<P> {
         .detach();
         self.show(
             Some(Sheet::Commands(Palette {
+                completion: None,
                 wide: w.viewport_size().width >= px(controls::RAIL_MIN),
                 field,
                 cursor: 0,
@@ -122,6 +155,35 @@ impl<P: Port> WorkingPage<P> {
             Item(Draft, "Focus request", "⌘L"),
             Item(Models, "Choose model", ""),
         ];
+        if palette.completion.is_none()
+            && let Some(label) = self.stash_action()
+        {
+            commands.push(Item(Stash, label, "⌘S"));
+        }
+        if self.waiting > 0 {
+            commands.push(Item(Waiting, "Next task that needs you", ""));
+        }
+        if let Some(task) = self.current(model) {
+            commands.push(Item(
+                Pin,
+                if self.pinned.contains(&task.id) {
+                    "Unpin task"
+                } else {
+                    "Pin task"
+                },
+                "",
+            ));
+            commands.push(Item(TaskId, "Copy task ID", ""));
+            if !task.branch.is_empty() {
+                commands.push(Item(Branch, "Copy branch name", ""));
+            }
+            if task.queued.as_ref().is_some_and(|q| !q.held)
+                && model.allows_replace_queued(task)
+                && self.here.queue_edit.is_none()
+            {
+                commands.push(Item(EditQueue, "Edit queued follow-up", "⌥↑"));
+            }
+        }
         if self.key.is_none() {
             commands.push(Item(Repos, "Choose repository", ""));
         }
@@ -144,6 +206,10 @@ impl<P: Port> WorkingPage<P> {
             ]);
             if self.diff.is_some() {
                 commands.push(Item(Changes, "Show changes", "⇧⌘D"));
+                commands.push(Item(FindChanges, "Find in changes", "⌘F"));
+                if self.review_location().is_some() {
+                    commands.push(Item(ReviewNote, "Add review note", "⌥⌘M"));
+                }
             }
         }
         if self.source_path().is_some() {
@@ -164,6 +230,7 @@ impl<P: Port> WorkingPage<P> {
                 commands.extend([
                     Item(Split, "Split terminal", "⌘D"),
                     Item(Zoom, "Toggle terminal zoom", "⌘↵"),
+                    Item(Quote, "Quote terminal selection in draft", "⇧⌘L"),
                 ]);
             }
             if self.source_path().is_some() {
@@ -184,10 +251,23 @@ impl<P: Port> WorkingPage<P> {
         if !available || self.editing_phrase(cx) {
             return;
         }
+        if let Some(Sheet::Commands(palette)) = &self.sheet
+            && let Some(completion) = &palette.completion
+        {
+            if !completion.replace(&self.editor, "", w, cx) {
+                self.show(None, w, cx);
+                self.here.message = Some("The request changed. Open commands again.".into());
+                return;
+            }
+            self.changed(cx);
+        }
         self.show(None, w, cx);
         #[cfg(unix)]
         if self.terminal.expanded()
-            && !matches!(action, Terminal | NewTerminal | Split | Zoom | Folder)
+            && !matches!(
+                action,
+                Terminal | NewTerminal | Split | Zoom | Folder | Quote
+            )
         {
             self.zoom_terminal(w, cx);
             self.editor.focus(w, cx);
@@ -196,6 +276,18 @@ impl<P: Port> WorkingPage<P> {
             Work => self.show(Some(Sheet::Work), w, cx),
             Files => self.show_files(w, cx),
             Draft => self.editor.focus(w, cx),
+            Stash => self.stash_prompt(w, cx),
+            Pin => self.toggle_pin(cx),
+            Waiting => self.next_waiting(w, cx),
+            TaskId | Branch => {
+                if let Some(t) = self.current(self.port.borrow().model()) {
+                    let value = if action == TaskId { &t.id } else { &t.branch };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
+                }
+            }
+            EditQueue => {
+                self.edit_latest_queued(w, cx);
+            }
             New => self.go(None, w, cx),
             Models => self.show(Some(Sheet::Models), w, cx),
             Repos => self.show(Some(Sheet::Repos), w, cx),
@@ -204,6 +296,12 @@ impl<P: Port> WorkingPage<P> {
             Activity => self.inspect(View::Activity, w, cx),
             Evidence => self.inspect(View::Evidence, w, cx),
             Changes => self.inspect(View::Change, w, cx),
+            FindChanges => self.find_changes(w, cx),
+            ReviewNote => {
+                if let Some(location) = self.review_location() {
+                    self.add_review_note(&location, w, cx);
+                }
+            }
             Find => self.find_file(true, w, cx),
             Line => self.jump_box(true, w, cx),
             Path | Location => self.copy_path(action == Location, cx),
@@ -215,6 +313,8 @@ impl<P: Port> WorkingPage<P> {
             Folder => self.terminal_here(w, cx),
             #[cfg(unix)]
             Zoom => self.zoom_terminal(w, cx),
+            #[cfg(unix)]
+            Quote => self.quote_terminal(w, cx),
         }
     }
 

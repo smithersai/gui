@@ -342,6 +342,7 @@ pub(super) struct Browser<T> {
     pending: Option<(T, Lookup)>,
     open_when_ready: Option<editor::Token>,
     source: Option<Source>,
+    mention: Option<prompts::Completion>,
     error: Option<String>,
 }
 
@@ -452,6 +453,29 @@ impl<P: Port> WorkingPage<P> {
         field
     }
 
+    pub(super) fn mention_file(
+        &mut self,
+        query: &str,
+        completion: prompts::Completion,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        self.show_files(w, cx);
+        if let Some(b) = &mut self.files {
+            b.mention = Some(completion);
+            if !query.is_empty() {
+                b.input.update(cx, |input, cx| {
+                    let _ = input.load_draft(
+                        query,
+                        Selection::caret(query.encode_utf16().count()),
+                        w,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
     pub(super) fn show_files(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.sheet.is_some()
             || self.editor.marked(cx)
@@ -471,6 +495,7 @@ impl<P: Port> WorkingPage<P> {
             && b.pin == pin
         {
             b.source = None;
+            b.mention = None;
             b.error = None;
             b.open_when_ready = None;
             b.pending.take_if(|(_, q)| matches!(q, Lookup::Text { .. }));
@@ -495,6 +520,7 @@ impl<P: Port> WorkingPage<P> {
             pending: None,
             open_when_ready: None,
             source: None,
+            mention: None,
             error: None,
         });
         self.query_files(cx);
@@ -797,7 +823,12 @@ impl<P: Port> WorkingPage<P> {
         {
             return;
         }
-        if self.editor.insert(token, expected, w, cx) {
+        let inserted = if let Some(mention) = &b.mention {
+            mention.replace(&self.editor, expected.trim_start(), w, cx)
+        } else {
+            self.editor.insert(token, expected, w, cx)
+        };
+        if inserted {
             self.leave_files(w, cx);
             self.changed(cx);
         } else if let Some(b) = &mut self.files {

@@ -73,6 +73,7 @@ pub enum Mode {
     Commands,
     FindFile,
     FindTerminal,
+    FindChanges,
     /// Jump within a file using a one-based line number.
     LineNumber,
     /// Local client login. Return requests a review and never grants access.
@@ -86,6 +87,7 @@ impl Mode {
             Self::Search
                 | Self::Commands
                 | Self::FindFile
+                | Self::FindChanges
                 | Self::FindTerminal
                 | Self::FileSearch
                 | Self::LineNumber
@@ -118,6 +120,7 @@ impl Mode {
             Self::Commands => "Search commands",
             Self::FindFile => "Find in file",
             Self::FindTerminal => "Find in terminal",
+            Self::FindChanges => "Find in changes",
             Self::LineNumber => "Go to line",
             Self::Email => "Claude Max email",
         }
@@ -413,6 +416,18 @@ impl Composer {
         }
 
         let platform = cx.platform_info();
+        // On non-Mac desktops these chords belong to the workspace.
+        // Keep the Mac control-key editing commands and terminal input intact.
+        if platform.target == gpui::PlatformTarget::Native
+            && !platform.is_mac()
+            && m.control
+            && !m.alt
+            && !m.platform
+            && !m.function
+            && (key == "p" || (!m.shift && matches!(key, "k" | "n")))
+        {
+            return;
+        }
         if control_shortcuts(platform) {
             // Ctrl+K, Ctrl+P and friends belong to the browser. Do not
             // interpret them as Mac text editing commands or consume AltGr.
@@ -733,6 +748,7 @@ impl Render for Composer {
                 Mode::Search
                 | Mode::Commands
                 | Mode::FindFile
+                | Mode::FindChanges
                 | Mode::FindTerminal
                 | Mode::FileSearch => Role::SearchInput,
                 Mode::Email => Role::EmailInput,

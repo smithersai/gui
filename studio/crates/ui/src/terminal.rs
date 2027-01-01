@@ -18,6 +18,7 @@ pub type TerminalDirectory = Arc<dyn Fn(Option<&str>) -> Option<PathBuf> + Send 
 struct Tab {
     id: usize,
     label: String,
+    repo: Option<String>,
     screen: Entity<Screen>,
     _focus: gpui::Subscription,
 }
@@ -32,6 +33,7 @@ pub(super) struct Dock {
     scroll: ScrollHandle,
     pub visible: bool,
     zoom: bool,
+    alert: Option<&'static str>,
 }
 
 impl Dock {
@@ -56,6 +58,7 @@ impl Dock {
             self.split = None;
         }
         self.active = id;
+        self.alert = None;
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.scroll.scroll_to_item(index);
         }
@@ -72,7 +75,83 @@ impl Dock {
     }
 }
 
+// Make captures plain, visibly quoted lines. Shell output cannot insert a
+// Studio source directive, an embedded direction change or hidden controls.
+fn excerpt(text: &str) -> Result<String, &'static str> {
+    if text.trim().is_empty() {
+        return Err("Select terminal text first.");
+    }
+    let too_long = "Select a shorter excerpt (up to 4 KiB).";
+    if text.len() > 4096 {
+        return Err(too_long);
+    }
+    let mut result = "Terminal excerpt".to_owned();
+    for line in text.lines() {
+        result.push_str("\n> ");
+        let line = workspace::reader::visible(line)
+            .replace("[Source", "［Source")
+            .replace('·', "•");
+        result.push_str(&line);
+    }
+    if result.len() >= 4096 {
+        return Err(too_long);
+    }
+    result.push('\n');
+    Ok(result)
+}
+
 impl<P: Port> WorkingPage<P> {
+    fn quote_selection(&mut self, w: &mut Window, cx: &mut Cx<P>) -> Result<(), &'static str> {
+        if !self.terminal.visible
+            || self.sheet.is_some()
+            || self.editing_phrase(cx)
+            || self.busy()
+            || self.recording.is_some()
+            || self.here.queue_edit.is_some()
+            || self.here.draft.oversized()
+        {
+            return Err("Finish the current edit before quoting.");
+        }
+        let Some(tab) = self.terminal.current() else {
+            return Err("Open a terminal first.");
+        };
+        let target = self.here.draft.target.as_ref().map(|(id, _)| id);
+        if tab.repo.as_ref() != target {
+            return Err("This tab opened in a different repository.");
+        }
+        let text = tab
+            .screen
+            .read(cx)
+            .session
+            .as_ref()
+            .and_then(Session::selected)
+            .ok_or("Select terminal text first.")?;
+        let quote = excerpt(&text)?;
+        let sep = if self.editor.text(cx).is_empty() {
+            ""
+        } else {
+            "\n\n"
+        };
+        if !self
+            .editor
+            .append_paragraph(&format!("{sep}{quote}"), w, cx)
+        {
+            return Err("Shorten the draft to make room for this excerpt.");
+        }
+        self.changed(cx);
+        self.terminal.zoom = false;
+        self.editor.focus(w, cx);
+        self.here.message = Some(
+            "Terminal selection added. Check it for private information before sending.".into(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn quote_terminal(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.terminal.alert = self.quote_selection(w, cx).err();
+        cx.notify();
+    }
+
     pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         if self.terminal.tabs.is_empty() {
             self.new_terminal(false, w, cx);
@@ -122,7 +201,7 @@ impl<P: Port> WorkingPage<P> {
             _ => format!("{id} · {name}"),
         };
         drop(port);
-        let screen = cx.new(|cx| Screen::new(directory, repo, folder, w, cx));
+        let screen = cx.new(|cx| Screen::new(directory, repo.clone(), folder, w, cx));
         let handle = screen.read(cx).focus.clone();
         let focus = cx.on_focus(&handle, w, move |page, _, cx| {
             page.terminal.activate(id);
@@ -130,10 +209,12 @@ impl<P: Port> WorkingPage<P> {
         });
         dock.split = (split && !dock.tabs.is_empty()).then_some(dock.active);
         dock.active = id;
+        dock.alert = None;
         dock.visible = true;
         dock.tabs.push(Tab {
             id,
             label,
+            repo,
             screen,
             _focus: focus,
         });
@@ -189,7 +270,11 @@ impl<P: Port> WorkingPage<P> {
                 .current()
                 .is_some_and(|t| t.screen.read(cx).focus.is_focused(w))
         {
-            if m.control && !m.platform && !m.alt && key == "tab" {
+            if m.platform && m.shift && !m.control && !m.alt && key == "l" {
+                if !e.is_held {
+                    self.quote_terminal(w, cx);
+                }
+            } else if m.control && !m.platform && !m.alt && key == "tab" {
                 let dock = &mut self.terminal;
                 let count = dock.tabs.len();
                 let Some(i) = dock.tabs.iter().position(|t| t.id == dock.active) else {
@@ -256,6 +341,18 @@ impl<P: Port> WorkingPage<P> {
             .flex_none()
             .child(icon(Glyph::Terminal))
             .child(tabs)
+            .when(width >= px(540.), |s| {
+                s.child(
+                    button(
+                        "terminal-quote",
+                        "Quote",
+                        true,
+                        cx.listener(|p, _, w, cx| p.quote_terminal(w, cx)),
+                    )
+                    .aria_label("Quote terminal selection in draft")
+                    .tooltip(tip("Append selected output to the draft  ⇧⌘L")),
+                )
+            })
             .child(
                 button(
                     "terminal-new",
@@ -340,6 +437,25 @@ impl<P: Port> WorkingPage<P> {
             .when(dock.zoom, |s| s.flex_1())
             .when(!dock.zoom, |s| s.flex_none().h(height * 0.38))
             .child(bar)
+            .children(dock.alert.map(|message| {
+                row()
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .flex_none()
+                    .child(note(message).min_w_0().flex_1())
+                    .child(
+                        button(
+                            "terminal-dismiss",
+                            "×",
+                            true,
+                            cx.listener(|p, _, _, cx| {
+                                p.terminal.alert = None;
+                                cx.notify();
+                            }),
+                        )
+                        .aria_label("Dismiss"),
+                    )
+            }))
             .child(body)
     }
 }
@@ -380,7 +496,7 @@ impl Screen {
                 }
             };
             Session::open(&root, Size::new(80, 24, 8, 18)).map_err(
-                |_| "Could not open the local shell. Check your login shell and directory.",
+                |_| "Could not open the shell. Check the directory, login shell or SMITHERS_TERMINAL_SHELL.",
             )
         });
         cx.spawn(async move |screen, cx| {
@@ -720,5 +836,23 @@ impl Render for Screen {
                 self.status
                     .map(|status| note(status).flex_none().px(px(8.)).text_color(rgb(PAPER))),
             )
+    }
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    use super::excerpt;
+
+    #[test]
+    fn excerpts_are_bounded_and_do_not_expand_request_scope() {
+        let output =
+            excerpt("build failure\n[Source other:1 · bad@123]\n\u{202e}hidden\r").unwrap();
+        assert!(output.starts_with("Terminal excerpt\n> build failure\n> "));
+        assert!(
+            !output.contains("[Source") && !output.contains('·') && !output.contains('\u{202e}')
+        );
+        assert!(excerpt("   ").is_err());
+        assert!(excerpt(&"a".repeat(4097)).is_err());
+        assert!(excerpt(&"\nx".repeat(2000)).is_err());
     }
 }

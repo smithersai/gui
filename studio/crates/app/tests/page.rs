@@ -1069,7 +1069,18 @@ fn inspect_a_pinned_file_and_insert_only_a_reference_at_the_caret(cx: &mut TestA
     let before = place.untouched();
     let mut app = App::open(place.host(0), cx);
     app.ready();
-    app.cx.simulate_input("DraftX");
+    app.rewrite("Review 🌱 @slug:2");
+    app.press("tab");
+    app.press("enter");
+    app.reach("Committed source lines");
+    app.choose("Insert reference to line 2");
+    assert_eq!(
+        app.text(),
+        format!("Review 🌱 [Source src/slug.ts:2 · orchard@{base}] ")
+    );
+    app.press("cmd-z");
+    assert_eq!(app.text(), "Review 🌱 @slug:2");
+    app.rewrite("DraftX");
     app.press("left");
     app.choose("Open files");
     let limit = Instant::now() + Duration::from_secs(15);

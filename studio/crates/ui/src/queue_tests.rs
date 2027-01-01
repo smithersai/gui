@@ -1161,3 +1161,19 @@ mod editing {
         assert!(f.page.update(cx, |p, _| p.here.draft == draft));
     }
 }
+
+#[gpui::test]
+fn option_up_only_opens_the_queued_edit_at_the_start_of_the_request(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, checking(5, CapabilityState::Proven, Some(false)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    cx.simulate_input("Unsent text");
+    press(cx, "alt-up");
+    assert!(!accessible(cx).contains("Save change"));
+    press(cx, "cmd-up");
+    press(cx, "alt-up");
+    assert!(accessible(cx).contains("Save change"));
+    f.page
+        .update(cx, |p, cx| assert_eq!(p.editor.text(cx), "Unsent text"));
+    assert!(f.port.borrow().actions.is_empty());
+}

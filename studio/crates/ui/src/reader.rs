@@ -218,6 +218,17 @@ impl<P: Port> WorkingPage<P> {
                 p.jump_file(p.here.reader.file, w, cx);
             }),
         ));
+        if focused {
+            tools = tools.child(
+                button(
+                    "find-changes",
+                    "Find",
+                    true,
+                    cx.listener(|p, _, w, cx| p.find_changes(w, cx)),
+                )
+                .tooltip(tip("Find in changes  ⌘F")),
+            );
+        }
         let range = diff.range(selected, exact);
         let width_from = file.filter(|_| !exact).map_or(diff.widest, |f| f.widest);
         let idx = width_from
@@ -251,6 +262,7 @@ impl<P: Port> WorkingPage<P> {
                     .rounded(px(7.))
             })
             .child(tools)
+            .when(focused, |s| s.children(self.change_search_bar(cx)))
             .when(files && !wide, |s| {
                 s.child(self.files_view(diff, false, cx))
             })
@@ -264,6 +276,7 @@ impl<P: Port> WorkingPage<P> {
                         .flex_wrap()
                         .border_t_1()
                         .border_color(rgb(RULE))
+                        .children(self.review_note_button(cx))
                         .child(note("Select a line to refer to it"))
                         .when(wide, |s| {
                             s.child(div().flex_1()).child(note(if browser(cx) {
@@ -360,6 +373,7 @@ impl<P: Port> WorkingPage<P> {
         let Some(file) = d.files.get(index) else {
             return;
         };
+        self.here.reader.selection_start = None;
         self.here.reader.file = index;
         self.here.diff = UniformListScrollHandle::new();
         self.here.diff_cursor = if self.here.reader.exact {
@@ -438,6 +452,9 @@ impl<P: Port> WorkingPage<P> {
                 n + range.start
             }
         };
+        if !e.keystroke.modifiers.shift {
+            self.here.reader.selection_start = None;
+        }
         self.here.diff_cursor = next;
         self.here
             .diff
@@ -474,7 +491,13 @@ impl<P: Port> WorkingPage<P> {
                                     p.here.draft.line.as_ref().is_some_and(|r| {
                                         r.digest == d.digest && r.line == logical + 1
                                     });
-                                let focused = p.diff_focus.is_focused(w) && cursor == index;
+                                let in_range =
+                                    p.here.reader.selection_start.is_some_and(|anchor| {
+                                        (anchor.min(cursor)..=anchor.max(cursor)).contains(&index)
+                                    });
+                                let focused = (p.diff_focus.is_focused(w)
+                                    || p.here.reader.search.is_some())
+                                    && cursor == index;
                                 let (bg, fg) = match kind {
                                     Kind::Added => (PLUS, GREEN),
                                     Kind::Removed => (MINUS, RED),
@@ -522,7 +545,9 @@ impl<P: Port> WorkingPage<P> {
                                                 .border_color(rgb(INK))
                                                 .bg(rgb(FOCUS))
                                         })
-                                        .when(selected, |s| s.bg(rgb(FOCUS)).border_color(rgb(INK)))
+                                        .when(selected || in_range, |s| {
+                                            s.bg(rgb(FOCUS)).border_color(rgb(INK))
+                                        })
                                         .hover(|s| s.border_color(rgb(INK)))
                                         .child(
                                             code()

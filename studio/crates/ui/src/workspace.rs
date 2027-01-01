@@ -12,6 +12,8 @@ use studio_model::{Proof, ProofKind, Verdict};
 
 #[path = "apps.rs"]
 mod apps;
+#[path = "changes.rs"]
+mod changes;
 #[path = "layout.rs"]
 mod layout;
 #[path = "past.rs"]
@@ -27,6 +29,8 @@ pub(super) struct Reader {
     files: UniformListScrollHandle,
     show_files: Option<bool>,
     exact: bool,
+    search: Option<changes::Search>,
+    selection_start: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -383,6 +387,9 @@ impl<P: Port> WorkingPage<P> {
         if self.editor.marked(cx) || self.sheet.is_some() || self.recording.is_some() {
             return;
         }
+        if view != View::Change {
+            self.here.reader.search = None;
+        }
         if view == View::Thread {
             self.workspace.close();
             self.editor.focus(w, cx);
@@ -493,6 +500,9 @@ impl<P: Port> WorkingPage<P> {
         }
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
+        if self.change_keys(e, w, cx) {
+            return true;
+        }
         if !e.is_held
             && self.workspace.view != View::Thread
             && ((key == "escape" && !m.modified()) || (key == "[" && m.secondary(cx)))

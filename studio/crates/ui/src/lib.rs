@@ -14,6 +14,8 @@ mod files;
 mod palette;
 pub use palette::OpenCommands;
 mod patch;
+mod prompts;
+pub use prompts::valid_stash;
 mod review;
 mod spoken;
 #[cfg(unix)]
@@ -70,6 +72,22 @@ pub trait Port: 'static {
 
     /// Use the local cache. None as a key means the unsent new task.
     fn restore(&self, task: Option<&str>) -> Option<Draft>;
+    /// The native store persists the prompt stack alongside the active draft.
+    fn restore_stash(&self, _task: Option<&str>) -> Vec<Draft> {
+        Vec::new()
+    }
+    fn save_with_stash(
+        &mut self,
+        task: Option<&str>,
+        draft: &Draft,
+        stash: &[Draft],
+        sequence: u64,
+    ) -> Result<(), String> {
+        if !stash.is_empty() {
+            return Err("This client cannot store extra drafts.".into());
+        }
+        self.save(task, draft, sequence)
+    }
     /// Coalesce by task, preserve write order and report Saved after storage acknowledges.
     fn save(&mut self, task: Option<&str>, draft: &Draft, sequence: u64) -> Result<(), String>;
 
@@ -184,6 +202,8 @@ type Cx<'a, P> = Context<'a, WorkingPage<P>>;
 #[derive(Default)]
 struct Place {
     draft: Draft,
+    stash: Vec<Draft>,
+    prompts: prompts::History,
     /// A queue edit has its own undo history and never enters the saved draft.
     queue_edit: Option<Box<controls::queue::QueueEdit>>,
     /// The instruction that the page filled in by itself.
@@ -222,6 +242,7 @@ impl Place {
             None => Draft::for_task(t, port.model()),
         });
         Self {
+            stash: port.restore_stash(key.as_deref()),
             draft: edited.unwrap_or_else(|| given.clone()),
             given,
             ..Self::default()
@@ -452,6 +473,7 @@ pub struct WorkingPage<P: Port> {
     waiting: usize,
     workspace: Workspace<P::Ticket>,
     files: Option<files::Browser<P::Ticket>>,
+    pinned: std::collections::HashSet<String>,
     needs_you: bool,
     filtered: Option<Vec<usize>>,
     requests: Vec<Pending<P::Ticket>>,
@@ -552,6 +574,7 @@ impl<P: Port> WorkingPage<P> {
             waiting: 0,
             workspace: Workspace::new(cx),
             files: None,
+            pinned: Default::default(),
             needs_you: false,
             filtered: None,
             requests: Vec::new(),
@@ -595,6 +618,7 @@ impl<P: Port> WorkingPage<P> {
             || self.setup_view().is_some()
             || self.editor.marked(cx)
             || self.search.marked(cx)
+            || self.change_marked(cx)
             || self.files_marked(cx)
         {
             return;
@@ -713,7 +737,9 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 &place.draft
             };
-            let result = port.borrow_mut().save(key.as_deref(), draft, sequence);
+            let result =
+                port.borrow_mut()
+                    .save_with_stash(key.as_deref(), draft, &place.stash, sequence);
             place.storage = Some((
                 sequence,
                 result.map_or_else(Storage::Failed, |_| Storage::Queued),
@@ -1338,6 +1364,9 @@ impl<P: Port> WorkingPage<P> {
             let (Intent::Submit(sent) | Intent::Queue(sent)) = pending.intent else {
                 continue;
             };
+            if let Some(place) = self.place_mut(&pending.key) {
+                place.prompts.remember(&sent);
+            }
             let mut next = if pending.key.is_some() {
                 Draft::for_task(task, model)
             } else {

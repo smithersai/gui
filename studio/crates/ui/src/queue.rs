@@ -232,6 +232,20 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
+    pub(crate) fn edit_latest_queued(&mut self, w: &mut Window, cx: &mut Cx<P>) -> bool {
+        let target = {
+            let live = self.port.borrow();
+            let model = live.model();
+            self.current(model)
+                .and_then(|t| Target::new(model, t, t.queued.as_ref()?))
+        };
+        if let Some(target) = target {
+            self.edit_queued(&target, w, cx);
+            return self.here.queue_edit.is_some();
+        }
+        false
+    }
+
     fn edit_queued(&mut self, target: &Target, w: &mut Window, cx: &mut Cx<P>) {
         if self.key.as_ref() != Some(&target.expect.task)
             || self.here.queue_edit.is_some()

@@ -215,6 +215,33 @@ impl Editor {
         })
     }
 
+    // Replace the exact completed token as one undoable edit. Do not
+    // delete text from an updated request after the picker has opened.
+    pub fn replace_suffix(
+        &self,
+        token: &Token,
+        range: Range<usize>,
+        bytes: usize,
+        text: &str,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.0.update(cx, |input, cx| {
+            let Some(len) = input.text().len().checked_sub(bytes) else {
+                return false;
+            };
+            if input.is_composing()
+                || &input.edit_token() != token
+                || input.selection() != Selection::caret(range.end)
+                || len.saturating_add(text.len()) > MAX_TEXT_BYTES
+            {
+                return false;
+            }
+            input.replace_text_in_range(Some(range), text, w, cx);
+            input.text().len() == len + text.len()
+        })
+    }
+
     pub fn insert(&self, token: Token, text: &str, w: &mut Window, cx: &mut App) -> bool {
         self.0.update(cx, |input, cx| {
             input.insert_dictation(&token, text, w, cx).is_ok()

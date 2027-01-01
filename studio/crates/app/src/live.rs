@@ -352,6 +352,21 @@ impl Port for Live {
         self.drafts.get(&task.map(str::to_owned))
     }
 
+    fn restore_stash(&self, task: Option<&str>) -> Vec<Draft> {
+        self.drafts.stash(&task.map(str::to_owned))
+    }
+
+    fn save_with_stash(
+        &mut self,
+        task: Option<&str>,
+        draft: &Draft,
+        stash: &[Draft],
+        sequence: u64,
+    ) -> Result<(), String> {
+        self.drafts
+            .save_with_stash(task.map(str::to_owned), draft, stash, sequence)
+    }
+
     fn save(&mut self, task: Option<&str>, draft: &Draft, sequence: u64) -> Result<(), String> {
         self.drafts.save(task.map(str::to_owned), draft, sequence)
     }

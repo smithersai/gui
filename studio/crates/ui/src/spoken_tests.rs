@@ -1277,3 +1277,6 @@ fn empty_recap_is_visible_without_a_speaker_and_focus_loss_prevents_playback(
 
 #[path = "terminal_tests.rs"]
 mod terminal_tests;
+
+#[path = "workflow_tests.rs"]
+mod workflow_tests;

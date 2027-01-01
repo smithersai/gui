@@ -16,15 +16,15 @@ use sha2::{Digest, Sha256};
 use studio_model::Route;
 use studio_ui::{Draft, Reference};
 
-/// Text of at most 16 KiB can grow when it is written as JSON.
-const MAX_FILE: u64 = 256 * 1024;
+/// The active editor and its stash can each hold 64 KiB before JSON escaping.
+const MAX_FILE: u64 = 1024 * 1024;
 
 type Key = Option<String>;
 /// Tells the outcome of one save. It runs on the writing thread.
 type Report = Box<dyn Fn(Key, u64, Result<(), String>) + Send>;
 
 pub struct Drafts {
-    kept: HashMap<Key, Draft>,
+    kept: HashMap<Key, (Draft, Vec<Draft>)>,
     queue: Arc<Queue>,
     writer: Option<JoinHandle<()>>,
 }
@@ -58,6 +58,8 @@ struct Stored {
     target: Option<(String, String)>,
     route: Option<Route>,
     line: Option<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stash: Vec<Stored>,
 }
 
 impl Drafts {
@@ -99,25 +101,39 @@ impl Drafts {
     }
 
     pub fn get(&self, key: &Key) -> Option<Draft> {
-        self.kept.get(key).cloned()
+        self.kept.get(key).map(|(draft, _)| draft.clone())
+    }
+
+    pub fn stash(&self, key: &Key) -> Vec<Draft> {
+        self.kept
+            .get(key)
+            .map(|(_, drafts)| drafts.clone())
+            .unwrap_or_default()
     }
 
     /// Queues the draft and returns at once.
     pub fn save(&mut self, key: Key, draft: &Draft, sequence: u64) -> Result<(), String> {
-        let stored = Stored {
-            version: 1,
-            task: key.clone(),
-            text: draft.text.clone(),
-            follow_up: draft.follow_up,
-            selection: (draft.selection.start, draft.selection.end),
-            reversed: draft.reversed,
-            revision: draft.revision,
-            target: draft.target.clone(),
-            route: draft.route.clone(),
-            line: draft.line.as_ref().map(|at| (at.digest.clone(), at.line)),
-        };
+        self.save_with_stash(key, draft, &[], sequence)
+    }
+
+    pub fn save_with_stash(
+        &mut self,
+        key: Key,
+        draft: &Draft,
+        stash: &[Draft],
+        sequence: u64,
+    ) -> Result<(), String> {
+        if !studio_ui::valid_stash(stash) {
+            return Err("The prompt stash exceeds its limit.".into());
+        }
+        let mut stored = Stored::from_draft(&key, draft);
+        stored.stash = stash.iter().map(|d| Stored::from_draft(&key, d)).collect();
         let text = serde_json::to_string(&stored).map_err(|_| "The draft could not be saved.")?;
-        self.kept.insert(key.clone(), draft.clone());
+        if text.len() as u64 > MAX_FILE {
+            return Err("Draft storage is full. Restore a stashed prompt to free space.".into());
+        }
+        self.kept
+            .insert(key.clone(), (draft.clone(), stash.to_vec()));
         let mut waiting = self.queue.lock();
         if let Some(save) = waiting.saves.iter_mut().find(|(other, ..)| *other == key) {
             *save = (key, sequence, text);
@@ -194,34 +210,77 @@ fn store(folder: &Path, key: &Key, text: &str) -> io::Result<()> {
     File::open(folder)?.sync_all()
 }
 
-fn load(path: &Path) -> Option<(Key, Draft)> {
+impl Stored {
+    fn from_draft(key: &Key, draft: &Draft) -> Self {
+        Self {
+            version: 1,
+            task: key.clone(),
+            text: draft.text.clone(),
+            follow_up: draft.follow_up,
+            selection: (draft.selection.start, draft.selection.end),
+            reversed: draft.reversed,
+            revision: draft.revision,
+            target: draft.target.clone(),
+            route: draft.route.clone(),
+            line: draft.line.as_ref().map(|at| (at.digest.clone(), at.line)),
+            stash: Vec::new(),
+        }
+    }
+
+    fn into_draft(self) -> Option<Draft> {
+        let stored = self;
+        let end = stored.text.encode_utf16().count();
+        let (from, to) = stored.selection;
+        if stored.version != 1
+            || from > to
+            || to > end
+            || (stored.follow_up && (stored.task.is_none() || stored.revision.is_none()))
+        {
+            return None;
+        }
+        let draft = Draft {
+            text: stored.text,
+            follow_up: stored.follow_up,
+            selection: from..to,
+            reversed: stored.reversed,
+            revision: stored.revision,
+            target: stored.target,
+            route: stored.route,
+            line: stored.line.map(|(digest, line)| Reference { digest, line }),
+        };
+        Some(draft)
+    }
+}
+
+type DraftFile = (Key, (Draft, Vec<Draft>));
+
+fn load(path: &Path) -> Option<DraftFile> {
     if fs::symlink_metadata(path)
         .ok()
         .is_none_or(|info| !info.is_file() || info.len() > MAX_FILE)
     {
         return None;
     }
-    let stored: Stored = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let end = stored.text.encode_utf16().count();
-    let (from, to) = stored.selection;
-    if stored.version != 1
-        || from > to
-        || to > end
-        || (stored.follow_up && (stored.task.is_none() || stored.revision.is_none()))
-    {
+    let mut stored: Stored = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let key = stored.task.clone();
+    if path != self::path(path.parent()?, &key) {
         return None;
     }
-    let draft = Draft {
-        text: stored.text,
-        follow_up: stored.follow_up,
-        selection: from..to,
-        reversed: stored.reversed,
-        revision: stored.revision,
-        target: stored.target,
-        route: stored.route,
-        line: stored.line.map(|(digest, line)| Reference { digest, line }),
-    };
-    Some((stored.task, draft))
+    let mut stash = vec![];
+    for item in std::mem::take(&mut stored.stash) {
+        if item.task != key
+            || !item.stash.is_empty()
+            || item.text.is_empty()
+            || (key.is_some() != item.revision.is_some())
+        {
+            return None;
+        }
+        stash.push(item.into_draft()?);
+    }
+    if !studio_ui::valid_stash(&stash) {
+        return None;
+    }
+    Some((key, (stored.into_draft()?, stash)))
 }
 
 #[cfg(test)]
