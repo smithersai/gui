@@ -65,6 +65,16 @@ const workflowsTest = S.Shell.Test({
   data: [workflowHelpers]
 })
 
+// Staged fixtures replace Alchemy, the signing identity probe and Vercel.
+const releaseTest = S.Shell.Test({
+  bin: S.Host.bin("bun"),
+  tools: [S.Host.bin("sh")],
+  args: ["test", "./scripts/release.test.ts"],
+  sandbox: "none",
+  timeout: "2m",
+  data: [S.file("//package.json"), S.file("//alchemy.run.ts"), S.file("//scripts/release.test.ts")]
+})
+
 export const Package = S.Package({
   targets: {
     "hygiene-sources": hygieneSources,
@@ -73,6 +83,7 @@ export const Package = S.Package({
     "factory-write": S.FactoryProjection({ mode: "write" }),
     "factory-check": S.FactoryProjection({ mode: "check" }),
     hygiene,
+    "release-test": releaseTest,
     "workflows-test": workflowsTest
   }
 })

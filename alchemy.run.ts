@@ -12,6 +12,7 @@ const BUILD = join(ROOT, "build");
 const ARCHIVE = join(BUILD, `${SCHEME}.xcarchive`);
 const APP = join(BUILD, "export", `${SCHEME}.app`);
 const DMG = join(BUILD, `${SCHEME}.dmg`);
+const REDIRECT = join(ROOT, "scripts/deploy-download-redirect.ts");
 
 const flags = new Set(Bun.argv.slice(2));
 const has = (f: string) => flags.has(f);
@@ -29,6 +30,10 @@ if (!signed || !APPLE_ID || !TEAM || !PW) {
 
 if (!has("--skip-build")) await build();
 
+// Check both inputs before provisioning R2, including on --skip-build.
+if (!has("--no-upload")) requireFile(DMG, "build/SmithersGUI.dmg", "Rebuild the signed DMG.");
+if (!has("--no-vercel")) requireFile(REDIRECT, "scripts/deploy-download-redirect.ts", "Restore the tracked script.");
+
 const app = await alchemy("smithers-gui");
 export const releases = await R2Bucket("smithers-gui-releases", {
   name: "smithers-gui-releases",
@@ -36,8 +41,11 @@ export const releases = await R2Bucket("smithers-gui-releases", {
   adopt: true,
 });
 
-if (!has("--no-upload")) await upload();
-if (!has("--no-vercel")) await deployVercelRedirect();
+if (has("--no-upload")) console.log("R2 upload skipped (--no-upload)");
+else await upload();
+
+if (has("--no-vercel")) console.log("Vercel redirect skipped (--no-vercel)");
+else await deployVercelRedirect();
 await app.finalize();
 
 // ---------- build ----------
@@ -178,28 +186,66 @@ guard CGImageDestinationFinalize(dest) else { exit(1) }
   rmSync(swiftPath, { force: true });
 }
 
+function requireFile(path: string, label: string, remedy: string) {
+  try {
+    const file = statSync(path);
+    if (file.isFile() && file.size > 0) return;
+  } catch {
+    // Report the expected repository-relative path, even for inaccessible inputs.
+  }
+  console.error(`Release preflight failed. Expected a nonempty file at ${label}. ${remedy}`);
+  process.exit(1);
+}
+
 async function upload() {
-  if (!existsSync(DMG)) return console.log(`(no DMG at ${DMG} — skipping)`);
   const version = process.env.RELEASE_VERSION ?? "latest";
-  const body = await readFile(DMG);
+  const body = await readFile(DMG).catch(() => null);
+  if (!body?.length) {
+    console.error("R2 upload failed. Cannot read a nonempty build/SmithersGUI.dmg. Check the build output.");
+    process.exit(1);
+  }
   const dmgOpts = { httpMetadata: { contentType: "application/x-apple-diskimage" } };
   const dmgKeys = [`${SCHEME}.dmg`, `releases/${version}/${SCHEME}.dmg`];
 
-  console.log(`\n→ uploading ${(statSync(DMG).size / 1024 / 1024).toFixed(1)}MB`);
-  for (const key of dmgKeys) await releases.put(key, body, dmgOpts);
-
-  const base = releases.devDomain ? `https://${releases.devDomain}` : null;
-  const url = (key: string) => (base ? `${base}/${key}` : `(r2://smithers-gui-releases/${key})`);
-  console.log("\n✓ uploaded:");
-  for (const key of dmgKeys) console.log(`  ${url(key)}`);
-  console.log("\n  public:    https://download.smithers.sh/SmithersGUI.dmg");
+  console.log(`→ uploading ${(body.length / 1024 / 1024).toFixed(1)}MB to R2`);
+  for (const [index, key] of dmgKeys.entries()) {
+    try {
+      await releases.put(key, body, dmgOpts);
+    } catch (error) {
+      const target = index === 0 ? "current" : "versioned";
+      const status = error && typeof error === "object" && "status" in error ? error.status : null;
+      const http = typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
+        ? `HTTP ${status}, ` : "";
+      console.error(
+        `R2 ${target} upload failed (${http}${index}/${dmgKeys.length} writes confirmed). ` +
+        "Check smithers-gui-releases before retrying.",
+      );
+      process.exit(1);
+    }
+  }
+  console.log("✓ R2 upload complete (2/2 writes confirmed)");
 }
 
 async function deployVercelRedirect() {
-  const script = join(ROOT, "scripts/deploy-download-redirect.ts");
-  if (!existsSync(script)) return;
-  console.log("\n→ vercel: refresh download.smithers.sh redirect");
-  await $`bun ${script}`.nothrow();
+  console.log("→ refreshing download.smithers.sh redirect");
+  // CLI output can include account details or provider responses. Keep only
+  // the exit status, without buffering or echoing either child stream.
+  let failure: string;
+  try {
+    const child = Bun.spawn([process.execPath, REDIRECT], { stdout: "ignore", stderr: "ignore" });
+    const code = await child.exited;
+    if (code === 0 && !child.signalCode) {
+      console.log("✓ download.smithers.sh redirect updated");
+      if (!has("--no-upload")) console.log("Download URL  https://download.smithers.sh/SmithersGUI.dmg");
+      return;
+    }
+    failure = child.signalCode ?? `exit ${code}`;
+  } catch {
+    failure = "could not run helper";
+  }
+  console.error(`Vercel redirect failed (${failure}). Check CLI access and vercel/download project linking. See vercel/download/README.md.`);
+  // Let Alchemy finalize the already-applied bucket changes.
+  process.exitCode = 1;
 }
 
 function exportPlist(team: string) {
