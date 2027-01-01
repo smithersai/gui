@@ -49,6 +49,19 @@ smthrs target //.smithers:factory-write --write   # after editing FACTORY.ts or 
 GitHub Actions runs `smthrs ci //...` in the `smthrs-ci` job of
 `.github/workflows/ci.yml`; the macOS and iOS Xcode jobs are separate.
 
+## Check the legacy workflow runtime
+
+After changing a workflow dependency, check each lockfile in a separate clean
+checkout. From `.smithers/`, run either `bun install --frozen-lockfile` or
+`pnpm install --frozen-lockfile`, then run `bun test ./tests/command-probe.test.ts`.
+The test loads the actual orchestrator and builds a task without starting a
+workflow or executing the command.
+
+The repository-level helper tests skip the package preload. They can pass
+even when the orchestrator fails to import. If the import fails on a missing
+Effect module, check that the copy of `@effect/platform-node-shared` used by
+`@effect/platform-bun` accepts the Effect version in that dependency tree.
+
 ## Flows
 
 | Flow | Purpose |

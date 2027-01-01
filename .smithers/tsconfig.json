@@ -1,5 +1,6 @@
 {
   "compilerOptions": {
+    "types": ["bun", "mdx"],
     "lib": [
       "ESNext",
       "DOM",

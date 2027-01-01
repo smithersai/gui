@@ -234,11 +234,11 @@ packages:
     peerDependencies:
       effect: ^4.0.0-beta.102
 
-  '@effect/platform-node-shared@4.2.1':
-    resolution: {integrity: sha512-c2dtjIuXQZ9O5NfizsFnV5ecIDGx/AekcS8dMXT1WVAf+hreBypVyYnpWYjkKqCxaJUqBfFkByJWsm8yruzsMQ==}
-    engines: {node: '>=22.19.0'}
+  '@effect/platform-node-shared@4.0.0-beta.102':
+    resolution: {integrity: sha512-gVd793I72MrkX4dXo7eYtRKfNj0RW4eMRfVEKEJI16h2+mBDCzQ+gqMrog2hSTHQnaIbvbYShNQ4TVGuRCYZeQ==}
+    engines: {node: '>=18.0.0'}
     peerDependencies:
-      effect: ^4.2.1
+      effect: ^4.0.0-beta.102
 
   '@effect/sql-sqlite-bun@4.0.0-beta.102':
     resolution: {integrity: sha512-pBO6FBJ+a21j2qHmzJDK1DeJsxm7HpUQBgucw6prHQXLMUBkhOsfZofhw1FKEdGRDEhO0sGTjffa2KP7iOuDIg==}
@@ -4265,13 +4265,13 @@ snapshots:
 
   '@effect/platform-bun@4.0.0-beta.102(effect@4.0.0-beta.102)':
     dependencies:
-      '@effect/platform-node-shared': 4.2.1(effect@4.0.0-beta.102)
+      '@effect/platform-node-shared': 4.0.0-beta.102(effect@4.0.0-beta.102)
       effect: 4.0.0-beta.102
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
 
-  '@effect/platform-node-shared@4.2.1(effect@4.0.0-beta.102)':
+  '@effect/platform-node-shared@4.0.0-beta.102(effect@4.0.0-beta.102)':
     dependencies:
       '@types/ws': 8.18.2
       effect: 4.0.0-beta.102
