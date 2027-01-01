@@ -179,6 +179,59 @@ theorem parentOf_of_no_slash (path : Text) (clean : 47 ∉ path) : parentOf path
   · rw [ancestorsOf_eq_nil, parts, splitSlash_of_no_slash path clean]
     exact Nat.le_trans (List.length_filter_le _ _) (by simp)
 
+/-! ## Directory discovery -/
+
+private theorem foldl_add_eq_eraseDups (items seen : List Text) :
+    items.foldl add seen.eraseDups = (seen ++ items).eraseDups := by
+  induction items generalizing seen with
+  | nil => simp
+  | cons item rest ih =>
+    have step : add seen.eraseDups item = (seen ++ [item]).eraseDups := by
+      rw [List.eraseDups_append]
+      by_cases present : item ∈ seen <;>
+        simp [add, List.mem_eraseDups, List.cons_removeAll, present, List.eraseDups_cons]
+    rw [List.foldl_cons, step, ih, List.append_assoc, List.singleton_append]
+
+/-- Directories follow first occurrence, with file ancestors before explicit folders and their ancestors. -/
+theorem directoriesOf_eq_eraseDups (paths folders : List Text) :
+    directoriesOf paths folders =
+      (paths.flatMap ancestorsOf ++ folders.flatMap (fun folder =>
+        (ancestorsOf folder ++ [folder]).filter (fun directory => directory ≠ []))).eraseDups := by
+  rw [directoriesOf, ← List.foldl_flatMap, ← List.foldl_flatMap, ← List.foldl_append]
+  rw [← List.eraseDups_nil (α := Text), foldl_add_eq_eraseDups, List.nil_append]
+
+/-- A directory is a proper ancestor of a file or folder, or a non-empty folder itself. -/
+theorem mem_directoriesOf (directory : Text) (paths folders : List Text) :
+    directory ∈ directoriesOf paths folders ↔
+      (∃ path ∈ paths ++ folders, directory ∈ ancestorsOf path) ∨ (directory ∈ folders ∧ directory ≠ []) := by
+  rw [directoriesOf_eq_eraseDups, List.mem_eraseDups, List.mem_append, List.mem_flatMap, List.mem_flatMap]
+  simp only [List.mem_filter, List.mem_append, List.mem_singleton, decide_eq_true_eq]
+  have filled := fun path => ancestorsOf_ne_nil path directory
+  grind
+
+private theorem parts_joinSlash (pieces : List Text) (nonempty : pieces ≠ [])
+    (clean : ∀ piece ∈ pieces, piece ≠ [] ∧ 47 ∉ piece) : parts (joinSlash pieces) = pieces := by
+  rw [parts, splitSlash_joinSlash pieces nonempty (fun p h => (clean p h).2)]
+  exact List.filter_eq_self.mpr (fun p h => by simpa using (clean p h).1)
+
+/-- The ancestors of a direct child are the folder's ancestors followed by the folder itself. -/
+theorem ancestorsOf_child (folder : List Text) (name : Text) (nested : folder ≠ [])
+    (clean : ∀ piece ∈ folder ++ [name], piece ≠ [] ∧ 47 ∉ piece) :
+    ancestorsOf (joinSlash (folder ++ [name])) = ancestorsOf (joinSlash folder) ++ [joinSlash folder] := by
+  have pos := List.length_pos_iff.mpr nested
+  have last : folder.length - 1 + 1 = folder.length := by omega
+  have indices : List.range folder.length = List.range (folder.length - 1) ++ [folder.length - 1] := by
+    rw [← List.range_succ, Nat.succ_eq_add_one, last]
+  unfold ancestorsOf
+  rw [parts_joinSlash _ (by simp) clean, parts_joinSlash folder nested (fun p h => clean p (by simp [h]))]
+  rw [List.length_append, List.length_singleton, Nat.add_sub_cancel, indices, List.map_append, List.map_singleton]
+  simp only [last, List.take_left]
+  congr 1
+  apply List.map_congr_left
+  intro i inside
+  have := List.mem_range.mp inside
+  rw [List.take_append_of_le_length (by omega)]
+
 /-! ## Decoding -/
 
 /-- Decoding a non-empty segment never gives the empty text. -/
@@ -394,6 +447,53 @@ resolves to `../b`.
 theorem resolveLink_trusts_source :
     resolveLink [46, 46, 47, 97] [98] [] [] = some { kind := .blob, path := [46, 46, 47, 98] } := by
   decide
+
+/-! ## How the repository listing affects a link -/
+
+/-- A listing update can change the kind of a link, but preserves both refusal and the resolved path. -/
+theorem resolveLink_path_independent (source href : Text) (paths folders newPaths newFolders : List Text) :
+    (resolveLink source href paths folders).map LinkTarget.path =
+      (resolveLink source href newPaths newFolders).map LinkTarget.path := by
+  unfold resolveLink
+  split
+  · rfl
+  split
+  · rfl
+  split
+  · rfl
+  split <;> split <;> rfl
+
+/-- The root, a trailing slash, an explicit folder or a proper ancestor are exactly the tree targets. -/
+theorem resolveLink_tree_iff (source href : Text) (paths folders : List Text) (target : LinkTarget)
+    (resolved : resolveLink source href paths folders = some target) :
+    target.kind = .tree ↔ target.path = [] ∨ (bareOf href).getLast? = some 47 ∨ target.path ∈ folders ∨
+      ∃ path ∈ paths ++ folders, target.path ∈ ancestorsOf path := by
+  unfold resolveLink at resolved
+  split at resolved
+  · contradiction
+  split at resolved
+  · contradiction
+  split at resolved
+  · contradiction
+  rename_i stack walked
+  have membership := mem_directoriesOf (joinSlash stack.reverse) paths folders
+  split at resolved <;> injection resolved with resolved <;> subst target <;> grind
+
+/--
+A folder hint can be replaced by a file directly inside it, anywhere in the two listings.
+Discovery order may change, but every link keeps its result, including the kind.
+-/
+theorem resolveLink_expand_folder (source href : Text) (before after hints rest folder : List Text) (name : Text)
+    (nested : folder ≠ []) (clean : ∀ piece ∈ folder ++ [name], piece ≠ [] ∧ 47 ∉ piece) :
+    resolveLink source href (before ++ after) (hints ++ joinSlash folder :: rest) =
+      resolveLink source href (before ++ joinSlash (folder ++ [name]) :: after) (hints ++ rest) := by
+  have child := ancestorsOf_child folder name nested clean
+  have filled := ancestorsOf_ne_nil _ (joinSlash folder) (by rw [child]; simp)
+  have same (d : Text) : d ∈ directoriesOf (before ++ after) (hints ++ joinSlash folder :: rest) ↔
+      d ∈ directoriesOf (before ++ joinSlash (folder ++ [name]) :: after) (hints ++ rest) := by
+    simp only [mem_directoriesOf, List.mem_append, List.mem_cons]
+    grind
+  simp only [resolveLink, same]
 
 /-- The root is a directory: a link that resolves to the empty path opens the tree. -/
 theorem resolveLink_root_is_tree (source href : Text) (paths folders : List Text) (target : LinkTarget)
