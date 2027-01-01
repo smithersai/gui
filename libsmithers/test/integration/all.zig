@@ -3,6 +3,7 @@ comptime {
     _ = @import("workspace.zig");
     _ = @import("palette.zig");
     _ = @import("client.zig");
+    _ = @import("approvals.zig");
     _ = @import("stream.zig");
     _ = @import("persistence.zig");
     _ = @import("action.zig");

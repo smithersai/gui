@@ -11,6 +11,7 @@ const devtools_chat_stream = @import("../devtools/ChatStream.zig");
 const models = @import("../models/mod.zig");
 const terminal = @import("../terminal/tmux.zig");
 const agents = @import("agents.zig");
+const approvals = @import("approvals.zig");
 
 pub const Client = @This();
 
@@ -182,6 +183,20 @@ fn callImpl(self: *Client, method: []const u8, args_json: []const u8) !structs.S
         const db_path = try self.resolveDbPath() orelse return error.SmithersDbNotFound;
         defer self.allocator.free(db_path);
         const json = try devtools_chat_output.loadChatOutputJson(self.allocator, db_path, run_id);
+        defer self.allocator.free(json);
+        return ffi.stringDup(json);
+    }
+    if (std.mem.eql(u8, method, "listPendingApprovals")) {
+        const db_path = try self.resolveDbPath() orelse return error.SmithersDbNotFound;
+        defer self.allocator.free(db_path);
+        const json = try approvals.pendingJson(self.allocator, db_path);
+        defer self.allocator.free(json);
+        return ffi.stringDup(json);
+    }
+    if (std.mem.eql(u8, method, "listRecentDecisions")) {
+        const db_path = try self.resolveDbPath() orelse return error.SmithersDbNotFound;
+        defer self.allocator.free(db_path);
+        const json = try approvals.recentDecisionsJson(self.allocator, db_path, ffi.jsonObjectInteger(parsed.value, "limit"));
         defer self.allocator.free(json);
         return ffi.stringDup(json);
     }

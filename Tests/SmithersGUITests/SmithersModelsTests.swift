@@ -32,6 +32,20 @@ final class SmithersModelsTests: XCTestCase {
         XCTAssertEqual(RunStatus.unknown.label, "UNKNOWN")
     }
 
+    func testRunStatusListSections() {
+        let expected: [(RunListSection, [RunStatus])] = [
+            (.active, [.running, .waitingApproval, .waitingEvent, .waitingTimer]),
+            (.completed, [.finished]),
+            (.failed, [.failed]),
+            (.cancelled, [.cancelled]),
+            (.other, [.stale, .orphaned, .unknown]),
+        ]
+        XCTAssertEqual(RunListSection.allCases, expected.map(\.0))
+        for (section, statuses) in expected {
+            XCTAssertEqual(RunStatus.allCases.filter { $0.listSection == section }, statuses)
+        }
+    }
+
     func testRunStatusCodable() throws {
         let json = Data(#""waiting-approval""#.utf8)
         let decoded = try JSONDecoder().decode(RunStatus.self, from: json)
