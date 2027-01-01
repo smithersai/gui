@@ -342,7 +342,8 @@ const TOOLS: readonly Tool[] = [
   {
     name: "start",
     title: "Start a task",
-    description: "Starts a task from the complete description in text.",
+    description: "Starts a task from the complete description in text. Use it only for separate work, never to " +
+      "continue a task or to get around a refusal.",
     required: ["key", "text"],
   },
   {
@@ -371,7 +372,8 @@ const TOOLS: readonly Tool[] = [
     name: "unqueue",
     title: "Discard the queued message",
     description: "Discards the queued message of a task and leaves its running work alone. Take ticket from queued.id " +
-      "in the status. Call it when the person no longer wants that message, or wants something else first. Only that " +
+      "in the status. Call it only when the person explicitly agrees to discard this exact queued message. Wanting " +
+      "something else first does not give that consent. Only that " +
       "one message can be discarded. A stale_subject refusal means that nothing was discarded, because the message " +
       "has already started, is gone or was replaced by another one. Read the status and tell the person. A message " +
       "that has started is part of the request, and task__stop ends its work.",
@@ -432,7 +434,9 @@ const MESSAGE_WAITS = "A message already waits on this task and stays there. Rea
 function lengthHint(name: Change, ticket?: string): string {
   if (name !== "followup" && name !== "queue") return "";
   return (ticket === undefined ? "" : " This call left the queued message as it was, so the original could still run.") +
-    ` Length is one possible reason. ${FITS} Read the status and follow its nextStep. Only if the message was too long ` +
+    ` Length is one possible reason. ${FITS} Read the status and follow its nextStep. Never guess that length was the ` +
+    "reason. If nextStep says nothing about room, tell the person that the reason is unknown. " +
+    "Only if the message was too long " +
     "and nextStep still offers this call, ask the person to approve the exact shorter wording. Use a new key only after " +
     "they approve it. Never shorten or resend the message on your own.";
 }
@@ -514,12 +518,23 @@ const canReplace = (may: readonly Permission[]): boolean => may.includes("queue"
 const explained = (tool: Tool, ...more: readonly string[]): Tool =>
   ({ ...tool, description: [tool.description, ...more].join(" ") });
 
+/** Says where a continuation goes instead of a new task. It names only the tools that this access really has. */
+const startRules = (may: readonly Permission[]): readonly string[] => [
+  "To continue a task, read task__status and follow its nextStep.",
+  ...(may.includes("queue") ? ["Use task__queue when the person wants to queue a message or says after that."] : []),
+  ...(may.includes("followup") ? ["Use task__followup when a message has to count now."] : []),
+  "If the right tool is missing or has refused, tell the person. Never start another task instead or improvise, and " +
+  "never switch tools on your own. Use another tool only if the person explicitly agrees to exactly that action and " +
+  "the nextStep of a fresh task__status offers it.",
+];
+
 const toolsFor = (grant: Grant, hasReceipts: boolean): Tool[] =>
   TOOLS.filter((tool) => isOffered(tool, grant)).map((tool) => {
     const isFocused = grant.focus !== undefined;
     if (tool.name === "queue") {
       return explained(canReplace(grant.may) ? REPLACING_QUEUE : tool, ...(hasReceipts ? [NEW_TICKET] : []));
     }
+    if (tool.name === "start") return explained(tool, ...startRules(grant.may));
     if (tool.name !== "status" && tool.name !== "wait") return tool;
     const reader = isFocused && tool.name === "status" ? FOCUSED_STATUS : tool;
     return explained(reader, ...(isFocused ? [FILE_COUNTS, PRIOR_CHANGE] : []), ...(hasReceipts ? [LAST_QUEUE] : []));
@@ -647,6 +662,7 @@ function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permi
       `else can be added before that. ${discards ? `To discard it, ${call}.` : "The person can discard it in Studio."}`;
   }
   return "The queued message is held. It never starts by itself, and nothing else can be added while it is there. " +
+    "To keep its text, the person can choose Copy in Studio before it is removed. " +
     (discards
       ? `Tell the person. If they agree to discard it, ${call}, then read the status and follow its nextStep.`
       : "Tell the person, who can discard it in Studio.");

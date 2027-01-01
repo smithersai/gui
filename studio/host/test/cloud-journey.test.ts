@@ -382,8 +382,8 @@ test("voice and an attached agent hear exactly why a pass proves less, also afte
   expect(held.nextStep).toBe(
     `The change is finished, but no branch is possible while a message is queued. ${because(edited)}. A weaker pass does ` +
     "not start a queued message. The queued message is held. It never starts by itself, and nothing else can be added " +
-    "while it is there. Tell the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then " +
-    "read the status and follow its nextStep.")
+    "while it is there. To keep its text, the person can choose Copy in Studio before it is removed. Tell the " +
+    "person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow its nextStep.")
 
   // The reasons are fixed words. No file, command, request or output ever comes with them.
   for (const { heard } of clients) {

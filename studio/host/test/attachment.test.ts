@@ -49,7 +49,8 @@ const PARTIAL = "some changed files were left out of a check";
 /** Stands in when the exact reason is not certain. */
 const WEAKER = because("the change edits its definition or it did not get every changed file");
 /** What a harness that may discard a held message is told about it. */
-const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. Tell " +
+const HELD = "The queued message is held. It never starts by itself, and nothing else can be added while it is there. To " +
+  "keep its text, the person can choose Copy in Studio before it is removed. Tell " +
   "the person. If they agree to discard it, call task__unqueue with queued.id as ticket, then read the status and follow " +
   "its nextStep.";
 /** What every harness is told before that once the task was stopped, because a discard loses the message. */
@@ -80,7 +81,8 @@ const NO_ROOM = "The request has no room for another message. If the person want
 const roomOf = (bytes: string): string => `The request has room for a message of at most ${bytes}.`;
 /** Follows the words of a payload refusal, and only for a new message. It never says that length was the reason. */
 const MAYBE_TOO_LONG = "Length is one possible reason. Together with the whole request, the new message must fit into 16384 " +
-  "UTF-8 bytes. The separator takes 13 of them. Read the status and follow its nextStep. Only if the message was too " +
+  "UTF-8 bytes. The separator takes 13 of them. Read the status and follow its nextStep. Never guess that length was the " +
+  "reason. If nextStep says nothing about room, tell the person that the reason is unknown. Only if the message was too " +
   "long and nextStep still offers this call, ask the person to approve the exact shorter wording. Use a new key only " +
   "after they approve it. Never shorten or resend the message on your own.";
 /** Comes before that when the call named a ticket. */
@@ -1252,7 +1254,7 @@ test("a queued message is held after anything but a clean end, and only a discar
     expect(found.queued).toEqual({ id: expect.any(String), held: true });
     expect(found.nextStep).toStartWith(said);
     expect(found.nextStep).toEndWith(HELD);
-    // Only after a stop is the person told how to keep the words, and that comes before the discard.
+    // HELD names Copy in every phase. Only after a stop is a draft offered as well, and that comes before the discard.
     expect(found.nextStep.includes(`${KEEP_WORDS} ${HELD}`)).toBe(phase === "stopped");
     expect(found.nextStep.includes("Use in draft")).toBe(phase === "stopped");
     // Nothing sounds ready for a branch, and no other call is suggested, because the host would refuse it.
@@ -1463,7 +1465,8 @@ test("the next step offers the queue only where the host takes a message and onl
   for (const may of [["followup", "revise"], []] satisfies Array<Grant["may"]>) {
     expect(await nextStep(may, heldAfterStop)).toBe(
       `The task was stopped. ${KEEP_WORDS} The queued message is held. It never starts by itself, and nothing else can be ` +
-      "added while it is there. Tell the person, who can discard it in Studio.",
+      "added while it is there. To keep its text, the person can choose Copy in Studio before it is removed. Tell the " +
+      "person, who can discard it in Studio.",
     );
   }
   // Without a message there is nothing to keep.
@@ -1795,6 +1798,53 @@ test("only the tools that send a new message explain how much the whole request 
   const alone = await described(["queue"]);
   expect(alone.get("task__queue")).toContain(rule);
   expect(alone.get("task__queue")).not.toContain(swap);
+
+  // Starting a task says where a continuation goes, and names only the tools that this access has.
+  const separate = "Use it only for separate work, never to continue a task or to get around a refusal.";
+  const reading = "To continue a task, read task__status and follow its nextStep.";
+  const later = "Use task__queue when the person wants to queue a message or says after that.";
+  const atOnce = "Use task__followup when a message has to count now.";
+  const noOther = "If the right tool is missing or has refused, tell the person. Never start another task instead or " +
+    "improvise, and never switch tools on your own. Use another tool only if the person explicitly agrees to exactly that " +
+    "action and the nextStep of a fresh task__status offers it.";
+  const routes: readonly (readonly [Grant["may"], readonly string[]])[] = [
+    [["start"], []],
+    [["start", "queue"], [later]],
+    [["start", "followup"], [atOnce]],
+    [PERMISSIONS, [later, atOnce]],
+  ];
+  for (const [may, named] of routes) {
+    const tools = await described(may);
+    const start = tools.get("task__start") ?? "";
+    expect(start).toStartWith(
+      [
+        "Starts a task from the complete description in text.", separate, reading, ...named, noOther,
+        "Choose a new key for each new action.",
+      ].join(" "),
+    );
+    expect(start.match(/task__\w+/g)?.filter((name) => !tools.has(name))).toEqual([]);
+  }
+  const without = await described(["queue", "followup"]);
+  expect(without.has("task__start")).toBe(false);
+  expect([...without.values()].join(" ")).not.toContain(separate);
+});
+
+test("discarding a queued message needs consent to exactly that, with or without the right to replace it", async () => {
+  const app = await open();
+  const cases: readonly (readonly [Grant["may"], boolean])[] = [[PERMISSIONS, true], [["unqueue"], false]];
+  for (const [may, replaces] of cases) {
+    const reply = await (await attach(app, { may })).send({ jsonrpc: "2.0", id: 8, method: "tools/list" });
+    const tools = new Map<string, string>(reply?.result.tools.map(
+      ({ description, name }: { description: string; name: string }) => [name, description],
+    ));
+    expect(tools.get("task__queue")?.includes("ticket is only for replacing the queued message") ?? false).toBe(replaces);
+    expect(tools.get("task__unqueue")).toContain(
+      "Call it only when the person explicitly agrees to discard this exact queued message. Wanting something else first " +
+      "does not give that consent. Only that one message can be discarded.",
+    );
+    // The looser rule is gone, so a wish to do something else first never reads as a reason to discard.
+    expect(tools.get("task__unqueue")).not.toContain("or wants something else first");
+  }
 });
 
 test("a finished change says what really holds it back, and a wait goes on only while Studio does", async () => {
