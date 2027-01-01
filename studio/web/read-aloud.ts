@@ -61,8 +61,9 @@ export function spokenStatus(status: Status): string {
         return phase + (queue === "held" ? " A follow-up is on hold and needs your attention." :
           " A follow-up is queued.");
       }
+      // This page cannot know about tests that a person ran in the Mac app, so it speaks for the host alone.
       const coverage = status.blocked === null && status.passedMarkersOnly === true ?
-        " No new merge markers. No project tests ran." : "";
+        " No new merge markers. The host ran no tests." : "";
       switch (status.phase) {
         case "starting": return "This task is starting.";
         case "working": return "This task is in progress.";

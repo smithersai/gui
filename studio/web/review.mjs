@@ -1,4 +1,4 @@
-import { indexDiff, diffPage, redundantHeader, requestSize, compactReferences, splitNames, visibleSource, sourceParts } from "./diff.mjs"
+import { branchStart, indexDiff, diffPage, redundantHeader, requestSize, compactReferences, splitNames, visibleSource, sourceParts } from "./diff.mjs"
 import problems from "./problems.json" with { type: "json" }
 
 export const turnSeparator = "\n\nFollow-up:\n"
@@ -235,7 +235,8 @@ function reviewResult(task) {
   if (consistent && checks === 1) parts[0] += " with limited coverage"
   else if (consistent) parts.push(`${consistent} with limited coverage`)
   if (reviews) parts.push(reviews === 1 ? "Review passed" : counted(reviews, "review") + " passed")
-  else if (markers && !consistent) parts.push("No project tests run")
+  // Tests that a person ran in the Mac app are not in this row, so this speaks for the host alone.
+  else if (markers && !consistent) parts.push("Host ran no tests")
   return { tone: consistent ? "limited" : checks ? "passed" : "unchecked", text: parts.join(" · ") }
 }
 
@@ -256,13 +257,64 @@ function evidenceText(task) {
   const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
   const marker = e.checks === 1 && task.proofs.find(p => p.kind === "check" && p.id === "merge-markers")
   return [
-    marker ? `Merge marker check only · ${verdictOf(marker)} · No project tests run` :
+    marker ? `Merge marker check only · ${verdictOf(marker)} · Host ran no tests` :
     e.checks ? `${e.passed + (e.consistent || 0)} of ${counted(e.checks, "required check")} passed` : "Unchecked · No required checks",
     e.consistent ? (marker ? limited : `${e.consistent} with limited coverage. ${limited}`) : "",
     requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
       "No independent review required",
     e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
   ].filter(Boolean).join(" · ")
+}
+
+// Context that a person attached beside a message. The models read it, so the
+// request and its approval both name it. The text is read only when it is opened.
+const attachedTitles = {
+  editable: "Editable", reference: "Reference", signatures: "Signatures",
+  rule: "Rule", note: "Note", item: "Item", other: "Context"
+}
+
+function attachedSize(trays) {
+  const sum = key => trays.reduce((total, tray) => total + tray[key], 0)
+  const [files, blocks] = [sum("files"), sum("blocks")]
+  return [files && counted(files, "file"), blocks && counted(blocks, "text"),
+    `${Math.ceil(sum("bytes") / 1024)} KiB`].filter(Boolean).join(" · ")
+}
+
+export function attachedText(row) {
+  return row?.sent.length ? `The worker and every model review also read ${
+    counted(row.sent.length, "attachment")} · ${attachedSize(row.sent)}.` : ""
+}
+
+function attachedEntries(text) {
+  let entries
+  try { entries = JSON.parse(text).entries } catch { /* Shown as it is below. */ }
+  // Never hide a text that this page cannot take apart.
+  if (!Array.isArray(entries)) return [node("p", "literal", visibleSource(text))]
+  return entries.map(entry => node("div", "turn",
+    node("span", "meta", visibleSource(
+      `${attachedTitles[entry.role ?? entry.kind] ?? "Context"}: ${entry.path ?? entry.label}`)),
+    node("p", "literal", visibleSource(String(entry.text)))))
+}
+
+function attachment(port, when, tray) {
+  const more = tray.files + tray.blocks - tray.names.length
+  const names = tray.names.join(", ") + (more ? ` and ${more} more` : "")
+  const body = node("div", "turn-list")
+  const details = node("details", "turns attached",
+    node("summary", "", when, node("span", "meta", ` · ${attachedSize([tray])} · ${names}`)), body)
+  let unread = true
+  details.ontoggle = async () => {
+    if (!details.open || !unread) return
+    unread = false
+    body.replaceChildren(node("p", "meta", "Loading attached context…"))
+    try { body.replaceChildren(...attachedEntries(await port.blob(tray.digest))) }
+    catch {
+      unread = true
+      body.replaceChildren(node("p", "error",
+        "The attached context could not be read. Close this and open it again."))
+    }
+  }
+  return details
 }
 
 function time(at) {
@@ -748,7 +800,7 @@ function requestScroll(request, sheetId, signal) {
 
 // A confirmation owns its listeners and its activation history. A press is
 // dispatched synchronously from a trusted event while the exact row is current.
-function confirmation(root, task, repo, valid, press) {
+function confirmation(root, task, repo, attached, valid, press) {
   const lifetime = new AbortController()
   const { signal } = lifetime
   let timer
@@ -769,23 +821,38 @@ function confirmation(root, task, repo, valid, press) {
   approve.disabled = true
   const decision = task.decision
   const candidate = task.candidate
+  // A change of either row closes this dialog, so these words stay true to what the page knows.
+  const start = branchStart(task.plan.base, repo.base, task.problem)
+  const startTitle = node("strong", "", start.title)
+  startTitle.id = `${modal.heading.id}-start`
+  const source = node("div", start.moved ? "branch-start moved" : "branch-start", startTitle,
+    ...start.lines.map(line => node("p", start.moved ? "" : "meta", line)))
+  // No row says what was tested in the Mac app, so this page claims neither a pass nor that nothing ran.
+  // It stands beside the button, which also says it. crates/ui/src/proposal.rs has the same words.
+  const unseen = node("p", "grow", "This window does not know whether proposal tests ran on this change or passed.")
+  unseen.id = `${modal.heading.id}-tests`
+  dialog.setAttribute("aria-describedby", startTitle.id)
+  approve.setAttribute("aria-describedby", `${startTitle.id} ${unseen.id}`)
   const exact = node("details", "", node("summary", "", "Exact identifiers"), facts([
-    ["Exact ref", `refs/heads/${task.branch}`], ["Base", task.plan.base], ["Task", task.id],
+    ["Exact ref", `refs/heads/${task.branch}`], ["Exact base", task.plan.base], ["Task", task.id],
     ["Candidate", candidate.digest], ["Tree", candidate.tree], ["Diff", candidate.diff],
     ["Files", candidate.files], ["Decision", decision.id], ["Subject SHA-256", decision.subject]
   ]))
   body.append(
     node("p", "", "The new local branch will include all task changes shown in the diff. The current checkout stays untouched. Nothing is pushed."),
+    source,
     facts([
       ["Branch", task.branch], ["Repository", `${repo.name} · ${repo.where}`], ["Revision", `r${task.revision}`],
       ["Requested by", decision.by]
     ]),
     request,
+    ...(attached ? [node("p", "", attached)] : []),
     node("p", "", evidenceText(task)),
+    node("p", "meta", "Proposal test results stay on the host’s computer. If one of them holds this change, the host creates no branch. A created branch does not mean that tests passed."),
     exact,
     guard
   )
-  actions.append(button("Cancel", close), approve)
+  actions.append(unseen, button("Cancel", close), approve)
 
   const listen = (target, type, handler, capture = false) =>
     target.addEventListener(type, handler, { signal, capture })
@@ -1532,7 +1599,10 @@ export function createReview(article, port, actions) {
   const turns = node("details", "turns", earlier, previousTurns)
   turns.ontoggle = () => { if (!turns.open && prior.details.parentNode === turns) prior.close() }
   const latest = node("span", "meta", "Latest follow-up")
-  const requestBody = node("div", "stack request-body", latest, request, unfold, turns, prior.details)
+  const attachments = node("div", "stack")
+  attachments.hidden = true
+  let attachedRow = null
+  const requestBody = node("div", "stack request-body", latest, request, unfold, attachments, turns, prior.details)
   const personal = createMyView(article, port, actions, focusPanel, digest => diff?.recap(digest))
   const scope = node("section", "section annotated", stamp, requestBody, personal.entry)
   let shownText = ""
@@ -1714,7 +1784,7 @@ export function createReview(article, port, actions) {
     const valid = () => canCreate() && task?.id === original.id &&
       task.decision?.id === original.decision.id && task.decision.subject === original.decision.subject &&
       task.rev === original.rev && JSON.stringify(task) === exact && JSON.stringify(repo) === location
-    decision = confirmation(actions.root, original, repo, valid, actions.press)
+    decision = confirmation(actions.root, original, repo, attachedText(flags.trays), valid, actions.press)
   }
 
   function renderRequest() {
@@ -1747,6 +1817,16 @@ export function createReview(article, port, actions) {
       turns.append(prior.details)
     } else requestBody.append(prior.details)
     renderRequest()
+  }
+
+  function renderAttached() {
+    const row = flags.trays ?? null
+    if (row === attachedRow) return
+    attachedRow = row
+    const rows = (row?.sent ?? []).map(tray => attachment(port, `Attached · r${tray.revision}`, tray))
+    if (row?.queued) rows.push(attachment(port, "Attached to the queued follow-up", row.queued))
+    attachments.replaceChildren(...rows)
+    attachments.hidden = !rows.length
   }
 
   function renderNote() {
@@ -1950,6 +2030,7 @@ export function createReview(article, port, actions) {
     if (!task) return
     put(stamp, `r${task.revision}`)
     if (changed || turnsChanged || previous?.revision !== task.revision || previous?.text !== task.text) renderTurns()
+    renderAttached()
     put(phase, phaseName(task))
     put(assigned, `Assigned · ${task.plan.route.id}`)
     state.dataset.phase = task.phase

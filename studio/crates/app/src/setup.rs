@@ -1,15 +1,29 @@
 //! Sets Studio up for the first time, so nobody has to write `settings.json` by hand.
 //!
 //! [`inspect`] only looks. The page shows its whole [`Plan`], and [`create`] writes the settings after
-//! the person confirmed them. Both block while Git answers, so call them on another thread. Every
-//! error is text for the person.
+//! the person confirmed them. All of it blocks while a program answers, so call it on another thread.
+//! Every [`Problem`] is text for the person. See `protocol/FIRST-RUN.md` for the whole path.
 //!
-//! - No client is started, nothing uses the network and no account file is opened. The host checks
-//!   the login, the model and the effort by itself before any prompt.
+//! - Setup itself uses no network and opens no account file. The host checks the login, the model and
+//!   the effort by itself before any prompt.
+//! - Only a person who wants Astra has a client started. [`check_codex`] asks it for its version, and
+//!   [`create`] asks again before it writes. The program gets no account, settings or variables.
 //! - A repository that the host would refuse later is refused here, because setup happens only once.
+//! - One plan can hold several repositories. One that cannot be used refuses the whole plan, so none
+//!   goes missing in silence.
 //! - Claude Code keeps its default profile unless the person names another one. Setup never looks for
 //!   profiles, and it checks only the folder of a named one and not what the client keeps in it.
 //! - Settings that exist are never replaced.
+
+mod limits;
+mod problem;
+mod version;
+
+pub use problem::Problem;
+pub use version::CODEX_VERSION;
+
+use limits::{Findings, Limit};
+use version::Release;
 
 use std::env;
 use std::ffi::OsString;
@@ -32,10 +46,14 @@ const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 const MAX_LINKS: usize = 16;
 /// The host's limit for names, in bytes.
 const MAX_TEXT: usize = 200;
+/// The host's limit for an id, which has only letters of one byte.
+const MAX_ID: usize = 40;
+/// The host accepts as many repositories in its settings.
+pub const MAX_REPOSITORIES: usize = 32;
 
 /// The only folders that setup ever shares. They include the usual roots of a monorepo, which the
 /// `init` command of the host does not offer.
-const FOLDERS: [&str; 9] = [
+pub const FOLDERS: [&str; 9] = [
     "src/",
     "lib/",
     "app/",
@@ -125,24 +143,36 @@ const CODEX_SETTINGS: [&str; 6] = [
     "AGENTS.override.md",
 ];
 
-const GIT_NEEDED: &str = if cfg!(target_os = "macos") {
-    "Studio needs Git 2.32 or later. Run xcode-select --install, then choose the folder again."
-} else {
-    "Studio needs Git 2.32 or later at /usr/bin/git. Install it, then choose the folder again."
-};
+const GIT_NEEDED: &str = "Studio needs Git 2.32 or later at /usr/bin/git.";
 const NOT_A_CHECKOUT: &str = "That folder is not the main checkout of a Git repository.";
 const UNREADABLE: &str = "Git could not read this repository.";
+const NO_COMMIT: &str = "This repository has no commit yet.";
+const NO_FOLDERS: &str =
+    "The last commit of this repository has none of the folders that setup can share.";
+const OTHER_AUTHOR: &str = "Your commits in this repository carry another Git author.";
+const CHANGED: &str =
+    "A repository, your Git name or a client changed after you reviewed them. Nothing was saved.";
 const ALREADY: &str = "Studio is already set up. Nothing was changed.";
 const NOT_PRIVATE: &str = "The Studio folder must be a private directory that belongs to you.";
 
-/// What setup found and would allow. Show all of it before the person confirms.
-#[derive(Clone, Debug)]
-pub struct Plan {
+/// One repository of a [`Plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
     /// Canonical path of the main checkout.
-    pub repository: PathBuf,
+    pub path: PathBuf,
+    /// The names of the repository in Studio and in the settings. No other one in the plan has them.
+    pub name: String,
+    pub id: String,
     /// Models may read and change source files in these folders only. There is always at least one.
     pub folders: Vec<String>,
-    /// The commits carry this name and address.
+}
+
+/// What setup found and would allow. Show all of it before the person confirms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// In the order in which the person chose them. There is always at least one.
+    pub repositories: Vec<Repository>,
+    /// The commits in every repository carry this name and address.
     pub author_name: String,
     pub author_email: String,
     /// A native Claude Code. This may be a link, because its updates move the link.
@@ -169,15 +199,34 @@ pub struct Choices {
     pub confirmed: bool,
 }
 
-/// Reads the repository and finds the clients. It changes nothing.
-pub fn inspect(repository: &Path) -> Result<Plan, String> {
-    Computer::this()?.inspect(repository)
+/// Reads the repositories and finds the clients. It changes nothing and starts no client.
+///
+/// The first repository that cannot be used refuses all of them, and the problem names it.
+pub fn inspect(repositories: &[PathBuf]) -> Result<Plan, Problem> {
+    Computer::this()?.inspect(repositories)
+}
+
+/// Asks the Codex on this computer for its version and returns the program that gave the right answer.
+///
+/// It looks for the program again, because the person may have installed another one since the plan. Only
+/// a program that nobody else can change is started, with `--version` as its single argument.
+pub fn check_codex(plan: &Plan) -> Result<PathBuf, Problem> {
+    Computer::this()?.check_codex(plan)
+}
+
+/// A line for Terminal that makes an empty profile for Studio alone and signs in there. Only the person
+/// runs it, because it uses the network and their account. It stops when the folder exists.
+pub fn codex_profile_command(program: &Path) -> String {
+    format!(
+        "mkdir -m 700 ~/codex-studio && CODEX_HOME=~/codex-studio {} login",
+        limits::quoted(program)
+    )
 }
 
 /// Writes the settings in `home`, the private Studio folder, once and as a whole.
 ///
 /// It looks again first and refuses a plan that no longer describes this computer.
-pub fn create(home: &Path, plan: &Plan, choices: &Choices) -> Result<(), String> {
+pub fn create(home: &Path, plan: &Plan, choices: &Choices) -> Result<(), Problem> {
     Computer::this()?.create(home, plan, choices)
 }
 
@@ -188,10 +237,12 @@ struct Computer {
     /// Where clients are looked for, in order. `PATH` does not count, because anything can change it.
     programs: Vec<PathBuf>,
     user: u32,
+    /// Starts a Codex that passed every rule and reads its version.
+    ask: fn(&Path) -> Release,
 }
 
 impl Computer {
-    fn this() -> Result<Self, String> {
+    fn this() -> Result<Self, Problem> {
         let home = env::home_dir()
             .filter(|home| home.is_absolute())
             .and_then(|home| home.canonicalize().ok())
@@ -202,30 +253,97 @@ impl Computer {
             home,
             programs,
             user: own_user()?,
+            ask: version::ask,
         })
     }
 
-    fn inspect(&self, repository: &Path) -> Result<Plan, String> {
-        let repository = repository
-            .canonicalize()
-            .map_err(|_| "That folder does not exist or cannot be opened.")?;
-        self.require_main_checkout(&repository)?;
-        let folders = shared_folders(&repository)?;
-        let itself = fs::metadata(&repository).map_err(|_| UNREADABLE)?;
-        let claude = self.find("claude", &itself);
-        let codex = self.find("codex", &itself);
+    fn inspect(&self, chosen: &[PathBuf]) -> Result<Plan, Problem> {
+        if chosen.len() > MAX_REPOSITORIES {
+            return Err(format!("Studio can hold at most {MAX_REPOSITORIES} repositories.").into());
+        }
+        let mut repositories = Vec::new();
+        let mut author = None;
+        for path in chosen {
+            let own = self
+                .add(&mut repositories, author.as_ref(), path)
+                .map_err(|problem| problem.about(path))?;
+            author = Some(own);
+        }
+        let Some((author_name, author_email)) = author else {
+            return Err("Choose a repository first.".into());
+        };
+        let inside = folders_of(&repositories)?;
+        let claude = self.find("claude", &inside);
+        let codex = self.find("codex", &inside);
         Ok(Plan {
-            folders,
-            author_name: self.identity(&repository, "name", "Your Name")?,
-            author_email: self.identity(&repository, "email", "you@example.com")?,
+            repositories,
+            author_name,
+            author_email,
             claude: claude.map(|(path, _)| path),
             // The host starts exactly this file and refuses a link.
             codex: codex.map(|(_, file)| file),
-            repository,
         })
     }
 
-    fn create(&self, home: &Path, plan: &Plan, choices: &Choices) -> Result<(), String> {
+    /// Adds one repository to those that were already accepted and returns the Git author there.
+    fn add(
+        &self,
+        accepted: &mut Vec<Repository>,
+        author: Option<&(String, String)>,
+        chosen: &Path,
+    ) -> Result<(String, String), Problem> {
+        let path = chosen
+            .canonicalize()
+            .map_err(|_| "That folder does not exist or cannot be opened.")?;
+        // Two names can mean one folder, and the host accepts each repository once.
+        if accepted
+            .iter()
+            .any(|other| is_one_folder(&other.path, &path))
+        {
+            return Err("That repository is already in this setup.".into());
+        }
+        self.require_main_checkout(&path)?;
+        let folders = shared_folders(&path)?;
+        let own = (
+            self.identity(&path, "name", "Your Name")?,
+            self.identity(&path, "email", "you@example.com")?,
+        );
+        // The settings hold one author. Another one here would put the wrong name on commits.
+        if let Some(author) = author.filter(|author| **author != own) {
+            return Err(Problem::from(OTHER_AUTHOR)
+                .step(format!("This repository uses {} <{}>.", own.0, own.1))
+                .step(format!(
+                    "The repositories before it use {} <{}>, and Studio signs all commits with one author.",
+                    author.0, author.1
+                ))
+                .step("Continue without this repository, or set up only repositories that share an author."));
+        }
+        let (name, id) = name_and_id_among(&path, accepted);
+        accepted.push(Repository {
+            path,
+            name,
+            id,
+            folders,
+        });
+        Ok(own)
+    }
+
+    fn check_codex(&self, plan: &Plan) -> Result<PathBuf, Problem> {
+        let inside = folders_of(&plan.repositories)?;
+        let (_, program) = self.find("codex", &inside).ok_or_else(version::missing)?;
+        let before = stamp(&program);
+        let release = (self.ask)(&program);
+        if before.is_none() || stamp(&program) != before {
+            return Err("Codex changed while setup checked it. Check again.".into());
+        }
+        match release {
+            Release::Supported => Ok(program),
+            Release::Other(found) => Err(version::other(&found)),
+            Release::Unknown => Err(version::unknown(&program)),
+        }
+    }
+
+    fn create(&self, home: &Path, plan: &Plan, choices: &Choices) -> Result<(), Problem> {
         if !choices.confirmed {
             return Err("Confirm what you reviewed before Studio is set up.".into());
         }
@@ -238,15 +356,19 @@ impl Computer {
         }
         let file = home.join("settings.json");
         if file.symlink_metadata().is_ok() {
-            return Err(ALREADY.into());
+            return Err(already());
         }
-        if !is_same(plan, &self.inspect(&plan.repository)?) {
+        let paths: Vec<_> = plan
+            .repositories
+            .iter()
+            .map(|one| one.path.clone())
+            .collect();
+        if *plan != self.inspect(&paths)? {
             return Err(
-                "The repository, your Git name or a client changed after you reviewed them. Choose the folder again."
-                    .into(),
+                Problem::from(CHANGED).step("Check again, then review what is different now.")
             );
         }
-        let place = private_place(home, &plan.repository)?;
+        let place = private_place(home, &plan.repositories)?;
         let mut models = Vec::new();
         if let Some(login) = &choices.claude_login {
             let profile = self.claude_profile(plan, choices, &place)?;
@@ -261,19 +383,26 @@ impl Computer {
         self.write(home, &file, &format!("{settings:#}\n"))
     }
 
-    fn require_main_checkout(&self, path: &Path) -> Result<(), String> {
+    fn require_main_checkout(&self, path: &Path) -> Result<(), Problem> {
         if !is_printable(path) {
             return Err("The path of that folder has characters that Studio cannot use.".into());
         }
+        let no_checkout = || {
+            Problem::from(NOT_A_CHECKOUT).step(
+                "Choose the top folder of the project, which holds the .git folder, and not a folder inside it.",
+            )
+        };
         let git = path.join(".git");
-        let info = fs::symlink_metadata(&git).map_err(|_| NOT_A_CHECKOUT)?;
+        let info = fs::symlink_metadata(&git).map_err(|_| no_checkout())?;
         if info.is_file() || (info.is_dir() && is_present(&git.join("commondir"))) {
-            return Err(
-                "That folder is a linked worktree or submodule. Choose the main checkout.".into(),
-            );
+            return Err(Problem::from(
+                "That folder is a linked worktree or submodule. Choose the main checkout.",
+            )
+            .step("For a linked worktree, the command below lists the main checkout first. For a submodule, clone its project on its own and choose that clone.")
+            .run(format!("git -C {} worktree list", limits::quoted(path))));
         }
         if !info.is_dir() {
-            return Err(NOT_A_CHECKOUT.into());
+            return Err(no_checkout());
         }
         if fs::metadata(path).map_err(|_| UNREADABLE)?.uid() != self.user {
             return Err("That folder belongs to another user of this computer.".into());
@@ -282,13 +411,16 @@ impl Computer {
             .iter()
             .any(|name| git.join(name).is_symlink())
         {
-            return Err(unsupported("links inside its .git folder"));
+            // Git would follow the link, so nothing else is read here.
+            let mut found = Findings::default();
+            found.add(Limit::InnerLinks);
+            return Err(found.problem(path).unwrap_or_else(|| UNREADABLE.into()));
         }
         Ok(())
     }
 
     /// The name or the email that this person's commits carry in this repository.
-    fn identity(&self, repository: &Path, what: &str, example: &str) -> Result<String, String> {
+    fn identity(&self, repository: &Path, what: &str, example: &str) -> Result<String, Problem> {
         let key = format!("user.{what}");
         let words = ["config", "--null", "--get", &key];
         git(repository, Some(&self.home), &words, Vec::new())?
@@ -296,17 +428,19 @@ impl Computer {
             .map(|text| trimmed(text.trim_end_matches('\0')).to_owned())
             .filter(|text| is_plain(text) && !text.contains(['<', '>']))
             .ok_or_else(|| {
-                format!(
-                    "Git has no usable {what} for your commits. Run git config --global {key} \"{example}\", then choose the folder again."
-                )
+                Problem::from(format!("Git has no usable {what} for your commits."))
+                    .step(format!(
+                        "Run the command below in Terminal with your own {what} instead of {example}. Then check again."
+                    ))
+                    .run(format!("git config --global {key} \"{example}\""))
             })
     }
 
     /// The first program of this name that is safe to start, with the file that its path leads to.
-    fn find(&self, name: &str, repository: &Metadata) -> Option<(PathBuf, PathBuf)> {
+    fn find(&self, name: &str, repositories: &[Metadata]) -> Option<(PathBuf, PathBuf)> {
         self.programs.iter().find_map(|folder| {
             let path = folder.join(name);
-            let file = self.follow(&path, repository)?;
+            let file = self.follow(&path, repositories)?;
             let info = fs::symlink_metadata(&file).ok()?;
             let closed = info.mode() & 0o022 == 0 && info.mode() & 0o111 != 0;
             let usable = info.is_file() && closed && is_native(&file);
@@ -316,9 +450,9 @@ impl Computer {
 
     /// Walks to the file that a path leads to, one step at a time.
     ///
-    /// Any step inside the repository ends the walk. An edit there, even to a link in the middle,
-    /// could otherwise choose the program that Studio starts.
-    fn follow(&self, path: &Path, repository: &Metadata) -> Option<PathBuf> {
+    /// Any step inside one of the repositories ends the walk. An edit there, even to a link in the
+    /// middle, could otherwise choose the program that Studio starts.
+    fn follow(&self, path: &Path, repositories: &[Metadata]) -> Option<PathBuf> {
         let mut left = steps(path);
         let mut at = PathBuf::from("/");
         let mut links = 0;
@@ -330,7 +464,9 @@ impl Computer {
             let next = at.join(step);
             let info = fs::symlink_metadata(&next).ok()?;
             // Names can differ in case and still mean one folder, so the folder itself is compared.
-            let inside = (info.dev(), info.ino()) == (repository.dev(), repository.ino());
+            let inside = repositories
+                .iter()
+                .any(|one| (info.dev(), info.ino()) == (one.dev(), one.ino()));
             if inside || !self.is_guarded(&info) {
                 return None;
             }
@@ -373,7 +509,7 @@ impl Computer {
         plan: &Plan,
         choices: &Choices,
         studio: &Path,
-    ) -> Result<Option<PathBuf>, String> {
+    ) -> Result<Option<PathBuf>, Problem> {
         let Some(named) = choices.claude_profile.as_deref() else {
             return Ok(None);
         };
@@ -412,7 +548,8 @@ impl Computer {
             );
         }
         let codex = choices.codex_profile.as_deref().and_then(resolved);
-        let mut others = vec![plan.repository.as_path(), studio];
+        let mut others = vec![studio];
+        others.extend(plan.repositories.iter().map(|one| one.path.as_path()));
         others.extend(codex.as_deref());
         if others.iter().any(|other| is_nested(&profile, other)) {
             return Err(
@@ -434,9 +571,9 @@ impl Computer {
         profile: &Path,
         studio: &Path,
         role: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Problem> {
         let program = plan.codex.as_deref().and_then(Path::to_str);
-        let program = program.ok_or("No native Codex program was found on this computer.")?;
+        let program = program.ok_or_else(version::missing)?;
         let profile = profile
             .is_absolute()
             .then(|| profile.canonicalize().ok())
@@ -449,7 +586,8 @@ impl Computer {
                     .into(),
             );
         }
-        if overlap(&profile, &plan.repository) || overlap(&profile, studio) {
+        let mut others = plan.repositories.iter().map(|one| one.path.as_path());
+        if overlap(&profile, studio) || others.any(|other| overlap(&profile, other)) {
             return Err(
                 "Keep the Codex profile outside the repository and the Studio folder.".into(),
             );
@@ -460,7 +598,14 @@ impl Computer {
         {
             return Err(format!(
                 "That Codex profile has its own {name}, which can change what Codex does. Choose a profile that only Studio uses."
-            ));
+            )
+            .into());
+        }
+        // The program could have changed since the person saw its version, so it is asked once more.
+        if Some(self.check_codex(plan)?) != plan.codex {
+            return Err(
+                Problem::from(CHANGED).step("Check again, then review what is different now.")
+            );
         }
         Ok(json!({
             "id": "astra", "name": "Codex Astra", "role": role, "family": "astra",
@@ -472,7 +617,7 @@ impl Computer {
         }))
     }
 
-    fn write(&self, home: &Path, file: &Path, text: &str) -> Result<(), String> {
+    fn write(&self, home: &Path, file: &Path, text: &str) -> Result<(), Problem> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         DirBuilder::new()
             .recursive(true)
@@ -488,7 +633,7 @@ impl Computer {
         let published = publish(&partial, file, text);
         let _ = fs::remove_file(&partial);
         if !published.map_err(save_problem)? {
-            return Err(ALREADY.into());
+            return Err(already());
         }
         // The settings count from here on. A failure would only mean that a power cut can undo them.
         let _ = File::open(home).and_then(|folder| folder.sync_all());
@@ -521,14 +666,27 @@ fn save_problem(error: io::Error) -> String {
     }
 }
 
+/// The settings that exist were not part of this review, so setup does not simply continue with them.
+fn already() -> Problem {
+    Problem::from(ALREADY)
+        .step("Quit Studio and open it again to work with the settings that exist.")
+}
+
 fn settings(plan: &Plan, models: Vec<Value>) -> Value {
-    let (name, id) = name_and_id(&plan.repository);
+    let repositories: Vec<_> = plan
+        .repositories
+        .iter()
+        .map(|one| {
+            json!({
+                "id": one.id, "name": one.name, "path": one.path.to_string_lossy(),
+                "folders": one.folders
+            })
+        })
+        .collect();
     json!({
         "version": 1,
         "author": { "name": plan.author_name, "email": plan.author_email },
-        "repositories": [{
-            "id": id, "name": name, "path": plan.repository.to_string_lossy(), "folders": plan.folders
-        }],
+        "repositories": repositories,
         "models": models,
         "checks": ["merge-markers"],
         "reviewer": null,
@@ -536,7 +694,7 @@ fn settings(plan: &Plan, models: Vec<Value>) -> Value {
     })
 }
 
-fn claude(plan: &Plan, login: &str, profile: Option<&Path>) -> Result<Value, String> {
+fn claude(plan: &Plan, login: &str, profile: Option<&Path>) -> Result<Value, Problem> {
     let program = plan.claude.as_deref().and_then(Path::to_str);
     let program = program.ok_or("No native Claude Code program was found on this computer.")?;
     let login = trimmed(login);
@@ -557,13 +715,13 @@ fn claude(plan: &Plan, login: &str, profile: Option<&Path>) -> Result<Value, Str
 }
 
 /// Where the private folder is or will be. The host never works inside or around a repository.
-fn private_place(home: &Path, repository: &Path) -> Result<PathBuf, String> {
+fn private_place(home: &Path, repositories: &[Repository]) -> Result<PathBuf, Problem> {
     let place = resolved(home).ok_or("The Studio folder needs a complete path.")?;
-    if overlap(&place, repository) {
-        return Err(
-            "The Studio folder and this repository cannot be inside each other. Choose another repository."
-                .into(),
-        );
+    if let Some(one) = repositories.iter().find(|one| overlap(&place, &one.path)) {
+        return Err(Problem::from(
+            "The Studio folder and this repository cannot be inside each other. Choose another repository.",
+        )
+        .about(&one.path));
     }
     if place
         .ancestors()
@@ -578,37 +736,49 @@ fn private_place(home: &Path, repository: &Path) -> Result<PathBuf, String> {
 }
 
 /// Refuses what the host cannot handle and returns the known folders that hold committed files.
-fn shared_folders(repository: &Path) -> Result<Vec<String>, String> {
+///
+/// It looks for every limit before it answers, so that the person learns all of them at once. Git only
+/// reads settings and objects that are already here, whatever the limit is.
+fn shared_folders(repository: &Path) -> Result<Vec<String>, Problem> {
     let ask = |words: &[&str], input| git(repository, None, words, input);
     if ask(&["version"], Vec::new())?.is_none_or(|out| !is_supported(&out)) {
-        return Err(GIT_NEEDED.into());
+        return Err(git_needed());
     }
     let config = ask(&["config", "--null", "--list"], Vec::new())?.ok_or(UNREADABLE)?;
-    let config = String::from_utf8_lossy(&config);
-    if let Some(feature) = config.split('\0').find_map(refused_setting) {
-        return Err(unsupported(feature));
-    }
+    let mut found = Findings::default();
+    found.settings(&String::from_utf8_lossy(&config));
+    // A limit can also be the reason that the rest is unreadable, and then only the limit helps.
+    let stopped = |found: Findings, otherwise: Problem| {
+        let limit = found.problem(repository);
+        limit.unwrap_or(otherwise)
+    };
+
     let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
     if ask(&head, Vec::new())?.is_none() {
-        return Err(
-            "This repository has no commit yet. Make the first one, then choose the folder again."
-                .into(),
-        );
+        let none = Problem::from(NO_COMMIT).step("Make the first commit, then check again.");
+        return Err(stopped(found, none));
     }
 
     let tree = ["ls-tree", "-r", "-z", "--full-tree", "HEAD"];
-    let tree = ask(&tree, Vec::new())?.ok_or(UNREADABLE)?;
+    let Some(tree) = ask(&tree, Vec::new())? else {
+        return Err(stopped(found, UNREADABLE.into()));
+    };
     let mut paths = Vec::new();
     for entry in tree.split(|byte| *byte == 0) {
         let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
         let path = &entry[tab + 1..];
-        if entry.starts_with(b"160000") || path == b".gitmodules" {
-            return Err(unsupported("submodules"));
+        if entry.starts_with(b"160000") {
+            found.submodule(path);
+            continue;
         }
         if entry.starts_with(b"120000") {
-            return Err(unsupported("symbolic links"));
+            found.link(path);
+            continue;
+        }
+        if path == b".gitmodules" {
+            found.add(Limit::Submodules);
         }
         paths.extend_from_slice(path);
         paths.push(0);
@@ -633,8 +803,10 @@ fn shared_folders(repository: &Path) -> Result<Vec<String>, String> {
         "ident",
         "working-tree-encoding",
     ];
-    let found = ask(&attributes, paths)?.ok_or(UNREADABLE)?;
-    let fields: Vec<&[u8]> = found.split(|byte| *byte == 0).collect();
+    let Some(answers) = ask(&attributes, paths)? else {
+        return Err(stopped(found, UNREADABLE.into()));
+    };
+    let fields: Vec<&[u8]> = answers.split(|byte| *byte == 0).collect();
     // Git answers with the path, the attribute and its value for each question. Every one of them ends
     // with a zero byte, so only the empty text after the last one is left over.
     let (answers, _) = fields.as_chunks::<3>();
@@ -642,41 +814,31 @@ fn shared_folders(repository: &Path) -> Result<Vec<String>, String> {
         .iter()
         .any(|[_, _, value]| *value != b"unspecified" && *value != b"unset")
     {
-        return Err(unsupported("content filters such as Git LFS"));
+        found.add(Limit::Filters);
+    }
+    if let Some(problem) = found.problem(repository) {
+        return Err(problem);
     }
     if folders.is_empty() {
-        return Err(
-            "Studio shares only the folders src, lib, app, apps, packages, crates, test, tests and docs, and the last commit of this repository has none of them. Choose another repository."
-                .into(),
-        );
+        return Err(Problem::from(NO_FOLDERS)
+            .step(format!(
+                "Setup shares only these folders at the top of a repository: {}",
+                FOLDERS.join(" ")
+            ))
+            .step("It never shares a whole repository by itself. Choose another repository for now. Other folders need a settings file that you write by hand, as the first-run guide describes."));
     }
     Ok(folders)
 }
 
-/// The feature behind one `key\nvalue` line of the repository's settings, when the host refuses it.
-fn refused_setting(entry: &str) -> Option<&'static str> {
-    let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-    let off = value == "false";
-    match key {
-        "core.worktree" => Some("a separate work folder"),
-        "extensions.partialclone" => Some("a partial clone"),
-        "core.bare" if !off => Some("the bare setting"),
-        "core.sparsecheckout" | "index.sparse" if !off => Some("a sparse checkout"),
-        "extensions.worktreeconfig" if !off => Some("separate settings for each worktree"),
-        _ if key.starts_with("filter.") => Some("content filters such as Git LFS"),
-        _ if key.starts_with("remote.")
-            && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")) =>
-        {
-            Some("a partial clone")
-        }
-        _ => None,
+fn git_needed() -> Problem {
+    let problem = Problem::from(GIT_NEEDED);
+    if cfg!(target_os = "macos") {
+        problem
+            .step("Install or update Apple's Command Line Tools with the command below. Then check again.")
+            .run("xcode-select --install")
+    } else {
+        problem.step("Install it with the package manager of your system. Then check again.")
     }
-}
-
-fn unsupported(feature: &str) -> String {
-    format!(
-        "This repository uses {feature}, which Studio cannot handle safely yet. Choose another one."
-    )
 }
 
 fn is_supported(version: &[u8]) -> bool {
@@ -695,7 +857,7 @@ fn git(
     person: Option<&Path>,
     words: &[&str],
     input: Vec<u8>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, Problem> {
     let mut command = Command::new(GIT);
     command.env_clear().envs(ENVIRONMENT).args(CAREFUL);
     match person {
@@ -710,8 +872,8 @@ fn git(
         Ok((Some(0), out)) => Ok(Some(out)),
         Ok(_) => Ok(None),
         Err(error) => Err(match error.kind() {
-            io::ErrorKind::NotFound => GIT_NEEDED.into(),
-            io::ErrorKind::TimedOut => "Git did not answer in time. Try again.".into(),
+            io::ErrorKind::NotFound => git_needed(),
+            io::ErrorKind::TimedOut => "Git did not answer in time. Check again.".into(),
             _ => UNREADABLE.into(),
         }),
     }
@@ -760,13 +922,57 @@ fn own_user() -> Result<u32, String> {
     .ok_or_else(|| "This computer did not tell which user runs Studio.".into())
 }
 
-fn is_same(one: &Plan, other: &Plan) -> bool {
-    one.repository == other.repository
-        && one.folders == other.folders
-        && one.author_name == other.author_name
-        && one.author_email == other.author_email
-        && one.claude == other.claude
-        && one.codex == other.codex
+/// The folders themselves, because two paths can lead to one of them.
+fn folders_of(repositories: &[Repository]) -> Result<Vec<Metadata>, Problem> {
+    let info = |one: &Repository| {
+        fs::metadata(&one.path).map_err(|_| Problem::from(UNREADABLE).about(&one.path))
+    };
+    repositories.iter().map(info).collect()
+}
+
+/// Tells one state of a file from any later one, as the host does for a client that it checked.
+fn stamp(file: &Path) -> Option<[i128; 7]> {
+    let info = fs::symlink_metadata(file).ok()?;
+    Some([
+        info.dev().into(),
+        info.ino().into(),
+        info.size().into(),
+        info.mtime().into(),
+        info.mtime_nsec().into(),
+        info.ctime().into(),
+        info.ctime_nsec().into(),
+    ])
+}
+
+/// Like [`name_and_id`], with an ending when another repository already has one of them.
+///
+/// The name gets the folder around the repository, so that a person can still tell them apart.
+fn name_and_id_among(repository: &Path, others: &[Repository]) -> (String, String) {
+    let (name, id) = name_and_id(repository);
+    let parent = repository.parent().map(|parent| name_and_id(parent).0);
+    let parent = parent.unwrap_or_default();
+    let parent = trimmed(&parent[..parent.floor_char_boundary(60)]);
+    let names = [
+        name.clone(),
+        ended(&name, &format!(" ({parent})"), MAX_TEXT),
+    ];
+    let ids = [id.clone()];
+    let numbers = || 2..=MAX_REPOSITORIES + 1;
+    let free_name = names
+        .into_iter()
+        .chain(numbers().map(|number| ended(&name, &format!(" ({number})"), MAX_TEXT)))
+        .find(|name| others.iter().all(|other| other.name != *name));
+    let free_id = ids
+        .into_iter()
+        .chain(numbers().map(|number| ended(&id, &format!("-{number}"), MAX_ID)))
+        .find(|id| others.iter().all(|other| other.id != *id));
+    (free_name.unwrap_or(name), free_id.unwrap_or(id))
+}
+
+/// Shortens the text so that the ending still fits.
+fn ended(text: &str, end: &str, most: usize) -> String {
+    let text = &text[..text.floor_char_boundary(most - end.len())];
+    format!("{}{end}", trimmed(text))
 }
 
 /// The name of the folder and an id made from it, both in the form that the host accepts.
@@ -782,7 +988,7 @@ fn name_and_id(repository: &Path) -> (String, String) {
             id.push('-');
         }
     }
-    id.truncate(40);
+    id.truncate(MAX_ID);
     let id = id.trim_end_matches('-');
     let id = if id.is_empty() { "repository" } else { id };
     let name = if name.is_empty() { "Repository" } else { name };
@@ -801,6 +1007,11 @@ fn resolved(path: &Path) -> Option<PathBuf> {
         let rest = path.strip_prefix(known).ok()?;
         Some(known.canonicalize().ok()?.join(rest))
     })
+}
+
+fn is_one_folder(one: &Path, other: &Path) -> bool {
+    let id = |path: &Path| fs::metadata(path).ok().map(|info| (info.dev(), info.ino()));
+    one == other || id(one).is_some_and(|one| id(other) == Some(one))
 }
 
 fn overlap(one: &Path, other: &Path) -> bool {

@@ -6,15 +6,19 @@
 //! own pin, and every answer is checked against what was asked. Keys never reach a text field:
 //! single keys work only while the panel list or the review has focus, and Esc cancels a
 //! sequence without running anything.
+//!
+//! The panel never covers part of the work. See [`place`] for where it goes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{App, Entity, FocusHandle, Focusable, KeyDownEvent, Keystroke, Window, prelude::*};
+use gpui::{
+    App, Entity, FocusHandle, Focusable, KeyDownEvent, Keystroke, ScrollHandle, Window, prelude::*,
+};
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode, Selection};
-use studio_model::{Found, Lookup, MAX_TEXT_BYTES};
+use studio_model::{Found, Lookup, MAX_TEXT_BYTES, TrayContents};
 use web_time::Instant;
 
 use super::Verb;
@@ -29,10 +33,14 @@ use super::reach::{self, Chords, Fetch, Follow, Labels, Press, Reach};
 use super::recipes::{self, Catalog, Form};
 use super::rules::{Resolution, RuleSet};
 use super::tray::{self, Fit, FitPlan, Role};
-use crate::surface::layout::{Class, Node, Part, Rect, Tree};
+use crate::surface::layout::{self, Axis, Class, Env, Node, Part, Rect, Solved, Tree};
 use crate::surface::render::Frame;
 use crate::surface::slots::{Chord, SlotName};
 use crate::{Cx, Port, WorkingPage, controls};
+
+pub(crate) mod place;
+
+use place::Home;
 
 /// Why Send waits while the Tray holds something and the draft edits a task's full request. The
 /// submit path refuses with these same words.
@@ -72,6 +80,9 @@ fn refusal(verb: Verb) -> &'static str {
 /// How the person changes where a float sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placement {
+    /// Out of the page's side and over the page, at its usual size. Only the Working Set docks
+    /// beside the page, so only it needs this.
+    Float,
     /// To the next corner, clockwise from the bottom right.
     Corner,
     /// Between its usual size and as large as the body allows.
@@ -102,7 +113,7 @@ fn placed(rect: Rect, body: Rect, change: Placement, usual: Rect) -> Rect {
                 (left, top, room_w, room_h)
             }
         }
-        Placement::Reset => return usual,
+        Placement::Float | Placement::Reset => return usual,
     };
     let x = if left {
         body.x + m
@@ -177,6 +188,32 @@ impl Tab {
             Self::Compare => "Compare",
             Self::Aside => "Aside",
             Self::Layout => "Layout",
+        }
+    }
+
+    /// The stored name of a secondary view, one of [`desk::VIEWS`]. Lists and Tray are always in
+    /// reach, so they have none.
+    pub(crate) fn stored(self) -> Option<&'static str> {
+        match self {
+            Self::Lists | Self::Tray => None,
+            Self::Recipes => Some("recipes"),
+            Self::Capture => Some("capture"),
+            Self::Compare => Some("compare"),
+            Self::Aside => Some("aside"),
+            Self::Layout => Some("layout"),
+        }
+    }
+
+    /// What a view is for, beside its name under More.
+    pub(crate) fn purpose(self) -> &'static str {
+        match self {
+            Self::Lists => "What needs you",
+            Self::Tray => "What the next send adds",
+            Self::Recipes => "Fill the draft from a template",
+            Self::Capture => "Turn terminal lines into a list",
+            Self::Compare => "Find overlaps with another task",
+            Self::Aside => "Draft a side question as new work",
+            Self::Layout => "Arrange controls and floating parts",
         }
     }
 }
@@ -413,14 +450,37 @@ pub(crate) struct Working<T> {
     pub(crate) desk: Desk,
     /// Whether the desk's changes reached the disk. A failed save keeps them unsaved.
     pub(crate) saving: desk::Saving,
-    /// Held only to keep the next try of a failed save alive. Dropping it cancels the try.
-    _save_timer: Option<gpui::Task<()>>,
+    /// The next try of a failed save, with the round it was begun in. Dropping it cancels the
+    /// try. A wait from an earlier round never stands in the way of a newer one. See
+    /// [`desk::Saving::round`].
+    _save_timer: Option<(u64, gpui::Task<()>)>,
     restored: bool,
     /// When this window opened, on the executor's clock. Tests can drive that clock.
     base: Instant,
     pub(crate) panel: Option<Tab>,
+    /// The tab that was shown when the panel was last put away, for opening it again.
+    last: Option<Tab>,
+    /// More is open: the secondary views, which of them to keep, and where the panel goes.
+    pub(crate) views: bool,
+    /// The Lists tab shows its less common moves and the list's own settings.
+    pub(crate) options: bool,
+    /// The Tray tab shows the exact text that the next send adds.
+    pub(crate) sending: bool,
+    /// Scrolls the open tab. Another tab starts at its top.
+    pub(crate) scroll: ScrollHandle,
+    /// The sidebar stepped aside so the panel fits beside the page, and it returns with the
+    /// panel. It is asked once each time the panel opens, so ⌘B still has the last word.
+    lent: bool,
+    asked_sidebar: bool,
+    /// The hash of the Surface that the open panel was last given a place in.
+    seated_in: Option<String>,
     pub(crate) floating: Floating,
     pub(crate) focus: FocusHandle,
+    /// The changes or the file reader that had focus when the panel opened, with the task it was
+    /// for. Esc gives it back, so its arrow keys work again at once.
+    reader_focus: Option<(Key, FocusHandle)>,
+    /// The list of matching files in Add files. Space selects only there, never in the field.
+    pub(crate) picker_focus: FocusHandle,
     pub(crate) inputs: Vec<(Input, Entity<Composer>)>,
     pub(crate) editing: Option<Editing>,
     pub(crate) list: Option<String>,
@@ -580,6 +640,13 @@ impl<P: Port> WorkingPage<P> {
             .detach();
             inputs.push((which, field));
         }
+        // The page says when anything about it changed, and the panel then checks that it still
+        // has its place. A new window size changes that too.
+        let page = cx.entity();
+        cx.observe_in(&page, w, |p, _, w, cx| p.working_seat(w, cx))
+            .detach();
+        cx.observe_window_bounds(w, |p, w, cx| p.working_seat(w, cx))
+            .detach();
         Working {
             desk,
             saving: desk::Saving::default(),
@@ -587,8 +654,18 @@ impl<P: Port> WorkingPage<P> {
             restored,
             base: cx.background_executor().now(),
             panel: None,
+            last: None,
+            views: false,
+            options: false,
+            sending: false,
+            scroll: ScrollHandle::new(),
+            lent: false,
+            asked_sidebar: false,
+            seated_in: None,
             floating: Floating::default(),
             focus: cx.focus_handle().tab_stop(true),
+            reader_focus: None,
+            picker_focus: cx.focus_handle().tab_stop(true),
             inputs,
             editing: None,
             list: None,
@@ -667,6 +744,7 @@ impl<P: Port> WorkingPage<P> {
             &self.diff_focus,
             &self.speaker_focus,
             &self.working.focus,
+            &self.working.picker_focus,
         ]
         .iter()
         .any(|handle| **handle == focused)
@@ -912,16 +990,26 @@ impl<P: Port> WorkingPage<P> {
 
     /// After news from the port: a save that the disk refused is tried again a few times, each
     /// after twice the wait, and then waits for Retry. Nothing is tried while storage must stay
-    /// as it is, and one try at most is waiting at any time.
+    /// as it is, and one try at most is waiting at any time. A save that reached the disk or the
+    /// person's Retry starts the tries over, so a long wait from before never delays a new one.
     pub(crate) fn working_save_check(&mut self, cx: &mut Cx<P>) {
         let storage = self.port.borrow().working_set().storage;
-        let Some(wait) = self.working.saving.check(&storage) else {
+        let wait = self.working.saving.check(&storage);
+        let round = self.working.saving.round();
+        let Some(wait) = wait else {
+            // Nothing is lost or no try is left, so a wait still running is for nothing.
+            self.working._save_timer = None;
             return;
         };
-        if self.working._save_timer.is_some() {
+        if self
+            .working
+            ._save_timer
+            .as_ref()
+            .is_some_and(|(begun, _)| *begun == round)
+        {
             return;
         }
-        self.working._save_timer = Some(cx.spawn(async move |page, cx| {
+        let timer = cx.spawn(async move |page, cx| {
             cx.background_executor().timer(wait).await;
             let _ = page.update(cx, |p, cx| {
                 p.working._save_timer = None;
@@ -933,7 +1021,8 @@ impl<P: Port> WorkingPage<P> {
                 p.working_save_check(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.working._save_timer = Some((round, timer));
     }
 
     /// The person's Retry: hands the whole state to the port again now, and the tries of its
@@ -1296,15 +1385,25 @@ impl<P: Port> WorkingPage<P> {
         self.working_summon(Some(tab), w, cx);
     }
 
-    /// ⌥⌘F. The panel is one entity that only moves into the overlay layer, so whatever it
-    /// holds survives hiding, Surface switches and updates. An open panel comes to the front.
+    /// ⌥⌘F. The panel is one entity that only moves, so whatever it holds survives hiding,
+    /// Surface switches and updates. An open panel comes to the front, and one that was put away
+    /// opens on the tab it had.
     pub(crate) fn working_summon(&mut self, tab: Option<Tab>, w: &mut Window, cx: &mut Cx<P>) {
         let from = self.working_focus_origin(w, cx);
-        self.working.floating.summon(PANEL, Some(from));
-        let tab = tab.or(self.working.panel).unwrap_or(Tab::Lists);
+        let reads = self.diff_focus.is_focused(w) || self.files_focused(w, cx);
+        let reader = if reads { w.focused(cx) } else { None };
+        if self.working.floating.summon(PANEL, Some(from)) == Summoned::Opened {
+            self.working.reader_focus = reader.map(|focus| (self.key.clone(), focus));
+        }
+        let tab = tab
+            .or(self.working.panel)
+            .or(self.working.last)
+            .unwrap_or(Tab::Lists);
         if self.working.panel != Some(tab) {
             self.working_retarget(tab, w, cx);
+            self.working.scroll = ScrollHandle::new();
         }
+        self.working.views = false;
         self.working.panel = Some(tab);
         // Compare opened from its tab, a key or the palette is the open task's comparison, made
         // from the tasks' current changes.
@@ -1340,17 +1439,272 @@ impl<P: Port> WorkingPage<P> {
 
     /// Esc in the panel hides it and returns focus where it came from. A Go from the panel that
     /// is still checking its line is cancelled with it, so its late answer never moves the person
-    /// after they dismissed the panel.
+    /// after they dismissed the panel. An aside ends here, because Esc creates nothing. A note, a
+    /// rule or a recipe value being written waits for its tab.
     pub(crate) fn working_hide(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         self.working_supersede(|want| matches!(want, Want::Anchor { .. }));
-        let back = self.working.floating.hide(PANEL);
-        self.working.panel = None;
+        let reader = self.working.reader_focus.take();
+        let back = self.working_put_away();
+        self.working.last = self.working.last.filter(|tab| *tab != Tab::Aside);
         self.working.aside = None;
-        self.working.editing = None;
-        self.working.texts.clear();
+        if self.working.editing == Some(Editing::Aside) {
+            self.working.editing = None;
+        }
+        self.working
+            .texts
+            .retain(|(owner, _)| *owner != Editing::Aside);
         self.working.mention = None;
         self.working_refocus(back, w, cx);
+        if let Some((task, focus)) = reader
+            && task == self.key
+        {
+            w.focus(&focus, cx);
+            // A reader that closed in the meantime has no keys to give back.
+            let open = if self.files.is_some() {
+                self.files_focused(w, cx)
+            } else {
+                self.diff.is_some() && self.diff_focus.is_focused(w)
+            };
+            if !open {
+                w.focus(&self.root, cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// Takes the panel off the screen and keeps everything in it. Answers where focus came from.
+    fn working_put_away(&mut self) -> Option<String> {
+        self.working.reader_focus = None;
+        self.working.views = false;
+        if let Some(tab) = self.working.panel.take() {
+            self.working.last = Some(tab);
+        }
+        self.working.floating.hide(PANEL)
+    }
+
+    // Where the panel goes.
+
+    /// Where the person floated the panel in this width class. Safe layout ignores it.
+    fn working_placed(&self, frame: &Frame) -> Option<Rect> {
+        let mine = &self.working.desk.overlay;
+        let placed = !self.surfaces.safe
+            && mine
+                .floats
+                .get(PANEL)
+                .is_some_and(|f| f.get(frame.class).is_some());
+        placed.then(|| mine.float_rect(PANEL, frame.class, frame.body))
+    }
+
+    /// Where the panel goes in this frame, open or not.
+    pub(crate) fn working_home(&self, frame: &Frame) -> Home {
+        self.working_home_at(frame, frame.sidebar)
+    }
+
+    /// Where the panel goes with the sidebar shown or not. It docks only while the layout keeps
+    /// its leaves usable beside it.
+    fn working_home_at(&self, frame: &Frame, sidebar: bool) -> Home {
+        let body = if sidebar == frame.sidebar {
+            frame.body
+        } else {
+            self.working_solve(frame, sidebar, 0.).body
+        };
+        let home = place::home(self.working_placed(frame), body);
+        // A zoomed terminal is drawn without the layout, so no leaf can run out of room.
+        #[cfg(unix)]
+        if self.terminal.expanded() {
+            return home;
+        }
+        match home {
+            Home::Docked(width) if !self.working_fits(frame, sidebar, width) => Home::Whole,
+            _ => home,
+        }
+    }
+
+    /// The layout of this frame with the sidebar shown or not, and with `dock` points at the
+    /// right kept for the panel. The frame itself is always solved without the panel, so its
+    /// body is the room that the page and a docked panel share.
+    pub(crate) fn working_solve<'a>(
+        &self,
+        frame: &'a Frame,
+        sidebar: bool,
+        dock: f32,
+    ) -> Solved<'a> {
+        let (layout, class) = frame
+            .bundle
+            .manifest
+            .layouts
+            .pick(frame.class)
+            .expect("a parsed Surface has a layout");
+        let height = frame.body.bottom();
+        #[cfg(unix)]
+        let terminal = self.terminal.visible && self.terminal.available();
+        #[cfg(not(unix))]
+        let terminal = false;
+        // An open terminal is the one `auto` leaf with a height of its own, as when it is drawn.
+        let natural = |node: &Node, axis: Axis| -> f32 {
+            match &node.tree {
+                Tree::Part {
+                    part: Part::Terminal,
+                    props,
+                } if axis == Axis::Column && terminal => {
+                    let share = props.get("height").and_then(serde_json::Value::as_f64);
+                    height * share.unwrap_or(38.) as f32 / 100.
+                }
+                _ => 0.,
+            }
+        };
+        let env = Env {
+            width: frame.body.right(),
+            height,
+            sidebar_hidden: !sidebar,
+            rail_entries: frame.rail,
+            header: frame.body.y,
+            banner: 0.,
+            task: frame.task,
+            route: self.surface_route(),
+            tabs: &self.surfaces.tabs,
+            natural: &natural,
+        };
+        let mut solved = layout::solve_beside(layout, class, &env, dock);
+        if !self.surfaces.safe {
+            self.working
+                .desk
+                .overlay
+                .apply(frame.bundle.id(), &mut solved);
+        }
+        solved
+    }
+
+    /// Whether the layout stays usable beside a panel `width` wide. A leaf that is short of room
+    /// without the panel too is the layout's own doing and never keeps the panel from docking.
+    fn working_fits(&self, frame: &Frame, sidebar: bool, width: f32) -> bool {
+        let beside = self.working_solve(frame, sidebar, width);
+        // Files and changes placed as leaves of their own choose their form by the room they have
+        // without the panel. The wide form needs as much room beside it as the page does.
+        let tight: Vec<&str> = beside
+            .leaves
+            .iter()
+            .filter(|leaf| {
+                matches!(
+                    leaf.node.tree,
+                    Tree::Part {
+                        part: Part::Editor | Part::ChangesReview,
+                        ..
+                    }
+                ) && leaf.rect.w < place::PAGE_MIN
+            })
+            .map(|leaf| leaf.node.id.as_str())
+            .collect();
+        if beside.overflow.is_empty() && tight.is_empty() {
+            return true;
+        }
+        let alone = self.working_solve(frame, sidebar, 0.);
+        beside.overflow.iter().all(|id| alone.overflow.contains(id))
+            && tight
+                .iter()
+                .all(|id| alone.rect_of(id).is_some_and(|rect| rect.w <= place::WIDE))
+    }
+
+    /// The room that the open panel takes from the page beside it, or none. The frame's body
+    /// still counts it, so whoever draws the page takes it off exactly once.
+    pub(crate) fn working_dock(&self, frame: &Frame) -> f32 {
+        if self.working.panel.is_none() {
+            return 0.;
+        }
+        match self.working_home(frame) {
+            Home::Docked(width) => width,
+            Home::Floating(_) | Home::Whole => 0.,
+        }
+    }
+
+    /// Whether the open panel stands in for what is below the title row, because both do not fit.
+    /// That is the page body, or the terminal that fills the window.
+    pub(crate) fn working_stands(&self, frame: &Frame) -> bool {
+        self.working.panel.is_some() && self.working_home(frame) == Home::Whole
+    }
+
+    /// Whether the open panel stands in for the page body. A zoomed terminal already took the
+    /// body's place, and the page draws the panel in the terminal's place then.
+    pub(crate) fn working_whole(&self, frame: &Frame) -> bool {
+        #[cfg(unix)]
+        if self.terminal.expanded() {
+            return false;
+        }
+        self.working_stands(frame)
+    }
+
+    /// Whether the panel docks only once the sidebar steps aside, in this window and layout.
+    fn working_needs_sidebar_room(&self, frame: &Frame) -> bool {
+        place::needs_sidebar_room(
+            self.working_home_at(frame, true),
+            self.working_home_at(frame, false),
+        )
+    }
+
+    /// Gives the open panel its place again once another Surface is in use. A frame chooses the
+    /// Surface as it starts, after the page said that something changed, so Reset, a preview or
+    /// another default changes the room beside the panel only then. Call after that choice. The
+    /// panel moves once the frame is drawn, because drawing changes nothing.
+    pub(crate) fn working_follow_surface(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let hash = &self.surfaces.bundle().hash;
+        if self.working.panel.is_some() && self.working.seated_in.as_ref() != Some(hash) {
+            self.working.seated_in = Some(hash.clone());
+            cx.defer_in(w, |p, w, cx| p.working_seat(w, cx));
+        }
+    }
+
+    /// Keeps the panel in its place after anything about the page or the window changed.
+    ///
+    /// The sidebar steps aside once while only that lets the panel and the page sit side by side,
+    /// and returns when the panel leaves or both fit. ⌘B brings it back at once, and then it
+    /// stays. A panel that stands in for the page leaves as soon as focus goes to something in
+    /// the page, such as the request, a file or another task, so nothing ever works out of sight.
+    /// The same holds for the zoomed terminal it stands in for.
+    fn working_seat(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.working.panel.is_none() {
+            self.working.asked_sidebar = false;
+            if std::mem::take(&mut self.working.lent) && self.rail_hidden {
+                self.rail_hidden = false;
+                cx.notify();
+            }
+            return;
+        }
+        if self.sheet.is_some() {
+            return;
+        }
+        let frame = self.working_frame(w);
+        if self.working.lent && !self.rail_hidden {
+            self.working.lent = false;
+        } else if self.working.lent {
+            if !self.working_needs_sidebar_room(&frame) {
+                self.working.lent = false;
+                self.working.asked_sidebar = false;
+                self.rail_hidden = false;
+                cx.notify();
+                return;
+            }
+        } else if frame.sidebar
+            && !self.working.asked_sidebar
+            && self.working_needs_sidebar_room(&frame)
+        {
+            self.working.asked_sidebar = true;
+            self.working.lent = true;
+            self.rail_hidden = true;
+            cx.notify();
+            return;
+        }
+        let page = self.editor.focused(w, cx)
+            || self.files_focused(w, cx)
+            || self.diff_focus.is_focused(w)
+            || self.heading.is_focused(w);
+        #[cfg(unix)]
+        let zoomed = self.terminal.expanded() && self.terminal_focused(w, cx);
+        #[cfg(not(unix))]
+        let zoomed = false;
+        if (page && self.working_whole(&frame)) || (zoomed && self.working_stands(&frame)) {
+            self.working_put_away();
+            cx.notify();
+        }
     }
 
     /// Gives the shared Text field to another owner. The words it held for the last owner are
@@ -1484,9 +1838,13 @@ impl<P: Port> WorkingPage<P> {
         out
     }
 
-    /// Whether a layout leaf floats now, so its place shows where it went instead of drawing it
-    /// twice. Safe layout keeps every part in its place.
+    /// Whether a layout leaf is not drawn in its place now: it floats, and its place shows where
+    /// it went instead of drawing it twice, or the panel stands in for the whole page. Safe
+    /// layout floats no part.
     pub(crate) fn working_lifted(&self, frame: &Frame, node: &Node) -> bool {
+        if self.working_whole(frame) {
+            return true;
+        }
         !self.surfaces.safe
             && frame.bundle.manifest.working.summonable.contains(&node.id)
             && leaf_key(node).is_some_and(|key| {
@@ -1827,6 +2185,11 @@ impl<P: Port> WorkingPage<P> {
     ) {
         // Only the newest Go moves the person. An earlier one still checking its line is spent.
         self.working_supersede(|want| matches!(want, Want::Anchor { .. }));
+        if self.working_whole(&self.working_frame(w)) {
+            // The item is in the page that the panel stands in for, so the page comes back.
+            self.working_put_away();
+            w.focus(&self.root, cx);
+        }
         let here = self.working_spot(cx);
         let task = stop.task.clone();
         if traverse {
@@ -2418,8 +2781,16 @@ impl<P: Port> WorkingPage<P> {
             self.working_dock_leaf(&key, w, cx);
             return true;
         }
+        // A control that is gone once used leaves focus on the page itself. While the panel stands
+        // in for the page or for a zoomed terminal, Esc still leads back.
+        let held = self.working.focus.contains_focused(w, cx)
+            || (self.root.is_focused(w) && self.working_stands(&self.working_frame(w)));
+        if self.working.views && held {
+            self.working.views = false;
+            return true;
+        }
         if self.working.panel.is_some()
-            && (self.working.focus.is_focused(w)
+            && (held
                 || Input::ALL.iter().any(|i| {
                     self.working
                         .input(*i)
@@ -2531,7 +2902,10 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
-    /// The picker's keys, while its search field or the panel has focus on the Tray.
+    /// The picker's keys, while its field, its list or the panel has focus on the Tray. They are
+    /// the file list's own: Space types in the field and selects on the list, ⇧↑ and ⇧↓ select a
+    /// range from either, and Tab is never taken, so it always moves focus and never changes the
+    /// selection.
     fn working_picker_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx<P>) -> bool {
         if self.working.panel != Some(Tab::Tray) || self.working.picker.is_none() {
             return false;
@@ -2540,14 +2914,36 @@ impl<P: Port> WorkingPage<P> {
             .working
             .input(Input::Find)
             .is_some_and(|f| f.focus_handle(cx).is_focused(w));
-        if !find && !self.working.focus.is_focused(w) {
+        let list = self.working.picker_focus.is_focused(w);
+        if !find && !list && !self.working.focus.is_focused(w) {
             return false;
         }
         let name = chord_name(&e.keystroke, cx.platform_info().is_mac());
-        let Some(command) = picker::command_for(&name) else {
-            return false;
+        let command = match name.as_str() {
+            "home" if list => picker::Command::First,
+            "end" if list => picker::Command::Last,
+            "j" if list => picker::Command::Down,
+            "k" if list => picker::Command::Up,
+            "enter" if list => picker::Command::Gather,
+            _ => match picker::command_for(&name) {
+                Some(picker::Command::Toggle) if find => return false,
+                Some(command) => command,
+                None => return false,
+            },
         };
         self.working_repin();
+        let moves = matches!(
+            command,
+            picker::Command::Up
+                | picker::Command::Down
+                | picker::Command::ExtendUp
+                | picker::Command::ExtendDown
+                | picker::Command::PreviewUp
+                | picker::Command::PreviewDown
+        );
+        if e.is_held && !moves {
+            return true;
+        }
         if command == picker::Command::Gather {
             self.working_picker_add(w, cx);
             return true;
@@ -2555,19 +2951,57 @@ impl<P: Port> WorkingPage<P> {
         let Some(picker) = &mut self.working.picker else {
             return false;
         };
-        // With nothing listed, Tab keeps moving focus.
-        if command == picker::Command::Toggle && picker.rows().is_empty() {
-            return false;
-        }
         match picker.apply(command) {
             picker::Outcome::Full => {
                 self.working.message = Some("The Tray holds 256 files.".into())
             }
-            picker::Outcome::Moved => self.working_picker_preview(),
+            picker::Outcome::Moved | picker::Outcome::Selection => self.working_picker_preview(),
             _ => {}
         }
         cx.notify();
         true
+    }
+
+    /// A press on a listed file: it selects or clears the file, and the cursor and the keyboard
+    /// follow it there. A row that is no longer listed at that place changes nothing.
+    pub(crate) fn working_pick(
+        &mut self,
+        index: usize,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        self.working_repin();
+        let Some(picker) = &mut self.working.picker else {
+            return;
+        };
+        if picker.rows().get(index).map(String::as_str) != Some(path) {
+            return;
+        }
+        align(picker, index);
+        if picker.toggle_path(path) == picker::Outcome::Full {
+            self.working.message = Some("The Tray holds 256 files.".into());
+        }
+        w.focus(&self.working.picker_focus, cx);
+        self.working_picker_preview();
+        cx.notify();
+    }
+
+    /// Shows the next or the previous rows of a long list, for a pointer. The selection stays.
+    pub(crate) fn working_picker_page(&mut self, down: bool, rows: usize, cx: &mut Cx<P>) {
+        self.working_repin();
+        let Some(picker) = &mut self.working.picker else {
+            return;
+        };
+        let last = picker.rows().len().saturating_sub(1);
+        let to = if down {
+            picker.cursor().saturating_add(rows).min(last)
+        } else {
+            picker.cursor().saturating_sub(rows)
+        };
+        align(picker, to);
+        self.working_picker_preview();
+        cx.notify();
     }
 
     /// ⌘↩, Return or Add: the picker's selection in order, or its cursor row, joins the Tray as
@@ -3102,6 +3536,10 @@ impl<P: Port> WorkingPage<P> {
                 if let Some(form) = &mut self.working.recipe.form {
                     self.working.recipe.problem =
                         form.set(&name, recipes::ParamValue::Text(text)).err();
+                    // A refused value stays in the field to correct.
+                    if self.working.recipe.problem.is_none() {
+                        self.working_next_param(w, cx);
+                    }
                 }
             }
             Editing::Rule => {}
@@ -3110,28 +3548,119 @@ impl<P: Port> WorkingPage<P> {
 
     // Recipes.
 
+    /// What a recipe reads from the page now, in the words it would insert.
+    ///
+    /// The selection is the one in the request, else the lines under the review cursor. The file
+    /// is the open one, else the one under review. The item is the row chosen in Lists, else the
+    /// first one in this task that still needs the person. So a recipe works from wherever the
+    /// person is, and the tab shows these words before anything is inserted.
+    pub(crate) fn working_context(&self, cx: &App) -> recipes::Context {
+        let open = self.source_path().map(str::to_owned);
+        // An open file covers the review, so the lines behind it do not count.
+        let span = self
+            .files
+            .is_none()
+            .then(|| self.review_span())
+            .flatten()
+            .filter(|span| !span.path.is_empty());
+        let selection = utf16_slice(&self.here.draft.text, &self.here.draft.selection)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let span = span.as_ref().filter(|s| !s.quote.trim().is_empty())?;
+                let place = Location::lines(&span.path, span.start, span.end)
+                    .map_or_else(|| span.path.clone(), |at| at.label());
+                Some(format!("{place}\n{}", span.quote))
+            });
+        let board = &self.working.desk.board;
+        let item = self
+            .working
+            .cursor
+            .as_ref()
+            .filter(|s| {
+                self.key
+                    .as_deref()
+                    .is_none_or(|task| task == s.task.as_str())
+            })
+            .and_then(|s| board.item(s))
+            .or_else(|| {
+                let scope = items::Scope::Task(self.key.clone()?);
+                let first = board.step(&scope, None, true, self.working_now(cx))?;
+                board.item(&first.stop)
+            })
+            .map(|i| {
+                let place = i.location.label();
+                if place.is_empty() {
+                    i.reason()
+                } else {
+                    format!("{} · {place}", i.reason())
+                }
+            });
+        recipes::Context {
+            location: open.clone(),
+            selection,
+            active_file: open.or_else(|| span.map(|span| span.path)),
+            active_item: item,
+        }
+    }
+
+    /// Insert beside a recipe: fills the draft at once when the page already has everything the
+    /// recipe needs. Otherwise the form opens on the first value that is missing, ready to type.
+    pub(crate) fn working_use_recipe(&mut self, line: &str, w: &mut Window, cx: &mut Cx<P>) {
+        self.working.recipe = RecipeView::default();
+        self.working_recipe(line, cx);
+        match &self.working.recipe.form {
+            Some(form) if form.blocked.is_none() => self.working_insert_recipe(w, cx),
+            Some(_) => self.working_next_param(w, cx),
+            None => {}
+        }
+    }
+
+    /// Opens the Text field on the first required value that is still empty and takes words.
+    /// With none left the field closes and focus goes to the panel.
+    fn working_next_param(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let next = self.working.recipe.form.as_ref().and_then(|form| {
+            form.missing
+                .iter()
+                .find(|name| {
+                    form.plan.params.iter().any(|p| {
+                        p.name == **name
+                            && matches!(
+                                p.kind,
+                                recipes::Kind::Text { .. }
+                                    | recipes::Kind::File { .. }
+                                    | recipes::Kind::Binding { .. }
+                            )
+                    })
+                })
+                .cloned()
+        });
+        self.working_forget_params();
+        match next {
+            Some(name) => {
+                self.working_edit(Some(Editing::Param(name)), Some(""), w, cx);
+                self.working_focus_input(Input::Text, w, cx);
+            }
+            None => w.focus(&self.working.focus, cx),
+        }
+        cx.notify();
+    }
+
+    /// Ends the writing of recipe values, whose form is gone or has them now. The words of every
+    /// other owner stay.
+    pub(crate) fn working_forget_params(&mut self) {
+        if matches!(self.working.editing, Some(Editing::Param(_))) {
+            self.working.editing = None;
+        }
+        self.working
+            .texts
+            .retain(|(owner, _)| !matches!(owner, Editing::Param(_)));
+    }
+
     /// Opens a recipe form from `/name args`, with the page's bindings read now.
     pub(crate) fn working_recipe(&mut self, line: &str, cx: &mut Cx<P>) {
-        let context = recipes::Context {
-            location: self.source_path().map(str::to_owned),
-            selection: utf16_slice(&self.here.draft.text, &self.here.draft.selection)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            active_file: self.source_path().map(str::to_owned),
-            active_item: self
-                .working
-                .cursor
-                .as_ref()
-                .and_then(|s| self.working.desk.board.item(s))
-                .map(|i| {
-                    let place = i.location.label();
-                    if place.is_empty() {
-                        i.reason()
-                    } else {
-                        format!("{} · {place}", i.reason())
-                    }
-                }),
-        };
+        let context = self.working_context(cx);
+        self.working_forget_params();
         match self.working.catalog.open(line, &context) {
             Ok(form) => {
                 self.working.recipe = RecipeView {
@@ -3193,6 +3722,7 @@ impl<P: Port> WorkingPage<P> {
         };
         if done {
             self.working.recipe = RecipeView::default();
+            self.working_forget_params();
             self.here.message = Some("Recipe inserted into your request. Nothing was sent.".into());
             self.working_hide(w, cx);
             self.editor.focus(w, cx);
@@ -3686,6 +4216,17 @@ impl<P: Port> WorkingPage<P> {
         frame: &'a crate::surface::render::Frame,
         node: &'a crate::surface::layout::Node,
     ) -> &'a crate::surface::layout::Node {
+        // A panel that stands in for the page takes the place of the whole layout. One leaf
+        // answers for all of it, so nothing behind the panel is drawn or takes focus.
+        if !node.leaf() && self.working_whole(frame) {
+            let mut first = None;
+            node.walk(&mut |n| {
+                if first.is_none() && n.leaf() {
+                    first = Some(n);
+                }
+            });
+            return first.unwrap_or(node);
+        }
         if self.surfaces.safe || !node.leaf() {
             return node;
         }
@@ -3758,6 +4299,17 @@ impl<P: Port> WorkingPage<P> {
             text,
             manifest.map(|m| self.working.desk.carry(&self.key, m)),
         ))
+    }
+
+    /// The Tray for a host that takes it beside the words, and what the send takes from it. The
+    /// words keep their own limit and never change. Rules are matched again first here too.
+    pub(crate) fn working_attach(&mut self) -> Result<Option<(TrayContents, Carried)>, String> {
+        self.working_rules();
+        let manifest = self.working.desk.manifest(&self.key)?;
+        Ok(manifest.map(|m| {
+            let contents = TrayContents::new(m.entries.clone());
+            (contents, self.working.desk.carry(&self.key, m))
+        }))
     }
 
     /// After the host accepted a send: notes it carried count as sent, its edit set is kept and

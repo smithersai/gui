@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::expr::{
     Fault, Fuel, Outcome, Scope, as_number, equal, eval, fault, get, insert, number, pointer, put,
-    replace, take, text, truthy,
+    replace, see, take, text, truthy,
 };
 
 /// Serialized state stays below this size.
@@ -123,49 +123,61 @@ pub fn apply(
             let Value::Object(extra) = value else {
                 return fault("local.merge needs an object.");
             };
-            let mut target = get(state, &at)
-                .cloned()
-                .unwrap_or(Value::Object(Map::new()));
-            let Value::Object(members) = &mut target else {
-                return fault("local.merge can only change an object.");
-            };
-            members.extend(extra);
-            put(state, &at, target)
+            match state.pointer_mut(&at) {
+                Some(Value::Object(members)) => {
+                    members.extend(extra);
+                    Ok(())
+                }
+                Some(_) => fault("local.merge can only change an object."),
+                None => put(state, &at, Value::Object(extra)),
+            }
         }
         Local::Push { path, value, limit } => {
             let (at, value) = {
                 let scope = Scope::new(state, event, context);
                 (pointer(path, scope, fuel)?, eval(value, scope, fuel)?)
             };
-            let mut target = get(state, &at).cloned().unwrap_or(Value::Array(Vec::new()));
-            let Value::Array(items) = &mut target else {
-                return fault("local.push can only change a list.");
+            let append = |items: &mut Vec<Value>, value| {
+                items.push(value);
+                if let Some(limit) = limit
+                    && items.len() > *limit
+                {
+                    let extra = items.len() - limit;
+                    items.drain(..extra);
+                }
             };
-            items.push(value);
-            if let Some(limit) = limit
-                && items.len() > *limit
-            {
-                let extra = items.len() - limit;
-                items.drain(..extra);
+            match state.pointer_mut(&at) {
+                Some(Value::Array(items)) => {
+                    append(items, value);
+                    Ok(())
+                }
+                Some(_) => fault("local.push can only change a list."),
+                None => {
+                    let mut items = Vec::new();
+                    append(&mut items, value);
+                    put(state, &at, Value::Array(items))
+                }
             }
-            put(state, &at, target)
         }
         Local::Remove { path, matching } => {
             let at = pointer(path, Scope::new(state, event, context), fuel)?;
             let Some(test) = matching else {
                 return take(state, &at).map(|_| ());
             };
+            // Every test reads the state as it was, then the matching items leave in one pass.
             let Some(Value::Array(items)) = get(state, &at) else {
                 return fault("local.remove with “where” needs a list.");
             };
-            let mut kept = Vec::with_capacity(items.len());
+            let mut matches = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 let scope = Scope::new(state, event, context).with_item(item, i);
-                if !truthy(&eval(test, scope, fuel)?) {
-                    kept.push(item.clone());
-                }
+                matches.push(truthy(&*see(test, scope, fuel)?));
             }
-            put(state, &at, Value::Array(kept))
+            if let Some(Value::Array(items)) = state.pointer_mut(&at) {
+                let mut matches = matches.into_iter();
+                items.retain(|_| !matches.next().unwrap_or(false));
+            }
+            Ok(())
         }
         Local::Move {
             from,
@@ -234,10 +246,23 @@ pub fn apply(
 /// The result never grows past [`MAX_STATE`], checked after every operation that adds, so a
 /// few copies of the state into itself stop at once instead of doubling it many times.
 pub fn patch(state: &Value, ops: &[Value]) -> Outcome<Value> {
-    if larger_than(state, MAX_STATE) {
+    patch_owned(state.clone(), ops)
+}
+
+/// The same as [`patch`] on a copy that the caller already has.
+///
+/// Measuring the whole state after each operation would cost the state's size up to 64 times. So
+/// `bound` follows from above how long the state can be: every added value counts in full with
+/// its key, and nothing that leaves is subtracted. Only a bound past the limit measures again, so
+/// the answer and the operation it names stay exact.
+pub fn patch_owned(state: Value, ops: &[Value]) -> Outcome<Value> {
+    let Some(mut bound) = measured(&state, MAX_STATE) else {
         return fault("The state is larger than 256 KiB.");
-    }
-    let mut next = state.clone();
+    };
+    // A key grows to at most six bytes for each of its own, with two quotes, a colon and a comma.
+    let place = |path: &str| path.len().saturating_mul(6).saturating_add(4);
+    let cost = |value: &Value| measured(value, MAX_STATE).unwrap_or(usize::MAX);
+    let mut next = state;
     for (i, op) in ops.iter().enumerate() {
         let Some(map) = op.as_object() else {
             return fault(format!("Patch operation {i} is not an object."));
@@ -256,9 +281,18 @@ pub fn patch(state: &Value, ops: &[Value]) -> Outcome<Value> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| Fault(format!("Patch operation {i} has no source.")))
         };
+        let mut added = 0;
         match kind {
-            "add" => insert(&mut next, path, value()?)?,
-            "replace" => replace(&mut next, path, value()?)?,
+            "add" => {
+                let value = value()?;
+                added = cost(&value);
+                insert(&mut next, path, value)?;
+            }
+            "replace" => {
+                let value = value()?;
+                added = cost(&value);
+                replace(&mut next, path, value)?;
+            }
             "remove" => {
                 take(&mut next, path)?;
             }
@@ -276,14 +310,22 @@ pub fn patch(state: &Value, ops: &[Value]) -> Outcome<Value> {
                 let copied = get(&next, from()?)
                     .cloned()
                     .ok_or_else(|| Fault(format!("Patch operation {i} copies nothing.")))?;
+                added = cost(&copied);
                 insert(&mut next, path, copied)?;
             }
             _ => return fault(format!("Patch operation {i} is not supported.")),
         }
-        if matches!(kind, "add" | "replace" | "copy") && larger_than(&next, MAX_STATE) {
-            return fault(format!(
-                "Patch operation {i} would grow the state beyond 256 KiB."
-            ));
+        // A move can land on a longer key, so it counts towards the bound and is not refused.
+        bound = bound.saturating_add(added).saturating_add(place(path));
+        if matches!(kind, "add" | "replace" | "copy") && bound > MAX_STATE {
+            bound = match measured(&next, MAX_STATE) {
+                Some(exact) => exact,
+                None => {
+                    return fault(format!(
+                        "Patch operation {i} would grow the state beyond 256 KiB."
+                    ));
+                }
+            };
         }
     }
     Ok(next)
@@ -293,9 +335,14 @@ pub fn size(state: &Value) -> usize {
     serde_json::to_vec(state).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// True when the serialized value is longer than `limit`. Writing stops at the limit, so a huge
-/// value costs no more than the limit to measure.
+/// True when the serialized value is longer than `limit`.
 pub fn larger_than(value: &Value, limit: usize) -> bool {
+    measured(value, limit).is_none()
+}
+
+/// The serialized length, or nothing when it is longer than `limit`. Writing stops at the limit,
+/// so a huge value costs no more than the limit to measure.
+fn measured(value: &Value, limit: usize) -> Option<usize> {
     struct Count {
         written: usize,
         limit: usize,
@@ -312,7 +359,10 @@ pub fn larger_than(value: &Value, limit: usize) -> bool {
             Ok(())
         }
     }
-    serde_json::to_writer(&mut Count { written: 0, limit }, value).is_err()
+    let mut count = Count { written: 0, limit };
+    serde_json::to_writer(&mut count, value)
+        .is_ok()
+        .then_some(count.written)
 }
 
 /// One schema mismatch: a pointer into the value and a sentence.
@@ -348,31 +398,51 @@ fn label(schema: &Value, fallback: &str) -> String {
         .map_or_else(|| fallback.to_owned(), str::to_owned)
 }
 
+/// The way from the root to a value, one frame for each level on the stack. Every edit checks the
+/// whole state, and nearly every value fits, so the text of a pointer is written only for a
+/// mismatch.
+enum Way<'a> {
+    Root,
+    Key(&'a Way<'a>, &'a str),
+    Index(&'a Way<'a>, usize),
+}
+
+impl Way<'_> {
+    fn pointer(&self) -> String {
+        match self {
+            Self::Root => String::new(),
+            Self::Key(up, key) => format!("{}/{}", up.pointer(), super::expr::escape(key)),
+            Self::Index(up, index) => format!("{}/{index}", up.pointer()),
+        }
+    }
+}
+
 /// Checks a value against the schema subset of SURFACES.md.
 pub fn check(schema: &Value, value: &Value) -> Vec<Mismatch> {
     let mut out = Vec::new();
-    visit(schema, value, "", &mut out);
+    visit(schema, value, &Way::Root, &mut out);
     out
 }
 
-fn visit(schema: &Value, value: &Value, at: &str, out: &mut Vec<Mismatch>) {
+fn visit(schema: &Value, value: &Value, at: &Way<'_>, out: &mut Vec<Mismatch>) {
     if out.len() >= MAX_MISMATCHES {
         return;
     }
     let mut say = |message: String| {
         out.push(Mismatch {
-            pointer: at.to_owned(),
+            pointer: at.pointer(),
             message,
         })
     };
-    let name = label(
-        schema,
-        if at.is_empty() {
-            "The state"
-        } else {
-            "This value"
-        },
-    );
+    /// The title of a schema for a sentence, read only when there is one to write.
+    struct Name<'a>(&'a Value, bool);
+    impl std::fmt::Display for Name<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let fallback = if self.1 { "The state" } else { "This value" };
+            f.write_str(&label(self.0, fallback))
+        }
+    }
+    let name = Name(schema, matches!(at, Way::Root));
     match schema.get("type") {
         Some(Value::String(expected)) if !fits_type(expected, value) => {
             return say(format!("{name} must be {}.", article(expected)));
@@ -392,20 +462,22 @@ fn visit(schema: &Value, value: &Value, at: &str, out: &mut Vec<Mismatch>) {
     {
         return say(format!("{name} must be one of the listed choices."));
     }
+    // A bound counts by its value, so 2.0 holds as 2 does, and a fraction is never ignored.
+    let bound = |key: &str| schema.get(key).and_then(Value::as_f64);
     match value {
         Value::String(s) => {
-            let len = s.chars().count();
-            if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
-                && (len as u64) < min
+            let len = s.chars().count() as f64;
+            if let Some(min) = bound("minLength")
+                && len < min
             {
-                say(if min == 1 {
+                say(if min == 1. {
                     format!("{name} is required.")
                 } else {
                     format!("{name} needs at least {min} characters.")
                 });
             }
-            if let Some(max) = schema.get("maxLength").and_then(Value::as_u64)
-                && len as u64 > max
+            if let Some(max) = bound("maxLength")
+                && len > max
             {
                 say(format!("{name} allows at most {max} characters."));
             }
@@ -430,19 +502,20 @@ fn visit(schema: &Value, value: &Value, at: &str, out: &mut Vec<Mismatch>) {
             }
         }
         Value::Array(items) => {
-            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
-                && items.len() as u64 > max
+            let len = items.len() as f64;
+            if let Some(max) = bound("maxItems")
+                && len > max
             {
                 say(format!("{name} allows at most {max} items."));
             }
-            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
-                && (items.len() as u64) < min
+            if let Some(min) = bound("minItems")
+                && len < min
             {
                 say(format!("{name} needs at least {min} items."));
             }
             if let Some(each) = schema.get("items") {
                 for (i, item) in items.iter().enumerate() {
-                    visit(each, item, &format!("{at}/{i}"), out);
+                    visit(each, item, &Way::Index(at, i), out);
                 }
             }
         }
@@ -455,7 +528,7 @@ fn visit(schema: &Value, value: &Value, at: &str, out: &mut Vec<Mismatch>) {
                             .and_then(|p| p.get(key))
                             .map_or_else(|| key.to_owned(), |s| label(s, key));
                         out.push(Mismatch {
-                            pointer: format!("{at}/{}", super::expr::escape(key)),
+                            pointer: Way::Key(at, key).pointer(),
                             message: format!("{field} is required."),
                         });
                     }
@@ -463,11 +536,11 @@ fn visit(schema: &Value, value: &Value, at: &str, out: &mut Vec<Mismatch>) {
             }
             let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
             for (key, member) in members {
-                let inner = format!("{at}/{}", super::expr::escape(key));
+                let inner = Way::Key(at, key);
                 match properties.and_then(|p| p.get(key)) {
                     Some(each) => visit(each, member, &inner, out),
                     None if closed => out.push(Mismatch {
-                        pointer: inner,
+                        pointer: inner.pointer(),
                         message: format!("{key} is not part of the schema."),
                     }),
                     None => {}
@@ -550,6 +623,14 @@ pub fn lint(schema: &Value, at: &str, depth: usize) -> Option<(String, String)> 
         return Some((
             format!("{at}/{}", super::expr::escape(key)),
             format!("{key} is not part of the schema subset."),
+        ));
+    }
+    if let Some(Value::Array(required)) = map.get("required")
+        && !required.iter().all(Value::is_string)
+    {
+        return Some((
+            format!("{at}/required"),
+            "required must list property names.".into(),
         ));
     }
     if let Some(Value::Object(properties)) = map.get("properties") {

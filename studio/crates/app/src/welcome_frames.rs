@@ -23,18 +23,47 @@ mod screens {
     include!("welcome.rs");
 
     use gpui::{AnyWindowHandle, HeadlessAppContext, size};
-    use std::{path::Path, sync::Arc};
+    use std::sync::Arc;
+    use studio_app::setup::Repository;
     use studio_composer::Selection;
     use studio_ui::{Event, Microphone};
 
+    const CODEX: &str = "/opt/homebrew/Caskroom/codex/current/codex";
+
+    fn repository(name: &str, folders: &[&str]) -> Repository {
+        Repository {
+            path: format!("/Users/ada/Projects/{name}").into(),
+            name: name.into(),
+            id: name.into(),
+            folders: folders.iter().map(|folder| (*folder).into()).collect(),
+        }
+    }
+
     fn plan() -> Plan {
         Plan {
-            repository: "/Users/ada/Projects/orchard".into(),
-            folders: vec!["src/".into(), "tests/".into(), "docs/".into()],
+            repositories: vec![repository("orchard", &["src/", "tests/", "docs/"])],
             author_name: "Ada Example".into(),
             author_email: "ada@example.com".into(),
             claude: Some("/Users/ada/.local/bin/claude".into()),
-            codex: Some("/opt/homebrew/Caskroom/codex/current/codex".into()),
+            codex: Some(CODEX.into()),
+        }
+    }
+
+    /// The longest kind of problem, with text like the one that setup writes.
+    fn problem() -> Problem {
+        Problem {
+            message: "This repository uses a sparse checkout, which Studio cannot handle safely yet."
+                .into(),
+            repository: Some("/Users/ada/Projects/catalog".into()),
+            steps: vec![
+                "Studio needs every committed file in an ordinary checkout. Make one beside this folder with the command below. It copies committed work only, and this folder stays as it is.".into(),
+                "Choose the new folder here and check the Git author, because settings of this folder are not copied.".into(),
+                "Branches from Studio then appear in that copy. Use git fetch to bring one back.".into(),
+            ],
+            command: Some(
+                "git clone --no-local /Users/ada/Projects/catalog /Users/ada/Projects/catalog-studio"
+                    .into(),
+            ),
         }
     }
 
@@ -87,22 +116,30 @@ mod screens {
                     cx.new(|cx| Welcome::new(home, send, w, cx))
                 })
                 .unwrap();
+            frame(&mut screen, handle.into(), "choose");
             handle
-                .update(&mut screen, |page, _, cx| {
-                    page.error =
-                        Some("That folder is not the main checkout of a Git repository.".into());
-                    cx.notify();
+                .update(&mut screen, |page, w, cx| {
+                    let again = Again::Inspect(vec!["/Users/ada/Projects/catalog".into()]);
+                    page.fail(problem(), Some(again), w, cx);
                 })
                 .unwrap();
             frame(&mut screen, handle.into(), "error");
             handle
                 .update(&mut screen, |page, w, cx| {
-                    page.error = None;
+                    page.clear();
                     page.plan = Some(plan());
                     page.reset_focus(w, cx);
                 })
                 .unwrap();
             frame(&mut screen, handle.into(), "accounts");
+            handle
+                .update(&mut screen, |page, _, cx| {
+                    page.checked = Some(CODEX.into());
+                    page.scroll.scroll_to_bottom();
+                    cx.notify();
+                })
+                .unwrap();
+            frame(&mut screen, handle.into(), "version");
             handle
                 .update(&mut screen, |page, w, cx| {
                     page.toggle_login(w, cx);
@@ -123,6 +160,14 @@ mod screens {
                 })
                 .unwrap();
             frame(&mut screen, handle.into(), "named");
+            handle
+                .update(&mut screen, |page, w, cx| {
+                    let more = repository("storefront", &["apps/", "packages/"]);
+                    page.plan.as_mut().unwrap().repositories.push(more);
+                    page.reset_focus(w, cx);
+                })
+                .unwrap();
+            frame(&mut screen, handle.into(), "several");
             handle
                 .update(&mut screen, |page, w, cx| {
                     page.review(w, cx);

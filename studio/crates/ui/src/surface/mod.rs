@@ -11,12 +11,17 @@
 pub mod expr;
 pub mod ir;
 pub mod layout;
+mod lines;
 pub(crate) mod page;
 pub mod reduce;
 pub(crate) mod render;
 pub mod runtime;
 pub mod slots;
 
+#[cfg(test)]
+mod conformance;
+#[cfg(test)]
+pub(crate) mod limits;
 #[cfg(test)]
 mod tests;
 
@@ -184,21 +189,40 @@ macro_rules! bundle_files {
     };
 }
 
+/// Where the Layouts sheet offers a bundle that ships inside Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    /// Useful in daily work as it is. The sheet lists it right after the person's own layouts.
+    Ready,
+    /// Shows what a layout can do, or has not been studied in daily use yet. The sheet keeps it
+    /// under Examples and authoring, which starts closed.
+    Example,
+}
+
 /// A bundle that ships inside Studio.
 pub struct Embedded {
     pub id: &'static str,
+    pub shelf: Shelf,
     pub files: &'static [(&'static str, &'static str)],
 }
 
 const CODING_FILES: Embedded = Embedded {
     id: CODING,
+    shelf: Shelf::Ready,
     files: bundle_files!("studio.coding": "surface.json"),
 };
 
-/// Example Surfaces that a person can preview and install from the Layouts sheet.
+/// Surfaces that a person can preview and install from the Layouts sheet, in the order it lists
+/// them.
 pub const EXAMPLES: &[Embedded] = &[
     Embedded {
+        id: "intake-form",
+        shelf: Shelf::Ready,
+        files: bundle_files!("intake-form": "surface.json", "views/intake.json"),
+    },
+    Embedded {
         id: "release-board",
+        shelf: Shelf::Example,
         files: bundle_files!(
             "release-board": "surface.json",
             "views/board.json",
@@ -208,16 +232,14 @@ pub const EXAMPLES: &[Embedded] = &[
         ),
     },
     Embedded {
-        id: "tic-tac-toe",
-        files: bundle_files!("tic-tac-toe": "surface.json", "views/game.json"),
-    },
-    Embedded {
         id: "focus-gauge",
+        shelf: Shelf::Example,
         files: bundle_files!("focus-gauge": "surface.json", "views/focus.json"),
     },
     Embedded {
-        id: "intake-form",
-        files: bundle_files!("intake-form": "surface.json", "views/intake.json"),
+        id: "tic-tac-toe",
+        shelf: Shelf::Example,
+        files: bundle_files!("tic-tac-toe": "surface.json", "views/game.json"),
     },
 ];
 
@@ -242,6 +264,19 @@ impl Embedded {
 
 pub fn example(id: &str) -> Option<&'static Embedded> {
     EXAMPLES.iter().find(|e| e.id == id)
+}
+
+/// The bundles of [`EXAMPLES`] with their place in it. The Layouts sheet asks in every frame, so
+/// they are read once.
+pub(crate) fn examples() -> Vec<(usize, &'static Embedded, Rc<Bundle>)> {
+    thread_local! {
+        static READ: Vec<(usize, &'static Embedded, Rc<Bundle>)> = EXAMPLES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, example)| Some((i, example, Rc::new(example.bundle().ok()?))))
+            .collect();
+    }
+    READ.with(Clone::clone)
 }
 
 /// The compiled-in coding layout. Tests prove that it parses, so this never fails in a build.

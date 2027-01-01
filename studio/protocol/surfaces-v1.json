@@ -1,0 +1,613 @@
+{
+  "version": 1,
+  "characters": {
+    "hidden": [[0, 31], [127, 159], [1564, 1564], [8206, 8207], [8232, 8238], [8294, 8297]],
+    "blank": [
+      [32, 32], [160, 160], [5760, 5760], [8192, 8202], [8239, 8239], [8287, 8287], [12288, 12288], [65279, 65279]
+    ],
+    "unseen": [
+      [160, 160], [173, 173], [847, 847], [4447, 4448], [5760, 5760], [6068, 6069], [6155, 6159], [8192, 8205],
+      [8239, 8239], [8287, 8303], [10240, 10240], [12288, 12288], [12644, 12644], [65024, 65039], [65279, 65279],
+      [65440, 65440], [65520, 65531], [113824, 113827], [119155, 119162], [917504, 921599]
+    ]
+  },
+  "plain": {
+    "max": 64,
+    "accepted": [
+      { "text": "Test the local checkout, not the proposal" },
+      { "text": " spaces around words stay " },
+      { "text": "Café · 測試 🚀" },
+      { "text": "\ud83d\udc69\u200d\ud83d\udcbb \u2764\ufe0f tests" },
+      { "text": "@", "repeat": { "open": "x", "times": 64 } },
+      { "text": "@", "repeat": { "open": "é", "times": 32 } }
+    ],
+    "refused": [
+      { "text": "" },
+      { "text": "   " },
+      { "text": "\u00a0\u3000\u2003" },
+      { "text": "\ufeff" },
+      { "text": " \ufeff\u00a0" },
+      { "text": "Run\ntests" },
+      { "text": "Run \u202etests" },
+      { "text": "@", "repeat": { "open": "x", "times": 65 } },
+      { "text": "@", "repeat": { "open": "é", "times": 33 } }
+    ]
+  },
+  "paths": {
+    "accepted": [
+      { "text": "README.md" },
+      { "text": "docs/notes.md" },
+      { "text": "docs/v1.2/release notes.md" },
+      { "text": ".github/settings.yml" },
+      { "text": "docs/..notes" },
+      { "text": "docs/..." },
+      { "text": "docs/12:30.md" },
+      { "text": "1:notes.md" },
+      { "text": "ab:notes.md" },
+      { "text": "測試/é.md" },
+      { "text": "@", "repeat": { "open": "x", "times": 256 } },
+      { "text": "@", "repeat": { "open": "é", "times": 128 } }
+    ],
+    "refused": [
+      { "text": "" },
+      { "text": "/etc/passwd" },
+      { "text": "//host/share" },
+      { "text": ".." },
+      { "text": "." },
+      { "text": "../secret" },
+      { "text": "docs/../../secret" },
+      { "text": "docs/.." },
+      { "text": "./notes.md" },
+      { "text": "docs/./notes.md" },
+      { "text": "docs//notes.md" },
+      { "text": "docs/" },
+      { "text": "docs\\notes.md" },
+      { "text": "..\\secret" },
+      { "text": "docs\\..\\..\\secret" },
+      { "text": "C:\\Windows\\win.ini" },
+      { "text": "C:notes.md" },
+      { "text": "c:/notes.md" },
+      { "text": "\\\\host\\share\\notes.md" },
+      { "text": "docs/a\u0000b.md" },
+      { "text": "docs/a\u202eb.md" },
+      { "text": "@", "repeat": { "open": "x", "times": 257 } },
+      { "text": "@", "repeat": { "open": "é", "times": 129 } }
+    ]
+  },
+  "commands": {
+    "accepted": [
+      { "words": ["bun", "test"] },
+      { "words": ["bun"] },
+      { "words": ["g++", "-v"] },
+      { "words": ["7z", "l", "a b.7z"] },
+      { "words": ["_tool.v1-2+x"] },
+      { "words": ["git", "commit", "-m", ""] },
+      { "words": ["echo", "$HOME", "`id`", "; rm x", "|", "*", "'\"\\"] },
+      { "words": ["echo", "Café 測試 🚀"] },
+      { "words": ["a", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"] },
+      { "words": ["@"], "repeat": { "open": "x", "times": 64 } },
+      { "words": ["echo", "@"], "repeat": { "open": "x", "times": 256 } },
+      { "words": ["echo", "@"], "repeat": { "open": "é", "times": 128 } }
+    ],
+    "refused": [
+      { "words": [] },
+      { "words": [""] },
+      { "words": ["", "test"] },
+      { "words": ["/bin/sh", "-c", "true"] },
+      { "words": ["./script"] },
+      { "words": ["..\\script"] },
+      { "words": ["-c", "true"] },
+      { "words": ["my tool"] },
+      { "words": ["bun\n"] },
+      { "words": ["bun;id"] },
+      { "words": ["café"] },
+      { "words": ["bun", "te\u0007st"] },
+      { "words": ["bun", "te\nst"] },
+      { "words": ["bun", "te\u2066st"] },
+      { "words": ["bun", "te\u200bst"] },
+      { "words": ["bun", "test\u00a0"] },
+      { "words": ["bun", "\u3000test"] },
+      { "words": ["rm", "build\u00ad"] },
+      { "words": ["git", "commit", "-m", "\ufeff"] },
+      { "words": ["echo", "\u3164"] },
+      { "words": ["echo", "\u2800"] },
+      { "words": ["echo", "\u2764\ufe0f"] },
+      { "words": ["echo", "\ud83d\udc69\u200d\ud83d\udcbb"] },
+      { "words": ["echo", "a\udb40\udc41"] },
+      { "words": ["a", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"] },
+      { "words": ["@"], "repeat": { "open": "x", "times": 65 } },
+      { "words": ["echo", "@"], "repeat": { "open": "x", "times": 257 } },
+      { "words": ["echo", "@"], "repeat": { "open": "é", "times": 129 } },
+      { "words": "bun test" },
+      { "words": ["bun", 1] },
+      { "words": ["bun", null] },
+      { "words": [["bun", "test"]] },
+      { "words": { "0": "bun", "length": 1 } },
+      { "words": { "$input": "/command" } },
+      { "words": null }
+    ]
+  },
+  "bundles": [
+    {
+      "why": "nothing at all is the sha256 of nothing",
+      "files": [],
+      "preimage": [],
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    { "why": "one file", "files": [["surface.json", "{}"]], "preimage": ["file \"surface.json\" 2\u0000{}"] },
+    {
+      "why": "files sort by path in whatever order they were read",
+      "files": [["views/b.json", "b"], ["surface.json", "{}"], ["views/a.json", "a"], ["README.md", "r"], ["flows/x.json", "f"]],
+      "preimage": [
+        "file \"README.md\" 1\u0000r",
+        "file \"flows/x.json\" 1\u0000f",
+        "file \"surface.json\" 2\u0000{}",
+        "file \"views/a.json\" 1\u0000a",
+        "file \"views/b.json\" 1\u0000b"
+      ]
+    },
+    {
+      "why": "a hyphen, a dot, a slash and a digit sort by their bytes",
+      "files": [["a0.json", "4"], ["a/b.json", "3"], ["a.json", "2"], ["a-b.json", "1"]],
+      "preimage": [
+        "file \"a-b.json\" 1\u00001",
+        "file \"a.json\" 1\u00002",
+        "file \"a/b.json\" 1\u00003",
+        "file \"a0.json\" 1\u00004"
+      ]
+    },
+    {
+      "why": "a length counts bytes, and content is never decoded",
+      "files": [["views/main.json", ""], ["README.md", "é🚀"], ["surface.json", { "hex": "00fffe0a" }]],
+      "preimage": [
+        "file \"README.md\" 6\u0000é🚀",
+        "file \"surface.json\" 4\u0000",
+        { "hex": "00fffe0a" },
+        "file \"views/main.json\" 0\u0000"
+      ]
+    },
+    {
+      "why": "names sort by UTF-8 bytes, where UTF-16 units would put the second one first",
+      "files": [["\ud83d\ude80.json", "b"], ["\uff5e.json", "a"]],
+      "preimage": ["file \"\uff5e.json\" 1\u0000a", "file \"\ud83d\ude80.json\" 1\u0000b"]
+    },
+    {
+      "why": "a name is quoted as JSON, with the same short and long escapes",
+      "files": [["a\"b\\c\b\f\n\r\t\u0001\u007f/é.json", "x"]],
+      "preimage": ["file \"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\u007f/é.json\" 1\u0000x"]
+    }
+  ],
+  "executions": [
+    {
+      "instance": "release-board@repo:orchard", "base": 4, "seq": 1,
+      "preimage": "release-board@repo:orchard\n4\n1"
+    },
+    {
+      "instance": "release-board@repo:orchard", "base": 1, "seq": 4,
+      "preimage": "release-board@repo:orchard\n1\n4"
+    },
+    { "instance": "a", "base": 0, "seq": 1, "preimage": "a\n0\n1" },
+    { "instance": "", "base": 0, "seq": 0, "preimage": "\n0\n0" },
+    { "instance": "board@task:é🚀\u202e", "base": 12, "seq": 3, "preimage": "board@task:é🚀\u202e\n12\n3" },
+    {
+      "instance": "board@global", "base": 9007199254740991, "seq": 9007199254740990,
+      "preimage": "board@global\n9007199254740991\n9007199254740990"
+    }
+  ],
+  "flows": {
+    "base": {
+      "flow": 1,
+      "id": "checks",
+      "title": "Run the checks",
+      "steps": [{ "id": "tests", "run": "terminal.run", "title": "Run the tests", "command": ["bun", "test"] }],
+      "success": []
+    },
+    "accepted": [
+      {
+        "why": "one command and an empty patch",
+        "reads": {
+          "title": "Run the checks",
+          "steps": [{ "id": "tests", "run": "terminal.run", "title": "Run the tests", "command": ["bun", "test"] }]
+        }
+      },
+      {
+        "why": "every kind of step, in order",
+        "members": {
+          "steps": [
+            { "id": "task", "run": "task.read", "title": "Read the task" },
+            { "id": "notes-1", "run": "files.read", "title": "Read the notes", "path": "docs/notes.md" },
+            { "id": "t", "run": "terminal.run", "title": "Test", "command": ["bun", "test", "a b"], "allowFailure": true }
+          ]
+        },
+        "reads": {
+          "title": "Run the checks",
+          "steps": [
+            { "id": "task", "run": "task.read", "title": "Read the task" },
+            { "id": "notes-1", "run": "files.read", "title": "Read the notes", "path": "docs/notes.md" },
+            { "id": "t", "run": "terminal.run", "title": "Test", "command": ["bun", "test", "a b"] }
+          ]
+        }
+      },
+      {
+        "why": "a field of another kind of step is dropped and never used",
+        "members": {
+          "steps": [{ "id": "task", "run": "task.read", "title": "Read", "command": ["/bin/sh"], "path": "/etc/passwd" }]
+        },
+        "reads": { "title": "Run the checks", "steps": [{ "id": "task", "run": "task.read", "title": "Read" }] }
+      },
+      {
+        "why": "allowFailure that is not true allows nothing, and the flow still reads",
+        "members": {
+          "steps": [{ "id": "t", "run": "terminal.run", "title": "Test", "command": ["bun"], "allowFailure": "yes" }]
+        }
+      },
+      {
+        "why": "every patch operation",
+        "members": {
+          "success": [
+            { "op": "test", "path": "/a", "value": 1 },
+            { "op": "add", "path": "/b", "value": { "$concat": [{ "$step": "/tests/log" }] } },
+            { "op": "replace", "path": "/{input.card}", "value": null },
+            { "op": "remove", "path": "/c" },
+            { "op": "move", "from": "/d", "path": "/e" },
+            { "op": "copy", "from": "", "path": "/f" }
+          ],
+          "failure": [{ "op": "add", "path": "/error", "value": { "$error": "" } }]
+        }
+      },
+      { "why": "an empty failure patch", "members": { "failure": [] } },
+      {
+        "why": "64 operations",
+        "raw": { "success": "[@]" },
+        "repeat": {
+          "open": "{\"op\": \"remove\", \"path\": \"/x\"}, ", "inner": "{\"op\": \"remove\", \"path\": \"/x\"}", "times": 63
+        }
+      },
+      {
+        "why": "8 steps",
+        "members": {
+          "steps": [
+            { "id": "a", "run": "task.read", "title": "Read" }, { "id": "b", "run": "task.read", "title": "Read" },
+            { "id": "c", "run": "task.read", "title": "Read" }, { "id": "d", "run": "task.read", "title": "Read" },
+            { "id": "e", "run": "task.read", "title": "Read" }, { "id": "f", "run": "task.read", "title": "Read" },
+            { "id": "g", "run": "task.read", "title": "Read" }, { "id": "h", "run": "task.read", "title": "Read" }
+          ]
+        }
+      },
+      {
+        "why": "a step id of 40 characters",
+        "members": { "steps": [{ "id": "a@", "run": "task.read", "title": "Read" }] },
+        "repeat": { "open": "x", "times": 39 }
+      },
+      {
+        "why": "an input schema with every key of the subset",
+        "members": {
+          "input": {
+            "type": "object", "title": "Card", "description": "A card", "default": {}, "required": ["card"],
+            "additionalProperties": false, "format": "card", "enum": [{ "card": "a" }],
+            "properties": {
+              "card": { "type": "string", "minLength": 1, "maxLength": 40 },
+              "lanes": { "type": "array", "minItems": 0, "maxItems": 4, "items": { "type": "integer", "minimum": 0, "maximum": 7 } }
+            }
+          }
+        }
+      },
+      {
+        "why": "an input schema nested 16 levels",
+        "raw": { "input": "@" },
+        "repeat": { "open": "{\"items\": ", "inner": "{}", "close": "}", "times": 16 }
+      },
+      {
+        "why": "a file nested 127 levels",
+        "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": @}]" },
+        "repeat": { "open": "[", "close": "]", "times": 124 }
+      },
+      {
+        "why": "members in any order and with any spaces",
+        "text": "\r\n\t{ \"success\":[],\n\"steps\":[{\"title\":\"Read\",\"run\":\"task.read\",\"id\":\"task\"}],\"id\":\"checks\",\"title\" :\t\"Second\",\"flow\":\r\n 1\t}\n ",
+        "reads": { "title": "Second", "steps": [{ "id": "task", "run": "task.read", "title": "Read" }] }
+      },
+      {
+        "why": "names written with escapes",
+        "text": "{\"fl\\u006fw\": 1, \"id\": \"checks\", \"\\u0074itle\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}",
+        "reads": { "title": "Run", "steps": [{ "id": "t", "run": "task.read", "title": "Read" }] }
+      },
+      {
+        "why": "one name in several objects, and text that looks like members",
+        "raw": {
+          "title": "\"Run: {\\\"flow\\\": 2, \\\\\"",
+          "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": [{\"flow\": 2, \"a\": {\"a\": \"\\\"a\\\": 1,\"}}, {\"flow\": 1.0, \"a\": \":\"}]}]"
+        }
+      },
+      {
+        "why": "escapes read as what they name",
+        "raw": { "title": "\"\\u0052un \\ud83d\\ude80\"" },
+        "reads": {
+          "title": "Run 🚀",
+          "steps": [{ "id": "tests", "run": "terminal.run", "title": "Run the tests", "command": ["bun", "test"] }]
+        }
+      },
+      {
+        "why": "a patch value may use any names and large numbers",
+        "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": {\"__proto__\": 1, \"constructor\": 1e300, \"n\": 123456789012345678901234567890}}]" }
+      }
+    ],
+    "refused": [
+      { "why": "an empty file", "text": "" },
+      { "why": "words", "text": "not json" },
+      { "why": "null", "text": "null" },
+      { "why": "a list", "text": "[]" },
+      { "why": "an empty object", "text": "{}" },
+      {
+        "why": "a byte order mark",
+        "text": "\ufeff{\"flow\": 1, \"id\": \"checks\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "a second value after the first",
+        "text": "{\"flow\": 1, \"id\": \"checks\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []} {}"
+      },
+      {
+        "why": "a file that stops early",
+        "text": "{\"flow\": 1, \"id\": \"checks\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": ["
+      },
+      { "why": "a trailing comma", "raw": { "success": "[{\"op\": \"remove\", \"path\": \"/x\"},]" } },
+      { "why": "a comment", "raw": { "success": "[] /* none */" } },
+      { "why": "single quotes", "raw": { "title": "'Run'" } },
+      { "why": "a number that is no number", "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": NaN}]" } },
+      { "why": "a leading zero", "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": 01}]" } },
+      { "why": "a number too large for any parser to keep", "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": 1e999}]" } },
+      { "why": "a bare control in text", "raw": { "title": "\"Run\tchecks\"" } },
+      { "why": "an unknown escape", "raw": { "title": "\"Run \\x41\"" } },
+      { "why": "a byte that is not UTF-8", "raw": { "title": "\"Run @\"" }, "byte": 255 },
+      { "why": "half a surrogate pair in a title", "raw": { "title": "\"Run \\ud800\"" } },
+      { "why": "the other half in a value", "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": \"\\udc00\"}]" } },
+      { "why": "half a surrogate pair in a name", "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": {\"\\ud800\": 1}}]" } },
+      {
+        "why": "half a surrogate pair in an argument",
+        "raw": { "steps": "[{\"id\": \"t\", \"run\": \"terminal.run\", \"title\": \"Test\", \"command\": [\"bun\", \"\\ud800\"]}]" }
+      },
+      {
+        "why": "a file nested 128 levels",
+        "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": @}]" },
+        "repeat": { "open": "[", "close": "]", "times": 125 }
+      },
+      { "why": "a member that no flow has", "members": { "network": true } },
+      { "why": "a member named like a prototype", "members": { "__proto__": {} } },
+      { "why": "another version", "members": { "flow": 2 } },
+      { "why": "a version in words", "members": { "flow": "1" } },
+      { "why": "a version that is true", "members": { "flow": true } },
+      { "why": "a version written as 1.0, which JavaScript reads as 1", "raw": { "flow": "1.0" } },
+      { "why": "a version written as 1e0", "raw": { "flow": "1e0" } },
+      { "why": "a version written as 10e-1", "raw": { "flow": "10e-1" } },
+      {
+        "why": "a version of 1.0 behind a name with an escape",
+        "text": "{\"\\u0066low\": 1.0, \"id\": \"checks\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "two titles",
+        "text": "{\"flow\": 1, \"id\": \"checks\", \"title\": \"Read\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "two versions that agree",
+        "text": "{\"flow\": 1, \"flow\": 1, \"id\": \"checks\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "two members with one name, once written with an escape",
+        "text": "{\"flow\": 1, \"id\": \"checks\", \"title\": \"Run\", \"t\\u0069tle\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "half a surrogate pair in a member that a later one with its name replaces",
+        "text": "{\"flow\": 1, \"id\": \"checks\", \"title\": \"\\ud800\", \"title\": \"Run\", \"steps\": [{\"id\": \"t\", \"run\": \"task.read\", \"title\": \"Read\"}], \"success\": []}"
+      },
+      {
+        "why": "a step with two commands",
+        "raw": {
+          "steps": "[{\"id\": \"t\", \"run\": \"terminal.run\", \"title\": \"Test\", \"command\": [\"bun\", \"test\"], \"command\": [\"git\", \"push\"]}]"
+        }
+      },
+      {
+        "why": "two members with one name deep in a value",
+        "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": [[{\"a\": {\"b\": 1, \"c\": [], \"b\": 1}}]]}]" }
+      },
+      {
+        "why": "two members named like a prototype",
+        "raw": { "success": "[{\"op\": \"add\", \"path\": \"/x\", \"value\": {\"__proto__\": {}, \"__proto__\": {}}}]" }
+      },
+      { "why": "no version", "without": ["flow"] },
+      { "why": "the id of another file", "members": { "id": "other" } },
+      { "why": "no id", "without": ["id"] },
+      { "why": "no title", "without": ["title"] },
+      { "why": "a title that is a number", "members": { "title": 7 } },
+      { "why": "no steps", "without": ["steps"] },
+      { "why": "an empty list of steps", "members": { "steps": [] } },
+      { "why": "steps that are no list", "members": { "steps": { "id": "t", "run": "task.read", "title": "Read" } } },
+      {
+        "why": "9 steps",
+        "members": {
+          "steps": [
+            { "id": "a", "run": "task.read", "title": "Read" }, { "id": "b", "run": "task.read", "title": "Read" },
+            { "id": "c", "run": "task.read", "title": "Read" }, { "id": "d", "run": "task.read", "title": "Read" },
+            { "id": "e", "run": "task.read", "title": "Read" }, { "id": "f", "run": "task.read", "title": "Read" },
+            { "id": "g", "run": "task.read", "title": "Read" }, { "id": "h", "run": "task.read", "title": "Read" },
+            { "id": "i", "run": "task.read", "title": "Read" }
+          ]
+        }
+      },
+      { "why": "a step that is null", "members": { "steps": [null] } },
+      {
+        "why": "two steps with one id",
+        "members": {
+          "steps": [{ "id": "a", "run": "task.read", "title": "Read" }, { "id": "a", "run": "task.read", "title": "Read" }]
+        }
+      },
+      { "why": "a step without an id", "members": { "steps": [{ "run": "task.read", "title": "Read" }] } },
+      { "why": "an id in capitals", "members": { "steps": [{ "id": "Read", "run": "task.read", "title": "Read" }] } },
+      { "why": "an id that starts with a digit", "members": { "steps": [{ "id": "1a", "run": "task.read", "title": "Read" }] } },
+      { "why": "an id that ends with a line feed", "members": { "steps": [{ "id": "a\n", "run": "task.read", "title": "Read" }] } },
+      {
+        "why": "a step id of 41 characters",
+        "members": { "steps": [{ "id": "a@", "run": "task.read", "title": "Read" }] },
+        "repeat": { "open": "x", "times": 40 }
+      },
+      { "why": "a step without a title", "members": { "steps": [{ "id": "a", "run": "task.read" }] } },
+      { "why": "a step that runs nothing", "members": { "steps": [{ "id": "a", "title": "Read" }] } },
+      { "why": "a step without a grant", "members": { "steps": [{ "id": "a", "run": "network.fetch", "title": "Fetch" }] } },
+      { "why": "a command step without a command", "members": { "steps": [{ "id": "a", "run": "terminal.run", "title": "Run" }] } },
+      { "why": "a read step without a path", "members": { "steps": [{ "id": "a", "run": "files.read", "title": "Read" }] } },
+      { "why": "a path that is a number", "members": { "steps": [{ "id": "a", "run": "files.read", "title": "Read", "path": 1 }] } },
+      {
+        "why": "a path that is filled from the input",
+        "members": { "steps": [{ "id": "a", "run": "files.read", "title": "Read", "path": { "$input": "/path" } }] }
+      },
+      {
+        "why": "a field that no step has",
+        "members": {
+          "steps": [{ "id": "a", "run": "terminal.run", "title": "Run", "command": ["bun"], "env": { "TOKEN": "x" } }]
+        }
+      },
+      { "why": "no success patch", "without": ["success"] },
+      { "why": "a success patch that is null", "members": { "success": null } },
+      { "why": "a success patch that is one operation", "members": { "success": { "op": "remove", "path": "/x" } } },
+      {
+        "why": "65 operations",
+        "raw": { "success": "[@]" },
+        "repeat": {
+          "open": "{\"op\": \"remove\", \"path\": \"/x\"}, ", "inner": "{\"op\": \"remove\", \"path\": \"/x\"}", "times": 64
+        }
+      },
+      { "why": "an unknown operation", "members": { "success": [{ "op": "merge", "path": "/x", "value": {} }] } },
+      { "why": "an operation without op", "members": { "success": [{ "path": "/x" }] } },
+      { "why": "an operation without path", "members": { "success": [{ "op": "remove" }] } },
+      { "why": "an operation whose path is a list", "members": { "success": [{ "op": "remove", "path": ["x"] }] } },
+      { "why": "an operation that is text", "members": { "success": ["remove"] } },
+      { "why": "a move without from", "members": { "success": [{ "op": "move", "path": "/x" }] } },
+      { "why": "a copy whose from is a number", "members": { "failure": [{ "op": "copy", "path": "/x", "from": 0 }] } },
+      { "why": "a failure patch that is null", "members": { "failure": null } },
+      { "why": "a failure patch that is an object", "members": { "failure": {} } },
+      { "why": "an input schema that is null", "members": { "input": null } },
+      { "why": "an input schema that is false", "members": { "input": false } },
+      { "why": "an input schema that is text", "members": { "input": "anything" } },
+      { "why": "an input schema that is a list", "members": { "input": [] } },
+      {
+        "why": "an input schema nested 17 levels",
+        "raw": { "input": "@" },
+        "repeat": { "open": "{\"items\": ", "inner": "{}", "close": "}", "times": 17 }
+      }
+    ]
+  },
+  "schemas": [
+    {
+      "why": "a choice that is an object fits with its keys in any order",
+      "schema": { "enum": [{ "lane": 1, "card": "a" }, { "card": "b", "lane": 2 }] },
+      "fits": [{ "card": "a", "lane": 1 }, { "lane": 1, "card": "a" }, { "lane": 2, "card": "b" }],
+      "misfits": [{ "card": "a", "lane": 2 }, { "card": "a" }, { "card": "a", "lane": 1, "x": 0 }, { "card": "a", "x": 1 }, ["a", 1], null]
+    },
+    {
+      "why": "key order never counts inside a list, and the order of the list does",
+      "schema": { "enum": [[{ "b": [1, 2], "a": { "y": null, "x": true } }, 3]] },
+      "fits": [[{ "a": { "x": true, "y": null }, "b": [1, 2] }, 3]],
+      "misfits": [
+        [{ "a": { "x": true, "y": null }, "b": [2, 1] }, 3], [3, { "a": { "x": true, "y": null }, "b": [1, 2] }],
+        [{ "a": { "x": true, "y": null }, "b": [1, 2] }], [{ "a": { "x": true }, "b": [1, 2] }, 3]
+      ]
+    },
+    {
+      "why": "keys in any order also reach a choice inside properties and items",
+      "schema": {
+        "type": "object",
+        "properties": { "at": { "type": "array", "items": { "enum": [{ "row": 0, "column": 1 }] } } }
+      },
+      "fits": [{ "at": [{ "column": 1, "row": 0 }, { "row": 0, "column": 1 }] }, { "at": [] }, {}],
+      "misfits": [{ "at": [{ "column": 0, "row": 1 }] }]
+    },
+    {
+      "why": "a number is the same choice however it is written, and text is another",
+      "schema": { "enum": [1, 0.5, 0] },
+      "fits": [1, 1.0, 1e0, 0.5, 5e-1, 0, -0.0],
+      "misfits": ["1", true, 1.5, null, [1], ""]
+    },
+    {
+      "why": "null, false, 0, empty text, an empty list and an empty object are six choices",
+      "schema": { "enum": [null, false, ""] },
+      "fits": [null, false, ""],
+      "misfits": [0, [], {}, "0", true]
+    },
+    { "why": "no choice at all", "schema": { "enum": [] }, "misfits": [null, 1, {}] },
+    {
+      "why": "a member named like one of every object is compared like any other",
+      "schema": { "enum": [{ "constructor": 1 }] },
+      "fits": [{ "constructor": 1 }],
+      "misfits": [{}, { "x": 1 }, { "constructor": 2 }]
+    },
+    {
+      "why": "a whole number is an integer and a number",
+      "schema": { "type": "integer" },
+      "fits": [1, 1.0, -3, 1e300],
+      "misfits": [1.5, "1", true, null]
+    },
+    { "why": "a fraction is only a number", "schema": { "type": "number" }, "fits": [1, 1.5], "misfits": ["1.5", []] },
+    {
+      "why": "one of several types",
+      "schema": { "type": ["object", "null"] },
+      "fits": [{}, null],
+      "misfits": [[], "", 0, false]
+    },
+    {
+      "why": "a type that is none, no type and a list without one fit nothing",
+      "schema": { "type": "object", "properties": { "a": { "type": "float" }, "b": { "type": [] }, "c": { "type": [1] } } },
+      "fits": [{}],
+      "misfits": [{ "a": 1.5 }, { "b": null }, { "c": 1 }]
+    },
+    {
+      "why": "a closed object takes only its own members, whatever a prototype has",
+      "schema": {
+        "type": "object", "additionalProperties": false, "required": ["card"], "properties": { "card": { "type": "string" } }
+      },
+      "fits": [{ "card": "x" }],
+      "misfits": [{}, { "card": 1 }, { "card": "x", "constructor": 1 }, { "card": "x", "__proto__": {} }, { "toString": "x" }, null]
+    },
+    {
+      "why": "a required member must be there, even one that a prototype has",
+      "schema": { "type": "object", "required": ["constructor"] },
+      "fits": [{ "constructor": null }, { "constructor": 1, "more": 2 }],
+      "misfits": [{}]
+    },
+    {
+      "why": "a length counts characters, not bytes or UTF-16 units",
+      "schema": { "type": "string", "minLength": 1, "maxLength": 2 },
+      "fits": ["a", "é", "🚀🚀"],
+      "misfits": ["", "abc", "🚀🚀🚀"]
+    },
+    {
+      "why": "a bound counts by its value, also as 2.0 or a fraction",
+      "schema": { "minLength": 2.0, "maxLength": 3.5, "minItems": 0.5, "maxItems": 2.0 },
+      "fits": ["ab", "abc", [1], [1, 2]],
+      "misfits": ["a", "abcd", [], [1, 2, 3]]
+    },
+    { "why": "a negative limit leaves nothing", "schema": { "maxLength": -1, "maxItems": -1 }, "fits": [1, {}], "misfits": ["", []] },
+    {
+      "why": "a minimum and a maximum belong to the range",
+      "schema": { "minimum": -1, "maximum": 2.5 },
+      "fits": [-1, 0, 2.5, "9", null],
+      "misfits": [-1.5, 3]
+    },
+    {
+      "why": "a bound of the wrong type says nothing",
+      "schema": { "enum": "a", "required": "card", "properties": [], "minLength": "2", "maximum": null, "additionalProperties": true },
+      "fits": ["b", 9, {}, { "card": 1 }]
+    },
+    {
+      "why": "every item fits the schema of the items",
+      "schema": { "type": "array", "items": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } } },
+      "fits": [[], [{ "id": 1 }, { "id": 2, "x": 1 }]],
+      "misfits": [[{ "id": 1 }, {}], [{ "id": "1" }], [1]]
+    },
+    { "why": "a key outside the subset", "schema": { "type": "string", "pattern": "^a" }, "refused": true },
+    { "why": "a key outside the subset, deeper", "schema": { "properties": { "a": { "items": { "$ref": "#" } } } }, "refused": true },
+    { "why": "a property that is no schema", "schema": { "properties": { "a": false } }, "refused": true },
+    { "why": "items that are no schema", "schema": { "items": true }, "refused": true },
+    { "why": "items that are null", "schema": { "items": null }, "refused": true },
+    { "why": "a list of schemas for items", "schema": { "items": [{}] }, "refused": true },
+    { "why": "a required name that is a number", "schema": { "required": ["card", 1] }, "refused": true }
+  ]
+}

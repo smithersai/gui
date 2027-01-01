@@ -10,6 +10,7 @@ import {
 } from "../src/catalog.ts";
 import { taskBranch } from "../src/branch.ts";
 import { applySubject, type Candidate, isLaunch, LIMITS, type Plan, type TaskRow } from "../src/domain.ts";
+import { type Hold, HOLD_DETAILS, type HoldCode, type ProposalIdentity } from "../src/proposal-hold.ts";
 import { StateStore } from "../src/store.ts";
 import { canonical, decodeHost, encodeHost, type JsonObject } from "../src/wire.ts";
 
@@ -377,4 +378,75 @@ test("a full disk records nothing, says so and takes the same request once there
   app.store.db.run("PRAGMA max_page_count = 4294967294");
   expect(code(await app.person.submit(request))).toBe("accepted");
   expect(only(app).revision).toBe(1);
+});
+
+test("a held proposal is neither proposed nor approved, and the same requests count once nothing holds it", async () => {
+  const base = scratch();
+  const asked: ProposalIdentity[] = [];
+  let held: HoldCode | null = "proposal_unresolved";
+  const hold: Hold = (proposal) => {
+    asked.push(proposal);
+    return held;
+  };
+  const app = await open(base, { hold });
+  await app.person.submit(start("r1"));
+  await seal(app);
+  const ready = only(app);
+  const before = app.store.cursor();
+  // A person and an agent get the same fixed words. They name no result of a test.
+  for (const client of [app.person, app.frame]) {
+    expect(await client.submit(proposal("r2", ready))).toEqual({
+      t: "refused", req: "r2", code: "proposal_unresolved", detail: HOLD_DETAILS.proposal_unresolved,
+    });
+  }
+  const exact = { repo: "orchard", task: ready.id, revision: 1, base: BASE, candidate: CANDIDATE.digest, tree: CANDIDATE.tree };
+  expect(asked.splice(0)).toEqual([exact, exact]);
+  // What is wrong with the request itself comes first, and then nobody looks for a test.
+  const other = submit("r3", "propose", { candidate: hex("9"), branch: ready.branch }, ready);
+  expect(code(await app.person.submit(other))).toBe("stale_subject");
+  expect(asked).toEqual([]);
+  expect(app.store.cursor()).toEqual(before);
+
+  held = null;
+  expect(code(await app.person.submit(proposal("r2", ready)))).toBe("accepted");
+  const press = pressFor("p1", only(app));
+  const launched = app.store.outbox().items.length;
+  for (const why of ["proposal_testing", "proposal_unresolved", "proposal_unreadable"] as const) {
+    held = why;
+    expect(code(await app.person.press(press))).toBe(why);
+  }
+  expect(only(app)).toMatchObject({ phase: "deciding", runs: [] });
+  expect(app.store.outbox().items).toHaveLength(launched);
+  app.store.close();
+
+  const again = await open(base, { hold });
+  expect(code(await again.person.press(press))).toBe("proposal_unreadable");
+  held = null;
+  const pressed = await again.person.press(press);
+  expect(code(pressed)).toBe("accepted");
+  expect(again.store.outbox().items).toHaveLength(launched + 1);
+
+  // An answer that was given stays, whatever a later test says. Repeating it starts nothing.
+  held = "proposal_unresolved";
+  expect(await again.person.press(press)).toEqual(pressed);
+  expect(code(await again.person.submit(proposal("r2", ready)))).toBe("accepted");
+  expect(again.store.outbox().items).toHaveLength(launched + 1);
+  expect([...app.faults, ...again.faults]).toEqual([]);
+});
+
+test("a person declines a held decision and then asks for the fix", async () => {
+  let held: HoldCode | null = null;
+  const app = await open(scratch(), { hold: () => held });
+  await app.person.submit(start("r1"));
+  await seal(app);
+  await app.person.submit(proposal("r2", only(app)));
+  held = "proposal_unresolved";
+  const deciding = only(app);
+  const fix = submit("r3", "followup", { text: "Handle tenants", route: "opus" }, deciding);
+  expect(code(await app.person.submit(fix))).toBe("decision_open");
+  const decision = deciding.decision?.id ?? "";
+  expect(code(await app.person.submit(submit("r4", "deny", { decision }, deciding)))).toBe("accepted");
+  expect(only(app)).toMatchObject({ phase: "review", decision: null });
+  expect(code(await app.person.submit(fix))).toBe("accepted");
+  expect(only(app)).toMatchObject({ revision: 2, phase: "starting" });
 });

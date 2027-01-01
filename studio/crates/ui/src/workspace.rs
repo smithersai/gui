@@ -5,13 +5,15 @@
 use super::*;
 use crate::controls::*;
 use crate::files::compact_references;
-use crate::review::{FOLDED_LINES, request_size, summary};
+use crate::review::{FOLDED_LINES, request_size, summary_with_caption};
 use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
 use std::collections::VecDeque;
 use studio_model::{Proof, ProofKind, Verdict};
 
 #[path = "apps.rs"]
 mod apps;
+#[path = "attached.rs"]
+mod attached;
 #[path = "changes.rs"]
 mod changes;
 #[path = "layout.rs"]
@@ -83,9 +85,17 @@ fn turn_parts<'a>(
     }
 }
 
+/// What an open text belongs to, so a row that no longer names it closes its reader.
+enum Source {
+    /// The log of a check or review of this candidate.
+    Log { candidate: String },
+    /// Context that a person attached to the task.
+    Attached,
+}
+
 struct Output<T> {
     subject: Subject,
-    candidate: String,
+    source: Source,
     id: String,
     digest: String,
     excerpt: Option<Rc<str>>,
@@ -95,19 +105,41 @@ struct Output<T> {
     scroll: UniformListScrollHandle,
     cursor: usize,
     indexing: Option<gpui::Task<()>>,
+    /// Where Back leads.
+    back: View,
 }
 
 impl<T> Output<T> {
     fn proof<'a>(&self, task: &'a Task) -> Option<&'a Proof> {
+        let Source::Log { candidate } = &self.source else {
+            return None;
+        };
         if self.subject.task != task.id
             || self.subject.revision != task.revision
-            || task.candidate.as_ref()?.digest != self.candidate
+            || task.candidate.as_ref()?.digest != *candidate
         {
             return None;
         }
         task.proofs
             .iter()
             .find(|p| p.id == self.id && p.log.as_ref() == Some(&self.digest))
+    }
+
+    fn is_attached(&self) -> bool {
+        matches!(self.source, Source::Attached)
+    }
+
+    /// Whether the rows still name this text.
+    fn is_named(&self, task: &Task, model: &Model) -> bool {
+        match self.source {
+            Source::Log { .. } => self.proof(task).is_some(),
+            Source::Attached => {
+                self.subject.task == task.id
+                    && model
+                        .trays(&task.id)
+                        .is_some_and(|row| row.all().any(|facts| facts.digest == self.digest))
+            }
+        }
     }
 
     fn failed_check(&self, task: &Task) -> bool {
@@ -286,13 +318,11 @@ impl<T> Workspace<T> {
                 self.close();
             }
         }
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|out| out.proof(task).is_none())
-        {
-            self.output = None;
-            self.view = View::Evidence;
+        if let Some(out) = self.output.take_if(|out| !out.is_named(task, model)) {
+            match out.back {
+                View::Thread => self.close(),
+                back => self.view = back,
+            }
         }
     }
 }
@@ -313,6 +343,7 @@ impl<P: Port> WorkingPage<P> {
         result: Result<String, String>,
         cx: &mut Cx<P>,
     ) {
+        let mut attached = false;
         let (digest, plain, failure) =
             if let Some((_, digest)) = self.blob.as_ref().filter(|(t, _)| *t == ticket) {
                 (digest.clone(), false, None)
@@ -323,10 +354,14 @@ impl<P: Port> WorkingPage<P> {
                 .filter(|o| o.ticket == Some(ticket))
             {
                 let port = self.port.borrow();
-                let failure = self
-                    .current(port.model())
-                    .filter(|t| out.failed_check(t))
-                    .map(|t| (out.id.clone(), t.revision, out.candidate.clone()));
+                let failure = match &out.source {
+                    Source::Log { candidate } => self
+                        .current(port.model())
+                        .filter(|t| out.failed_check(t))
+                        .map(|t| (out.id.clone(), t.revision, candidate.clone())),
+                    Source::Attached => None,
+                };
+                attached = out.is_attached();
                 (out.digest.clone(), true, failure)
             } else {
                 return;
@@ -355,6 +390,12 @@ impl<P: Port> WorkingPage<P> {
                 studio_model::failure_excerpt(&id, revision, &candidate, &text)
             });
             let build = if plain { Diff::output } else { Diff::new };
+            // The digest names the stored text. An attachment is then laid out for reading.
+            let text = if attached {
+                attached::readable(text)
+            } else {
+                text
+            };
             (build(digest, text), excerpt)
         };
         if small {
@@ -444,7 +485,8 @@ impl<P: Port> WorkingPage<P> {
             return;
         }
         let target = if self.workspace.view == View::Output {
-            View::Evidence
+            let output = self.workspace.output.as_ref();
+            output.map_or(View::Evidence, |out| out.back)
         } else if self.workspace.return_to_apps() {
             View::Apps
         } else if self.workspace.return_to_layout() {
@@ -481,7 +523,7 @@ impl<P: Port> WorkingPage<P> {
         let ticket = self.port.borrow_mut().read_text(&digest);
         self.workspace.output = Some(Output {
             subject,
-            candidate,
+            source: Source::Log { candidate },
             excerpt: None,
             id,
             digest,
@@ -491,6 +533,7 @@ impl<P: Port> WorkingPage<P> {
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
             indexing: None,
+            back: View::Evidence,
         });
         self.inspect(View::Output, w, cx);
     }
@@ -588,6 +631,7 @@ impl<P: Port> WorkingPage<P> {
                 View::Activity => "Activity",
                 View::Evidence => "Evidence",
                 View::Change => "Changes",
+                View::Output if self.reads_attached() => "Attached context",
                 View::Output => "Output",
                 View::Thread => unreachable!(),
             };
@@ -680,6 +724,14 @@ impl<P: Port> WorkingPage<P> {
                     .px(inset)
                     .py(px(7.))
                     .flex_none()
+                    .children(
+                        self.attached_line(task, model)
+                            .map(|line| line.w_full().max_w(px(1200.)).pb(px(4.))),
+                    )
+                    .children(
+                        self.proposal_line(task, model, false, cx)
+                            .map(|line| line.max_w(px(1200.))),
+                    )
                     .child(
                         self.review_actions(task, model, wide, cx)
                             .w_full()
@@ -771,7 +823,8 @@ impl<P: Port> WorkingPage<P> {
                         .border_color(rgb(EDGE)),
                     ),
                 )
-            });
+            })
+            .children(self.attached_context(task, model, false, cx));
         let acknowledged = if task.workers_updated {
             format!("Worker acknowledged r{}", task.revision)
         } else if task.updated > 0 {
@@ -840,13 +893,12 @@ impl<P: Port> WorkingPage<P> {
                 (format!("{failed} failed"), RED)
             } else if review::limited(task) {
                 ("Limited coverage".to_owned(), GOLD)
-            } else if review::pinned_no_tests(task) {
+            } else if review::pinned_no_tests(task)
+                || (markers && passed == 1 && self.proposal_named(task))
+            {
                 ("No new merge markers".to_owned(), DIM)
             } else if markers && passed == 1 {
-                (
-                    "No new merge markers · No project tests run".to_owned(),
-                    DIM,
-                )
+                ("No new merge markers · Host ran no tests".to_owned(), DIM)
             } else if markers {
                 ("Merge marker check · No result yet".to_owned(), DIM)
             } else if pair {
@@ -1096,6 +1148,7 @@ impl<P: Port> WorkingPage<P> {
             .children(self.earlier_requests(task, model, cx))
             .child(label(format!("Current request · r{}", task.revision)))
             .child(div().child(words(&task.text)))
+            .children(self.attached_context(task, model, true, cx))
             .child(runs(task))
             .child(note(format!("Task {} · Host update {}", task.id, task.rev)))
             .child(code().child(words(format!("Base {}", task.plan.base))));
@@ -1115,9 +1168,11 @@ impl<P: Port> WorkingPage<P> {
                 .child(note("Results appear when the worker returns a change."))
                 .child(self.running(task));
         }
+        let named = self.proposal_shown(task);
         body = body
-            .child(note(summary(task)))
-            .children(review::coverage_note(task));
+            .child(note(summary_with_caption(task, named)))
+            .children(review::coverage_note(task))
+            .children(self.proposal_line(task, model, true, cx));
         for (i, proof) in task.proofs.iter().enumerate() {
             let kind = review::proof_kind(proof);
             let (state, color) = review::proof_status(task, proof);

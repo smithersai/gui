@@ -8,9 +8,18 @@ use gpui::{ClipboardItem, Div, FontWeight, Role as Aria, Stateful, div, px, rgb}
 
 use super::*;
 use crate::controls::{
-    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, note, primary, role,
-    row, terms, tip, words,
+    DIM, EDGE, GOLD, GREEN, INK, RED, RULE, WASH, button, column, control, hit, note, primary,
+    role, row, terms, tip, words,
 };
+
+/// Shown beside every Allow button and read out with it, before anything is granted.
+const ENDS: &str = "Access ends when the time is up or you disconnect. Closing the chat or quitting Studio doesn’t end it.";
+/// Studio cannot tell when a conversation is over, so active access always says this.
+const STAYS: &str =
+    "Closing the chat or quitting Studio doesn’t end access. Disconnect when you’re done.";
+const EXPIRED: &str = "The time you allowed is over. Running tasks continue. To talk again, allow access and start a new chat.";
+const ENDED: &str =
+    "Disconnected. Running tasks continue. To talk again, allow access and start a new chat.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
@@ -21,10 +30,47 @@ pub struct Target {
     pub focus: Option<Subject>,
 }
 
+/// How long a person allows access. The host keeps the time, even while Studio is closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Life {
+    Quarter,
+    Half,
+    /// The only one that a host from before the choice offers.
+    Hour,
+}
+
+impl Life {
+    const ALL: [Self; 3] = [Self::Quarter, Self::Half, Self::Hour];
+
+    pub const fn minutes(self) -> u64 {
+        match self {
+            Self::Quarter => 15,
+            Self::Half => 30,
+            Self::Hour => 60,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Quarter => "15 min",
+            Self::Half => "30 min",
+            Self::Hour => "1 hour",
+        }
+    }
+
+    const fn button(self) -> &'static str {
+        match self {
+            Self::Quarter => "chatgpt-allow",
+            Self::Half => "chatgpt-allow-30",
+            Self::Hour => "chatgpt-allow-60",
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Request {
     Status,
-    Open(Target),
+    Open(Target, Life),
     Close,
 }
 
@@ -118,6 +164,10 @@ pub(super) struct Panel {
     grant_inspected: bool,
     inspection: Option<Inspection>,
     access_sequence: u64,
+    /// The host confirmed a Disconnect, and nothing else was asked since.
+    ended: bool,
+    /// The time of the last request to allow access, if nothing confirmed it.
+    unconfirmed: Option<Life>,
     copied: bool,
     opening: Option<gpui::Task<()>>,
     open_failed: bool,
@@ -196,6 +246,7 @@ impl Panel {
         self.state = state;
         self.grant_route = None;
         self.grant_inspected = false;
+        self.ended = false;
         self.copied = false;
         self.timer = None;
         self.reset_open();
@@ -328,6 +379,7 @@ impl<P: Port> WorkingPage<P> {
 
     pub(super) fn inspect_chatgpt_on_entry(&mut self, w: &mut Window, cx: &mut Cx<P>) {
         self.chatgpt.capture_offer(self.port.borrow().model());
+        self.chatgpt.unconfirmed = None;
         self.chatgpt.replace(State::AwaitingForeground);
         self.refresh_chatgpt_on_return(w, cx);
     }
@@ -345,7 +397,13 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn voice_access(&mut self, request: Request, w: &mut Window, cx: &mut Cx<P>) {
-        if !matches!(self.sheet, Some(Sheet::ChatGpt))
+        let offered = match &self.sheet {
+            Some(Sheet::ChatGpt) => true,
+            // Ending access is one click beside the request too. Granting it always needs the sheet.
+            None => matches!(request, Request::Close),
+            Some(_) => false,
+        };
+        if !offered
             || matches!(self.chatgpt.state, State::Pending(_))
             || !w.is_window_active()
             || !w.is_visible()
@@ -361,7 +419,7 @@ impl<P: Port> WorkingPage<P> {
         };
         let label = match &request {
             Request::Status if self.chatgpt.inspection.is_none() => "Checking access…",
-            Request::Open(target)
+            Request::Open(target, _)
                 if matches!(&self.chatgpt.state, State::Known(s) if s.grant.is_none())
                     && self
                         .reviewed_choice(live.model())
@@ -380,6 +438,11 @@ impl<P: Port> WorkingPage<P> {
             _ => return,
         };
         let changing = !matches!(request, Request::Status);
+        let closing = matches!(request, Request::Close);
+        let asked = match &request {
+            Request::Open(_, life) => Some(*life),
+            Request::Status | Request::Close => None,
+        };
         if !changing && self.chatgpt.active() {
             // Preserve the grant, timer, scroll position and Disconnect during
             // both manual and activation-triggered inspections.
@@ -432,8 +495,13 @@ impl<P: Port> WorkingPage<P> {
                     // Bring the new access state into view on a short screen.
                     page.dialog.set_offset(Default::default());
                 }
+                let confirmed = answer.is_some();
                 page.chatgpt
                     .replace(answer.map_or(State::Unknown, State::Known));
+                page.chatgpt.ended = closing && confirmed;
+                if asked.is_some() {
+                    page.chatgpt.unconfirmed = asked.filter(|_| !confirmed);
+                }
                 let live = page.port.borrow();
                 page.chatgpt.check_host(live.model());
                 if let Some(grant) = page.chatgpt.grant() {
@@ -454,12 +522,20 @@ impl<P: Port> WorkingPage<P> {
         .detach();
     }
 
-    pub(super) fn chatgpt_button(
-        &self,
-        model: &Model,
-        narrow: bool,
-        cx: &Cx<P>,
-    ) -> Option<Stateful<Div>> {
+    /// End access without opening the sheet. The button goes away with the grant,
+    /// so the keyboard returns to the request.
+    fn disconnect_from_work(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        self.voice_access(Request::Close, w, cx);
+        if let Some(edit) = &self.here.queue_edit {
+            w.focus(&edit.field.focus_handle(cx), cx);
+        } else {
+            self.editor.focus(w, cx);
+        }
+    }
+
+    /// The entry to the sheet with the state of access, and Disconnect while access
+    /// is active or unknown. A conversation that has closed changes neither.
+    pub(super) fn chatgpt_button(&self, model: &Model, narrow: bool, cx: &Cx<P>) -> Option<Div> {
         if self.local_draft.is_some()
             || model.door() == Some(Door::Frame)
             || (epoch(model).is_none() && matches!(self.chatgpt.state, State::Idle))
@@ -468,47 +544,132 @@ impl<P: Port> WorkingPage<P> {
         }
         self.port.borrow().chatgpt_voice()?;
         let enabled = self.recording.is_none() && !self.editor.marked(cx) && !self.files_marked(cx);
-        let (color, hint) = match &self.chatgpt.state {
-            _ if !enabled => (DIM, "Finish dictating or editing first."),
-            State::Pending(label) => (DIM, *label),
-            State::Unknown => (GOLD, "Check ChatGPT access or disconnect."),
-            _ if self.chatgpt.active() => (GREEN, "Access active. Check time left or disconnect."),
-            _ => (INK, "Set up voice chat in the ChatGPT desktop app."),
+        let panel = &self.chatgpt;
+        let left = panel
+            .grant()
+            .map(|g| countdown(g.expires, SystemTime::now()));
+        let (tone, state, hint) = match (&panel.state, left) {
+            (State::Pending(label), _) => (DIM, (*label).to_owned(), *label),
+            (State::Unknown, _) => (GOLD, String::new(), "Check ChatGPT access or disconnect."),
+            (_, Some(Some((minutes, _)))) => (
+                GREEN,
+                format!("{minutes} min left"),
+                "Access active. Closing the chat doesn’t end it.",
+            ),
+            (_, Some(None)) => (
+                INK,
+                "Access expired".into(),
+                "The time you allowed is over. Open to allow access again.",
+            ),
+            (State::Idle, _) => (
+                INK,
+                String::new(),
+                "Check access or set up experimental voice chat in the ChatGPT desktop app.",
+            ),
+            _ if panel.ended => (
+                INK,
+                "Access off".into(),
+                "Disconnected. Open to allow access again.",
+            ),
+            _ => (
+                INK,
+                String::new(),
+                "Set up experimental voice chat in the ChatGPT desktop app.",
+            ),
         };
-        let hint = match self.chatgpt.grant().and_then(|g| g.target.focus.as_ref()) {
-            Some(focus) if color == GREEN => {
-                format!(
-                    "Access to task {} only. Disconnect to change access.",
-                    focus.task
-                )
-            }
+        let hint = match panel.grant().and_then(|g| g.target.focus.as_ref()) {
+            _ if !enabled => "Finish dictating or editing first.".to_owned(),
+            Some(focus) if tone == GREEN => format!(
+                "Access to task {} only. Closing the chat doesn’t end it. Disconnect to change access.",
+                focus.task
+            ),
             _ => hint.to_owned(),
         };
-        Some(
-            button(
-                "chatgpt-voice",
-                "ChatGPT Voice",
-                enabled,
-                cx.listener(|page, _, w, cx| page.show_chatgpt(w, cx)),
+        let label = if state.is_empty() {
+            "ChatGPT Voice".to_owned()
+        } else {
+            format!("ChatGPT Voice · {state}")
+        };
+        // Dictation disables the entry. It never hides that access is active.
+        let color = if enabled { tone } else { DIM };
+        let entry = button(
+            "chatgpt-voice",
+            label,
+            enabled,
+            cx.listener(|page, _, w, cx| page.show_chatgpt(w, cx)),
+        )
+        .debug_selector(|| "chatgpt-voice".into())
+        .flex_none()
+        .px(px(if narrow { 5. } else { 9. }))
+        .aria_description(hint.clone())
+        .tooltip(tip(hint))
+        .text_color(rgb(color))
+        .when(!narrow, |s| {
+            s.flex_row_reverse().child(
+                row().gap(px(2.)).children(
+                    [5., 11., 16., 9., 5.]
+                        .map(|h| div().w(px(2.)).h(px(h)).rounded(px(1.)).bg(rgb(color))),
+                ),
             )
-            .debug_selector(|| "chatgpt-voice".into())
+        })
+        .when(tone == GREEN || tone == GOLD, |s| {
+            s.child(div().size(px(6.)).rounded(px(3.)).bg(rgb(tone)))
+        });
+        let end = (tone == GREEN || tone == GOLD).then(|| {
+            let hint = "End ChatGPT access now. Running tasks continue.";
+            hit(
+                "chatgpt-end",
+                "Disconnect ChatGPT",
+                true,
+                cx.listener(|page, _, w, cx| page.disconnect_from_work(w, cx)),
+            )
+            .debug_selector(|| "chatgpt-end".into())
             .flex_none()
             .px(px(if narrow { 5. } else { 9. }))
-            .aria_description(hint.clone())
+            .aria_description(hint)
             .tooltip(tip(hint))
-            .text_color(rgb(color))
-            .when(!narrow, |s| {
-                s.flex_row_reverse().child(
-                    row().gap(px(2.)).children(
-                        [5., 11., 16., 9., 5.]
-                            .map(|h| div().w(px(2.)).h(px(h)).rounded(px(1.)).bg(rgb(color))),
-                    ),
-                )
-            })
-            .when(color == GREEN || color == GOLD, |s| {
-                s.child(div().size(px(6.)).rounded(px(3.)).bg(rgb(color)))
+            .text_color(rgb(RED))
+            .hover(|s| s.bg(rgb(WASH)))
+            .active(|s| s.bg(rgb(RULE)))
+            .child("Disconnect")
+        });
+        Some(row().flex_wrap().gap(px(4.)).child(entry).children(end))
+    }
+
+    /// One click grants exactly the time on the button. The shortest one is recommended.
+    fn allow_button(&self, target: &Target, life: Life, cx: &Cx<P>) -> Stateful<Div> {
+        let shortest = life == Life::Quarter;
+        let name = if target.focus.is_some() {
+            format!("Allow this task for {}", life.label())
+        } else {
+            format!("Allow for {}", life.label())
+        };
+        let shown = if shortest {
+            name.clone()
+        } else {
+            life.label().to_owned()
+        };
+        let target = target.clone();
+        let allow = hit(
+            life.button(),
+            name,
+            true,
+            cx.listener(move |page, _, w, cx| {
+                page.voice_access(Request::Open(target.clone(), life), w, cx);
             }),
         )
+        .debug_selector(move || life.button().into())
+        .aria_description(ENDS)
+        .child(shown);
+        if shortest {
+            primary(allow, true)
+        } else {
+            allow
+                .flex_none()
+                .border_color(rgb(EDGE))
+                .hover(|s| s.bg(rgb(WASH)))
+                .active(|s| s.bg(rgb(RULE)))
+        }
     }
 
     fn voice_task_link(&self, model: &Model, cx: &App) -> Option<(&Target, SystemTime, u64)> {
@@ -610,32 +771,40 @@ impl<P: Port> WorkingPage<P> {
         .debug_selector(|| "chatgpt-copy".into())
         .aria_description("Review before running. This can overwrite a smithers-studio entry.")
         .border_color(rgb(EDGE));
+        // Confirm beside the button. Below the note, a short window can hide it. The
+        // room is reserved, so the button doesn't move under the pointer.
+        let title = column()
+            .min_h(px(40.))
+            .justify_center()
+            .gap_0()
+            .child(
+                div()
+                    .id("chatgpt-setup")
+                    .role(Aria::Heading)
+                    .aria_level(2)
+                    .aria_label("One-time setup")
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("One-time setup"),
+            )
+            .when(self.chatgpt.copied, |s| {
+                s.child(
+                    status_line("chatgpt-copy-result", "Command copied", GREEN)
+                        .debug_selector(|| "chatgpt-copy-result".into()),
+                )
+            });
         column()
             .flex_none()
             .border_t_1()
             .border_color(rgb(RULE))
             .pt(px(10.))
-            .child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("chatgpt-setup")
-                            .role(Aria::Heading)
-                            .aria_level(2)
-                            .aria_label("One-time setup")
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("One-time setup"),
-                    )
-                    .child(copy),
-            )
+            .child(row().flex_wrap().justify_between().child(title).child(copy))
             .child(note(
-                "Run “codex mcp list” in Terminal. If smithers-studio is missing, review and run the copied command once. It can overwrite an entry.",
+                "First time? Run “codex mcp list” in Terminal. If smithers-studio is missing, review and run the copied command once. It can overwrite an entry.",
             ))
-            .when(self.chatgpt.copied, |s| {
-                s.child(status_line("chatgpt-copy-result", "Command copied", GREEN))
-            })
+            // Below the command, so the smallest window still shows every choice above it.
+            .child(note(
+                "Voice is experimental because we haven’t verified a complete spoken session. Check every result in Studio, or type your request instead.",
+            ))
     }
 
     /// Use the grant's task, even when a different draft is open behind the sheet.
@@ -970,13 +1139,31 @@ impl<P: Port> WorkingPage<P> {
                     .border_color(rgb(EDGE)),
                 )
             });
-        let mut access = column().flex_none().gap(px(10.)).child(
-            row()
-                .flex_wrap()
-                .justify_between()
-                .child(status_line("chatgpt-status", &status, color))
-                .child(actions),
-        );
+        // Keep this compact. In the smallest window, 390 by 544, an offer for New work
+        // fits with its setup command. Longer reviews scroll.
+        let mut access = column()
+            .flex_none()
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(
+                        row()
+                            .child(status_line("chatgpt-status", &status, color))
+                            // Said before anything is allowed. It shares the line of the short
+                            // "Access off", so the offer below keeps its place.
+                            .when(
+                                grant.is_none() && matches!(self.chatgpt.state, State::Known(_)),
+                                |s| s.child(note("Experimental")),
+                            ),
+                    )
+                    .child(actions),
+            )
+            .when(remaining.is_some(), |s| s.child(note(STAYS)))
+            .when(grant.is_some() && remaining.is_none(), |s| {
+                s.child(note(EXPIRED))
+            })
+            .when(self.chatgpt.ended, |s| s.child(note(ENDED)));
         let choice = self.reviewed_choice(model);
         let target = choice.and_then(Choice::target);
         if matches!(self.chatgpt.state, State::Known(_))
@@ -1029,7 +1216,7 @@ impl<P: Port> WorkingPage<P> {
                     .gap(px(4.))
                     .rounded(px(6.))
                     .bg(rgb(WASH))
-                    .p(px(12.))
+                    .p(px(10.))
                     .children(task)
                     .child(
                         div()
@@ -1107,36 +1294,33 @@ impl<P: Port> WorkingPage<P> {
         {
             access = access.child(note("Studio couldn’t confirm access. Refresh to check, or disconnect to revoke any active grant.").text_color(rgb(RED)));
         }
+        if grant.is_none()
+            && matches!(self.chatgpt.state, State::Known(_) | State::Unknown)
+            && self
+                .chatgpt
+                .unconfirmed
+                .is_some_and(|life| life != Life::Hour)
+        {
+            // Never fall back to a longer time without asking.
+            access = access.child(note(
+                "The last request wasn’t confirmed. An older host only knows 1 hour. If it fails again, restart the host or choose 1 hour.",
+            ));
+        }
         if grant.is_none() && matches!(self.chatgpt.state, State::Known(_)) {
             if let Some(target) = target {
-                let allow = primary(
-                    control(
-                        "chatgpt-allow",
-                        if target.focus.is_some() {
-                            "Allow this task for 1 hour"
-                        } else {
-                            "Allow for 1 hour"
-                        },
-                        true,
-                        cx.listener(move |page, _, w, cx| {
-                            page.voice_access(Request::Open(target.clone()), w, cx);
-                        }),
+                access = access
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .children(Life::ALL.map(|life| self.allow_button(&target, life, cx))),
                     )
-                    .debug_selector(|| "chatgpt-allow".into()),
-                    true,
-                );
-                access = access.child(
-                    row()
-                        .flex_wrap()
-                        .child(allow)
-                        .child(note("First time? Set up below.")),
-                );
+                    .child(note(ENDS));
             } else {
                 access = access.child(self.voice_models(model, choice, cx));
             }
         }
         column()
-            .gap(px(16.))
+            .gap(px(12.))
             .flex_none()
             .child(access)
             .when(matches!(self.chatgpt.state, State::Known(_)), |body| {

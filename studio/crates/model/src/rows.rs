@@ -542,7 +542,7 @@ impl Record for Route {
 }
 
 /// Reads a nullable field that must be present. Serde would otherwise accept its absence.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -559,7 +559,7 @@ fn distinct<'a>(mut ids: impl Iterator<Item = &'a str>) -> bool {
     ids.all(|id| seen.insert(id))
 }
 
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     text.len() <= MAX_ID_LENGTH
         && text.starts_with(|first: char| first.is_ascii_alphanumeric())
         && text
@@ -580,7 +580,7 @@ fn is_hex(text: &str) -> bool {
         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_digest(text: &str) -> bool {
+pub(crate) fn is_digest(text: &str) -> bool {
     text.len() == 64 && is_hex(text)
 }
 

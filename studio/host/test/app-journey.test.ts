@@ -181,9 +181,10 @@ test("a person's own commit offers the new base and keeps every task", async () 
   const next = await page.start(REQUEST, head)
   await page.until(() => page.task(next).phase === "review")
 
-  // The change on the old base stays readable and cannot be applied to a repository that moved.
+  // The change on the old base stays. Its first approval creates nothing and says that the repository moved on.
   expect((await page.approve(id)).t).toBe("accepted")
-  await page.until(() => page.task(id).problem === "head_moved")
+  await page.until(() => page.task(id).problem === "base_unconfirmed")
+  expect(page.task(id)).toMatchObject({ phase: "review", blocked: null, applied: null })
   expect((await page.approve(next)).t).toBe("accepted")
   await page.until(() => page.task(next).phase === "applied")
   expect(branches(f.project)).toEqual(["main", page.task(next).branch])

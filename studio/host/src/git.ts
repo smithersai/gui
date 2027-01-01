@@ -17,6 +17,9 @@
  *   const outcome = await git.apply(work, { digest: candidate.digest, commit, task, revision, branch })
  *
  * Rules for the host
+ * - A checkout belongs to its base commit for good. The person may commit, switch or rewrite their own branch
+ *   while the work goes on, and none of that changes the checkout, the candidate or the parent of its commit.
+ *   Only new work and Apply look at HEAD. See protocol/BASE.md.
  * - Stop the worker before seal. Two full scans must agree, which catches most live writers.
  * - After a crash, call apply again with the journaled values. It reports what it finds.
  * - An interrupted prepare is never resumed or removed. Inspect it and use a new work id.
@@ -128,6 +131,19 @@ export interface Target {
   readonly revision: number
   /** The short name. It must belong to this task and revision. */
   readonly branch: string
+  /**
+   * The commit at HEAD that the person was told about, when it is not the base. Apply goes on only while HEAD is at
+   * the base or at exactly this commit, and only when this commit contains the base.
+   */
+  readonly head?: string
+}
+
+/** Where the person's HEAD is, compared with the commit that some work started from. */
+export interface Position {
+  /** Null on a branch without commits. */
+  readonly head: string | null
+  /** True when HEAD is at the base or its history contains it. */
+  readonly contains: boolean
 }
 
 /** `found` is the branch's commit, or null when there is no such branch. */
@@ -140,7 +156,10 @@ export type ApplyOutcome =
   | { readonly kind: "applied" | "already_applied"; readonly ref: string; readonly commit: string }
   /** A null `found` means that another ref or a lock blocks this name. */
   | { readonly kind: "ref_conflict"; readonly ref: string; readonly found: string | null }
+  /** HEAD is at `found`, which is neither the base nor the commit that the person was told about. */
   | { readonly kind: "head_moved"; readonly ref: string; readonly found: string | null }
+  /** HEAD is where the person was told, and its history does not contain the base. */
+  | { readonly kind: "base_diverged"; readonly ref: string; readonly found: string }
 
 export type GitErrorCode =
   | "invalid_input"
@@ -165,10 +184,13 @@ export type GitErrorCode =
 export class GitError extends Error {
   override readonly name = "GitError"
   readonly code: GitErrorCode
+  /** Names the cause in fixed words, for example the Git feature that is not supported. */
+  readonly detail: string | null
 
   constructor(code: GitErrorCode, detail?: string) {
     super(detail === undefined ? code : `${code} (${detail})`)
     this.code = code
+    this.detail = detail ?? null
   }
 }
 
@@ -338,6 +360,18 @@ export class GitWorkspaces {
     }
   }
 
+  /**
+   * Tells where HEAD is now and whether its history contains `base`. It reads commits and no files, so it also
+   * answers when the commit at HEAD uses a feature that `inspect` refuses. A base that Git no longer has is not
+   * contained.
+   */
+  async compare(project: string, base: string): Promise<Position> {
+    requireObjectId("base", base)
+    const gitDir = await this.#repository(project)
+    const head = await this.#resolve(gitDir, "HEAD^{commit}")
+    return { head, contains: head !== null && (await this.#isIn(gitDir, base, head)) }
+  }
+
   /** Lists every regular file of a commit. Reads objects only, so local edits have no effect. */
   async tracked(project: string, commit: string): Promise<string[]> {
     requireObjectId("commit", commit)
@@ -368,27 +402,35 @@ export class GitWorkspaces {
    * Observes the branch of one revision. `holds` tells whether it is at `commit` or grew from it, so a
    * person who already continued on the branch does not make a finished Apply look lost.
    */
-  async branch(project: string, target: Omit<Target, "digest">): Promise<BranchState> {
+  async branch(project: string, target: Omit<Target, "digest" | "head">): Promise<BranchState> {
     const { commit } = target
     requireObjectId("commit", commit)
     const gitDir = await this.#repository(project)
     const found = await this.#resolve(gitDir, branchRef(target))
     if (found === null) return { found, holds: false }
-    if (found === commit) return { found, holds: true }
-    const { code } = await this.#exec(["merge-base", "--is-ancestor", commit, found], { gitDir, allow: [0, 1, 128] })
-    return { found, holds: code === 0 }
+    return { found, holds: found === commit || (await this.#isIn(gitDir, commit, found)) }
   }
 
-  /** Creates the checkout, or returns the existing one for the same work and commit. */
-  async prepare(work: Work, expectedCommit: string): Promise<Workspace> {
+  /**
+   * Creates the checkout, or returns the existing one for the same work and commit. HEAD has to be at that commit
+   * when the checkout is made, and never again after that. An existing checkout is checked against the config and
+   * the attributes of this moment, so a repository that stopped being supported is refused here too.
+   *
+   * `pinned` is for later work on a task that already started from this commit. The checkout then starts there
+   * wherever HEAD is. Nothing else is different, and no other commit is ever taken instead.
+   */
+  async prepare(
+    work: Work, expectedCommit: string, { pinned = false }: { readonly pinned?: boolean } = {}
+  ): Promise<Workspace> {
     requireObjectId("expected commit", expectedCommit)
     const place = this.#place(work)
     if ((await stats(place.record)) !== null) {
       const known = await this.resume(work)
       if (known.base !== expectedCommit) throw new GitError("identity_conflict")
+      await this.#requireSupportedTree(known.gitDir, known.base)
       return known
     }
-    const source = await this.inspect(work.project)
+    const source = pinned ? await this.#inspectBase(work.project, expectedCommit) : await this.inspect(work.project)
     if (source.head !== expectedCommit) throw new GitError("head_moved")
     if ((await stats(place.checkout)) !== null || (await stats(place.adminDir)) !== null) {
       throw new GitError("workspace_damaged", "unrecorded workspace")
@@ -531,11 +573,13 @@ export class GitWorkspaces {
   /**
    * Creates the task branch if it is absent. The caller owns the human press and the journal.
    * The branch is checked first, so a lost reply is answered even if the checkout has changed.
-   * HEAD may still move right after its check, which only leaves the new branch behind it.
+   * The new commit always has the base as its parent, wherever HEAD is. HEAD may still move right after its
+   * check, which only leaves the new branch behind it.
    */
   async apply(work: Work, target: Target): Promise<ApplyOutcome> {
     const { digest, commit } = target
     requireObjectId("commit", commit)
+    if (target.head !== undefined) requireObjectId("head", target.head)
     const ref = branchRef(target)
     const gitDir = await this.#repository(work.project)
     const present = await this.#resolve(gitDir, ref)
@@ -544,7 +588,8 @@ export class GitWorkspaces {
 
     const { base } = await this.resume(work)
     const head = await this.#resolve(gitDir, "HEAD^{commit}")
-    if (head !== base) return { kind: "head_moved", ref, found: head }
+    if (head === null || (head !== base && head !== target.head)) return { kind: "head_moved", ref, found: head }
+    if (!(await this.#isIn(gitDir, base, head))) return { kind: "base_diverged", ref, found: head }
     const { tree } = await this.#reviewed(work, digest)
     const object = await this.#exec(["cat-file", "commit", commit], { gitDir, allow: [0, 128] })
     if (!object.out.toString("latin1").startsWith(`tree ${tree}\nparent ${base}\nauthor `)) {
@@ -603,6 +648,22 @@ export class GitWorkspaces {
       if (feature !== undefined) throw new GitError("unsupported", feature)
     }
     return gitDir
+  }
+
+  /** What `inspect` tells and refuses, for a commit that HEAD may have left. The local work is still that of HEAD. */
+  async #inspectBase(project: string, commit: string): Promise<Pick<Project, "head" | "excluded">> {
+    const gitDir = await this.#repository(project)
+    const head = await this.#resolve(gitDir, `${commit}^{commit}`)
+    if (head === null) throw new GitError("not_found")
+    await this.#requireSupportedTree(gitDir, head)
+    return { head, excluded: await this.#localWork(gitDir, project) }
+  }
+
+  /** True when `commit` is `tip` or in its history. A commit that Git no longer has is in no history. */
+  async #isIn(gitDir: string, commit: string, tip: string): Promise<boolean> {
+    if (commit === tip) return true
+    const { code } = await this.#exec(["merge-base", "--is-ancestor", commit, tip], { gitDir, allow: [0, 1, 128] })
+    return code === 0
   }
 
   async #requireSupportedTree(gitDir: string, commit: string): Promise<void> {

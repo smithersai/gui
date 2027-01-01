@@ -4,10 +4,10 @@ use std::time::Duration;
 use super::*;
 use crate::controls::*;
 use gpui::{
-    ClickEvent, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, KeyboardButton,
-    MouseButton, MouseDownEvent, Role as Aria, Stateful, StyledText, div, px, rgb,
+    ClickEvent, ClipboardItem, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent,
+    KeyboardButton, MouseButton, MouseDownEvent, Role as Aria, Stateful, StyledText, div, px, rgb,
 };
-use studio_model::{Flow, Proof, ProofKind, Repo, RunStatus, Verdict};
+use studio_model::{Flow, Proof, ProofKind, Repo, RunStatus, SentTray, Verdict};
 
 /// Every character of code stays apart: the ligatures of Geist Mono join `--` and move it. They are
 /// `liga`, so GPUI's own switch, `calt`, leaves them on.
@@ -208,6 +208,7 @@ pub(super) fn proof_status(task: &Task, proof: &Proof) -> (&'static str, u32) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn summary(task: &Task) -> String {
     summary_with_caption(task, false)
 }
@@ -216,7 +217,7 @@ pub(super) fn marker_scope(no_tests_pinned: bool) -> &'static str {
     if no_tests_pinned {
         "Merge marker check only"
     } else {
-        "Merge marker check only · No project tests run"
+        "Merge marker check only · Host ran no tests"
     }
 }
 
@@ -257,6 +258,10 @@ pub(super) fn summary_with_caption(task: &Task, no_tests_pinned: bool) -> String
 
 /// Pure projection views. They can be used without the port or the working page.
 pub fn evidence(task: &Task) -> Div {
+    evidence_with_caption(task, false)
+}
+
+fn evidence_with_caption(task: &Task, no_tests_named: bool) -> Div {
     let mut body = column().child(
         row()
             .justify_between()
@@ -266,7 +271,7 @@ pub fn evidence(task: &Task) -> Div {
                     .font_weight(FontWeight::MEDIUM)
                     .child(words(format!("Evidence · r{}", task.revision))),
             )
-            .child(note(summary(task))),
+            .child(note(summary_with_caption(task, no_tests_named))),
     );
     body = body.children(coverage_note(task));
     for (index, proof) in task.proofs.iter().enumerate() {
@@ -415,6 +420,17 @@ enum Review {
     Correction {
         draft: Box<Draft>,
         token: editor::Token,
+        /// The attachments that the sheet names. They have a row of their own, which can change
+        /// while the task stays the same.
+        carried: Vec<SentTray>,
+    },
+    /// One local test run of exactly this change.
+    Test(proposal::Identity),
+    /// The whole patch of a change that exactly this result holds. It is no decision, and the hold
+    /// stays. After the press the same sheet says what was copied.
+    Copy {
+        held: proposal::Evidence,
+        copied: bool,
     },
 }
 
@@ -431,7 +447,8 @@ pub(super) struct Confirmation {
 impl Confirmation {
     fn open(task: &Task, model: &Model, review: Review, cx: &App) -> Option<Self> {
         let entered = cx.background_executor().now();
-        let branch = matches!(review, Review::Branch { .. });
+        // A new branch, a run of project code and a copy of private code all need time to read first.
+        let waits = !matches!(review, Review::Correction { .. });
         Some(Self {
             task: task.clone(),
             epoch: model.resume()?.epoch.clone(),
@@ -440,15 +457,22 @@ impl Confirmation {
             gesture: None,
             retry: false,
             ready: Box::new(move |cx| {
-                !branch || cx.background_executor().now() - entered >= Duration::from_millis(400)
+                !waits || cx.background_executor().now() - entered >= Duration::from_millis(400)
             }),
         })
+    }
+
+    pub(super) fn corrects(&self) -> bool {
+        matches!(self.review, Review::Correction { .. })
     }
 
     pub(super) fn title(&self) -> &'static str {
         match self.review {
             Review::Branch { .. } => "Create local branch",
             Review::Correction { .. } => "Review correction",
+            Review::Test(_) => "Test proposal",
+            Review::Copy { copied: false, .. } => "Copy patch",
+            Review::Copy { copied: true, .. } => "Patch copied",
         }
     }
 
@@ -457,6 +481,13 @@ impl Confirmation {
             Review::Branch { .. } => "This decision changed. Review the current change.",
             Review::Correction { .. } => {
                 "The work or destination changed. Review the correction again."
+            }
+            Review::Test(_) => "This proposal changed. Review it again before you test it.",
+            Review::Copy { copied: false, .. } => {
+                "This proposal or its test result changed. Nothing was copied. Review it again."
+            }
+            Review::Copy { copied: true, .. } => {
+                "This proposal changed after you copied its patch. Review it before you use the copy."
             }
         }
     }
@@ -469,7 +500,115 @@ impl Confirmation {
     }
 }
 
-fn correction_details(open: &Confirmation, draft: &Draft) -> Div {
+const LATER_COMMITS: &str = "Later commits are not in the branch and can conflict with it.";
+const TWO_APPROVALS: &str = "Creating it needs two approvals. An earlier one can already count as the first, even if you saw no warning, so this approval can create the branch.";
+const ASKED_AGAIN: &str = "The last approval created no branch, because your repository had moved. This approval can create it. If your repository has moved again since then, Studio asks once more.";
+const SEEN_THERE: &str = "Studio last saw your repository at this commit and looks again when you approve. If your repository has moved by then, Studio can refuse or ask for a second approval.";
+const NOT_SEEN: &str = "Studio does not know which commit your repository is at and looks when you approve. If your repository has moved, Studio can refuse or ask for a second approval.";
+
+/// Where a new branch starts and what an approval can do, as far as this page knows. The host alone
+/// decides. After a crash or another problem it can count a refusal that the person never saw, so no
+/// line here promises that an approval creates nothing. `branchStart` in web/diff.mjs has the same
+/// words, and web/test/branch-start.test.ts compares them. See protocol/BASE.md.
+struct BranchStart {
+    moved: bool,
+    title: String,
+    lines: Vec<String>,
+}
+
+impl BranchStart {
+    fn of(open: &Confirmation) -> Self {
+        fn short(commit: &str) -> &str {
+            commit.get(..12).unwrap_or(commit)
+        }
+        let task = &open.task;
+        let base = short(&task.plan.base);
+        // Zeros until the host has read the repository, and in one without a commit.
+        let seen = open
+            .repository
+            .as_ref()
+            .map(|repo| repo.base.as_str())
+            .filter(|commit| commit.bytes().any(|digit| digit != b'0'));
+        if let Some(seen) = seen.filter(|commit| *commit != task.plan.base.as_str()) {
+            let head = short(seen);
+            let place = format!(
+                "The branch still starts from commit {base}. Studio last saw your repository at commit {head} and looks again when you approve."
+            );
+            let approval = if task.problem.as_deref() == Some("base_unconfirmed") {
+                ASKED_AGAIN
+            } else {
+                TWO_APPROVALS
+            };
+            let closed = format!(
+                "If your current branch does not contain commit {base}, no approval creates the branch. Switch to a branch that contains it, or start new work."
+            );
+            return Self {
+                moved: true,
+                title: "Your repository has moved to another commit".into(),
+                lines: vec![place, LATER_COMMITS.into(), approval.into(), closed],
+            };
+        }
+        let look = if seen.is_some() { SEEN_THERE } else { NOT_SEEN };
+        Self {
+            moved: false,
+            title: format!("The branch starts from commit {base}"),
+            lines: vec![look.into()],
+        }
+    }
+
+    /// What a screen reader says at the button itself.
+    fn consequence(&self, task: &Task) -> String {
+        let action = format!(
+            "Create {} from {} on the host.",
+            task.branch, task.plan.base
+        );
+        if self.moved {
+            format!("{action} {}.", self.title)
+        } else {
+            action
+        }
+    }
+
+    fn view(self) -> Stateful<Div> {
+        let moved = self.moved;
+        // The group says the title, so here it is only drawn.
+        let title = div()
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(moved, |s| s.text_color(rgb(GOLD)))
+            .child(self.title.clone());
+        let mut body = column()
+            .id("branch-start")
+            .debug_selector(|| "branch-start".into())
+            .role(Aria::Group)
+            .aria_label(self.title)
+            .w_full()
+            .gap(px(4.))
+            .when(moved, |s| {
+                s.px(px(14.))
+                    .py(px(12.))
+                    .border_1()
+                    .border_color(rgb(GOLD))
+                    .rounded(px(6.))
+            })
+            .child(title);
+        for line in self.lines {
+            body = body.child(note(line).when(moved, |s| s.text_color(rgb(INK))));
+        }
+        body
+    }
+}
+
+/// The attachments that every later revision of this task sends again.
+fn sent<'a>(task: &Task, model: &'a Model) -> &'a [SentTray] {
+    model
+        .trays(&task.id)
+        .map(|row| row.sent.as_slice())
+        .unwrap_or_default()
+}
+
+fn correction_details(open: &Confirmation, draft: &Draft, carried: Option<Stateful<Div>>) -> Div {
     let task = &open.task;
     let Some(route) = &draft.route else {
         return div();
@@ -521,7 +660,8 @@ fn correction_details(open: &Confirmation, draft: &Draft) -> Div {
                 ),
         );
     }
-    body = body.child(facts);
+    // What goes along comes before the words, because comparing the words cannot show it.
+    body = body.child(facts).children(carried);
     // Show literal text, including source references and every earlier turn.
     // One scrolling sheet keeps the keyboard and pointer on the same reading path.
     for (label, revision, text) in [
@@ -687,6 +827,7 @@ impl<P: Port> WorkingPage<P> {
                 .candidate
                 .as_ref()
                 .is_some_and(|c| self.diff.as_ref().is_some_and(|d| d.digest == c.diff))
+            && !self.proposal_holds(task)
     }
 
     pub(super) fn review_actions(&self, task: &Task, model: &Model, wide: bool, cx: &Cx<P>) -> Div {
@@ -707,7 +848,16 @@ impl<P: Port> WorkingPage<P> {
             };
             Some((warning, coverage_reason(task)))
         } else if pinned_no_tests(task) {
-            Some(("No project tests run", "Only merge markers were checked."))
+            // The proposal line above says whether project tests ran.
+            Some(if self.proposal_shown(task) {
+                (
+                    "Host checked merge markers only",
+                    "Proposal tests are separate evidence from this Mac.",
+                )
+            } else {
+                // A browser cannot know what was tested in the Mac app, so this speaks for the host.
+                ("Host ran no tests", "Only merge markers were checked.")
+            })
         } else {
             None
         };
@@ -826,7 +976,8 @@ impl<P: Port> WorkingPage<P> {
                             drop(live);
                             p.show(Some(Sheet::Confirm(Box::new(confirmation))), w, cx);
                         }),
-                    ),
+                    )
+                    .debug_selector(|| "review-decision".into()),
                     enabled,
                 ));
         } else if task.queued.is_some() {
@@ -882,6 +1033,7 @@ impl<P: Port> WorkingPage<P> {
         let review = Review::Correction {
             draft: Box::new(self.here.draft.clone()),
             token: self.editor.token(cx),
+            carried: sent(task, model).to_vec(),
         };
         let Some(open) = Confirmation::open(task, model, review, cx) else {
             return;
@@ -891,6 +1043,92 @@ impl<P: Port> WorkingPage<P> {
         }
         drop(live);
         self.show(Some(Sheet::Confirm(Box::new(open))), window, cx);
+    }
+
+    /// Opens the confirmation of one test run. It starts nothing.
+    pub(super) fn review_proposal_test(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        let port = self.port.clone();
+        let live = port.borrow();
+        let model = live.model();
+        let Some(task) = self.current(model) else {
+            return;
+        };
+        let Some(identity) = proposal::Identity::of(task) else {
+            return;
+        };
+        let Some(open) = Confirmation::open(task, model, Review::Test(identity), cx) else {
+            return;
+        };
+        if !self.confirmation_current(&open, model, cx) {
+            return;
+        }
+        // The digest fixes this text, so one look is enough for as long as the sheet is current.
+        if self
+            .diff
+            .as_ref()
+            .is_none_or(|diff| proposal::excluded(diff.text()))
+        {
+            self.here.message = Some(proposal::REFUSED.into());
+            cx.notify();
+            return;
+        }
+        drop(live);
+        self.show(Some(Sheet::Confirm(Box::new(open))), window, cx);
+    }
+
+    /// Opens the confirmation of one copy. Nothing reaches the clipboard here.
+    pub(super) fn review_patch_copy(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        let port = self.port.clone();
+        let live = port.borrow();
+        let model = live.model();
+        let Some(task) = self.current(model) else {
+            return;
+        };
+        let Some(held) = self.patch_offer(task) else {
+            return;
+        };
+        let review = Review::Copy {
+            held,
+            copied: false,
+        };
+        let Some(open) = Confirmation::open(task, model, review, cx) else {
+            return;
+        };
+        if !self.confirmation_current(&open, model, cx) {
+            return;
+        }
+        let whole = self.whole_patch(task).is_some();
+        drop(live);
+        if whole {
+            self.show(Some(Sheet::Confirm(Box::new(open))), window, cx);
+        } else {
+            self.refuse_patch(cx);
+        }
+    }
+
+    /// The press on that confirmation. Nothing else puts a patch on the clipboard, and it changes
+    /// neither the record of the test nor the hold.
+    fn copy_patch(
+        &mut self,
+        task: &Task,
+        held: &proposal::Evidence,
+        window: &mut Window,
+        cx: &mut Cx<P>,
+    ) {
+        let Some(patch) = self.whole_patch(task).map(str::to_owned) else {
+            self.refuse_patch(cx);
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(patch));
+        let review = Review::Copy {
+            held: held.clone(),
+            copied: true,
+        };
+        let done = Confirmation::open(task, self.port.borrow().model(), review, cx);
+        if let Some(done) = done {
+            // Its heading takes the focus, so a screen reader says that the patch was copied.
+            self.show(Some(Sheet::Confirm(Box::new(done))), window, cx);
+        }
     }
 
     // A projection can change between drawing the button and receiving its click.
@@ -913,13 +1151,26 @@ impl<P: Port> WorkingPage<P> {
                         && task.phase == Phase::Deciding
                         && self.ready_for_branch(task, model, cx)
                 }
-                Review::Correction { draft, token } => {
+                Review::Correction {
+                    draft,
+                    token,
+                    carried,
+                } => {
                     !draft.follow_up
                         && draft.has_edits(task)
+                        && carried.as_slice() == sent(task, model)
                         && draft.as_ref() == &self.here.draft
                         && *token == self.editor.token(cx)
                         && self.editor.text(cx) == draft.text
                         && self.blocked(model, Delivery::Now, cx).is_none()
+                }
+                Review::Test(identity) => {
+                    proposal::Identity::of(task).as_ref() == Some(identity)
+                        && self.proposal_block(task, model).is_none()
+                }
+                Review::Copy { held, .. } => {
+                    self.patch_offer(task).as_ref() == Some(held)
+                        && self.patch_block(task, model).is_none()
                 }
             }
     }
@@ -932,10 +1183,13 @@ impl<P: Port> WorkingPage<P> {
         let mut body = column().w_full().gap(px(12.))
             .child(div().text_size(px(17.)).line_height(px(26.))
                 .child(words("Create a new local branch from this sealed change. Your checkout stays as it is. Nothing is pushed.")))
+            .child(BranchStart::of(open).view())
             .child(note(open.destination()))
             .child(mono(&task.branch).w_full().min_w_0().whitespace_normal().font_weight(FontWeight::MEDIUM))
             .child(note(format!("Task {} · r{} · Requested by {}", task.id, task.revision, decision.by)))
-            .child(words(&task.text)).child(evidence(task));
+            .child(words(&task.text))
+            .child(evidence_with_caption(task, self.proposal_shown(task)))
+            .child(self.proposal_basis(task).view());
         // The decision is about the words above. The identifiers are for whoever compares them.
         let label = if exact {
             "Hide exact identifiers"
@@ -990,6 +1244,9 @@ impl<P: Port> WorkingPage<P> {
         if !self.confirmation_current(open, model, cx) {
             return note(open.stale_message()).text_color(rgb(RED));
         }
+        if let Review::Copy { copied: true, .. } = open.review {
+            return self.patch_copied(&open.task, model, cx);
+        }
         let (mut body, id, label, cancel, description) = match &open.review {
             Review::Branch { exact } => (
                 self.branch_details(open, *exact, cx),
@@ -997,18 +1254,40 @@ impl<P: Port> WorkingPage<P> {
                 "Create local branch",
                 "Cancel",
                 format!(
-                    "Create {} from {} on the host.",
-                    open.task.branch, open.task.plan.base
+                    "{} {}",
+                    BranchStart::of(open).consequence(&open.task),
+                    self.proposal_basis(&open.task).consequence()
                 ),
             ),
             Review::Correction { draft, .. } => (
-                correction_details(open, draft),
+                correction_details(open, draft, self.correction_carries(&open.task, model, cx)),
                 "send-correction",
                 "Send correction",
                 "Keep editing",
                 format!("Replace the full request for r{}.", open.task.revision),
             ),
+            Review::Test(identity) => (
+                proposal::details(identity, open.destination()),
+                "confirm-test",
+                "Test proposal",
+                "Cancel",
+                format!("Run {} on this exact change.", proposal::COMMAND),
+            ),
+            Review::Copy { held, .. } => (
+                self.patch_details(&open.task, &held.identity, open.destination()),
+                "confirm-copy",
+                "Copy patch",
+                "Cancel",
+                format!(
+                    "Put the whole patch of r{} on the clipboard. No branch is created.",
+                    open.task.revision
+                ),
+            ),
         };
+        // A branch rests on this context. A correction names all of it above its words.
+        if matches!(open.review, Review::Branch { .. }) {
+            body = body.children(self.attached_line(&open.task, model));
+        }
         let retry = "Release any held keys. Click once, press Return or Space, or activate with a screen reader.";
         if open.retry {
             body = body.child(note(retry).text_color(rgb(RED)));
@@ -1122,6 +1401,8 @@ impl<P: Port> WorkingPage<P> {
                     cx,
                 );
             }
+            Review::Test(identity) => self.start_proposal_test(identity, cx),
+            Review::Copy { held, .. } => self.copy_patch(&open.task, held, w, cx),
         }
     }
 }

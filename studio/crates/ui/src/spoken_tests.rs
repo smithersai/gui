@@ -138,6 +138,7 @@ enum Action {
     Layout(Subject, u64, String),
     Revise(Subject, String, String),
     ReplaceQueued(Subject, String, String, String),
+    Press(String, String),
 }
 
 struct Fake {
@@ -172,6 +173,9 @@ impl Port for Fake {
                 route,
                 text,
             } => Action::ReplaceQueued(expect.clone(), ticket.into(), route.into(), text.into()),
+            Command::Press {
+                decision, subject, ..
+            } => Action::Press(decision.into(), subject.into()),
             _ => panic!("unexpected coding command"),
         };
         self.model.command("test", command).unwrap();
@@ -510,7 +514,7 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
         cx.simulate_resize(gpui::size(px(width), px(544.)));
         let tree = accessible(cx);
         assert!(tree.contains("No new merge markers · Model review passed"));
-        assert!(!tree.contains("No project tests run"));
+        assert!(!tree.contains("Host ran no tests"));
         assert!(!tree.contains("Passed · 1 check") && !tree.contains("Passed 2/2"));
     }
     press(cx, "shift-f8");
@@ -611,7 +615,7 @@ fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
         assert!(tree.contains("Ready for review") && tree.contains("No new merge markers"));
         assert!(tree.contains("Local branch only"));
         assert!(tree.contains("Only merge markers were checked."));
-        assert_eq!(tree.matches("No project tests run").count(), 1);
+        assert_eq!(tree.matches("Host ran no tests").count(), 1);
         assert!(!tree.contains("Model review passed") && !tree.contains("Passed 1/1"));
         #[cfg(debug_assertions)]
         assert_pinned_warning(&f, cx, width);
@@ -622,13 +626,13 @@ fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
         f.port.borrow().actions,
         [Action::Read(
             id,
-            "This task needs review. No new merge markers. No project tests ran.".into()
+            "This task needs review. No new merge markers. The host ran no tests.".into()
         )]
     );
     f.page
         .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
     let tree = accessible(cx);
-    assert!(tree.contains("Merge marker check only · No project tests run"));
+    assert!(tree.contains("Merge marker check only · Host ran no tests"));
     assert!(tree.contains("Local check") && !tree.contains("Local branch only"));
 }
 
@@ -1286,3 +1290,11 @@ mod surface_tests;
 
 #[path = "working_set_tests.rs"]
 mod working_set_tests;
+
+#[cfg(debug_assertions)]
+#[path = "proposal_tests.rs"]
+mod proposal_tests;
+
+#[cfg(debug_assertions)]
+#[path = "branch_start_tests.rs"]
+mod branch_start_tests;

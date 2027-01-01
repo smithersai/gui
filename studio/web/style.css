@@ -828,6 +828,11 @@ dialog::backdrop { background: rgb(15 16 13 / .43) }
 .sheet-actions { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line) }
 .sheet-body input { width: 100% }
 .sheet-body .prose { max-height: 28dvh; overflow: auto; padding: 12px; background: var(--wash); border-radius: 6px }
+.branch-start { display: grid; gap: 4px; overflow-wrap: anywhere }
+.branch-start strong { font-weight: 590 }
+/* The border and the words carry the warning too, not the color alone. */
+.branch-start.moved { padding: 12px 14px; border: 1px solid var(--string); border-radius: 6px }
+.branch-start.moved strong { color: var(--string) }
 /* Keep the destination and both requests ahead of the action, even on a short screen. */
 .correction-review { width: 580px; max-width: calc(100% - 24px); max-height: calc(100dvh - 24px) }
 .correction-review .sheet-head { padding-block: 6px }

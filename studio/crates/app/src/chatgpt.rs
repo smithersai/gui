@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer};
-use studio_ui::chatgpt::{Access, Grant, Reply, Request, Status, Target};
+use studio_ui::chatgpt::{Access, Grant, Life, Reply, Request, Status, Target};
 use studio_wire::Subject;
 
 use crate::Host;
@@ -60,7 +60,7 @@ fn desktop_command() -> Command {
 
 fn limit(request: &Request) -> Duration {
     match request {
-        Request::Open(_) => OPEN_LIMIT,
+        Request::Open(..) => OPEN_LIMIT,
         Request::Status | Request::Close => LIMIT,
     }
 }
@@ -91,6 +91,15 @@ fn run(host: &Host, request: &Request, limit: Duration) -> Option<Status> {
     decode(host, request, inspect, &bytes, SystemTime::now())
 }
 
+/// The commit and the chosen time in one word, as CHATGPT.md describes it. The whole hour keeps the
+/// request that every host knows. An older host refuses a shorter one and opens nothing.
+fn timed(base: &str, life: Life) -> String {
+    match life {
+        Life::Hour => base.to_owned(),
+        Life::Quarter | Life::Half => format!("{base}+{}m", life.minutes()),
+    }
+}
+
 fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Command> {
     let program = host.program.as_ref()?;
     if !program.bun.is_absolute() || !program.entry.is_absolute() || !host.home.is_absolute() {
@@ -103,8 +112,9 @@ fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Comman
     match request {
         Request::Status if inspect => command.arg("voice-inspect"),
         Request::Status => command.arg("voice-status"),
-        Request::Open(target) => {
-            let scope = [&target.repository, &target.route, &target.base];
+        Request::Open(target, life) => {
+            let base = timed(&target.base, *life);
+            let scope = [&target.repository, &target.route, &base];
             if let Some(focus) = &target.focus {
                 if !valid_focus(focus) {
                     return None;
@@ -260,7 +270,7 @@ fn decode(
         row.expires_at,
     ) {
         (false, None, None, None, None)
-            if row.focus.is_none() && !matches!(request, Request::Open(_)) =>
+            if row.focus.is_none() && !matches!(request, Request::Open(..)) =>
         {
             None
         }
@@ -273,10 +283,15 @@ fn decode(
                 base,
                 focus: row.focus,
             };
+            // Never show access as granted if it outlasts what the person chose.
+            let most = match request {
+                Request::Open(_, life) => *life,
+                Request::Status | Request::Close => Life::Hour,
+            };
             if left.is_zero()
-                || left > Duration::from_secs(3600)
+                || left > Duration::from_secs(most.minutes() * 60)
                 || matches!(request, Request::Close)
-                || matches!(request, Request::Open(expected) if expected != &target)
+                || matches!(request, Request::Open(expected, _) if expected != &target)
                 || !id(&target.repository)
                 || !id(&target.route)
                 || !matches!(target.base.len(), 40 | 64)

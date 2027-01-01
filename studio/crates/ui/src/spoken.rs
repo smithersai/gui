@@ -60,6 +60,8 @@ enum Summary {
         // Cancels playback if the scope changes, even in the same phase.
         revision: u64,
         checks: Checks,
+        /// A test of exactly this change that this app knows about. A new state cancels playback too.
+        proposal: Option<(&'static str, bool)>,
         held: Option<bool>,
     },
 }
@@ -110,8 +112,9 @@ impl Checks {
         }
         if self.markers_only {
             return match (self.passed, self.failed) {
-                (1, _) => " No new merge markers. No project tests ran.".into(),
-                (_, 1) => " Merge markers were found. No project tests ran.".into(),
+                // The host alone. What was tested on this Mac follows as a sentence of its own.
+                (1, _) => " No new merge markers. The host ran no tests.".into(),
+                (_, 1) => " Merge markers were found. The host ran no tests.".into(),
                 _ => " The merge marker check has no result.".into(),
             };
         }
@@ -166,6 +169,8 @@ impl Summary {
                 phase: task.phase,
                 revision: task.revision,
                 checks: Checks::for_task(task),
+                // The row of the host says nothing about it. See `spoken_summary`.
+                proposal: None,
                 held: task.queued.as_ref().map(|queued| queued.held),
             };
         }
@@ -215,6 +220,7 @@ impl Summary {
             Self::Current {
                 phase,
                 checks,
+                proposal,
                 held,
                 ..
             } => {
@@ -240,7 +246,12 @@ impl Summary {
                     Phase::Unknown => "The outcome of this task is unknown.",
                 };
                 if matches!(phase, Phase::Checking | Phase::Review | Phase::Deciding) {
-                    format!("{state}{}{follow_up}", checks.sentence())
+                    let tested = match proposal {
+                        Some((words, true)) => format!(" {words} Branch creation is on hold."),
+                        Some((words, false)) => format!(" {words}"),
+                        None => String::new(),
+                    };
+                    format!("{state}{}{tested}{follow_up}", checks.sentence())
                 } else {
                     format!("{state}{follow_up}")
                 }
@@ -264,7 +275,14 @@ impl<P: Port> WorkingPage<P> {
         } else {
             self.key.as_deref()
         };
-        Summary::read(model, task)
+        let mut summary = Summary::read(model, task);
+        if let Summary::Current { proposal, .. } = &mut summary {
+            *proposal = task
+                .and_then(|id| model.task(id))
+                .and_then(|task| self.proposal_evidence(task))
+                .map(|evidence| evidence.spoken());
+        }
+        summary
     }
 
     /// The same local answer remains visible with the speaker disabled.

@@ -39,6 +39,11 @@ fn focused() -> Target {
     }
 }
 
+/// The request that every host knows.
+fn allow_an_hour(target: Target) -> Request {
+    Request::Open(target, Life::Hour)
+}
+
 fn off() -> Value {
     json!({
         "active":false, "repository":null, "model":null,
@@ -66,7 +71,7 @@ fn inspected(body: &Value) -> Option<Status> {
 
 #[test]
 fn only_a_matching_grant_or_confirmed_revocation_counts() {
-    let open = Request::Open(target());
+    let open = allow_an_hour(target());
     let granted = answer(&open, &on()).unwrap();
     let grant = granted.grant.unwrap();
     assert_eq!(grant.target, target());
@@ -93,8 +98,35 @@ fn only_a_matching_grant_or_confirmed_revocation_counts() {
 }
 
 #[test]
+fn the_chosen_time_reaches_the_host_and_a_longer_grant_is_never_shown() {
+    for (life, suffix, minutes) in [
+        (Life::Quarter, "+15m", 15),
+        (Life::Half, "+30m", 30),
+        (Life::Hour, "", 60),
+    ] {
+        for (target, name) in [(target(), "voice-open"), (focused(), "voice-focus")] {
+            let request = Request::Open(target.clone(), life);
+            let command = voice_command(&host(), &request, false).unwrap();
+            let words: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+            let base = format!("{BASE}{suffix}");
+            assert_eq!(words[4..8], [name, "orchard", "builder", base.as_str()]);
+
+            let mut row = on();
+            if let Some(focus) = &target.focus {
+                row["focus"] = json!({"task": focus.task, "revision": focus.revision});
+            }
+            row["expiresAt"] = (NOW + minutes * 60_000).into();
+            let grant = answer(&request, &row).unwrap().grant.unwrap();
+            assert_eq!(grant.target, target);
+            row["expiresAt"] = (NOW + minutes * 60_000 + 1).into();
+            assert!(answer(&request, &row).is_none(), "{suffix}");
+        }
+    }
+}
+
+#[test]
 fn focused_access_requires_the_exact_task_and_opening_revision() {
-    let open = Request::Open(focused());
+    let open = allow_an_hour(focused());
     let mut row = on();
     row["focus"] = json!({"task":"task-7", "revision":3});
     for request in [&open, &Request::Status] {
@@ -104,7 +136,7 @@ fn focused_access_requires_the_exact_task_and_opening_revision() {
         );
     }
     assert!(answer(&open, &on()).is_none());
-    assert!(answer(&Request::Open(target()), &row).is_none());
+    assert!(answer(&allow_an_hour(target()), &row).is_none());
     assert!(answer(&Request::Close, &row).is_none());
     let mut closed = off();
     closed["focus"] = row["focus"].clone();
@@ -162,7 +194,7 @@ fn no_ambiguous_status_or_untrusted_clipboard_text() {
 
 #[test]
 fn only_an_inspection_of_active_access_reports_a_status_check() {
-    let open = Request::Open(target());
+    let open = allow_an_hour(target());
     for request in [&open, &Request::Status] {
         let grant = answer(request, &on()).unwrap().grant.unwrap();
         assert_eq!(grant.status_checked, None);
@@ -239,7 +271,7 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
     assert!(run(&host, &Request::Status, LIMIT).is_none());
     fs::remove_file(home.join("fail")).unwrap();
     // An inactive response never confirms a grant, even with exit status zero.
-    assert!(run(&host, &Request::Open(focused()), LIMIT).is_none());
+    assert!(run(&host, &allow_an_hour(focused()), LIMIT).is_none());
     assert_eq!(
         fs::read_to_string(home.join("words")).unwrap(),
         format!(
@@ -249,7 +281,7 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
     );
     let mut target = target();
     target.repository = "dir; exit 7".into();
-    assert!(run(&host, &Request::Open(target), LIMIT).is_none());
+    assert!(run(&host, &allow_an_hour(target), LIMIT).is_none());
     assert_eq!(
         fs::read_to_string(home.join("words")).unwrap(),
         format!(
@@ -331,8 +363,8 @@ fn falls_back_to_plain_status_only_when_inspection_is_unsupported() {
         assert_eq!(calls, "voice-inspect\n", "{script}");
     }
     for (request, name) in [
-        (Request::Open(target()), "voice-open\n"),
-        (Request::Open(focused()), "voice-focus\n"),
+        (allow_an_hour(target()), "voice-open\n"),
+        (allow_an_hour(focused()), "voice-focus\n"),
         (Request::Close, "voice-close\n"),
     ] {
         for script in [old, words] {
@@ -361,7 +393,7 @@ fn falls_back_to_plain_status_only_when_inspection_is_unsupported() {
 fn only_opening_access_outlasts_the_host_control_deadline() {
     let control = Duration::from_secs(20);
     for target in [target(), focused()] {
-        assert!(limit(&Request::Open(target)) > control);
+        assert!(limit(&allow_an_hour(target)) > control);
     }
     for request in [Request::Status, Request::Close] {
         assert_eq!(limit(&request), LIMIT);

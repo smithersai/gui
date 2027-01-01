@@ -87,6 +87,34 @@ test("a person takes a task from the browser to a branch", async () => {
   expect(await tab.read("JSON.stringify(localStorage) + location.href + document.cookie")).not.toContain(host.tokens.web)
 })
 
+test("a commit of the person ends no work, and the page says what a second approval does", async () => {
+  const { base, chrome, host, project, prompts } = await open(1_000)
+  const tab = await chrome.visit(host.url)
+  await pair(tab, host.tokens.web)
+  await request(tab)
+  while (prompts().length === 0) await Bun.sleep(10)
+  git(project, "commit", "-q", "-m", "Mine")
+  await tab.shows("+export const limit = 40")
+  await tab.shows(`This change still starts from commit ${base.slice(0, 12)}.`)
+  const before = fingerprint(project)
+  const confirm = async (): Promise<void> => {
+    await tab.click("Create branch…")
+    await tab.click("Review decision…")
+    await tab.click("Create local branch")
+  }
+  await confirm()
+  await tab.shows("Your repository moved on, so no branch was created yet. Create it again to use the original commit, or start new work from the current one.")
+  await picture(tab, "moved")
+  expect(branches(project)).toEqual(["main"])
+  await confirm()
+  await tab.shows("Local branch created")
+  const branch = branches(project).find((name) => name !== "main") ?? ""
+  expect(git(project, "rev-parse", `${branch}^`)).toBe(base)
+  expect(fingerprint(project)).toEqual(before)
+  expect(prompts()).toEqual(["builder", "second"])
+  expect(tab.problems).toEqual([])
+})
+
 test("a short task fills the window, and a long request folds", async () => {
   const { chrome, host } = await open(60_000)
   const tab = await chrome.visit(host.url)

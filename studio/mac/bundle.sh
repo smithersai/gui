@@ -140,11 +140,16 @@ if [[ "$gpui" == 1 ]]; then
 fi
 cargo build --locked --release -p studio-app --target-dir "$target" &
 native=$!
-# One file each for the host and the browser client. The PostgreSQL driver is optional and unused. The host
-# file also holds the runner of Surface flows, which the app starts as `main.js surfaces`.
-"$bun" build host/src/main.ts --target=bun --external=@effect/sql-pg --external=pg-native \
-  --outfile "$program" > "$work/host.log" 2>&1 &
-host=$!
+# Three files for the host and one for the browser client. The program only loads one of the two others beside
+# it: `cli.js`, or `surfaces.js` when the app starts `main.js surfaces`. That runner is a process of its own
+# and stays small because its file holds nothing of the host. The PostgreSQL driver is optional and unused.
+builds=()
+for pair in "main:$program" "cli:$inside/host/src/cli.js" "surfaces:$inside/host/src/surfaces.js"; do
+  name="${pair%%:*}"
+  "$bun" build "host/src/$name.ts" --target=bun --external=@effect/sql-pg --external=pg-native \
+    --outfile "${pair#*:}" > "$work/$name.log" 2>&1 &
+  builds+=("$name:$!")
+done
 "$bun" build web/boot.ts --target=browser --external='*.mjs' --minify --outfile "$inside/web/main.mjs" \
   > "$work/web.log" 2>&1 &
 web=$!
@@ -152,7 +157,9 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macosx14.
   -o "$contents/Helpers/StudioDictation" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$contents/Info.plist" &
 helper=$!
-wait "$host" || { cat "$work/host.log" >&2; exit 1; }
+for build in "${builds[@]}"; do
+  wait "${build#*:}" || { cat "$work/${build%%:*}.log" >&2; exit 1; }
+done
 wait "$web" || { cat "$work/web.log" >&2; exit 1; }
 wait "$helper"; wait "$native"
 

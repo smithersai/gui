@@ -16,6 +16,8 @@ pub use palette::OpenCommands;
 mod patch;
 mod prompts;
 pub use prompts::valid_stash;
+/// Test proposal: local tests of one exact sealed change. See `protocol/PROPOSAL-UI.md`.
+pub mod proposal;
 mod review;
 mod spoken;
 /// Surfaces: configurable layouts, views and workflows. See `protocol/SURFACES.md`.
@@ -150,6 +152,31 @@ pub trait Port: 'static {
     fn working_set_request(&mut self, _request: working_set::port::Request) -> Result<(), String> {
         Err("The Working Set is unavailable in this client.".into())
     }
+
+    /// Whether this client can test a sealed change on this computer. Only the native app can.
+    fn tests_proposals(&self) -> bool {
+        false
+    }
+
+    /// What is known about exactly this change, including from before a restart. Answer even when
+    /// [`Port::tests_proposals`] is false, because a failure still holds the branch.
+    fn proposal_evidence(&self, _identity: &proposal::Identity) -> Option<proposal::Evidence> {
+        None
+    }
+
+    /// The one change that is being tested now.
+    fn active_proposal(&self) -> Option<proposal::Identity> {
+        None
+    }
+
+    /// Start one test and return at once. Call it only for a fresh press on its confirmation.
+    /// Every later change of its evidence comes with Event::Updated.
+    fn test_proposal(&mut self, _identity: proposal::Identity) -> Result<(), String> {
+        Err("This client cannot test proposals.".into())
+    }
+
+    /// Ask the test of this change to stop. Repeated calls are harmless.
+    fn stop_proposal_test(&mut self, _identity: &proposal::Identity) {}
 }
 
 /// Restorable instruction or follow-up. Offsets are ordered UTF-16 code unit offsets.
@@ -434,6 +461,8 @@ enum Sheet {
     /// A Surface flow asks to run one command. Only Run starts it.
     SurfaceAsk(Box<surface::page::Ask>),
     SurfaceProblems,
+    /// Quitting would lose something in a layout. It keeps what had the keyboard before.
+    Leave(Option<FocusHandle>),
 }
 
 struct Recording {
@@ -610,6 +639,15 @@ impl<P: Port> WorkingPage<P> {
         })
         .detach();
         cx.on_release(|page, _| page.interrupt()).detach();
+        // The close button of the window asks here. `window::may_quit` and `window::close` ask for
+        // the menu and its shortcuts. A browser tab has its own rules and saves no layout state.
+        if !controls::browser(cx) {
+            let page = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                page.update(cx, |page, cx| page.may_leave(window, cx))
+                    .unwrap_or(true)
+            });
+        }
         #[cfg(unix)]
         let terminal = terminal::Dock::new(port.borrow().terminal_directory());
         // Holding Option while Studio opens starts in Studio's own layout.
@@ -1280,14 +1318,32 @@ impl<P: Port> WorkingPage<P> {
         let Some((repo, base)) = &draft.target else {
             return;
         };
-        // The Tray rides with new work and follow-ups, after the person's own words. An empty
-        // Tray leaves the text exactly as typed.
-        let (text, tray) = match self.working_compose(&draft.text) {
+        // The Tray rides with new work and follow-ups. A host that takes it beside the person's
+        // own words gets both apart, so neither uses the other's space. An older one gets it
+        // after the words, in the same 16 KiB. An empty Tray leaves the text exactly as typed.
+        let beside = self.port.borrow().model().supports_tray();
+        let composed = if beside {
+            self.working_attach().map(|found| match found {
+                Some((contents, carried)) => (draft.text.clone(), Some(carried), Some(contents)),
+                None => (draft.text.clone(), None, None),
+            })
+        } else {
+            self.working_compose(&draft.text)
+                .map(|(text, tray)| (text, tray, None))
+        };
+        let (text, tray, contents) = match composed {
             Ok(composed) => composed,
             Err(reason) => {
                 self.here.message = Some(reason);
                 return;
             }
+        };
+        let with_tray = |command| match &contents {
+            Some(tray) => Command::WithTray {
+                tray,
+                command: Box::new(command),
+            },
+            None => command,
         };
         if tray.is_some() {
             // An edit of a task's full request carries no Tray. A follow-up whose request
@@ -1303,7 +1359,7 @@ impl<P: Port> WorkingPage<P> {
                     return;
                 }
             };
-            if text.len() > room {
+            if !beside && text.len() > room {
                 self.here.message = Some(
                     "With the Tray this request is over 16 KiB. Use Fit or exclude files.".into(),
                 );
@@ -1317,18 +1373,18 @@ impl<P: Port> WorkingPage<P> {
                 return;
             };
             self.enqueue(
-                Command::Queue {
+                with_tray(Command::Queue {
                     expect: Subject {
                         task: task.clone(),
                         revision,
                     },
                     route: &route.id,
                     text: &text,
-                },
+                }),
                 Intent::Queue(Box::new(draft.clone())),
                 cx,
             );
-            self.attach_tray(before, tray, text);
+            self.attach_tray(before, tray, &draft.text);
             return;
         }
         let command = if let (Some(task), Some(revision)) = (&self.key, draft.revision) {
@@ -1371,22 +1427,29 @@ impl<P: Port> WorkingPage<P> {
         } else {
             return;
         };
-        self.enqueue(command, Intent::Submit(Box::new(draft.clone())), cx);
-        self.attach_tray(before, tray, text);
+        self.enqueue(
+            with_tray(command),
+            Intent::Submit(Box::new(draft.clone())),
+            cx,
+        );
+        self.attach_tray(before, tray, &draft.text);
     }
 
     /// Remembers what a send carried from the Tray, so it settles only after the host accepts.
-    /// A send that the port refused at once made no request, so its Tray stays as it was.
+    /// A send that the port refused at once made no request, so its Tray stays as it was. The
+    /// words and the Tray are kept as one text, however they travelled, because a note counts as
+    /// sent only when that text holds it.
     fn attach_tray(
         &mut self,
         before: usize,
         tray: Option<working_set::desk::Carried>,
-        text: String,
+        words: &str,
     ) {
         if let Some(carried) = tray
             && self.requests.len() > before
             && let Some(pending) = self.requests.last_mut()
         {
+            let text = carried.manifest.compose(words);
             pending.tray = Some(Box::new((carried, text)));
         }
     }

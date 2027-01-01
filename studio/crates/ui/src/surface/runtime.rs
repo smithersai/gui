@@ -9,6 +9,10 @@
 //! While a flow of an instance runs, its version stays open: a new version waits for it, and a
 //! binding whose event names a position, such as a card of a board or a cell of a grid, is refused,
 //! because the settled flow may put something else at that position.
+//!
+//! State can reach 256 KiB, so the engine copies it only where a change needs a copy of its own:
+//! once to work on and once for the save. Drawing shares the committed value. Bindings that waited
+//! for a flow run in one batch with one save, and they read the context of the moment they run.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -16,7 +20,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::expr::{Fault, Fuel, Outcome, Scope, eval, text, truthy};
+use super::expr::{Fault, Fuel, Outcome, Scope, eval, see, text, truthy};
 use super::ir::{Bundle, Step, Studio};
 use super::reduce::{self, Local};
 
@@ -121,6 +125,11 @@ struct Queued {
 
 const MAX_QUEUED: usize = 64;
 
+/// Said when a flow ends and nothing of its result reaches the state. A command that the person
+/// approved may have run before that, so this names only what is certain and where to see the rest.
+/// `UNAPPLIED` in `host/surfaces/runner.ts` has the same words, and a test there compares the two.
+pub const UNAPPLIED: &str = "This flow did not change the layout. If you approved a command, it may have run or may still be running. Check its terminal tab and its effects before you try again.";
+
 /// Keys of Studio's own events that name a place in the state by its position: a row of a list or
 /// table, a card of a board or a cell of a grid.
 const POSITIONS: [&str; 8] = [
@@ -146,12 +155,77 @@ fn previewable(action: &Studio) -> bool {
     matches!(action, Studio::FocusPart { target } if target != "part:terminal" && target != "part:editor")
 }
 
+/// The committed state as the engine holds it. The value is shared with what the views draw while
+/// no optimistic step covers it.
+struct Held {
+    surface: String,
+    schema_version: u32,
+    rev: u64,
+    seq: u64,
+    value: Rc<Value>,
+}
+
+impl Held {
+    fn new(stored: Stored) -> Self {
+        Self {
+            surface: stored.surface,
+            schema_version: stored.schema_version,
+            rev: stored.rev,
+            seq: stored.seq,
+            value: Rc::new(stored.value),
+        }
+    }
+
+    /// A copy for the port. This is the one place that copies the whole committed value.
+    fn stored(&self) -> Stored {
+        Stored {
+            surface: self.surface.clone(),
+            schema_version: self.schema_version,
+            rev: self.rev,
+            seq: self.seq,
+            value: (*self.value).clone(),
+        }
+    }
+}
+
 struct Instance {
     bundle: Rc<Bundle>,
-    stored: Stored,
+    held: Held,
     pending: Vec<Pending>,
     queued: Vec<Queued>,
-    shown: Value,
+    shown: Rc<Value>,
+}
+
+/// The effects of one or more bindings that run without a pause. They share one save, placed
+/// where the first of them committed. A binding that starts a flow ends the batch, so the save
+/// always comes before the call and holds its sequence number.
+#[derive(Default)]
+struct Batch {
+    effects: Vec<Effect>,
+    unsaved: Option<usize>,
+}
+
+impl Batch {
+    fn notice(&mut self, text: impl Into<String>) {
+        self.effects.push(Effect::Notice(text.into()));
+    }
+
+    fn committed(&mut self) {
+        self.unsaved.get_or_insert(self.effects.len());
+    }
+
+    fn finish(mut self, instance: &str, held: &Held) -> Vec<Effect> {
+        if let Some(at) = self.unsaved {
+            self.effects.insert(
+                at,
+                Effect::Save {
+                    instance: instance.to_owned(),
+                    stored: held.stored(),
+                },
+            );
+        }
+        self.effects
+    }
 }
 
 /// True when a binding can change state. Bindings that only use Studio actions never wait.
@@ -175,22 +249,157 @@ fn too_deep(value: &Value) -> bool {
 }
 
 impl Instance {
+    /// Shares the committed value with the drawing, and copies it only for an optimistic step.
     fn recompute(&mut self) {
-        let mut value = self.stored.value.clone();
-        for p in &self.pending {
-            let mut next = value.clone();
+        let mut shown = self.held.value.clone();
+        for p in self.pending.iter().filter(|p| !p.locals.is_empty()) {
+            let mut next = (*shown).clone();
             let mut fuel = Fuel::default();
             if p.locals
                 .iter()
                 .all(|op| reduce::apply(op, &mut next, &p.event, &p.context, &mut fuel).is_ok())
             {
-                value = next;
+                shown = Rc::new(next);
             }
         }
-        self.shown = value;
+        self.shown = shown;
     }
 
-    fn fits(&self, value: &Value) -> Outcome<()> {
+    /// Runs one binding, or lets it wait for the running flow.
+    fn act(
+        &mut self,
+        instance: &str,
+        steps: &[Step],
+        event: &Value,
+        context: &Value,
+        preview: bool,
+        batch: &mut Batch,
+    ) {
+        if let Some(running) = self.pending.first()
+            && touches_state(steps)
+        {
+            let title = flow_title(&self.bundle, &running.flow);
+            if names_a_position(event) {
+                return batch.notice(format!(
+                    "“{title}” is still running. Try again when it ends, so your change lands where you see it."
+                ));
+            }
+            if self.queued.len() >= MAX_QUEUED {
+                return batch
+                    .notice("Too many actions wait for the running flow. Try again when it ends.");
+            }
+            self.queued.push(Queued {
+                steps: steps.to_vec(),
+                event: event.clone(),
+                context: context.clone(),
+                preview,
+            });
+            return batch.notice(format!(
+                "Waiting for “{title}” to finish. Your action runs next."
+            ));
+        }
+        let mut working = self.shown.clone();
+        let mut fuel = Fuel::default();
+        let mut ran = Ran::default();
+        if let Err(fault) = run(
+            steps,
+            &mut working,
+            &self.shown,
+            event,
+            context,
+            &mut fuel,
+            &mut ran,
+        ) {
+            return batch.notice(fault.0);
+        }
+        // Steps that change nothing leave the state that already fits.
+        if !ran.locals.is_empty()
+            && let Err(fault) = self.fits(&working, " Nothing changed.")
+        {
+            return batch.notice(fault.0);
+        }
+        match ran.flow {
+            None => {
+                // Nothing runs, so what the person saw is the committed state.
+                if !ran.locals.is_empty() && working != self.held.value {
+                    self.held.value = working;
+                    self.held.rev += 1;
+                    self.recompute();
+                    batch.committed();
+                }
+            }
+            Some((flow, input)) => {
+                if preview {
+                    let title = flow_title(&self.bundle, &flow);
+                    return batch.notice(format!(
+                        "“{title}” is not granted in Preview. Install the surface to run it."
+                    ));
+                }
+                self.held.seq += 1;
+                let base = self.held.rev;
+                let seq = self.held.seq;
+                let execution = execution_id(instance, base, seq);
+                let repo = context
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let manifest = &self.bundle.manifest;
+                let call = Call {
+                    execution: execution.clone(),
+                    instance: instance.to_owned(),
+                    surface: manifest.id.clone(),
+                    hash: self.bundle.hash.clone(),
+                    flow: flow.clone(),
+                    base,
+                    seq,
+                    input,
+                    repo: repo.clone(),
+                    task: context.get("task").cloned().unwrap_or(Value::Null),
+                };
+                // The working copy is the committed state with the optimistic steps applied.
+                self.shown = working;
+                self.pending.push(Pending {
+                    execution,
+                    instance: instance.to_owned(),
+                    flow,
+                    hash: self.bundle.hash.clone(),
+                    base,
+                    repo,
+                    surface: manifest.title.clone(),
+                    version: manifest.version.clone(),
+                    waiting: false,
+                    locals: ran.locals.into_iter().cloned().collect(),
+                    event: event.clone(),
+                    context: context.clone(),
+                });
+                // The port keeps this save before it sends the call, so no id is ever used twice.
+                batch.committed();
+                batch.effects.push(Effect::Call(call));
+            }
+        }
+        let mut refused = false;
+        let destination = Destination::of(instance, context);
+        for (action, argument) in ran.studio {
+            if preview && !previewable(action) {
+                refused = true;
+            } else {
+                batch.effects.push(Effect::Studio(
+                    action.clone(),
+                    argument,
+                    destination.clone(),
+                ));
+            }
+        }
+        if refused {
+            batch.notice(
+                "Preview does not open files or terminals, change your request or save choices. Install the layout to use them.",
+            );
+        }
+    }
+
+    /// `then` follows what the schema refuses. Only a binding can say there that nothing changed,
+    /// because a flow that settles may have run a command.
+    fn fits(&self, value: &Value, then: &str) -> Outcome<()> {
         if too_deep(value) {
             return Err(Fault(
                 "The surface state would nest deeper than 64 levels.".into(),
@@ -200,7 +409,7 @@ impl Instance {
             return Err(Fault("The surface state would grow beyond 256 KiB.".into()));
         }
         match reduce::check(&self.bundle.manifest.schema, value).first() {
-            Some(m) => Err(Fault(format!("{} Nothing changed.", m.message))),
+            Some(m) => Err(Fault(format!("{}{then}", m.message))),
             None => Ok(()),
         }
     }
@@ -211,36 +420,38 @@ pub struct Engine {
     instances: HashMap<String, Instance>,
 }
 
+/// What a binding did. It borrows the steps, and only a flow keeps copies of its local ones.
 #[derive(Default)]
-struct Ran {
-    locals: Vec<Local>,
-    studio: Vec<(Studio, Value)>,
+struct Ran<'s> {
+    locals: Vec<&'s Local>,
+    studio: Vec<(&'s Studio, Value)>,
     flow: Option<(String, Value)>,
 }
 
 /// `before` is the state that the person saw when the binding started. A flow's input reads it,
-/// so a failure patch can name the places that the optimistic steps moved things from.
-fn run(
-    steps: &[Step],
-    working: &mut Value,
+/// so a failure patch can name the places that the optimistic steps moved things from. The first
+/// local step copies the shared state, so a binding that changes nothing copies nothing.
+fn run<'s>(
+    steps: &'s [Step],
+    working: &mut Rc<Value>,
     before: &Value,
     event: &Value,
     context: &Value,
     fuel: &mut Fuel,
-    ran: &mut Ran,
+    ran: &mut Ran<'s>,
 ) -> Outcome<()> {
     for step in steps {
         match step {
             Step::Local(op) => {
-                reduce::apply(op, working, event, context, fuel)?;
-                ran.locals.push(op.clone());
+                reduce::apply(op, Rc::make_mut(working), event, context, fuel)?;
+                ran.locals.push(op);
             }
             Step::When {
                 test,
                 then,
                 otherwise,
             } => {
-                let hit = truthy(&eval(test, Scope::new(working, event, context), fuel)?);
+                let hit = truthy(&*see(test, Scope::new(working, event, context), fuel)?);
                 run(
                     if hit { then } else { otherwise },
                     working,
@@ -264,7 +475,7 @@ fn run(
                     Studio::SwitchSurface { id } => Value::String(id.clone()),
                     _ => Value::Null,
                 };
-                ran.studio.push((action.clone(), argument));
+                ran.studio.push((action, argument));
             }
             Step::Flow { name, input } => {
                 let input = eval(input, Scope::new(before, event, context), fuel)?;
@@ -286,11 +497,24 @@ impl Engine {
 
     /// What the views draw: committed state plus every optimistic overlay.
     pub fn view(&self, instance: &str) -> Option<&Value> {
-        self.instances.get(instance).map(|i| &i.shown)
+        self.instances.get(instance).map(|i| &*i.shown)
     }
 
-    pub fn stored(&self, instance: &str) -> Option<&Stored> {
-        self.instances.get(instance).map(|i| &i.stored)
+    /// The same value as [`Self::view`], shared. A frame keeps it without a copy.
+    pub fn shared(&self, instance: &str) -> Option<Rc<Value>> {
+        self.instances.get(instance).map(|i| i.shown.clone())
+    }
+
+    /// A copy of the committed state. [`Self::committed`] shares the value instead.
+    pub fn stored(&self, instance: &str) -> Option<Stored> {
+        self.instances.get(instance).map(|i| i.held.stored())
+    }
+
+    /// The revision and the committed value, without a copy.
+    pub fn committed(&self, instance: &str) -> Option<(u64, &Value)> {
+        self.instances
+            .get(instance)
+            .map(|i| (i.held.rev, &*i.held.value))
     }
 
     pub fn pending(&self) -> impl Iterator<Item = &Pending> {
@@ -346,7 +570,7 @@ impl Engine {
         let current = self
             .instances
             .get(instance)
-            .map(|i| i.stored.clone())
+            .map(|i| i.held.stored())
             .filter(same);
         let base = current.or_else(|| saved.filter(same));
         let start = || Stored {
@@ -389,14 +613,14 @@ impl Engine {
                 ));
             }
         };
-        let mut open = Instance {
+        let held = Held::new(stored);
+        let open = Instance {
             bundle,
-            shown: stored.value.clone(),
-            stored,
+            shown: held.value.clone(),
+            held,
             pending: Vec::new(),
             queued: Vec::new(),
         };
-        open.recompute();
         self.instances.insert(instance.to_owned(), open);
         Ok(effects)
     }
@@ -414,125 +638,33 @@ impl Engine {
         let Some(open) = self.instances.get_mut(instance) else {
             return vec![Effect::Notice("This surface is not open.".into())];
         };
-        if !open.pending.is_empty() && touches_state(steps) {
-            let title = flow_title(&open.bundle, &open.pending[0].flow);
-            if names_a_position(event) {
-                return vec![Effect::Notice(format!(
-                    "“{title}” is still running. Try again when it ends, so your change lands where you see it."
-                ))];
-            }
-            if open.queued.len() >= MAX_QUEUED {
-                return vec![Effect::Notice(
-                    "Too many actions wait for the running flow. Try again when it ends.".into(),
-                )];
-            }
-            open.queued.push(Queued {
-                steps: steps.to_vec(),
-                event: event.clone(),
-                context: context.clone(),
-                preview,
-            });
-            return vec![Effect::Notice(format!(
-                "Waiting for “{title}” to finish. Your action runs next."
-            ))];
-        }
-        let mut working = open.shown.clone();
-        let mut fuel = Fuel::default();
-        let mut ran = Ran::default();
-        if let Err(fault) = run(
-            steps,
-            &mut working,
-            &open.shown,
-            event,
-            context,
-            &mut fuel,
-            &mut ran,
-        ) {
-            return vec![Effect::Notice(fault.0)];
-        }
-        if let Err(fault) = open.fits(&working) {
-            return vec![Effect::Notice(fault.0)];
-        }
-        let mut effects = Vec::new();
-        match ran.flow {
-            None => {
-                // Nothing runs, so what the person saw is the committed state.
-                if !ran.locals.is_empty() && working != open.stored.value {
-                    open.stored.value = working;
-                    open.stored.rev += 1;
-                    open.recompute();
-                    effects.push(Effect::Save {
-                        instance: instance.to_owned(),
-                        stored: open.stored.clone(),
-                    });
-                }
-            }
-            Some((flow, input)) => {
-                let title = flow_title(&open.bundle, &flow);
-                if preview {
-                    return vec![Effect::Notice(format!(
-                        "“{title}” is not granted in Preview. Install the surface to run it."
-                    ))];
-                }
-                open.stored.seq += 1;
-                let base = open.stored.rev;
-                let seq = open.stored.seq;
-                let execution = execution_id(instance, base, seq);
-                let repo = context
-                    .get("root")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let manifest = &open.bundle.manifest;
-                open.pending.push(Pending {
-                    execution: execution.clone(),
-                    instance: instance.to_owned(),
-                    flow: flow.clone(),
-                    hash: open.bundle.hash.clone(),
-                    base,
-                    repo: repo.clone(),
-                    surface: manifest.title.clone(),
-                    version: manifest.version.clone(),
-                    waiting: false,
-                    locals: ran.locals,
-                    event: event.clone(),
-                    context: context.clone(),
-                });
-                open.recompute();
-                // The port keeps this save before it sends the call, so no id is ever used twice.
-                effects.push(Effect::Save {
-                    instance: instance.to_owned(),
-                    stored: open.stored.clone(),
-                });
-                effects.push(Effect::Call(Call {
-                    execution,
-                    instance: instance.to_owned(),
-                    surface: open.bundle.manifest.id.clone(),
-                    hash: open.bundle.hash.clone(),
-                    flow,
-                    base,
-                    seq,
-                    input,
-                    repo,
-                    task: context.get("task").cloned().unwrap_or(Value::Null),
-                }));
+        let mut batch = Batch::default();
+        open.act(instance, steps, event, context, preview, &mut batch);
+        batch.finish(instance, &open.held)
+    }
+
+    /// The contexts that the bindings waiting for this flow captured, oldest first.
+    pub fn waited(&self, execution: &str) -> Vec<&Value> {
+        self.instances
+            .values()
+            .find(|i| i.pending.iter().any(|p| p.execution == execution))
+            .map(|i| i.queued.iter().map(|q| &q.context).collect())
+            .unwrap_or_default()
+    }
+
+    /// Replaces those contexts, in the same order, just before the flow settles. A binding that
+    /// waited then reads what is true when it runs, not what was true when it was queued.
+    pub fn refresh(&mut self, execution: &str, fresh: Vec<Value>) {
+        if let Some(open) = self
+            .instances
+            .values_mut()
+            .find(|i| i.pending.iter().any(|p| p.execution == execution))
+            && open.queued.len() == fresh.len()
+        {
+            for (waiting, context) in open.queued.iter_mut().zip(fresh) {
+                waiting.context = context;
             }
         }
-        let mut refused = false;
-        let destination = Destination::of(instance, context);
-        for (action, argument) in ran.studio {
-            if preview && !previewable(&action) {
-                refused = true;
-            } else {
-                effects.push(Effect::Studio(action, argument, destination.clone()));
-            }
-        }
-        if refused {
-            effects.push(Effect::Notice(
-                "Preview does not open files or terminals, change your request or save choices. Install the layout to use them."
-                    .into(),
-            ));
-        }
-        effects
     }
 
     /// Applies the answer of a flow. Unknown executions are ignored, so a replay is harmless.
@@ -559,53 +691,70 @@ impl Engine {
         let title = flow_title(&open.bundle, &pending.flow);
         let mut fuel = Fuel::default();
         let result = (|| -> Outcome<Value> {
-            let mut next = open.stored.value.clone();
+            let mut next = (*open.held.value).clone();
             if ok {
                 for op in &pending.locals {
                     reduce::apply(op, &mut next, &pending.event, &pending.context, &mut fuel)?;
                 }
             }
-            let next = reduce::patch(&next, patch)?;
-            open.fits(&next)?;
+            let next = reduce::patch_owned(next, patch)?;
+            open.fits(&next, "")?;
             Ok(next)
         })();
-        let mut effects = Vec::new();
+        let mut settled = Batch::default();
         match result {
             Ok(next) => {
-                if next != open.stored.value {
-                    open.stored.value = next;
-                    open.stored.rev += 1;
-                    effects.push(Effect::Save {
-                        instance: instance.clone(),
-                        stored: open.stored.clone(),
-                    });
+                if next != *open.held.value {
+                    open.held.value = Rc::new(next);
+                    open.held.rev += 1;
+                    settled.committed();
                 }
             }
-            Err(fault) => effects.push(Effect::Notice(format!(
-                "{title}: {} Nothing was applied.",
-                fault.0
-            ))),
+            Err(fault) => settled.notice(format!("{title}: {} {UNAPPLIED}", fault.0)),
         }
         open.recompute();
         if !ok {
             let why = reason
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or("The flow did not finish.");
-            effects.push(Effect::Notice(format!("{title}: {why}")));
+            settled.notice(format!("{title}: {why}"));
         }
+        // The flow's own result has its own save, so it is never mixed with what waited behind it.
+        let mut effects = settled.finish(instance, &open.held);
         // Bindings that waited run now, in order. One that starts a flow makes the rest wait again.
-        if open.pending.is_empty() && !open.queued.is_empty() {
-            let (instance, queued) = (instance.clone(), std::mem::take(&mut open.queued));
-            for q in queued {
-                effects.extend(self.dispatch(&instance, &q.steps, &q.event, &q.context, q.preview));
-            }
+        let mut batch = Batch::default();
+        let mut waiting = std::mem::take(&mut open.queued).into_iter();
+        while open.pending.is_empty()
+            && let Some(q) = waiting.next()
+        {
+            open.act(
+                instance, &q.steps, &q.event, &q.context, q.preview, &mut batch,
+            );
         }
+        open.queued = waiting.collect();
+        if let Some(running) = open.pending.first()
+            && !open.queued.is_empty()
+        {
+            let title = flow_title(&open.bundle, &running.flow);
+            batch.notice(match open.queued.len() {
+                1 => format!("Waiting for “{title}” to finish. Your action runs next."),
+                n => {
+                    format!("Waiting for “{title}” to finish. Your {n} actions run next, in order.")
+                }
+            });
+        }
+        effects.extend(batch.finish(instance, &open.held));
         effects
     }
 
     /// Bindings that wait for a running flow, for the page to show.
     pub fn waiting(&self, instance: &str) -> usize {
         self.instances.get(instance).map_or(0, |i| i.queued.len())
+    }
+
+    /// True when the next binding of this instance would be refused, because too many wait.
+    pub fn full(&self, instance: &str) -> bool {
+        self.running(instance) > 0 && self.waiting(instance) >= MAX_QUEUED
     }
 
     /// Marks every running call as waiting for the runner to come back.
@@ -630,14 +779,13 @@ impl Engine {
 pub fn migrate(bundle: &Bundle, saved: &Stored) -> Result<Stored, String> {
     let manifest = &bundle.manifest;
     let event = json!({ "from": saved.schema_version, "to": manifest.schema_version });
-    let mut value = saved.value.clone();
+    let mut value = Rc::new(saved.value.clone());
     let mut fuel = Fuel::default();
     let mut ran = Ran::default();
-    let before = value.clone();
     run(
         &manifest.migrate,
         &mut value,
-        &before,
+        &saved.value,
         &event,
         &Value::Null,
         &mut fuel,
@@ -661,6 +809,6 @@ pub fn migrate(bundle: &Bundle, saved: &Stored) -> Result<Stored, String> {
         schema_version: manifest.schema_version,
         rev: saved.rev + 1,
         seq: saved.seq,
-        value,
+        value: Rc::unwrap_or_clone(value),
     })
 }

@@ -1,6 +1,7 @@
 //! Uses the native page the way a person with a keyboard and a screen reader does.
 
 use std::cell::RefCell;
+use std::fs;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -17,6 +18,7 @@ use studio_ui::Port;
 pub struct App {
     pub live: Rc<RefCell<Live>>,
     pub cx: VisualTestContext,
+    log: PathBuf,
 }
 
 pub struct Control {
@@ -35,6 +37,7 @@ impl App {
     pub fn with_voice(host: Host, helper: Option<PathBuf>, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         let folder = host.home.join("app");
+        let log = host.home.join("logs/host.jsonl");
         let (mut live, inbox) = Live::open(host, folder, helper, Limits::HELPER).unwrap();
         // No test may speak through the speakers of the computer that runs it.
         live.set_reader(None);
@@ -49,7 +52,15 @@ impl App {
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.simulate_accessibility_activation();
         cx.update(|window, _| window.activate_window());
-        Self { live, cx }
+        Self { live, cx, log }
+    }
+
+    /// The last lines of the host's own record, which has times, codes and no private text. They say
+    /// what the host was waiting for when a test gives up.
+    fn record(&self) -> String {
+        let text = fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
     }
 
     pub fn controls(&mut self) -> Vec<Control> {
@@ -84,8 +95,9 @@ impl App {
             }
             assert!(
                 Instant::now() < end,
-                "waited too long until {what}. The page shows:\n{}",
-                self.page()
+                "waited too long until {what}. The page shows:\n{}\nThe host recorded:\n{}",
+                self.page(),
+                self.record()
             );
             std::thread::sleep(Duration::from_millis(5));
         }

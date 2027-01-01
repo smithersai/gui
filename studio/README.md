@@ -1,28 +1,46 @@
 # Studio
 
-Speak or type a coding request, inspect the proposed change, and create a local branch when you’re ready. The Mac app uses Zed’s GPUI on Metal. A paired browser sees the same tasks and checks.
+Type a coding request, inspect the proposed change, and create a local branch when you’re ready. Studio is a native Mac app for developers who work in ordinary Git repositories. It uses Zed’s GPUI on Metal. A paired browser sees the same tasks and checks.
 
-**Developer preview.** In earlier live tests, we ran three successive Opus turns on each of two real repositories, including a host restart, a project check in Cloudflare and local branch creation in a paired browser. Those tests used older prompts and predate the way follow-ups now build on the last finished change. We also tested the packaged host with a disposable Codex configuration. We have yet to verify the account setup screens and the complete spoken conversation with a live microphone.
+**Developer preview.** No download is published. You [build the app yourself](#build-the-app-bundle) on a Mac with Apple silicon and macOS 27.
+
+**What we tested.** An automated rehearsal took one task through three live turns with Claude Opus 5.6 at `xhigh`, using the real host and proposal test helper on a Mac. All 91 assertions passed. Each change had to match the expected files and diff byte for byte before one fixed Bun test ran. The first change failed that test, and the host refused a branch to both the native and the browser client. A follow-up that quoted one line of the diff passed. The host restarted, and the third change passed. Only that change became a branch, and the working checkout stayed as it was.
+
+**What that leaves open.** Prompts and replies went through files, not through Studio’s own model connection, and the test cannot prove which model answered. Scripted clients took the place of the app windows. Nobody confirmed an account or payer in the app, and no result from a real user exists yet. Separately, a [login check](protocol/FIRST-RUN.md#check-a-login-before-anyone-confirms-it) on a Mac recognized a Claude Max account before any confirmation. It sends no prompt. This version has had no live Codex run. Account confirmations in the app and the host, a complete spoken session, a voice study and accessibility are all unverified. **Test proposal…** supports only self-contained Bun tests.
+
+## What works today
+
+| | What to expect |
+|---|---|
+| Mac | Apple silicon and macOS 27. macOS 26 works only with an app that [carries a compatible SQLite](mac/README.md#build-the-app-for-macos-26), and the usual build does not |
+| Repositories | A full Git checkout with at least one commit, and Git 2.32 or later. Submodules, Git LFS, committed symbolic links, sparse checkouts, partial clones and linked worktrees are [not supported yet](protocol/FIRST-RUN.md#repositories-that-work) |
+| Files | Models read and change only [common source files](protocol/FIRST-RUN.md#files-that-models-can-use) in the folders you approve. Build and config files such as `package.json` stay out. One request has room for 512 files and 1 MiB, so a large project needs [references](host/CONTEXT.md) |
+| Coding models | Claude Code with Claude Max, or Codex CLI 0.169.1 with ChatGPT. One is enough |
+| Tests | Studio checks only for leftover merge markers by default. **Test proposal…** is for Bun tests that need no packages, network or other programs. For any other project, [run your own tests](#what-each-test-covers) |
+| Voice | ChatGPT Voice and dictation, also in a paired browser, are experimental and optional. You can type every request instead |
+
+## What is in this folder
 
 | Path | Contents |
 |---|---|
 | `host/` | The host program and its TypeScript modules for tasks, storage, Git, speech and routing |
 | `web/` | The browser surface that the host serves, and the [optional GPUI page](#build-the-gpui-page-for-the-browser) |
 | `crates/` | The native app and its Rust libraries, which also compile for `wasm32` |
-| `mac/` | The [dictation helper](mac/README.md) for macOS |
-| `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md), [window layouts](protocol/SURFACES.md) and shared test vectors |
+| `mac/` | The app bundle, its [dictation helper](mac/README.md) and the [signing workflow](mac/RELEASE.md) |
+| `protocol/` | [Wire protocol](protocol/PROTOCOL.md), [task rules](protocol/TASKS.md), [first run](protocol/FIRST-RUN.md), [commits while an agent works](protocol/BASE.md), [proposal tests in the app](protocol/PROPOSAL-UI.md) and [their sandbox](protocol/PROPOSAL-TESTS.md), [attached context](protocol/TRAY.md), [terminal tabs](protocol/TERMINAL-LAUNCH.md), [window layouts](protocol/SURFACES.md), [layouts in practice](protocol/LAYOUT-PRACTICE.md), [layout recovery](protocol/SURFACE-RECOVERY.md) and shared test vectors |
 | `formal/` | [Lean proofs](formal/README.md) for the operation ledger |
 
 ## First task
 
-1. Open [Smithers Studio.app](#build-the-app-bundle). The cursor starts in a local draft. Type or dictate your request, then choose **Set up** to connect a local Git checkout with a commit on `main`.
-2. Check the source folders. Claude Code on Max can handle all coding while you talk in **ChatGPT Voice**. [Register Studio via MCP](host/CHATGPT.md#register-studio-once) separately for the desktop conversation. With both models, we recommend Claude Opus for implementation and Astra for UI work. Astra requires **Codex CLI 0.169.1** exactly and a locked, Studio-only profile signed in with ChatGPT, separate from chat and MCP. Setup doesn’t check the installed version. Review the client, account, model and effort before saving. Your code and request can leave your computer when you start work.
+1. Open [Smithers Studio.app](#build-the-app-bundle). The cursor starts in a local draft. Type your request, then choose **Set up** to connect a local Git checkout with at least one commit. Its branch can have any name. **Add repository** adds more, up to 32. If Studio [cannot use a repository](protocol/FIRST-RUN.md#repositories-that-work), setup says why.
+2. Check the source folders. Claude Code on Max can handle all coding. **ChatGPT Voice** is optional and experimental, and needs its own [registration](host/CHATGPT.md#register-studio-once). With both models, we recommend Claude Opus for implementation and Astra for UI work. Astra requires the native **Codex CLI 0.169.1** exactly and a locked, Studio-only profile signed in with ChatGPT, separate from chat and MCP. Choose **Check version** first. It runs only `codex --version`, and setup refuses every other version and an npm install. [Get the right version](protocol/FIRST-RUN.md#the-codex-version-check) if yours differs. Review the client, account, model and effort before saving. Your code and request can leave your computer when you start work.
 3. Press **⌘P** to find a file at the current commit. Select a line and insert its reference. Ask for one change to that file, for example “Trim the title before converting it to a slug.” Without references, the model receives the entire approved scope if it fits. With references, it receives only those files and cannot create others. [How references work](host/CONTEXT.md)
-4. For a conversation, use [ChatGPT Voice](#voice-and-local-drafts). For dictation, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
+4. Typing is enough. To try the [experimental voice features](#voice-and-local-drafts), use ChatGPT Voice for a conversation or dictation for a draft. For dictation, enable the microphone and grant macOS access. Hold **F8** while speaking or press **⇧⌘M** to toggle. Review the draft before starting. A late transcript stays a suggestion if you’ve changed context.
 5. Choose **Start**. Inspect **Changes**, switch between files, and open **Evidence** for the actual checks. You can quote a diff line to revise the request. A follow-up adds to the conversation. Editing the full request replaces it.
-6. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. Quit and reopen Studio to find the task and the branch again.
+6. Only if your project’s Bun tests need no packages, network or other programs, choose **Test proposal…** above the branch controls and confirm. Studio tests this exact change in a sandbox on this Mac. It does not test your checkout. Any other project skips this step, because a test that fails for such a reason also holds the branch. If Studio can see that the tests need a missing package that `package.json` lists, it runs none of them and gives no result, which is not a pass. If Bun cannot load a test file and gives no reason, Studio may run that file once more by itself. [What each test covers](#what-each-test-covers)
+7. If the result is right, choose **Create branch…** and review the decision. Confirm the local branch. Check that it appears in `git branch --list 'smithers/*'` and that `git status` in your working copy is unchanged. If step 6 did not test the change, switch to the branch and run your own tests before you merge it. Quit and reopen Studio to find the task and the branch again.
 
-The default check looks for new merge markers. To run your own tests, [configure a project check](#run-a-project-check).
+The default check only looks for new merge markers and runs no tests. To run your own tests on every change, [configure a project check](#run-a-project-check).
 
 Press **⌘K** to search work, **⌘N** to start another request, and **⌘B** to hide the sidebar. **Needs you** collects tasks awaiting a decision. The host keeps working when you close the window.
 
@@ -32,7 +50,7 @@ Open **View → Command Palette** (⇧⌘P). Type part of a command, use ↑ and
 
 Choose the terminal icon beside the repository or press **Control + `**. Run `pwd` and `stty size`. Expect your selected checkout and the terminal’s row and column counts. Choose **Expand** and run `stty size` again to see the new dimensions. Without a repository, a new shell starts in your home folder. If a checkout is unavailable, check its path in Studio settings and open a fresh tab.
 
-**Commands run as you on this Mac.** A shell works on the actual checkout, including uncommitted files. Commands can change files immediately, outside task review and project checks. The source reader continues to show the pinned commit. Terminal input and output stay in this window. Only text you explicitly copy into a request becomes part of the draft.
+**Commands run as you on this Mac.** A shell works on the actual checkout, including uncommitted files. Commands can change files immediately, outside task review and project checks. The source reader continues to show the pinned commit. Terminal input and output stay in this window. Only text you explicitly copy into a request becomes part of the draft. [How tabs start and end](protocol/TERMINAL-LAUNCH.md)
 
 | While using the terminal | Shortcut |
 |---|---|
@@ -74,6 +92,10 @@ In **Open files** (⌘P), type a name or a location like `src/slug.ts:12`. **Fin
 
 ## Voice and local drafts
 
+**Voice is experimental.** We have not verified a complete spoken session with a live microphone, neither in ChatGPT Voice nor with dictation. Check the repository, the task and the words on screen before you start work. You can type every request instead.
+
+Dictation in a paired browser works only if that browser recognizes your language on the device. Studio never falls back to online recognition, but it relies on the browser to keep audio on the device. Allowing the microphone does not start a recording.
+
 To start tasks by voice, choose **New work**, select your repository and model in the Mac app and open **ChatGPT Voice**. Follow the [one-time setup](host/CHATGPT.md), then allow access for this repository, commit and model. Choose **Open ChatGPT**. Studio asks the desktop app to [start a new local chat](https://learn.chatgpt.com/docs/app/commands) with a draft that asks for task status. You decide when to send it or [use Voice](https://learn.chatgpt.com/docs/features/voice).
 
 Leave this sheet open and switch back to Studio. It checks once whether a status request reached Studio during this session. You can also choose **Refresh**. Check the repository and task in the answer before you send work. If you disconnect and allow access again, open a fresh chat. [What Studio can confirm](host/CHATGPT.md#see-whether-a-status-check-reached-studio)
@@ -93,11 +115,11 @@ You can also give ChatGPT the full replacement. It cannot see the old wording. T
 
 **To reuse a held message after Stop**, choose **Use in draft**. Studio adds the words to a local copy of your full request. Check the copy, then choose **Remove** to clear the held message. Neither step starts a worker. If you already have edits, Studio leaves them alone. Copy any words you want to keep before removing the message.
 
-Ask “What passed?” The default check looks for merge markers. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
+Ask “What passed?” The answer covers the host’s checks, which by default only look for merge markers. It leaves out a **Test proposal** run on this Mac. Inspect **Changes** and **Evidence** in Studio. Only a person can confirm a branch. [Follow-up rules](protocol/FOLLOWUP.md)
 
-This repository grant lets any local client using the connection start work, see status, steer or stop matching tasks and manage their queued messages. It ends after one hour at most. Disconnecting leaves running work and accepted follow-ups in place. Remove a queued message separately if you no longer want it. Closing a conversation in ChatGPT does not revoke access in Studio.
+This repository grant lets any local client using the connection start work, see status, steer or stop matching tasks and manage their queued messages. It lasts for [the time you choose](host/CHATGPT.md#choose-how-long-access-lasts): 15 minutes, 30 minutes or one hour. Closing the chat, ending Voice or quitting either app does not end it. When you are done, choose **Disconnect** beside the request and [wait for **Access off**](host/CHATGPT.md#end-access-when-you-are-done). Disconnecting leaves running work and accepted follow-ups in place. Remove a queued message separately if you no longer want it.
 
-To [limit access to one task](host/CHATGPT.md#limit-access-to-one-task), open the task in the Mac app, choose **ChatGPT Voice**, check its title and choose **Allow this task for 1 hour**. ChatGPT then follows that task through its revisions, cannot see the others and cannot start new work. Close that access before you choose another task.
+To [limit access to one task](host/CHATGPT.md#limit-access-to-one-task), open the task in the Mac app, choose **ChatGPT Voice**, check its title and choose **Allow this task for 15 min**, or **30 min** or **1 hour** beside it. ChatGPT then follows that task through its revisions, cannot see the others and cannot start new work. Close that access before you choose another task.
 
 The first window opens straight into a local draft, before you choose a project or sign in. Use **Set up** when you’re ready. **Back to draft** brings you back to the same editor. Dictation puts text in that editor. It never presses **Start** or confirms a branch.
 
@@ -123,9 +145,38 @@ Open a task and choose **My view** to see its checks, changes, evidence, runs an
 
 If you [limit ChatGPT Voice to one task](host/CHATGPT.md#limit-access-to-one-task), you can say “Put checks and changes first on this task.” ChatGPT sends a suggestion, and **My view** is marked. Open its preview and choose **Use view** or **Dismiss**. Your screen, your draft and the running work stay as they are until you choose. [Rules for My view](protocol/LAYOUT.md)
 
+## What each test covers
+
+**Your checkout** is the folder you work in, with your uncommitted edits. **A proposal** is the change that a model made, in a private copy. Each test covers only one of them, so a pass for one says nothing about the other.
+
+| Test | What it tests | When it runs | What it covers |
+|---|---|---|---|
+| Merge markers | The proposal | On every change | Leftover merge markers only. No project code runs |
+| **Test proposal…** | The proposal | One full run each time you confirm it in the Mac app. A file that did not load [may run once more](protocol/PROPOSAL-TESTS.md#a-file-that-bun-says-nothing-about) | Bun tests that need no packages, network or other programs, in a sandbox on this Mac |
+| [Project check](#run-a-project-check) | The proposal | On every change, after you set it up | Your command on the files you list, in Cloudflare |
+| A command in the terminal, or **Test checkout** in a layout | **Your checkout** | When you run it | Whatever that command tests. It never sees the proposal |
+
+Studio has no local test for a project with another test runner. Create the branch, switch to it and run your own tests there before you merge it. Your checkout then holds the change, and its code runs as you without Studio’s sandbox, so read **Changes** first.
+
+**Test proposal…** stands above the branch controls and in **Evidence**. It runs `bun --no-install test` on a private copy of the change. The tests can read that copy but not change it, and they write only to a scratch folder. They cannot use the network, start other programs or read your checkout. The sandbox lowers the risk of running new code and does not remove it.
+
+- It supports only Bun’s own test runner on a Mac. Vitest, pytest, `cargo test` and other runners are not supported. Skip it if your tests need packages, a server, a browser or another program.
+- A pass is extra evidence. It approves nothing and replaces no required check. A change can weaken its own tests, so read them in **Changes**.
+- A test that fails while it runs is a **failure**, whatever the cause. That includes a package it cannot find and an action that the sandbox blocks. The summary says when one of these may be the cause, and the branch still waits. A test file that does not load for another reason, such as a syntax error, is a failure too.
+- **No result** is never a pass. It holds nothing by itself and clears no earlier hold.
+  - **Skipped before the start.** If Studio can see that the tests [clearly need a missing package](protocol/PROPOSAL-TESTS.md#packages-that-the-tests-clearly-need) that `package.json` lists, it skips the entire suite before any project code starts. That includes tests that need no package, so a broken one goes unnoticed. Run your own tests instead.
+  - **Not certain.** If the need is unclear, the tests run. A failing test then holds the branch, and so does an earlier failure of the same change. **Evidence** offers **Copy patch…** for such a hold.
+  - **Other cases.** For test files that did not load, Studio says it only if no test failed and each of those files lacked a package or met the sandbox. A root `bunfig.toml` also gives no result.
+  - **Runs that end early.** A crash, an early exit or a limit, such as 90 seconds, gives no result only if Bun’s output shows no failure by then. If it does, for example a failed assertion, the test failed and holds the branch. If you stop the run yourself, it never counts as a failure. [Every case](protocol/PROPOSAL-TESTS.md#what-each-status-means)
+- A failed, interrupted or unreadable test [holds the branch](protocol/PROPOSAL-UI.md#when-a-branch-has-to-wait) everywhere, also in a paired browser. Test the change again in the Mac app, or ask for a fix. A follow-up makes a new change, which starts untested.
+- If a failed or unreadable test keeps holding a change, **Evidence** in the Mac app also offers **Copy patch…**. A confirmation first names the result and the exact change, without showing the patch. Only when you confirm does Studio copy the whole patch. You can then look into the failure or continue elsewhere on your own. The copy creates no branch, approves nothing and ends no hold. Other apps can read the clipboard, and Studio has not checked whether Git can apply the patch. A paired browser does not offer it, and neither does a change that no such test holds. [What a copy does](protocol/PROPOSAL-UI.md#copy-the-patch-of-a-held-change)
+- Only a person at this Mac can start it. A paired browser, agents, voice and layouts cannot. The browser does not show the result. It says why when you ask for a branch that is on hold.
+
+Without a project check, the branch controls say **Host checked merge markers only**, even after the proposal tests passed. [Every state](protocol/PROPOSAL-UI.md) · [What does not work yet](protocol/PROPOSAL-TESTS.md#what-does-not-work-yet)
+
 ## Run a project check
 
-Studio checks for merge markers by default. To run a project test, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.
+To run your own command on every change, list the exact files and command in your repository’s [Cloudflare check settings](host/CHECKS.md). This requires your own signed-in `cfbox`. It can incur charges. The host sends the listed files from the proposed change to Cloudflare for each run. Avoid sensitive files and review the list before enabling it.
 
 If tests need a build file such as `tsconfig.json`, review its committed contents and [list its path and SHA-256](host/CHECKS.md#send-a-build-file) in the check. This grants the check access to that exact version. It gives the model no additional access. A changed or missing file prevents the upload.
 
@@ -139,15 +190,27 @@ Studio uses the Smithers plugin manifest. The supported views describe blocks of
 
 ## Change the layout of the window
 
-Choose **Layout** in the title row. Studio's own coding layout is one choice. The others arrange the window around views of their own: a local release checklist beside the conversation with a terminal, a game, a focus gauge or a bug intake form. The checklist's test runs in the repository's checkout on this Mac, never in a proposal's own checkout. Preview any of them with no grants, install the ones you want, then use one for this task or for new work, as the default for a repository or everywhere. **Reset to Studio layout** in the command palette, or holding ⌥ while Studio opens, always returns the window to Studio's layout until you choose **Leave safe layout**.
+Choose **Layout** in the title row. Studio's own coding layout is one choice. **Add a layout** has one more: **Bug intake**, a form for bug reports. **Examples and authoring** starts closed. It has a game and a focus gauge as samples, and **Release board**, a local checklist beside the conversation with a terminal. The checklist's test runs in the repository's checkout on this Mac, never in a proposal's own checkout. For that, use [**Test proposal…**](#what-each-test-covers). Preview any of them with no grants and install the ones you want. Under **Your layouts**, use one for this task or for new work. **More choices** makes it the default for a repository or everywhere. [Help with choosing](protocol/LAYOUT-PRACTICE.md#choose-a-layout)
 
-A layout is data that Studio draws. It never runs code. An agent can draft one in `.smithers/surfaces/<name>/` of your repository. It appears under **Drafts in** your repository in Layout, and nothing in it is read until you choose **Preview**. Installing shows the exact hash, every grant and every command the layout can ask for. Each command still asks you before it runs in a local terminal. While previewing a draft, choose **Develop from folder…** to see each saved change at once. [Rules for layouts](protocol/SURFACES.md)
+**Reset to Studio layout** in the command palette, or holding ⌥ while Studio opens, always returns the window to Studio's layout until you choose **Leave safe layout**.
 
-The [layout reference](protocol/SURFACES.md#try-every-path) walks through the release board from preview to a declined and an approved run, and shows how to write your own from an example. Layouts, their state and their grants stay on this Mac. The paired browser keeps its usual page.
+A layout is data that Studio draws. It never runs code. An agent can draft one in `.smithers/surfaces/<name>/` of your repository. It appears in Layout under **Examples and authoring**, in **Drafts in** your repository, and nothing in it is read until you choose **Preview**. Installing shows the exact hash, every grant and every command the layout can ask for. Each command still asks you before it runs in a local terminal. While previewing a draft, choose **Develop from folder…** to see each saved change at once. [Rules for layouts](protocol/SURFACES.md)
+
+The [layout reference](protocol/SURFACES.md#try-every-path) walks through the release board from preview to a declined and an approved run, and shows how to write your own from an example. Layouts, their state and their grants stay on this Mac. The paired browser keeps its usual page. [What a crash, a full disk or a damaged file leaves behind](protocol/SURFACE-RECOVERY.md)
 
 ## Gather, find and return with the Working Set
 
-Press ⌥⌘F for the Working Set, or find its commands in the palette. **Lists** collect what needs you: decisions, failures and finished work from every task, review notes (press c on a changed line) and rows captured from the terminal (⌥⌘K). F2 and ⇧F2 step through them, ⇧⌘U jumps to the most urgent unread one, and Esc returns to where you were. ⌃− and ⌃⇧− walk back and forward. The **Tray** (⌥⌘T) holds exactly what your next send adds: files with roles, gathered items, review notes and matching rules, with an approximate token budget and **Fit**. **Recipes** fill the draft from `/name args` and Tab. **Compare** lists what two tasks changed and where they overlap. **Aside** (⌥⌘/) saves a side question as a draft in New work. In the file list that ⌘P or `@` opens, Space on the list or ⇧↑ and ⇧↓ select several files across filters and ⌘↩ adds them to the Tray. Tab still moves between the search field, the list and the other controls. ⌥⌘F inside the terminal floats it above the page, and again puts it back. **Layout** hides, pins and reorders the entries of the request, the rail and other slots. Nothing in the Working Set sends, approves or runs. Its state stays private on this Mac. [Working Set reference](protocol/SURFACES.md#working-set)
+Press ⌥⌘F for the Working Set, or find its commands in the palette. The panel docks beside the page. In a narrow window it takes the place of the page, and **Back to task** returns. **Lists** and **Tray** are always in its row. The other tabs are under **More**, and **Keep** pins one in the row. To put the panel above the page instead, choose **Float** under **More**.
+
+- **Lists** collect what needs you: decisions, failures and finished work from every task, review notes (press c on a changed line) and rows captured from the terminal (⌥⌘K). F2 and ⇧F2 step through them, ⇧⌘U jumps to the most urgent unread one, and Esc returns to where you were. ⌃− and ⌃⇧− walk back and forward.
+- The **Tray** (⌥⌘T) holds exactly what your next send adds: files with roles, gathered items, review notes and matching rules, with an approximate token budget and **Fit**. Once sent, it stays with the task, and the models read it again in later revisions. A paired browser shows what was attached but cannot attach anything. [What goes along and its limits](protocol/TRAY.md)
+- **Recipes** fill the draft. Choose **Insert** beside one, or type `/name args` in the request and press Tab.
+- **Compare** lists what two tasks changed and where they overlap. **Aside** (⌥⌘/) saves a side question as a draft in New work.
+- **Layout** hides, pins and reorders the entries of the request, the rail and other slots.
+
+In the file list that ⌘P or `@` opens, Space on the list or ⇧↑ and ⇧↓ select several files across filters and ⌘↩ adds them to the Tray. Tab still moves between the search field, the list and the other controls. ⌥⌘F inside the terminal floats it above the page, and again puts it back.
+
+Nothing in the Working Set sends, approves or runs. Its state stays private on this Mac. [Working Set reference](protocol/SURFACES.md#working-set)
 
 ## Reuse a request
 
@@ -232,7 +295,7 @@ cargo run --locked --release -p studio-app
 
 ### Build the app bundle
 
-On Apple silicon, install Bun 1.4.1, Rust 1.100.0 and the Xcode command line tools. From `studio`, run `(cd host && bun install --frozen-lockfile --ignore-scripts)`. Choose an output folder that does not already contain an app by this name. The build refuses to overwrite an existing copy.
+You need a Mac with Apple silicon and macOS 27. Install Bun 1.4.1, Rust 1.100.0 and the Xcode command line tools. From `studio`, run `(cd host && bun install --frozen-lockfile --ignore-scripts)`. Choose an output folder that does not already contain an app by this name. The build refuses to overwrite an existing copy.
 
 For macOS 27, use the system SQLite.
 
@@ -240,7 +303,7 @@ For macOS 27, use the system SQLite.
 mac/bundle.sh ~/Applications
 ```
 
-For macOS 26, use [a compatible SQLite library](mac/README.md) at version 3.51.3 or newer. For example, with a current Homebrew SQLite installation on Apple silicon, use the following command instead.
+An app for macOS 26 must carry [a compatible SQLite library](mac/README.md#build-the-app-for-macos-26) at version 3.51.3 or newer. For example, with a current Homebrew SQLite installation on Apple silicon, use the following command instead.
 
 ```sh
 mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.dylib
@@ -249,9 +312,9 @@ mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.
 Run `open ~/Applications/"Smithers Studio.app"` and follow [First task](#first-task).
 
 - `Smithers Studio.app` carries its own Bun, host, browser client and dictation helper. You can close this checkout. Studio needs Git 2.32 or later at `/usr/bin/git` to work with repositories. On a new Mac, install the Xcode command line tools if `/usr/bin/git --version` prompts you.
-- The default ad hoc signature is for local builds. Gatekeeper may refuse a downloaded copy. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything.
+- The default ad hoc signature is for local builds. Gatekeeper may refuse a downloaded copy. `--sign IDENTITY` uses your own certificate. The script never uploads or notarizes anything. A separate [manual workflow](mac/RELEASE.md) signs and notarizes. It is still being tested, and no notarized app is published.
 - The first dictation asks for the microphone and for speech recognition. A rebuilt app with an ad hoc signature is new to macOS, so it asks again.
-- The setup screen writes settings. For command-line setup, use the copy of Bun inside the app.
+- The setup screen writes settings once, for one or more repositories. For command-line setup of a single repository, use the copy of Bun inside the app.
 
 ```sh
 app=~/Applications/"Smithers Studio.app"/Contents
@@ -313,7 +376,8 @@ The host accepts `task.start`, `task.revise`, `task.followup`, `task.queue`, `ta
 The `git` module gives each attempt its own checkout. Applying an approved change creates one local branch such as `smithers/make-slugs-unique-1f0c2a9b-r1`. The name holds words of the request, the start of the task id and the revision.
 
 - Your files, index, current branch and Git config are never written.
-- Apply verifies the reviewed change again. It stops if the branch name is taken or `HEAD` has left the starting commit.
+- Apply verifies the reviewed change again. It stops if the branch name is taken.
+- You can commit while an agent works. Its branch still starts at the original commit. If your repository has moved on by then, Studio asks you to approve the branch a second time. Once Studio has seen the move, the confirmation names both commits before you approve. If your current branch no longer contains that commit, no branch is created until it does. [Rules and recovery](protocol/BASE.md)
 - Nothing is fetched, pushed or merged.
 - The repository gains Git objects and one locked worktree registration per checkout.
 
@@ -371,16 +435,20 @@ This checks the model's proof that a prepared operation is granted dispatch at m
 
 ## Limitations
 
-- The app bundle is not notarized. The browser needs a running host and uses its own HTML interface by default.
+- There is no notarized download. You build the app yourself, and the [workflow that notarizes it](mac/RELEASE.md) is still being tested.
+- Never open an older build on a Studio folder that a newer one has used. Builds from a commit without `host/src/state-reader.ts` do not check for that and ignore newer rules, such as the hold after a failed proposal test. Copy the folder before you update, and [restore that copy to go back](mac/RELEASE.md#go-back-to-the-earlier-version).
+- Dictation and [ChatGPT Voice](host/CHATGPT.md) are experimental until a complete spoken session has been verified with a live microphone.
+- Models cannot read or change build and config files, shell scripts or data files. If a task needs such a change, make it yourself. [Files that models can use](protocol/FIRST-RUN.md#files-that-models-can-use)
+- The browser needs a running host and uses its own HTML interface by default.
 - The [GPUI page for the browser](#build-the-gpui-page-for-the-browser) is opt-in, needs WebGPU or WebGL2 and has no voice input. CI tests its build script and how the host serves it with stand-in compilers. It does not build the real page or open it in a browser.
-- Setup connects one repository. To add others, edit the host settings and restart the host.
-- A commit in your checkout while a model works ends that attempt. Start new work to build on the new commit.
+- Setup runs once. It connects up to 32 repositories, which must share one Git author. To add others later, [edit the host settings](protocol/FIRST-RUN.md#change-it-later) and restart the host.
+- Work keeps the commit that it started from. Studio never rebases it and does not look for conflicts with what you committed since. Start new work to build on the new commit, or [create the branch and merge it yourself](protocol/BASE.md).
 - A follow-up needs the Git objects of the last finished change, and no branch protects them before you create one. If `git gc` has removed them from an old task, start new work.
-- A model cannot delete files, including one that an earlier turn of the same task created.
+- A model can delete approved source files one by one, but no folders. Look for deleted files in **Changes** before you create a branch. A turn that leaves no difference from the starting commit ends without a new change, for example when it deletes the only file that the task created. See [file edits](protocol/FILE-EDITS.md).
 - The unbundled host refuses the system SQLite on macOS 26. Build with `--sqlite` as above because older versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html).
 - A model that becomes unavailable is shown with its reason. Studio switches only to the alternates that you list, and only within one account.
 - If the host dies in the few milliseconds between recording a launch and starting it, that launch waits up to 30 seconds after the restart.
-- Project tests require an explicit file list and a Cloudflare sandbox. You can include [specific build files](host/CHECKS.md#send-a-build-file) by digest. Projects that need installed dependencies or a full checkout may still need a separate CI run.
+- [Test proposal](#what-each-test-covers) runs only Bun tests, and only in the Mac app. A test that needs a package, a server or another program while it runs usually fails, and that holds the branch. A project check requires an explicit file list and a Cloudflare sandbox. You can include [specific build files](host/CHECKS.md#send-a-build-file) by digest. Projects that need installed dependencies or a full checkout may still need a separate CI run.
 - The `wasm32` check compiles code without running it.
 - Window layouts apply to the Mac app only. The paired browser does not show them, and a layout's flows can only read the task, read listed files and ask to run listed commands.
-- The `git` module refuses submodules, tracked symbolic links, content filters, sparse checkouts and partial clones.
+- Studio refuses submodules, tracked symbolic links, content filters such as Git LFS, sparse checkouts, partial clones and linked worktrees. Setup names every limit it finds, with [a way around it](protocol/FIRST-RUN.md#repositories-that-work) where there is one. A later commit that adds such a feature [closes the repository for new work](protocol/BASE.md#repositories-that-studio-refuses).

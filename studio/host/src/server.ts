@@ -7,6 +7,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createServer, type Server as NativeServer, type Socket } from "node:net";
 import { dirname, extname, isAbsolute } from "node:path";
+import { HOLD_DETAILS } from "./proposal-hold.ts";
+import { TRAY_DETAILS } from "./tray.ts";
 import {
   AUDIO_CAPABILITY, HELLO_REQUEST, MAX_BODY_BYTES, MAX_ITEMS, MAX_VALUES, PROTO, PacketReader, WireError,
   decodeClient, encodeHost, packet,
@@ -128,6 +130,8 @@ const REFUSALS = {
   decision_open: "Another decision is already open.",
   decision_closed: "That decision is closed.",
   queue_pending: "A follow-up already waits on this task. Remove it before you change anything else.",
+  ...TRAY_DETAILS,
+  ...HOLD_DETAILS,
 } as const;
 type KnownCode = keyof typeof REFUSALS;
 

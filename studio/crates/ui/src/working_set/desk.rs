@@ -6,10 +6,10 @@
 //! decoded on its own and a damaged part costs only itself.
 //!
 //! Durable: item states and digests, list cursors and history, review notes, personal list
-//! settings, the traversal scope and label alphabet, Tray presets and the default budget, the
-//! edit set of each task's last send, repository rule acknowledgements, personal captures,
-//! compare preferences and the layout overlay. Ephemeral: Trays, file text, scans, plans and the
-//! optional rules turned on for one send.
+//! settings, the traversal scope and label alphabet, the views kept beside Lists and Tray, Tray
+//! presets and the default budget, the edit set of each task's last send, repository rule
+//! acknowledgements, personal captures, compare preferences and the layout overlay. Ephemeral:
+//! Trays, file text, scans, plans and the optional rules turned on for one send.
 //!
 //! Nothing here sends. [`Desk::compose`] gives the exact text that the composer's existing Send
 //! carries, and [`Desk::settle`] runs only after the host accepted that send.
@@ -40,6 +40,10 @@ pub const MAX_CAPTURES: usize = capture::MAX_CAPTURES;
 pub const MAX_ALPHABET: usize = 32;
 /// Lists with personal settings.
 pub const MAX_SETTINGS: usize = 64;
+
+/// The panel's secondary views by stored name. Lists and Tray are always in reach, so they are
+/// not a choice.
+pub const VIEWS: [&str; 5] = ["recipes", "capture", "compare", "aside", "layout"];
 
 /// Task A's overlaps with the tasks it was compared with.
 pub const COMPARE_LIST: &str = "compare";
@@ -134,6 +138,8 @@ pub struct Desk {
     pub scope: Scope,
     /// Label characters. Empty uses [`super::reach::ALPHABET`].
     pub alphabet: String,
+    /// The [`VIEWS`] that the person keeps beside Lists and Tray. The others stay under More.
+    views: BTreeSet<String>,
     settings: BTreeMap<String, ListSettings>,
     /// Optional rules turned on for the next send of each Tray. Ephemeral.
     enabled: BTreeMap<Key, BTreeSet<String>>,
@@ -160,6 +166,14 @@ impl Desk {
                 .filter(|a| a.len() <= MAX_ALPHABET && a.chars().all(|c| c.is_ascii_graphic()))
                 .unwrap_or_default()
                 .to_owned(),
+            views: get("views")
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|view| VIEWS.contains(view))
+                .map(str::to_owned)
+                .collect(),
             ..Self::default()
         };
         if let Scope::Task(id) = &desk.scope
@@ -252,6 +266,9 @@ impl Desk {
         if !self.alphabet.is_empty() {
             out.insert("alphabet".into(), json!(self.alphabet));
         }
+        if !self.views.is_empty() {
+            out.insert("views".into(), json!(self.views));
+        }
         let lists: Map<String, Value> = self
             .settings
             .iter()
@@ -270,6 +287,22 @@ impl Desk {
     /// to [`Saving::due`] once, which keeps it unsaved until the port accepts a save.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Whether the person keeps this secondary view beside Lists and Tray.
+    pub fn keeps_view(&self, view: &str) -> bool {
+        self.views.contains(view)
+    }
+
+    /// Keeps a secondary view beside Lists and Tray, or puts it back under More. A name that is
+    /// not one of [`VIEWS`] changes nothing.
+    pub fn keep_view(&mut self, view: &str, keep: bool) {
+        let changed = if keep {
+            VIEWS.contains(&view) && self.views.insert(view.to_owned())
+        } else {
+            self.views.remove(view)
+        };
+        self.dirty |= changed;
     }
 
     // Lists.
@@ -602,18 +635,24 @@ impl Desk {
         done
     }
 
-    /// The text that Send carries for this draft: the person's words, then the Tray's manifest
-    /// when the Tray carries anything. An empty Tray, or one whose files are all excluded,
-    /// returns the words untouched, so rules never ride alone. The error is a sentence for the
-    /// disabled Send.
-    pub fn compose(&self, key: &Key, message: &str) -> Result<(String, Option<Manifest>), String> {
+    /// What the Tray adds to the next send, or `None` when it adds nothing. A host that takes it
+    /// beside the words never looks for a source reference in it, so a quoted one may stay.
+    pub fn manifest(&self, key: &Key) -> Result<Option<Manifest>, String> {
         let Some(tray) = self.trays.get(key).filter(|t| carries(t)) else {
-            return Ok((message.to_owned(), None));
+            return Ok(None);
         };
         let manifest = tray.manifest().map_err(|blocked| blocked.to_string())?;
-        if manifest.is_empty() {
+        Ok((!manifest.is_empty()).then_some(manifest))
+    }
+
+    /// The text that Send carries for this draft when the host takes only text: the person's
+    /// words, then the Tray's manifest when the Tray carries anything. An empty Tray, or one
+    /// whose files are all excluded, returns the words untouched, so rules never ride alone. The
+    /// error is a sentence for the disabled Send.
+    pub fn compose(&self, key: &Key, message: &str) -> Result<(String, Option<Manifest>), String> {
+        let Some(manifest) = self.manifest(key)? else {
             return Ok((message.to_owned(), None));
-        }
+        };
         // The host reads source references from the request. Only the person writes them.
         if manifest.text.contains("[Source ") {
             return Err("A Tray attachment contains a source reference. Exclude it or send it as signatures.".into());
@@ -753,24 +792,34 @@ pub const SAVE_RETRY_MS: u64 = 2_000;
 
 /// Whether the Working Set's changes reached the disk. It lives beside [`Desk`] so that a failed
 /// save never loses a change: only a save that the port accepted clears one, and a save that
-/// the disk then refused makes the state unsaved again.
+/// the disk then refused is handed over again.
 ///
-/// The page hands the whole state to the port when something changed, when a try of its own is
-/// due or when the person asks. It never does while storage must stay as it is, so a file from
-/// a newer Studio, or a damaged one that could not be set aside, is never written over. A
-/// refusal at once waits for the next change or Retry, so a lasting refusal is not asked again
-/// on every update.
+/// Changes are counted, not flagged. A change is unsaved while the newest one is ahead of the
+/// newest that an accepted save carried, so no other event can clear it: not storage that
+/// becomes writable, not an older write that lands and not a try that is due at the same time.
+///
+/// The page hands the whole state to the port when a change waits, when a try of its own is due
+/// or when the person asks. It never does while storage must stay as it is, so a file from a
+/// newer Studio, or a damaged one that could not be set aside, is never written over. A change
+/// made then waits, and the first look at writable storage hands it over. A refusal at once
+/// waits for the next change or Retry, so a lasting refusal is not asked again on every update.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Saving {
-    /// Something changed that the port has not accepted since.
-    unsaved: bool,
+    /// How many changes this window made.
+    edited: u64,
+    /// The newest change that a save the port accepted carried.
+    accepted: u64,
     /// The port's number for the last save this window handed over.
     asked: u64,
+    /// The newest save known to have reached the disk.
+    landed: u64,
     /// Why the port refused the last save at once.
     refused: Option<String>,
     /// Tries of its own since a save last reached the disk.
     retries: u32,
-    /// A try of its own, or the person's Retry, is due.
+    /// Counts how often the tries started over. See [`Saving::round`].
+    round: u64,
+    /// A try of its own, or the person's Retry, is due and was not handed over yet.
     again: bool,
 }
 
@@ -807,24 +856,43 @@ impl Saving {
     /// Whether to hand the desk's state to the port now. `changed` is [`Desk::take_dirty`]. A
     /// change stays unsaved until [`Saving::answered`] hears that the port accepted it, and it
     /// lifts an earlier refusal once, because the new state may be taken.
+    ///
+    /// One save carries the whole state, so a change and a due try together are one save. Both
+    /// wait while storage is not writable, and the first call once it is hands them over.
     pub fn due(&mut self, changed: bool, storage: &Storage) -> bool {
         if changed {
-            self.unsaved = true;
+            self.edited = self.edited.saturating_add(1);
             self.refused = None;
         }
-        let asked = changed || std::mem::take(&mut self.again);
-        asked && self.unsaved && self.refused.is_none() && storage.writable()
+        let waiting = self.again || self.edited > self.accepted;
+        let go = waiting && self.refused.is_none() && storage.writable();
+        if go {
+            self.again = false;
+        }
+        go
     }
 
     /// Records the port's answer to a save. `sequence` is [`Storage::sequence`] after it.
     pub fn answered(&mut self, result: &Result<(), String>, sequence: u64) {
         match result {
             Ok(()) => {
-                self.unsaved = false;
+                self.accepted = self.edited;
                 self.asked = sequence;
             }
             Err(why) => self.refused = Some(why.clone()),
         }
+    }
+
+    /// Whether something still has to be handed over, or the port refused it when it was.
+    fn unsaved(&self) -> bool {
+        self.edited > self.accepted || self.again || self.refused.is_some()
+    }
+
+    /// Changes whenever the tries start over: a save reached the disk, or the person asked. A
+    /// wait begun in an earlier round is for a failure that is over, so it must not delay the
+    /// next one.
+    pub fn round(&self) -> u64 {
+        self.round
     }
 
     /// Whether a save this window handed over has not reached the disk while the port says why.
@@ -834,20 +902,24 @@ impl Saving {
         storage.error.is_some() && storage.saved < self.asked
     }
 
-    /// Reads the port's storage after news. A save that reached the disk ends the tries. A lost
-    /// one makes the state unsaved again, so the next save carries all of it. Answers how long
-    /// to wait before a try of its own, or `None` when none is needed or the tries are spent.
+    /// Reads the port's storage after news. A save that reached the disk starts the tries over,
+    /// even when a newer one failed before this look. It clears no change that was never handed
+    /// over. Answers how long to wait before a try of its own, or `None` when none is needed or
+    /// the tries are spent.
     pub fn check(&mut self, storage: &Storage) -> Option<Duration> {
-        if storage.saved >= self.asked {
+        if storage.saved > self.landed {
+            self.landed = storage.saved;
             self.retries = 0;
-            if self.refused.is_none() && storage.writable() && storage.error.is_none() {
-                self.unsaved = false;
-            }
+            self.round = self.round.saturating_add(1);
+        }
+        if storage.saved >= self.asked && self.edited == self.accepted {
+            // The newest change is on the disk, so a try or a refusal about it is over.
+            self.again = false;
+            self.refused = None;
         }
         if !self.lost(storage) {
             return None;
         }
-        self.unsaved = true;
         let wait = SAVE_RETRY_MS.checked_shl(self.retries).unwrap_or(u64::MAX);
         (self.retries < SAVE_RETRIES && storage.writable()).then_some(Duration::from_millis(wait))
     }
@@ -856,15 +928,14 @@ impl Saving {
     /// lost too, so the whole state goes again.
     pub fn retried(&mut self) {
         self.retries = self.retries.saturating_add(1);
-        self.unsaved = true;
         self.again = true;
     }
 
     /// The person asked to save again: a refusal is asked once more and the tries start over.
     pub fn retry(&mut self) {
-        self.unsaved = true;
         self.refused = None;
         self.retries = 0;
+        self.round = self.round.saturating_add(1);
         self.again = true;
     }
 
@@ -872,7 +943,7 @@ impl Saving {
     /// client without private storage, which keeps the Working Set only in memory by design.
     pub fn status(&self, storage: &Storage) -> Option<SaveStatus> {
         let lost = self.lost(storage);
-        if !storage.available || !(self.unsaved || lost) {
+        if !storage.available || !(self.unsaved() || lost) {
             return None;
         }
         if !storage.writable() {
@@ -954,15 +1025,15 @@ pub fn rule_set(discovery: &Discovery) -> RuleSet {
 pub const BUILT_IN_RECIPES: &[(&str, &str)] = &[
     (
         "review.recipe.json",
-        r#"{"title":"Review a change","description":"Ask for a careful review of the active file.","params":[{"name":"file","type":"binding","binding":"activeFile","label":"File"},{"name":"focus","type":"enum","label":"Focus","options":["correctness","security","performance","readability"],"default":"correctness"}],"template":"Review {{file}} for {{focus}}. Point at lines and explain each risk. $ARGUMENTS"}"#,
+        r#"{"title":"Review a change","description":"Ask for a careful review of the open file, or the one under review.","params":[{"name":"file","type":"binding","binding":"activeFile","label":"File"},{"name":"focus","type":"enum","label":"Focus","options":["correctness","security","performance","readability"],"default":"correctness"}],"template":"Review {{file}} for {{focus}}. Point at lines and explain each risk. $ARGUMENTS"}"#,
     ),
     (
         "explain.recipe.json",
-        r#"{"title":"Explain the selection","params":[{"name":"selection","type":"binding","binding":"selection","label":"Selection","required":true}],"template":"Explain what this does and how it can fail:\n\n{{selection}}"}"#,
+        r#"{"title":"Explain the selection","description":"Explain the words selected in the request, or the lines under review.","params":[{"name":"selection","type":"binding","binding":"selection","label":"Selection","required":true}],"template":"Explain what this does and how it can fail:\n\n{{selection}}"}"#,
     ),
     (
         "fix-item.recipe.json",
-        r#"{"title":"Fix the current item","params":[{"name":"item","type":"binding","binding":"activeItem","label":"Item","required":true},{"name":"tests","type":"bool","label":"Add a test","default":true}],"template":"Fix this: {{item}}\nAdd a regression test: {{tests}}"}"#,
+        r#"{"title":"Fix the current item","description":"Fix the item chosen in Lists, or the first one that needs you.","params":[{"name":"item","type":"binding","binding":"activeItem","label":"Item","required":true},{"name":"tests","type":"bool","label":"Add a test","default":true}],"template":"Fix this: {{item}}\nAdd a regression test: {{tests}}"}"#,
     ),
 ];
 

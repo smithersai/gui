@@ -8,6 +8,7 @@ import {
   MAX_COMMANDS, MAX_PEERS, MAX_UNACKED, PRESS_GUARD_MS, StudioServer,
   type Outcome, type PressCommand, type StudioServerOptions, type StudioService, type SubmitCommand, type Transport,
 } from "../src/server.ts";
+import { TRAY_DETAILS } from "../src/tray.ts";
 import {
   MAX_BLOB_BYTES, MAX_BODY_BYTES, PacketReader, canonical, decodeHost, encodeClient, packet,
   type ClientFrame, type HostFrame, type JsonObject, type Row,
@@ -447,6 +448,20 @@ test("runs one peer's commands in order and hides internal errors", async () => 
   for (let i = 0; i <= MAX_COMMANDS; i++) client.submit(`q${i}`);
   expect(await client.next("refused")).toMatchObject({ req: `q${MAX_COMMANDS}`, code: "over_limit" });
   gate.resolve({ ok: true, run: "t1", seq: 1 });
+});
+
+test("a refused attachment keeps its code and says what the person can do", async () => {
+  const { desk, enter, faults } = await boot();
+  for (const via of TRANSPORTS) {
+    const client = await enter(via);
+    for (const [code, detail] of Object.entries(TRAY_DETAILS)) {
+      desk.onSubmit = () => ({ ok: false, code });
+      client.submit(code);
+      expect(await client.next("refused")).toEqual({ t: "refused", req: code, code, detail });
+    }
+  }
+  // The person caused these and can change them, so none of them is a fault of the host.
+  expect(faults).toEqual([]);
 });
 
 test("serves verified blobs by offset", async () => {

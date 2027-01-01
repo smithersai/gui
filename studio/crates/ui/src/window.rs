@@ -6,8 +6,8 @@
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, AppContext, AssetSource, Result, SharedString, Task, WindowBounds, WindowHandle,
-    WindowOptions,
+    AnyWindowHandle, App, AppContext, AssetSource, Result, SharedString, Task, WindowBounds,
+    WindowHandle, WindowOptions,
 };
 
 use crate::{Port, WorkingPage};
@@ -103,4 +103,41 @@ pub fn open<P: Port>(
         window.set_window_title(TITLE);
         cx.new(|cx| WorkingPage::new(port, window, cx))
     })
+}
+
+fn pages<P: Port>(cx: &App) -> Vec<WindowHandle<WorkingPage<P>>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast())
+        .collect()
+}
+
+/// Whether the app may quit now. A page whose layouts hold something that quitting would lose
+/// comes to the front with a question, and this returns false. Call it outside of any window
+/// update, for example from `App::defer`, because a window that is being updated cannot answer.
+pub fn may_quit<P: Port>(cx: &mut App) -> bool {
+    pages::<P>(cx).into_iter().all(|page| {
+        page.update(cx, |page, window, cx| page.may_leave(window, cx))
+            .unwrap_or(true)
+    })
+}
+
+/// Closes this window unless its page has a question first, as the window's own close button does.
+/// The same rule as for [`may_quit`] applies to where it is called.
+pub fn close<P: Port>(window: AnyWindowHandle, cx: &mut App) {
+    let may_close = window.downcast::<WorkingPage<P>>().is_none_or(|page| {
+        page.update(cx, |page, window, cx| page.may_leave(window, cx))
+            .unwrap_or(true)
+    });
+    if may_close {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// Hands over the words that only wait for a delay, for a quit that nobody can be asked about, such
+/// as a log out. Call it before the port closes. It starts no flow and no other action.
+pub fn keep_words<P: Port>(cx: &mut App) {
+    for page in pages::<P>(cx) {
+        let _ = page.update(cx, |page, _, cx| page.surface_keep_typed(cx));
+    }
 }

@@ -10,9 +10,11 @@ import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import {
   CLAUDE_MAX_ROUTE,
+  createClaudeMaxLoginCheck,
   createClaudeMaxWorker,
   WORKER_LIMITS,
   WorkerError,
+  type ClaudeMaxLoginOptions,
   type ClaudeMaxOptions
 } from "../src/worker.ts"
 
@@ -452,6 +454,73 @@ for (const [name, change, code] of [...logins, ...catalogs]) {
     expect(await readdir(options.stateDir)).toEqual([])
   })
 }
+
+/** What a person can say before they confirm anything. It has no alias, no payer and no attestation. */
+const loginOf = ({ login, program, stateDir }: ClaudeMaxOptions): ClaudeMaxLoginOptions =>
+  ({ login, program, stateDir, model: MODEL, effort: EFFORT })
+
+test("a login check starts what inspection starts, and it has no way to send a prompt or to stand for a model", async () => {
+  const { worker, options, launches } = await rig()
+  await worker.inspect(never())
+  const inspected = await launches()
+
+  const check = createClaudeMaxLoginCheck(loginOf(options))
+  expect(Object.keys(check)).toEqual(["inspect"])
+  expect(Object.isFrozen(check)).toBe(true)
+  await check.inspect(never())
+  const checked = (await launches()).slice(inspected.length)
+  const shape = ({ args, kind, stdin }: Launch) => ({ args, kind, stdin })
+  expect(checked.map(shape)).toEqual(inspected.map(shape))
+  expect(checked.map(({ kind }) => kind)).toEqual(["status", "catalog"])
+  expect(checked.map(({ stdin }) => stdin)).toEqual([
+    "", '{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}\n'
+  ])
+  expect(await readdir(options.stateDir)).toEqual([])
+
+  // A login that passed is still not confirmed, so the worker that can send a prompt stays closed.
+  const create = async () => createClaudeMaxWorker(merge(options, { attest: undefined }))
+  expect(await refusal(create())).toBe("preflight invalid_config")
+})
+
+for (const [name, change, code] of [...logins, ...catalogs]) {
+  test(`a login check reports ${name} and starts no answer`, async () => {
+    const { options, launches } = await fixture(change)
+    expect(await refusal(createClaudeMaxLoginCheck(loginOf(options)).inspect(never()))).toBe(`preflight ${code}`)
+    expect((await launches()).map(({ kind }) => kind)).not.toContain("answer")
+    expect(await readdir(options.stateDir)).toEqual([])
+  })
+}
+
+test("a login check keeps every limit on the program, the profile and the state folder", async () => {
+  const { options, dir, launches } = await fixture()
+  const login = loginOf(options)
+  const inspect = (change: Partial<ClaudeMaxLoginOptions>) =>
+    refusal((async () => createClaudeMaxLoginCheck({ ...login, ...change }).inspect(never()))())
+
+  for (const change of [
+    { program: "claude" }, { stateDir: "state" }, { profile: "profile" }, { login: "person" }, { model: "opus" },
+    { model: `${MODEL} --debug` }, { effort: "--effort" }, { inspectTimeoutMs: 0 }
+  ]) expect(await inspect(change)).toBe("preflight invalid_config")
+
+  const profile = join(dir, "profile")
+  expect(await inspect({ profile })).toBe("preflight unsafe_profile")
+  await mkdir(profile)
+  await chmod(profile, 0o770)
+  expect(await inspect({ profile })).toBe("preflight unsafe_profile")
+  await chmod(options.stateDir, 0o750)
+  expect(await inspect({})).toBe("preflight unsafe_state")
+  await chmod(options.stateDir, 0o700)
+  await chmod(options.program, 0o777)
+  expect(await inspect({})).toBe("preflight unsafe_program")
+  expect(await inspect({ program: join(dir, "absent") })).toBe("preflight client_unavailable")
+  expect(await refusal(createClaudeMaxLoginCheck(login).inspect(AbortSignal.abort()))).toBe("preflight cancelled")
+  expect(await launches()).toEqual([])
+
+  await chmod(options.program, 0o755)
+  await chmod(profile, 0o700)
+  await createClaudeMaxLoginCheck({ ...login, profile }).inspect(never())
+  expect((await launches()).map(({ env }) => env.CLAUDE_CONFIG_DIR)).toEqual([profile, profile])
+})
 
 test("accepts a dated name when it is the only newest one", async () => {
   const model = `${MODEL}-20261201`

@@ -1,6 +1,8 @@
 /**
  * Temporary access for one ChatGPT voice conversation. A person opens it for one repository, one commit and
- * one model. It ends after an hour, on request, with this host, or as soon as one of the three changes.
+ * one model. It ends after the time that the person chose, an hour at most. It ends earlier on request, with this
+ * host, or as soon as one of the three changes. This host cannot tell when a conversation is over, so that ends
+ * nothing.
  * The person can put one task there in focus. Then no other task is in reach and none can be started. Access
  * follows that task through later revisions and ends when the task moves to another model. Only a focus lets
  * ChatGPT suggest a view of the task, which changes nothing until the person uses it, and tells it how many files
@@ -14,6 +16,7 @@
  * - `voice.ctl`  takes one command as a line of JSON and answers with one line. The command line uses it.
  *                ["status"]   ["open", repository, model, base]   ["close"]
  *                ["focus", repository, model, base, task, revision]
+ *                `base` may end in a time such as `+15m`, from 1 to 60 minutes. Without one it is the whole hour.
  *                ["inspect"] answers like ["status"] and adds `statusChecked` while access is open
  * - `voice.sock` carries MCP for ChatGPT and nothing else. See attachment.ts.
  *
@@ -38,6 +41,7 @@ export const VOICE_CONTROL = "voice.ctl"
 export const VOICE_SOCKET = "voice.sock"
 /** Recorded as the one who acted. It never equals the person or an agent from settings. */
 export const VOICE_ACTOR = "voice"
+/** The longest that access lasts, and how long it lasts if nobody names a shorter time. */
 export const VOICE_MS = 60 * 60_000
 /** One control connection may take this long. The caller gives up after the same time. */
 export const CONTROL_MS = 20_000
@@ -51,6 +55,11 @@ const MAY: readonly Permission[] = ["start", ...MAY_IN_FOCUS]
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const DECIMAL = /^[1-9][0-9]*$/
+/**
+ * A commit and the minutes that the person chose. They share one word because a host from before this refuses such
+ * a commit. It would never open a whole hour for somebody who asked for less.
+ */
+const TIMED = /^([0-9a-f]+)\+([1-9]|[1-5][0-9]|60)m$/
 
 /** The only sentences that a caller ever gets. None of them repeats an argument. */
 export const VOICE_PROBLEMS = {
@@ -151,6 +160,13 @@ function read(line: string): readonly string[] {
   }
 }
 
+/** Any other spelling of a time stays in the commit, which `open` then refuses. No time is ever longer than `most`. */
+function timed(word: string, most: number): { readonly base: string; readonly lasts: number } {
+  const found: readonly string[] = TIMED.exec(word) ?? []
+  const [, base = word, minutes] = found
+  return { base, lasts: minutes === undefined ? most : Math.min(most, Number(minutes) * 60_000) }
+}
+
 /** False when the work failed or took too long. */
 function finishes(work: Promise<unknown>, ms: number): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>()
@@ -226,7 +242,7 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     return { active: true, ...scope, expiresAt, ...(isInspected ? { statusChecked } : {}) }
   }
 
-  async function open(peer: Socket, scope: VoiceScope): Promise<VoiceReply> {
+  async function open(peer: Socket, scope: VoiceScope, lasts: number): Promise<VoiceReply> {
     const { focus } = scope
     if (!ID.test(scope.repository) || !ID.test(scope.model) || !COMMIT.test(scope.base)) return refuse("invalid")
     if (focus !== undefined && !isCommand({ t: "stop", ...focus })) return refuse("invalid_task")
@@ -242,8 +258,8 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     // Only here. Once access is open, it stays with the task through every later revision.
     if (focus !== undefined && focused(scope)?.revision !== focus.revision) return refuse("task_changed")
     session = {
-      id: `voice-${randomUUID()}`, scope, expiresAt: now() + lifetime, revoked: new AbortController(),
-      timer: setTimeout(() => end("expired"), lifetime), statusChecked: false
+      id: `voice-${randomUUID()}`, scope, expiresAt: now() + lasts, revoked: new AbortController(),
+      timer: setTimeout(() => end("expired"), lasts), statusChecked: false
     }
     monitor.record("voice.opened")
     return { ok: true, state: state() }
@@ -251,12 +267,13 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
 
   async function answer(peer: Socket, line: string): Promise<VoiceReply> {
     const [action, ...words] = read(line)
-    const [repository = "", model = "", base = "", task = "", revision = ""] = words
-    if (action === "open" && words.length === 3) return open(peer, { repository, model, base })
+    const [repository = "", model = "", commit = "", task = "", revision = ""] = words
+    const { base, lasts } = timed(commit, lifetime)
+    if (action === "open" && words.length === 3) return open(peer, { repository, model, base }, lasts)
     if (action === "focus" && words.length === 5) {
       // Any other spelling of a number becomes 0. No task has that revision, so `open` refuses it.
       const focus = { task, revision: DECIMAL.test(revision) ? Number(revision) : 0 }
-      return open(peer, { repository, model, base, focus })
+      return open(peer, { repository, model, base, focus }, lasts)
     }
     if (words.length > 0 || (action !== "status" && action !== "inspect" && action !== "close")) return refuse("invalid")
     if (action === "close") {

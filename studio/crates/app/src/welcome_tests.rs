@@ -1,6 +1,7 @@
 use super::*;
 
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
+use studio_app::setup::Repository;
 
 #[test]
 fn setup_discloses_the_exact_codex_release_the_host_accepts() {
@@ -51,8 +52,64 @@ fn setup_window(
     cx: &mut TestAppContext,
 ) -> (Entity<Welcome>, &mut VisualTestContext, Receiver<Outcome>) {
     let (send, receive) = async_channel::bounded(1);
-    let (view, cx) = cx.add_window_view(|w, cx| Welcome::new(PathBuf::new(), send, w, cx));
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut page = Welcome::new(PathBuf::new(), send, w, cx);
+        // A test that reaches one of these has to answer it, never this computer.
+        page.computer = Computer {
+            inspect: |_| panic!("unexpected look at a repository"),
+            check_codex: |_| panic!("unexpected start of Codex"),
+            create: |_, _, _| panic!("unexpected settings"),
+        };
+        page
+    });
     (view, cx, receive)
+}
+
+fn repository(path: &Path) -> Repository {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    Repository {
+        path: path.to_owned(),
+        name: name.to_owned(),
+        id: name.to_owned(),
+        folders: vec!["src/".into()],
+    }
+}
+
+fn plan_with(claude: Option<&str>, codex: Option<&str>) -> Plan {
+    Plan {
+        repositories: vec![repository(Path::new("/example"))],
+        author_name: "Example".into(),
+        author_email: "test@example.com".into(),
+        claude: claude.map(PathBuf::from),
+        codex: codex.map(PathBuf::from),
+    }
+}
+
+/// Accepts every folder on a computer with both clients.
+fn accept(paths: &[PathBuf]) -> Result<Plan, Problem> {
+    let mut plan = plan_with(Some("/claude"), Some("/codex"));
+    plan.repositories = paths.iter().map(|path| repository(path)).collect();
+    Ok(plan)
+}
+
+const WAY_OUT: &str = "git clone --no-local /second /second-studio";
+
+fn refuse(paths: &[PathBuf]) -> Result<Plan, Problem> {
+    Err(Problem {
+        message: "This repository uses a sparse checkout.".into(),
+        repository: paths.last().cloned(),
+        steps: vec!["Make a full copy.".into(), "Choose the copy here.".into()],
+        command: Some(WAY_OUT.into()),
+    })
+}
+
+fn choose(cx: &mut VisualTestContext, path: &str) {
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![path.into()])
+    });
+    cx.run_until_parked();
 }
 
 fn press(cx: &mut VisualTestContext, key: &'static str) {
@@ -84,7 +141,7 @@ fn cancelling_the_initial_picker_goes_directly_back_to_the_draft(cx: &mut TestAp
     cx.run_until_parked();
     view.update(cx, |page, _| {
         assert_eq!(page.pending, Some(Pending::Returning));
-        assert!(page.plan.is_none() && page.review.is_none() && page.error.is_none());
+        assert!(page.plan.is_none() && page.review.is_none() && page.problem.is_none());
     });
     assert_eq!(receive.try_recv().unwrap(), Outcome::Cancelled);
 }
@@ -93,14 +150,8 @@ fn cancelling_the_initial_picker_goes_directly_back_to_the_draft(cx: &mut TestAp
 fn going_back_voids_consent_but_keeps_the_account_and_repository(cx: &mut TestAppContext) {
     let (view, cx, receive) = setup_window(cx);
     view.update_in(cx, |page, w, cx| {
-        page.plan = Some(Plan {
-            repository: "/example".into(),
-            folders: vec!["src/".into()],
-            author_name: "Example".into(),
-            author_email: "test@example.com".into(),
-            claude: None,
-            codex: Some("/client".into()),
-        });
+        page.plan = Some(plan_with(None, Some("/client")));
+        page.checked = Some("/client".into());
         page.codex_profile = Some("/profile".into());
         page.review(w, cx);
         let review = page.review.as_mut().unwrap();
@@ -166,14 +217,7 @@ fn named_claude_profile_is_explicit_and_bound_to_the_review(cx: &mut TestAppCont
     let path = PathBuf::from("/example-user/Profiles/Max");
     assert!(Review::new(None, Some(path.clone()), None).is_err());
     view.update_in(cx, |page, w, cx| {
-        page.plan = Some(Plan {
-            repository: "/example".into(),
-            folders: vec!["src/".into()],
-            author_name: "Example".into(),
-            author_email: "test@example.com".into(),
-            claude: Some("/client".into()),
-            codex: None,
-        });
+        page.plan = Some(plan_with(Some("/client"), None));
         page.toggle_login(w, cx);
         let input = page.login.as_ref().unwrap();
         input.update(cx, |input, cx| {
@@ -190,7 +234,7 @@ fn named_claude_profile_is_explicit_and_bound_to_the_review(cx: &mut TestAppCont
     cx.run_until_parked();
     view.update(cx, |page, cx| {
         assert!(page.claude_profile.is_none());
-        assert!(page.error.is_none());
+        assert!(page.problem.is_none());
         page.pick(Folder::Claude, cx);
     });
     cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
@@ -356,11 +400,17 @@ fn dictation_before_setup_is_explicit_and_the_result_stays_editable(cx: &mut Tes
     cx.simulate_resize(gpui::size(px(390.), px(544.)));
     check_local_draft(cx, "");
     let tree = controls(cx).to_string();
-    assert!(tree.contains("Speak or type a request"));
+    // Typing works before any permission, so the first words of the app name it first.
+    assert!(tree.contains("Type or dictate a request"));
     assert!(tree.contains("Set up a repository and model to start."));
     assert!(!cx.did_prompt_for_paths() && port.borrow().capture.is_none());
     press(cx, "f8");
-    assert!(controls(cx).to_string().contains("Allow microphone"));
+    let permission = controls(cx).to_string();
+    assert!(permission.contains("Allow microphone"));
+    assert!(
+        permission.contains("Dictation is experimental") && permission.contains("check the words"),
+        "a person must know the state of dictation before allowing the microphone"
+    );
     assert!(!cx.did_prompt_for_paths() && port.borrow().capture.is_none());
     press(cx, "escape");
     check_local_draft(cx, "");
@@ -402,14 +452,7 @@ fn coding_models(
     cx.simulate_accessibility_activation();
     cx.update(|w, _| w.activate_window());
     view.update(cx, |p, cx| {
-        p.plan = Some(Plan {
-            repository: "/example".into(),
-            folders: vec!["src/".into()],
-            author_name: "Example".into(),
-            author_email: "test@example.com".into(),
-            claude: Some("/claude".into()),
-            codex: Some("/codex".into()),
-        });
+        p.plan = Some(plan_with(Some("/claude"), Some("/codex")));
         cx.notify();
     });
     (view, cx, outcome)
@@ -422,11 +465,22 @@ fn claude_alone_can_reach_review_without_a_codex_profile(cx: &mut TestAppContext
     let offered = controls(cx).to_string();
     assert!(offered.contains("Claude Code alone") && offered.contains("ChatGPT Voice"));
     assert!(offered.contains("MCP separately for the desktop app"));
+    assert!(offered.contains("ChatGPT Voice is optional and experimental"));
     activate(cx, "Use Claude Code");
     cx.run_until_parked();
     cx.simulate_input("person@example.com");
     press(cx, "enter");
     let review = controls(cx).to_string();
+    for fact in [
+        "build and config files such as package.json",
+        "only for leftover merge markers",
+        "creates no branch until you confirm it",
+    ] {
+        assert!(
+            review.contains(fact),
+            "{fact} must be told before setup is saved"
+        );
+    }
     assert!(review.contains("person@example.com") && review.contains("0 of 2 confirmed"));
     assert!(review.contains("to Anthropic") && !review.contains("OpenAI"));
     assert!(!review.contains("Astra") && !review.contains("Codex"));
@@ -449,16 +503,29 @@ fn backing_out_of_astra_keeps_claude_but_voids_all_grants(cx: &mut TestAppContex
         "missing exact Codex version before profile selection"
     );
     assert!(
-        offered.contains("Setup doesn’t check the installed version"),
-        "missing version check warning"
+        offered.contains("Check version starts the program once with --version"),
+        "a person must know what the button starts"
     );
     assert!(
         offered.contains("separate from chat and MCP"),
         "missing profile isolation instructions"
     );
     assert!(
-        offered.contains("Astra · Optional") && offered.contains("Choose profile"),
-        "missing optional Astra choice"
+        offered.contains("Astra · Optional") && !offered.contains("Choose profile"),
+        "Astra must stay optional and needs its version before a profile"
+    );
+    view.update(cx, |page, _| {
+        page.computer.check_codex = |plan| Ok(plan.codex.clone().unwrap());
+    });
+    activate(cx, "Check version");
+    let checked = controls(cx).to_string();
+    assert!(
+        checked.contains(&format!("✓ Codex CLI {CODEX_VERSION} confirmed")),
+        "missing the confirmed version"
+    );
+    assert!(
+        checked.contains("CODEX_HOME=~/codex-studio /codex login"),
+        "missing the way to a new profile"
     );
     assert!(
         !cx.did_prompt_for_paths(),
@@ -488,10 +555,9 @@ fn backing_out_of_astra_keeps_claude_but_voids_all_grants(cx: &mut TestAppContex
         .unwrap()
         .values()
         .filter_map(|node| node["aria"]["label"].as_str())
-        .find(|label| label.contains(&format!("Codex CLI {CODEX_VERSION}")))
-        .expect("version in the Astra confirmation");
+        .find(|label| label.contains("This is my ChatGPT login"))
+        .expect("the Astra confirmation");
     for fact in [
-        "Setup doesn’t check",
         "extra usage off",
         "Only Studio",
         "MCP servers",
@@ -506,6 +572,10 @@ fn backing_out_of_astra_keeps_claude_but_voids_all_grants(cx: &mut TestAppContex
     assert!(
         review.contains("/studio-only") && review.contains("remove Astra"),
         "review must show the profile and how to remove Astra"
+    );
+    assert!(
+        review.contains(&format!("✓ Codex CLI {CODEX_VERSION} confirmed")),
+        "review must show the version that setup saw"
     );
     assert!(
         review.contains("0 of 3 confirmed") && review.contains("saves these choices once"),
@@ -603,14 +673,246 @@ fn cancelling_a_repository_change_keeps_existing_choices(cx: &mut TestAppContext
     cx.simulate_path_prompt_response(|_| None);
     cx.run_until_parked();
     view.update(cx, |p, _| {
-        assert_eq!(
-            p.plan.as_ref().unwrap().repository,
-            PathBuf::from("/example")
-        );
+        assert_eq!(p.paths(), [PathBuf::from("/example")]);
         assert_eq!(p.codex_profile, Some("/profile".into()));
         assert!(p.pending.is_none() && p.review.is_none());
     });
     assert!(outcome.is_empty());
     activate(cx, "Back to draft");
     assert_eq!(outcome.try_recv().unwrap(), Outcome::Cancelled);
+}
+
+#[gpui::test]
+fn more_repositories_join_one_review_and_keep_the_account(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    view.update(cx, |page, _| page.computer.inspect = accept);
+    activate(cx, "Use Claude Code");
+    cx.run_until_parked();
+    cx.simulate_input("person@example.com");
+    activate(cx, "Add repository");
+    choose(cx, "/second");
+    let both = controls(cx).to_string();
+    assert!(both.contains("Repositories · 2"));
+    assert!(both.contains("/example") && both.contains("/second"));
+
+    activate(cx, "Review access");
+    let review = controls(cx).to_string();
+    assert!(review.contains("person@example.com") && review.contains("0 of 2 confirmed"));
+    assert!(review.contains("/example") && review.contains("/second"));
+    assert!(review.contains("the folders listed for all 2 repositories to Anthropic"));
+    view.update(cx, |page, cx| {
+        let grants = page.review.as_mut().unwrap();
+        grants.claude = true;
+        grants.source = true;
+        cx.notify();
+    });
+
+    // Another set of repositories is another question, so the answers are gone.
+    activate(cx, "Back");
+    activate(cx, "Remove example");
+    cx.run_until_parked();
+    view.update(cx, |page, _| {
+        assert_eq!(page.paths(), [PathBuf::from("/second")]);
+    });
+    activate(cx, "Review access");
+    let review = controls(cx).to_string();
+    assert!(review.contains("0 of 2 confirmed") && !review.contains("/example"));
+    assert!(outcome.is_empty());
+}
+
+#[gpui::test]
+fn a_repository_that_fails_keeps_the_others_and_can_be_checked_again(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    view.update(cx, |page, _| page.computer.inspect = refuse);
+    activate(cx, "Add repository");
+    choose(cx, "/second");
+    let told = controls(cx).to_string();
+    for part in [
+        "This repository uses a sparse checkout.",
+        "/second",
+        "Make a full copy.",
+        "Choose the copy here.",
+        WAY_OUT,
+    ] {
+        assert!(told.contains(part), "missing {part}");
+    }
+    view.update(cx, |page, _| {
+        assert_eq!(page.paths(), [PathBuf::from("/example")]);
+    });
+    activate(cx, "Copy command");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(WAY_OUT.to_owned())
+    );
+    assert!(controls(cx).to_string().contains("Copied"));
+
+    // The person fixed it elsewhere. Nobody has to find the folder again.
+    view.update(cx, |page, _| page.computer.inspect = accept);
+    activate(cx, "Check again");
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    view.update(cx, |page, _| {
+        assert_eq!(page.paths().len(), 2);
+        assert!(page.problem.is_none() && page.again.is_none());
+    });
+    assert!(outcome.is_empty());
+}
+
+#[gpui::test]
+fn the_first_repository_can_fail_without_losing_the_steps(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = setup_window(cx);
+    cx.simulate_accessibility_activation();
+    cx.update(|w, _| w.activate_window());
+    let before = controls(cx).to_string();
+    for limit in [
+        "submodules",
+        "symbolic links",
+        "sparse checkouts",
+        "partial clones",
+        "Git LFS",
+        "Git 2.32",
+        "package.json",
+        "only for Bun tests that need no packages, network or other programs",
+        "For any other project, skip it",
+        "a way around it where there is one",
+        "Claude Max",
+    ] {
+        assert!(
+            before.contains(limit),
+            "{limit} must be told before a choice"
+        );
+    }
+    view.update(cx, |page, cx| {
+        page.computer.inspect = refuse;
+        page.pick(Folder::Repository, cx);
+    });
+    choose(cx, "/second");
+    assert!(controls(cx).to_string().contains(WAY_OUT));
+
+    // A cancelled picker leads back to the steps and not out of setup.
+    activate(cx, "Choose repository");
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert!(controls(cx).to_string().contains(WAY_OUT));
+    assert!(outcome.is_empty());
+    activate(cx, "Back to draft");
+    assert_eq!(outcome.try_recv().unwrap(), Outcome::Cancelled);
+}
+
+#[gpui::test]
+fn the_limits_before_a_choice_hide_no_control_in_a_small_window(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = setup_window(cx);
+    cx.simulate_accessibility_activation();
+    cx.update(|w, _| w.activate_window());
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    let told = controls(cx).to_string();
+    assert!(told.contains("need no packages, network or other programs"));
+    view.update(cx, |page, _| {
+        // The limits scroll. The buttons stand below them, so no sentence can push a button out.
+        let limits = page.scroll.bounds();
+        assert!(limits.left() >= px(0.) && limits.right() <= px(390.));
+        assert!(limits.bottom() + px(35.) <= px(544.), "{limits:?}");
+    });
+    activate(cx, "Choose repository");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert_eq!(outcome.try_recv().unwrap(), Outcome::Cancelled);
+}
+
+#[gpui::test]
+fn another_codex_release_never_reaches_a_profile(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    view.update(cx, |page, _| {
+        page.computer.check_codex = |_| Err("This computer has Codex CLI 0.170.0.".into());
+    });
+    activate(cx, "Check version");
+    let told = controls(cx).to_string();
+    assert!(told.contains("Codex CLI 0.170.0") && told.contains("Check again"));
+    assert!(!told.contains("Choose profile"));
+    assert!(!cx.did_prompt_for_paths());
+
+    // The right release can come from another folder, and then the page shows that one.
+    view.update(cx, |page, _| {
+        page.computer.check_codex = |_| Ok("/new/codex".into());
+    });
+    activate(cx, "Check again");
+    let told = controls(cx).to_string();
+    assert!(told.contains("/new/codex") && told.contains("Choose profile"));
+    view.update(cx, |page, _| {
+        assert_eq!(page.plan.as_ref().unwrap().codex, Some("/new/codex".into()));
+    });
+    assert!(outcome.is_empty());
+}
+
+#[gpui::test]
+fn a_cancelled_version_check_changes_nothing(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    view.update_in(cx, |page, w, cx| {
+        page.computer.check_codex = |_| Ok("/late".into());
+        page.check_codex(cx);
+        assert!(matches!(page.pending, Some(Pending::Codex(_))));
+        page.back(w, cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |page, _| {
+        assert!(page.pending.is_none() && page.checked.is_none());
+        assert_eq!(page.plan.as_ref().unwrap().codex, Some("/codex".into()));
+    });
+    assert!(outcome.is_empty());
+}
+
+#[gpui::test]
+fn a_failed_save_asks_for_everything_again(cx: &mut TestAppContext) {
+    let (view, cx, outcome) = coding_models(cx);
+    view.update_in(cx, |page, w, cx| {
+        page.computer.inspect = accept;
+        page.computer.create = |_, _, _| Err("A client changed after you reviewed it.".into());
+        page.checked = Some("/codex".into());
+        page.codex_profile = Some("/profile".into());
+        page.review(w, cx);
+        let grants = page.review.as_mut().unwrap();
+        grants.codex = true;
+        grants.source = true;
+        page.save(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        controls(cx)
+            .to_string()
+            .contains("A client changed after you reviewed it.")
+    );
+    activate(cx, "Check again");
+    cx.run_until_parked();
+    view.update_in(cx, |page, w, cx| {
+        assert!(page.review.is_none() && page.problem.is_none());
+        // The version can be what changed, so the old answer no longer counts.
+        assert!(!page.codex_ready());
+        assert_eq!(page.codex_profile, Some("/profile".into()));
+        page.review(w, cx);
+        assert!(page.review.is_none() && page.problem.is_some());
+        page.computer.check_codex = |plan| Ok(plan.codex.clone().unwrap());
+        page.check_codex(cx);
+    });
+    cx.run_until_parked();
+    assert!(outcome.is_empty());
+
+    view.update_in(cx, |page, w, cx| {
+        page.computer.create = |_, _, choices| {
+            assert!(choices.confirmed && choices.claude_login.is_none());
+            assert_eq!(choices.codex_profile, Some("/profile".into()));
+            Ok(())
+        };
+        page.review(w, cx);
+        page.save(cx);
+        assert!(page.pending.is_none(), "saved without a new consent");
+        let grants = page.review.as_mut().unwrap();
+        grants.codex = true;
+        grants.source = true;
+        page.save(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(outcome.try_recv().unwrap(), Outcome::Saved);
 }

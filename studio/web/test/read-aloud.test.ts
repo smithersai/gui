@@ -62,7 +62,7 @@ test("a verified marker-only result stays audible through a held follow-up or br
   const say = (changes: Partial<typeof task> = {}) => spokenStatus(taskStatus({ ...task, ...changes }));
   const review = "This task needs review.";
   const decision = "This task needs your decision.";
-  const coverage = " No new merge markers. No project tests ran.";
+  const coverage = " No new merge markers. The host ran no tests.";
   const warning = review + coverage;
   expect(say()).toBe(warning);
   const rechecked = { ...marker, failures: 2 };

@@ -1,16 +1,20 @@
 // A first-run window is a normal working page. Only an explicit setup action
 // mounts the repository picker and review. Inspection and saving run off-thread.
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, PathPromptOptions, Role, ScrollAnchor, ScrollHandle, Stateful, Task, Text, Window,
-    div, img, prelude::*, px, rgb,
+    App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, Role, ScrollAnchor, ScrollHandle,
+    Stateful, Task, Text, Window, div, img, prelude::*, px, rgb,
 };
 use studio_app::{
     Live, Message, run_draft_window,
-    setup::{self, Choices, Plan},
+    setup::{self, CODEX_VERSION, Choices, FOLDERS, MAX_REPOSITORIES, Plan, Problem},
 };
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
 use studio_ui::{Port, WorkingPage, window};
@@ -21,9 +25,6 @@ const DIM: u32 = 0x60625b;
 const RULE: u32 = 0xdadbd3;
 const YELLOW: u32 = 0xffda45;
 const RED: u32 = 0x9d302a;
-
-// A host requirement, never a claim about the binary found by setup.
-const CODEX_VERSION: &str = "0.169.1";
 
 pub(super) fn open(
     cx: &mut App,
@@ -82,7 +83,10 @@ fn setup_view<P: Port>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Folder {
+    /// The first repository, or another one in place of a single one.
     Repository,
+    /// One more repository beside those in the plan.
+    Another,
     Claude,
     Codex,
 }
@@ -91,8 +95,24 @@ enum Folder {
 enum Pending {
     Choosing,
     Inspect(u64),
+    Codex(u64),
     Save,
     Returning,
+}
+
+/// What Check again repeats after the person fixed something outside Studio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Again {
+    Inspect(Vec<PathBuf>),
+    Codex,
+}
+
+/// The questions that go to this computer. Only a test answers them itself.
+#[derive(Clone, Copy)]
+struct Computer {
+    inspect: fn(&[PathBuf]) -> Result<Plan, Problem>,
+    check_codex: fn(&Plan) -> Result<PathBuf, Problem>,
+    create: fn(&Path, &Plan, &Choices) -> Result<(), Problem>,
 }
 
 /// A frozen copy of the choices shown for review. Going back drops every grant.
@@ -188,21 +208,33 @@ impl Target {
 struct Welcome {
     home: PathBuf,
     done: Sender<Outcome>,
+    computer: Computer,
     root: FocusHandle,
     scroll: ScrollHandle,
+    copy: Target,
+    again_target: Target,
     change: Target,
+    /// One for each repository that can be removed.
+    rows: Vec<Target>,
+    add: Target,
     claude: Target,
     choose_claude: Target,
+    copy_profile: Target,
     codex: Target,
     source: Target,
     plan: Option<Plan>,
     login: Option<Entity<Composer>>,
     claude_profile: Option<PathBuf>,
+    /// The Codex that answered with the right version. No other one reaches the review.
+    checked: Option<PathBuf>,
     codex_profile: Option<PathBuf>,
     review: Option<Review>,
     pending: Option<Pending>,
     sequence: u64,
-    error: Option<String>,
+    problem: Option<Problem>,
+    again: Option<Again>,
+    /// The button whose command is in the clipboard.
+    copied: Option<&'static str>,
 }
 
 impl Welcome {
@@ -215,22 +247,81 @@ impl Welcome {
         Self {
             home,
             done,
+            computer: Computer {
+                inspect: setup::inspect,
+                check_codex: setup::check_codex,
+                create: setup::create,
+            },
             root,
+            copy: Target::new(&scroll, w, cx),
+            again_target: Target::new(&scroll, w, cx),
             change: Target::new(&scroll, w, cx),
+            rows: Vec::new(),
+            add: Target::new(&scroll, w, cx),
             claude: Target::new(&scroll, w, cx),
             choose_claude: Target::new(&scroll, w, cx),
+            copy_profile: Target::new(&scroll, w, cx),
             codex: Target::new(&scroll, w, cx),
             source: Target::new(&scroll, w, cx),
             scroll,
             plan: None,
             login: None,
             claude_profile: None,
+            checked: None,
             codex_profile: None,
             review: None,
             pending: None,
             sequence: 0,
-            error: None,
+            problem: None,
+            again: None,
+            copied: None,
         }
+    }
+
+    fn clear(&mut self) {
+        self.problem = None;
+        self.again = None;
+        self.copied = None;
+    }
+
+    fn fail(
+        &mut self,
+        problem: impl Into<Problem>,
+        again: Option<Again>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.problem = Some(problem.into());
+        self.again = again;
+        self.copied = None;
+        if self.is_guided() {
+            self.reset_focus(w, cx);
+        }
+        cx.notify();
+    }
+
+    /// Steps need the room of the page. A short message stays beside the buttons below it.
+    fn is_guided(&self) -> bool {
+        self.again.is_some()
+            || self
+                .problem
+                .as_ref()
+                .is_some_and(|problem| !problem.steps.is_empty() || problem.command.is_some())
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        let repositories = self.plan.iter().flat_map(|plan| &plan.repositories);
+        repositories.map(|one| one.path.clone()).collect()
+    }
+
+    fn codex_ready(&self) -> bool {
+        let plan = self.plan.as_ref();
+        self.checked.is_some() && plan.is_some_and(|plan| plan.codex == self.checked)
+    }
+
+    /// Whether a control of the setup page may act now.
+    fn is_free(&self, cx: &App) -> bool {
+        self.pending.is_none() && self.review.is_none() && !self.composing(cx)
     }
 
     fn reset_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -246,18 +337,20 @@ impl Welcome {
     }
 
     fn pick(&mut self, what: Folder, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.review.is_some() || self.composing(cx) {
+        if !self.is_free(cx) {
             return;
         }
         // Only the explicit native selection becomes a profile. Never enumerate
         // accounts or try to infer the login from files in the folder.
         match what {
+            Folder::Another if self.plan.is_none() => return,
             Folder::Claude if self.login.is_none() => return,
-            Folder::Codex if self.plan.as_ref().is_none_or(|p| p.codex.is_none()) => return,
+            Folder::Codex if !self.codex_ready() => return,
             _ => {}
         }
+        // A problem stays until a folder is chosen, so a cancelled picker
+        // brings the person back to the steps they were following.
         self.pending = Some(Pending::Choosing);
-        self.error = None;
         cx.notify();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -266,6 +359,7 @@ impl Welcome {
             prompt: Some(
                 match what {
                     Folder::Repository => "Choose repository",
+                    Folder::Another => "Add repository",
                     Folder::Claude => "Use Claude Code profile",
                     Folder::Codex => "Use dedicated Codex profile",
                 }
@@ -274,22 +368,37 @@ impl Welcome {
         });
         cx.spawn(async move |this, cx| {
             let result = selection.await;
-            let _ = this.update_in(cx, |page, _, cx| {
+            let _ = this.update_in(cx, |page, w, cx| {
                 page.pending = None;
                 match result {
                     Ok(Ok(Some(paths))) if paths.len() == 1 => {
                         let path = paths.into_iter().next().expect("one selected folder");
                         match what {
-                            Folder::Repository => page.inspect(path, cx),
-                            Folder::Claude => page.claude_profile = Some(path),
-                            Folder::Codex => page.codex_profile = Some(path),
+                            Folder::Repository => page.inspect(vec![path], cx),
+                            Folder::Another => {
+                                let mut all = page.paths();
+                                all.push(path);
+                                page.inspect(all, cx);
+                            }
+                            Folder::Claude => {
+                                page.clear();
+                                page.claude_profile = Some(path);
+                            }
+                            Folder::Codex => {
+                                page.clear();
+                                page.codex_profile = Some(path);
+                            }
                         }
                     }
-                    Ok(Ok(None)) if what == Folder::Repository && page.plan.is_none() => {
+                    Ok(Ok(None))
+                        if what == Folder::Repository
+                            && page.plan.is_none()
+                            && page.problem.is_none() =>
+                    {
                         page.finish(Outcome::Cancelled);
                     }
                     Ok(Ok(None)) => {}
-                    _ => page.error = Some("Could not open the folder picker. Try again.".into()),
+                    _ => page.fail("Could not open the folder picker. Try again.", None, w, cx),
                 }
                 cx.notify();
             });
@@ -297,30 +406,29 @@ impl Welcome {
         .detach();
     }
 
-    fn inspect(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Reads all repositories together, because programs, names and the author
+    /// depend on every one of them. A failure keeps the plan that was there.
+    fn inspect(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.sequence += 1;
         let id = self.sequence;
         self.pending = Some(Pending::Inspect(id));
-        self.error = None;
+        self.clear();
         cx.notify();
-        let work = cx.background_spawn(async move { setup::inspect(&path) });
+        let inspect = self.computer.inspect;
+        let work = cx.background_spawn(async move {
+            let result = inspect(&paths);
+            (result, paths)
+        });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, paths) = work.await;
             let _ = this.update_in(cx, |page, w, cx| {
                 if page.pending != Some(Pending::Inspect(id)) {
                     return;
                 }
                 page.pending = None;
                 match result {
-                    Ok(plan) => {
-                        page.plan = Some(plan);
-                        page.login = None;
-                        page.claude_profile = None;
-                        page.codex_profile = None;
-                        page.review = None;
-                        page.reset_focus(w, cx);
-                    }
-                    Err(message) => page.error = Some(message),
+                    Ok(plan) => page.accept(plan, w, cx),
+                    Err(problem) => page.fail(problem, Some(Again::Inspect(paths)), w, cx),
                 }
                 cx.notify();
             });
@@ -328,11 +436,101 @@ impl Welcome {
         .detach();
     }
 
-    fn toggle_login(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.review.is_some() || self.composing(cx) {
+    /// Accounts don't belong to a repository, so they stay chosen while their
+    /// program does. Every consent ends, because it was about another plan.
+    fn accept(&mut self, plan: Plan, w: &mut Window, cx: &mut Context<Self>) {
+        if plan.claude.is_none() {
+            self.login = None;
+            self.claude_profile = None;
+        }
+        if plan.codex.is_none() {
+            self.codex_profile = None;
+        }
+        // Another program needs its own answer, even for a profile that stays.
+        if plan.codex != self.checked {
+            self.checked = None;
+        }
+        self.plan = Some(plan);
+        self.review = None;
+        self.clear();
+        self.reset_focus(w, cx);
+    }
+
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut paths = self.paths();
+        if self.is_free(cx) && paths.len() > 1 && index < paths.len() {
+            paths.remove(index);
+            self.inspect(paths, cx);
+        }
+    }
+
+    /// Starts the installed Codex once for its version. A person asks for it
+    /// with a button, so opening setup or using Claude alone never does.
+    fn check_codex(&mut self, cx: &mut Context<Self>) {
+        if !self.is_free(cx) {
             return;
         }
-        self.error = None;
+        let Some(plan) = self.plan.clone() else {
+            return;
+        };
+        self.sequence += 1;
+        let id = self.sequence;
+        self.pending = Some(Pending::Codex(id));
+        self.clear();
+        cx.notify();
+        let check = self.computer.check_codex;
+        let work = cx.background_spawn(async move { check(&plan) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |page, w, cx| {
+                if page.pending != Some(Pending::Codex(id)) {
+                    return;
+                }
+                page.pending = None;
+                match result {
+                    Ok(program) => {
+                        // It may be newly installed. The page and the review show its path.
+                        if let Some(plan) = page.plan.as_mut() {
+                            plan.codex = Some(program.clone());
+                        }
+                        page.checked = Some(program);
+                        w.focus(&page.codex.focus, cx);
+                    }
+                    Err(problem) => {
+                        page.checked = None;
+                        page.codex_profile = None;
+                        page.fail(problem, Some(Again::Codex), w, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_again(&mut self, cx: &mut Context<Self>) {
+        if !self.is_free(cx) {
+            return;
+        }
+        match self.again.clone() {
+            Some(Again::Inspect(paths)) => self.inspect(paths, cx),
+            Some(Again::Codex) => self.check_codex(cx),
+            None => {}
+        }
+    }
+
+    /// The person runs the command. Setup only puts it in the clipboard.
+    fn copy_command(&mut self, button: &'static str, command: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        self.copied = Some(button);
+        cx.notify();
+    }
+
+    fn toggle_login(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_free(cx) {
+            return;
+        }
+        self.clear();
         if self.login.take().is_some() {
             self.claude_profile = None;
             w.focus(&self.root, cx);
@@ -347,8 +545,8 @@ impl Welcome {
                     return;
                 }
                 match event {
-                    ComposerEvent::Changed(_) => page.error = None,
-                    ComposerEvent::Rejected(error) => page.error = Some(error.to_string()),
+                    ComposerEvent::Changed(_) => page.clear(),
+                    ComposerEvent::Rejected(error) => page.fail(error.to_string(), None, w, cx),
                     ComposerEvent::SubmitRequested(token)
                         if *token == field.read(cx).edit_token()
                             && field.focus_handle(cx).is_focused(w) =>
@@ -374,6 +572,10 @@ impl Welcome {
         {
             return;
         }
+        if self.codex_profile.is_some() && !self.codex_ready() {
+            self.fail("Check the Codex version before you review.", None, w, cx);
+            return;
+        }
         let login = self.login.as_ref().map(|input| input.read(cx).text());
         match Review::new(
             login,
@@ -381,12 +583,12 @@ impl Welcome {
             self.codex_profile.clone(),
         ) {
             Ok(grants) => {
-                self.error = None;
+                self.clear();
                 self.review = Some(grants);
                 self.reset_focus(w, cx);
             }
             Err(message) => {
-                self.error = Some(message.into());
+                self.fail(message, None, w, cx);
                 if let Some(input) = &self.login {
                     w.focus(&input.focus_handle(cx), cx);
                 }
@@ -403,23 +605,26 @@ impl Welcome {
         ) else {
             return;
         };
+        let plan = plan.clone();
         self.pending = Some(Pending::Save);
-        self.error = None;
+        self.clear();
         cx.notify();
         let home = self.home.clone();
-        let plan = plan.clone();
-        let work = cx.background_spawn(async move { setup::create(&home, &plan, &choices) });
+        let create = self.computer.create;
+        let work = cx.background_spawn(async move { create(&home, &plan, &choices) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |page, w, cx| {
                 match result {
                     Ok(()) => page.finish(Outcome::Saved),
-                    Err(message) => {
-                        // A stale plan must be inspected and confirmed again.
+                    Err(problem) => {
+                        // A stale plan must be inspected and confirmed again. The
+                        // version can be the reason, so it counts as unknown too.
                         page.pending = None;
                         page.review = None;
-                        page.error = Some(message);
-                        page.reset_focus(w, cx);
+                        page.checked = None;
+                        let again = Again::Inspect(page.paths());
+                        page.fail(problem, Some(again), w, cx);
                     }
                 }
                 cx.notify();
@@ -438,8 +643,10 @@ impl Welcome {
             return;
         }
         match self.pending {
-            // Cancelling Change keeps the previously inspected repository.
-            Some(Pending::Inspect(_)) if self.plan.is_some() => self.pending = None,
+            // Cancelling keeps the repositories that were inspected before.
+            Some(Pending::Inspect(_) | Pending::Codex(_)) if self.plan.is_some() => {
+                self.pending = None;
+            }
             Some(Pending::Choosing | Pending::Save | Pending::Returning) => return,
             None if self.review.take().is_some() => {}
             _ => {
@@ -447,7 +654,7 @@ impl Welcome {
                 return;
             }
         }
-        self.error = None;
+        self.clear();
         self.reset_focus(w, cx);
     }
 
@@ -477,7 +684,16 @@ impl Welcome {
                 cx.notify();
             }
             "o" if !e.is_held && m.secondary(cx) && !m.shift && !m.alt => {
-                self.pick(Folder::Repository, cx)
+                // With several repositories, a shortcut never replaces them all.
+                let several = self.paths().len() > 1;
+                self.pick(
+                    if several {
+                        Folder::Another
+                    } else {
+                        Folder::Repository
+                    },
+                    cx,
+                )
             }
             "enter"
                 if !e.is_held
@@ -502,13 +718,24 @@ fn column() -> Div {
     div().flex().flex_col().min_w_0().gap(px(10.))
 }
 
-fn text(id: &'static str, value: impl Into<String>) -> Div {
+fn text(id: impl Into<ElementId>, value: impl Into<String>) -> Div {
     div()
         .min_w_0()
         .child(Text::new(id.into(), value.into().into()))
 }
 
-fn note(id: &'static str, value: impl Into<String>) -> Div {
+/// A line to paste into Terminal.
+fn code(id: impl Into<ElementId>, value: impl Into<String>) -> Div {
+    note(id, value)
+        .font_family("Geist Mono")
+        .text_color(rgb(INK))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(4.))
+        .bg(rgb(0xefefe9))
+}
+
+fn note(id: impl Into<ElementId>, value: impl Into<String>) -> Div {
     text(id, value)
         .text_color(rgb(DIM))
         .text_size(px(13.))
@@ -528,7 +755,7 @@ fn heading(label: &'static str) -> Stateful<Div> {
 }
 
 fn action(
-    id: &'static str,
+    id: impl Into<ElementId>,
     title: &'static str,
     enabled: bool,
     primary: bool,
@@ -569,42 +796,269 @@ fn rule() -> Div {
 }
 
 impl Welcome {
-    fn repository(&self, plan: &Plan, cx: &Context<Self>) -> Div {
+    /// What happened, what to do about it and a way to try the same again.
+    fn guide(&self, problem: &Problem, cx: &Context<Self>) -> Stateful<Div> {
+        let active = self.pending.is_none();
+        let steps = problem.steps.iter().enumerate().map(|(index, step)| {
+            row()
+                .items_start()
+                .child(note(("step-number", index), format!("{}.", index + 1)).flex_none())
+                .child(note(("step", index), step).flex_1().text_color(rgb(INK)))
+        });
+        let mut buttons = row().flex_wrap();
+        let mut body = column()
+            .id("setup-problem")
+            .role(Role::Group)
+            .aria_label("Setup needs your help")
+            .flex_none()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(RED))
+            .child(text("setup-error", &problem.message).text_color(rgb(RED)))
+            .when_some(problem.repository.as_ref(), |s, path| {
+                s.child(note("problem-path", path.display().to_string()).font_family("Geist Mono"))
+            })
+            .children(steps);
+        if let Some(command) = &problem.command {
+            body = body.child(code("problem-command", command));
+            let command = command.clone();
+            buttons = buttons.child(
+                action(
+                    "copy-command",
+                    if self.copied == Some("copy-command") {
+                        "Copied"
+                    } else {
+                        "Copy command"
+                    },
+                    active,
+                    false,
+                    cx.listener(move |p, _, _, cx| {
+                        p.copy_command("copy-command", command.clone(), cx)
+                    }),
+                )
+                .when(active, |s| self.copy.track(s)),
+            );
+        }
+        if self.again.is_some() {
+            buttons = buttons.child(
+                action(
+                    "check-again",
+                    "Check again",
+                    active,
+                    true,
+                    cx.listener(|p, _, _, cx| p.check_again(cx)),
+                )
+                .when(active, |s| self.again_target.track(s)),
+            );
+        }
+        body.child(buttons)
+    }
+
+    fn repositories(&self, plan: &Plan, cx: &Context<Self>) -> Div {
+        let active = self.pending.is_none();
+        let editing = self.review.is_none();
+        let count = plan.repositories.len();
+        let several = count > 1;
+        let title = if several {
+            format!("Repositories · {count}")
+        } else {
+            "Repository".to_owned()
+        };
+        let each = plan.repositories.iter().enumerate().map(|(index, one)| {
+            column()
+                .gap(px(4.))
+                .flex_none()
+                .when(several, |s| {
+                    s.child(
+                        row()
+                            .justify_between()
+                            .child(
+                                text(("name", index), &one.name)
+                                    .flex_1()
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .when(editing, |s| {
+                                s.child(
+                                    action(
+                                        ("remove", index),
+                                        "Remove",
+                                        active,
+                                        false,
+                                        cx.listener(move |p, _, _, cx| p.remove(index, cx)),
+                                    )
+                                    .aria_label(format!("Remove {}", one.name))
+                                    .map(|s| {
+                                        match self.rows.get(index) {
+                                            Some(target) if active => target.track(s),
+                                            _ => s,
+                                        }
+                                    }),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    note(("root-path", index), one.path.display().to_string())
+                        .font_family("Geist Mono")
+                        .text_color(rgb(INK)),
+                )
+                .child(note(
+                    ("folders", index),
+                    format!("Source folders · {}", one.folders.join(", ")),
+                ))
+        });
         column()
-            .gap(px(6.))
+            .gap(px(8.))
             .flex_none()
             .child(
                 row()
                     .flex_wrap()
                     .justify_between()
-                    .child(text("repository", "Repository").font_weight(FontWeight::SEMIBOLD))
-                    .when(self.review.is_none(), |s| {
+                    .child(text("repository", title).font_weight(FontWeight::SEMIBOLD))
+                    .when(editing && !several, |s| {
                         s.child(
                             action(
                                 "change",
                                 "Change",
-                                self.pending.is_none(),
+                                active,
                                 false,
                                 cx.listener(|p, _, _, cx| p.pick(Folder::Repository, cx)),
                             )
                             .aria_keyshortcuts("Meta+O")
-                            .when(self.pending.is_none(), |s| self.change.track(s)),
+                            .when(active, |s| self.change.track(s)),
                         )
                     }),
             )
-            .child(
-                note("root-path", plan.repository.display().to_string())
-                    .font_family("Geist Mono")
-                    .text_color(rgb(INK)),
-            )
-            .child(note(
-                "folders",
-                format!("Source folders · {}", plan.folders.join(", ")),
-            ))
+            .children(each)
             .child(note(
                 "author",
                 format!("Git author · {} <{}>", plan.author_name, plan.author_email),
             ))
+            .child(note(
+                "source-limits",
+                "✓ Ready for Studio. Work starts from the last commit. Models can read only source files in these folders. Uncommitted changes stay out, and so do build and config files such as package.json.",
+            ))
+            .when(editing && count < MAX_REPOSITORIES, |s| {
+                s.child(
+                    row().child(
+                        action(
+                            "add",
+                            "Add repository",
+                            active,
+                            false,
+                            cx.listener(|p, _, _, cx| p.pick(Folder::Another, cx)),
+                        )
+                        .when(several, |s| s.aria_keyshortcuts("Meta+O"))
+                        .when(active, |s| self.add.track(s)),
+                    ),
+                )
+            })
+    }
+
+    /// The version comes first, because a profile is only useful for a Codex
+    /// that the host accepts.
+    fn astra(&self, plan: &Plan, cx: &Context<Self>) -> Div {
+        let active = self.pending.is_none();
+        let ready = self.codex_ready();
+        let requirement = if ready {
+            format!(
+                "✓ Codex CLI {CODEX_VERSION} confirmed. Studio checks it again for every attempt."
+            )
+        } else {
+            format!(
+                "Astra requires Codex CLI {CODEX_VERSION} exactly. Check version starts the program once with --version. It gets no account or settings of yours."
+            )
+        };
+        let profile = "Use a private, locked Codex profile signed in with ChatGPT. Reserve it for Studio, separate from chat and MCP.";
+        let chosen = ready && self.codex_profile.is_some();
+        let (title, label) = match (ready, &plan.codex) {
+            (true, _) if chosen => ("Remove Astra", "Remove Astra"),
+            (true, _) => ("Choose profile", "Choose profile"),
+            (false, Some(_)) => ("Check version", "Check version"),
+            (false, None) => ("Look again", "Look for Codex again"),
+        };
+        let mut body = column()
+            .gap(px(9.))
+            .flex_none()
+            .child(note("codex-requirement", &requirement).text_color(rgb(INK)))
+            .child(note("profile-help", profile))
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(text(
+                        "astra",
+                        if plan.claude.is_some() {
+                            "Astra · Optional"
+                        } else {
+                            "Astra · Codex"
+                        },
+                    ))
+                    .child(
+                        action(
+                            "codex",
+                            title,
+                            active,
+                            false,
+                            cx.listener(|p, _, _, cx| {
+                                if !p.is_free(cx) {
+                                    return;
+                                }
+                                if !p.codex_ready() {
+                                    p.check_codex(cx);
+                                } else if p.codex_profile.take().is_some() {
+                                    p.clear();
+                                    cx.notify();
+                                } else {
+                                    p.pick(Folder::Codex, cx);
+                                }
+                            }),
+                        )
+                        .aria_label(label)
+                        .when(!chosen, |s| {
+                            s.aria_description(format!("{requirement} {profile}"))
+                        })
+                        .when(active, |s| self.codex.track(s)),
+                    ),
+            );
+        body = body.child(match &plan.codex {
+            Some(binary) => {
+                note("codex-path", binary.display().to_string()).font_family("Geist Mono")
+            }
+            None => note("no-codex", "Codex CLI not found for Astra."),
+        });
+        if let Some(path) = &self.codex_profile {
+            return body.child(note("profile", format!("Profile · {}", path.display())));
+        }
+        let Some(binary) = plan.codex.as_ref().filter(|_| ready) else {
+            return body;
+        };
+        let command = setup::codex_profile_command(binary);
+        body.child(note(
+            "new-profile",
+            "No profile yet? Run this in Terminal to make one and sign in. Then choose the folder codex-studio in your home folder.",
+        ))
+        .child(code("profile-command", &command))
+        .child(
+            row().child(
+                action(
+                    "copy-profile",
+                    if self.copied == Some("copy-profile") {
+                        "Copied"
+                    } else {
+                        "Copy command"
+                    },
+                    active,
+                    false,
+                    cx.listener(move |p, _, _, cx| {
+                        p.copy_command("copy-profile", command.clone(), cx)
+                    }),
+                )
+                .when(active, |s| self.copy_profile.track(s)),
+            ),
+        )
     }
 
     fn accounts(&self, plan: &Plan, cx: &Context<Self>) -> Div {
@@ -616,9 +1070,9 @@ impl Welcome {
             .child(note(
                 "conversation",
                 if plan.claude.is_some() {
-                    "Claude Code alone can do the coding while you talk in ChatGPT Voice. Register Studio via MCP separately for the desktop app."
+                    "Claude Code alone can do all the coding. ChatGPT Voice is optional and experimental. To try it, register Studio via MCP separately for the desktop app."
                 } else {
-                    "For ChatGPT Voice, register Studio via MCP separately for the desktop app."
+                    "ChatGPT Voice is optional and experimental. To try it, register Studio via MCP separately for the desktop app."
                 },
             ));
         if let Some(binary) = &plan.claude {
@@ -643,7 +1097,11 @@ impl Welcome {
                             .when(active, |s| self.claude.track(s)),
                         ),
                 )
-                .child(note("claude-path", binary.display().to_string()).font_family("Geist Mono"));
+                .child(note("claude-path", binary.display().to_string()).font_family("Geist Mono"))
+                .child(note(
+                    "claude-account",
+                    "Needs Claude Max, signed in on this computer. Run claude auth status in Terminal to see the account.",
+                ));
             if let Some(field) = &self.login {
                 let named = self.claude_profile.is_some();
                 let label = self.claude_profile.as_ref().map_or_else(
@@ -660,11 +1118,11 @@ impl Welcome {
                     active,
                     false,
                     cx.listener(|p, _, _, cx| {
-                        if p.pending.is_some() || p.review.is_some() || p.composing(cx) {
+                        if !p.is_free(cx) {
                             return;
                         }
                         if p.claude_profile.take().is_some() {
-                            p.error = None;
+                            p.clear();
                             cx.notify();
                         } else {
                             p.pick(Folder::Claude, cx);
@@ -684,71 +1142,43 @@ impl Welcome {
                     });
             }
         } else {
-            body = body.child(note("no-claude", "Claude Code not found"));
-        }
-        if let Some(binary) = &plan.codex {
-            let requirement = format!(
-                "Astra requires Codex CLI {CODEX_VERSION} exactly. Setup doesn’t check the installed version."
-            );
-            let profile = "Use a private, locked Codex profile signed in with ChatGPT. Reserve it for Studio, separate from chat and MCP.";
             body = body
-                .child(rule())
-                .when(plan.claude.is_some(), |s| {
-                    s.child(note(
-                        "recommendation",
-                        "We recommend Claude Opus for implementation and Astra for UI work.",
-                    ))
-                })
-                .child(note("codex-requirement", &requirement).text_color(rgb(INK)))
-                .child(note("profile-help", profile))
                 .child(
                     row()
                         .justify_between()
                         .flex_wrap()
-                        .child(text(
-                            "astra",
-                            if plan.claude.is_some() {
-                                "Astra · Optional"
-                            } else {
-                                "Astra · Codex"
-                            },
-                        ))
+                        .child(text("no-claude", "Claude Code not found"))
                         .child(
                             action(
-                                "codex",
-                                if self.codex_profile.is_some() {
-                                    "Remove Astra"
-                                } else {
-                                    "Choose profile"
-                                },
+                                "look-claude",
+                                "Look again",
                                 active,
                                 false,
                                 cx.listener(|p, _, _, cx| {
-                                    if p.pending.is_some() || p.review.is_some() || p.composing(cx)
-                                    {
-                                        return;
-                                    }
-                                    if p.codex_profile.take().is_none() {
-                                        p.pick(Folder::Codex, cx);
-                                    } else {
-                                        p.error = None;
-                                        cx.notify();
+                                    if p.is_free(cx) {
+                                        let paths = p.paths();
+                                        p.inspect(paths, cx);
                                     }
                                 }),
                             )
-                            .when(self.codex_profile.is_none(), |s| {
-                                s.aria_description(format!("{requirement} {profile}"))
-                            })
-                            .when(active, |s| self.codex.track(s)),
+                            .aria_label("Look for Claude Code again")
+                            .when(active, |s| self.claude.track(s)),
                         ),
                 )
-                .child(note("codex-path", binary.display().to_string()).font_family("Geist Mono"));
-            if let Some(path) = &self.codex_profile {
-                body = body.child(note("profile", format!("Profile · {}", path.display())));
-            }
-        } else {
-            body = body.child(note("no-codex", "Codex CLI not found for Astra."));
+                .child(note(
+                    "claude-help",
+                    "Install the native Claude Code, sign in with Claude Max, then look again. Setup looks in ~/.local/bin, /opt/homebrew/bin, /usr/local/bin and /usr/bin. It skips scripts, programs that others can change and anything inside your repositories.",
+                ));
         }
+        body = body
+            .child(rule())
+            .when(plan.claude.is_some(), |s| {
+                s.child(note(
+                    "recommendation",
+                    "We recommend Claude Opus for implementation and Astra for UI work.",
+                ))
+            })
+            .child(self.astra(plan, cx));
         let guidance = match (self.login.is_some(), self.codex_profile.is_some()) {
             (true, true) => {
                 "Choose one model for each task. Studio checks the login and model before sending your request."
@@ -853,8 +1283,11 @@ impl Welcome {
             body = body
                 .child(text("codex-route", format!("{role} · Codex Astra · xhigh")).font_weight(FontWeight::SEMIBOLD))
                 .child(note("codex-log", format!("gpt-6.3-astra · {}\nPersonal ChatGPT · {}", binary.display(), path.display())))
+                .child(note("codex-version", format!(
+                    "✓ Codex CLI {CODEX_VERSION} confirmed. Setup asks the program once more when you save."
+                )))
                 .child(self.consent("allow-codex",
-                    format!("I verified Codex CLI {CODEX_VERSION}. Setup doesn’t check the version. This is my ChatGPT login. My plan covers this use with extra usage off. Only Studio can use or change this profile. No chat, local tools, settings, MCP servers, hooks or automatic updates apply."),
+                    "This is my ChatGPT login. My plan covers this use with extra usage off. Only Studio can use or change this profile. No chat, local tools, settings, MCP servers, hooks or automatic updates apply.",
                     grants.codex, &self.codex, |g| g.codex = !g.codex, cx));
             let help = if grants.login.is_some() {
                 "Unsure? Go back and remove Astra to use Claude Code alone."
@@ -865,18 +1298,24 @@ impl Welcome {
             };
             body = body.child(note("astra-back", help));
         }
-        let permission = match (grants.login.is_some(), grants.codex_profile.is_some()) {
-            (true, true) => {
-                "I allow Studio to send my request and committed source from these folders to the selected provider, Anthropic or OpenAI, when I start work."
-            }
-            (true, false) => {
-                "I allow Studio to send my request and committed source from these folders to Anthropic when I start work."
-            }
-            (false, true) => {
-                "I allow Studio to send my request and committed source from these folders to OpenAI when I start work."
-            }
-            (false, false) => "Choose a model to continue.",
+        let provider = match (grants.login.is_some(), grants.codex_profile.is_some()) {
+            (true, true) => Some("the selected provider, Anthropic or OpenAI,"),
+            (true, false) => Some("Anthropic"),
+            (false, true) => Some("OpenAI"),
+            (false, false) => None,
         };
+        let scope = match plan.repositories.len() {
+            1 => "these folders".to_owned(),
+            count => format!("the folders listed for all {count} repositories"),
+        };
+        let permission = provider.map_or_else(
+            || "Choose a model to continue.".to_owned(),
+            |provider| {
+                format!(
+                    "I allow Studio to send my request and committed source from {scope} to {provider} when I start work."
+                )
+            },
+        );
         body.child(self.consent(
             "source-access",
             permission,
@@ -892,24 +1331,44 @@ impl Welcome {
                 self.home.join("settings.json").display()
             ),
         ))
+        .child(note(
+            "first-task",
+            "Next, Studio checks each account and model without sending a prompt. Then ask for one small change and choose Start. Read the result under Changes. Studio’s own check looks only for leftover merge markers, so test a change before you rely on it. Your files stay as they are, and Studio creates no branch until you confirm it.",
+        ))
     }
 
     fn contents(&self, cx: &Context<Self>) -> Div {
-        let body = column().flex_none().w_full().max_w(px(650.)).gap(px(15.));
-        let Some(plan) = &self.plan else {
-            return body
-                .child(heading("Choose a repository"))
-                .child(note("checkout", "Choose the root folder of a local Git repository. Your draft stays in this window."));
-        };
-        let title = if self.review.is_some() {
+        let title = if self.plan.is_none() {
+            "Choose a repository"
+        } else if self.review.is_some() {
             "Review access"
         } else {
             "Set up this workspace"
         };
-        let body = body
+        let guide = self.problem.as_ref().filter(|_| self.is_guided());
+        let body = column()
+            .flex_none()
+            .w_full()
+            .max_w(px(650.))
+            .gap(px(15.))
             .child(heading(title))
-            .child(self.repository(plan, cx))
-            .child(rule());
+            .when_some(guide, |s, problem| s.child(self.guide(problem, cx)));
+        let Some(plan) = &self.plan else {
+            return body
+                .child(note("checkout", "Choose the root folder of a local Git repository. Your draft stays in this window. You can add more repositories after the first one."))
+                .child(note("works", "Works with an ordinary full checkout that has at least one commit, and with Git 2.32 or later."))
+                .child(note("shared", format!(
+                    "Studio uses only committed source files in these folders: {}",
+                    FOLDERS.join(" ")
+                )))
+                .child(note("not-shared", "Models can’t read or change build and config files such as package.json."))
+                .child(note("local-tests", "Test proposal is optional and only for Bun tests that need no packages, network or other programs. For any other project, skip it, create the branch and run your own tests there."))
+                .child(note("not-yet", "Not supported yet: submodules, committed symbolic links, Git LFS and other content filters, sparse checkouts, partial clones and linked worktrees. If setup finds one, it names it, changes nothing and suggests a way around it where there is one."))
+                .child(note("accounts-needed", format!(
+                    "To start work, you also need Claude Code signed in with Claude Max, or Codex CLI {CODEX_VERSION} signed in with ChatGPT."
+                )));
+        };
+        let body = body.child(self.repositories(plan, cx)).child(rule());
         if let Some(grants) = &self.review {
             body.child(self.confirmations(plan, grants, cx))
         } else {
@@ -919,7 +1378,12 @@ impl Welcome {
 }
 
 impl Render for Welcome {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let repositories = self.plan.as_ref().map_or(0, |plan| plan.repositories.len());
+        while self.rows.len() < repositories {
+            let target = Target::new(&self.scroll, w, cx);
+            self.rows.push(target);
+        }
         let shell = column()
             .id("studio-welcome")
             .role(Role::Application)
@@ -967,18 +1431,19 @@ impl Render for Welcome {
                     .child(self.contents(cx)),
             );
         let mut footer = column().gap(px(8.)).w_full().max_w(px(650.)).flex_none();
-        if let Some(error) = &self.error {
-            footer = footer.child(text("setup-error", error).text_color(rgb(RED)));
+        if let Some(problem) = self.problem.as_ref().filter(|_| !self.is_guided()) {
+            footer = footer.child(text("setup-error", &problem.message).text_color(rgb(RED)));
         }
         if let Some(busy) = self.pending {
             let label = match busy {
                 Pending::Choosing => "Waiting for folder selection…",
-                Pending::Inspect(_) => "Reading repository…",
+                Pending::Inspect(_) => "Reading repositories and looking for clients…",
+                Pending::Codex(_) => "Asking Codex for its version…",
                 Pending::Save => "Saving settings…",
                 Pending::Returning => "Returning to your draft…",
             };
             footer = footer.child(row().justify_between().child(note("busy", label)).when(
-                matches!(busy, Pending::Inspect(_)),
+                matches!(busy, Pending::Inspect(_) | Pending::Codex(_)),
                 |s| {
                     s.child(action(
                         "cancel",

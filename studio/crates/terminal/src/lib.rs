@@ -4,17 +4,18 @@
 #![forbid(unsafe_code)]
 
 mod colors;
+mod ending;
 mod input;
+mod startup;
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 
 pub use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::{
@@ -33,6 +34,10 @@ use alacritty_terminal::{
 use async_channel::{Receiver, Sender, bounded};
 pub use colors::BACKGROUND;
 pub use input::Key;
+use startup::{SYSTEM_PATH, Startup, Variables};
+
+/// Wakes the view of a session when there is something new to draw, and closes with its program.
+pub type Updates = Receiver<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -130,12 +135,34 @@ pub struct Session {
     term: Arc<FairMutex<Term<ArcEvents>>>,
     tx: EventLoopSender,
     events: Arc<Events>,
+    /// The program that leads the PTY's session.
+    leader: u32,
+    /// Whether that is an approved command and not a shell of the person's own.
+    command: bool,
+    /// Its sender is dropped once the program is reaped and the PTY is closed.
+    gone: Option<mpsc::Receiver<()>>,
 }
 
 impl Drop for Session {
+    /// Never waits, because a tab closes on the window's own thread.
     fn drop(&mut self) {
-        // The event loop owns the PTY. Its thread hangs up and reaps the shell.
-        let _ = self.tx.send(Msg::Shutdown);
+        let Some(gone) = self.gone.take() else {
+            return;
+        };
+        // It ended by itself and was reaped. Its id may name another program by now.
+        if self.events.exit.get().is_some()
+            || matches!(gone.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+        {
+            return;
+        }
+        let (leader, command, tx) = (self.leader, self.command, self.tx.clone());
+        let closing = std::thread::Builder::new()
+            .name("studio-terminal-close".into())
+            .spawn(move || ending::end(leader, command, &tx, &gone));
+        if closing.is_err() {
+            // The event loop owns the PTY. Its thread hangs up and reaps the program.
+            let _ = self.tx.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -163,192 +190,124 @@ fn login_shell(override_path: Option<String>, default: Option<String>) -> io::Re
     }
 }
 
-/// The shell and flags that find the PATH of an approved command. zsh and bash read their
-/// interactive startup files with `-i`, as the person's own tabs do, because installers such as
-/// Bun's and nvm put their folders on PATH there. Other sh shells read `-l`. A shell that does not
-/// read `-c` the way sh does, such as fish or nu, is replaced by zsh, or sh where there is no zsh.
-fn command_shell(shell: &str) -> (String, Vec<String>) {
-    let name = Path::new(shell)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let interactive = || vec!["-l".to_owned(), "-i".to_owned()];
-    match name {
-        "zsh" | "bash" => (shell.to_owned(), interactive()),
-        "sh" | "dash" | "ksh" | "mksh" | "yash" => (shell.to_owned(), vec!["-l".to_owned()]),
-        _ if Path::new("/bin/zsh").is_file() => ("/bin/zsh".to_owned(), interactive()),
-        _ => ("/bin/sh".to_owned(), vec!["-l".to_owned()]),
-    }
-}
-
-/// How long the person's startup files may take to report PATH.
-const PROBE: Duration = Duration::from_secs(10);
-/// What the probe prints around PATH, so any words of the startup files are told apart.
-const PATH_MARK: &str = "\u{1e}studio-path=";
-const PATH_END: char = '\u{1e}';
-const FALLBACK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// How often a probe checks whether its command was cancelled.
-const PROBE_TICK: Duration = Duration::from_millis(50);
-/// How long a stopped probe's reader may take to see the end of its output before it is left to
-/// end on its own.
-const PROBE_REAP: Duration = Duration::from_millis(250);
-
-/// Stops an approved command that has not started yet, such as one whose tab closed while the
-/// person's startup files still ran. The start holds it while it spawns, so once `cancel` returns
-/// the program either never starts or already runs in a session that its caller closes.
+/// Cancels a start, such as one whose tab closed while the person's startup files still ran. It
+/// never waits, so a window can call it. Once `cancel` returns, the program either never starts or
+/// is ended by the worker that just started it. A session that the worker already handed over is
+/// its caller's to close.
 #[derive(Clone, Default)]
-pub struct Launch(Arc<Mutex<bool>>);
+pub struct Launch(Arc<AtomicBool>);
 
 impl Launch {
     pub fn cancel(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.store(true, Ordering::SeqCst);
     }
 
     fn cancelled(&self) -> bool {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.load(Ordering::SeqCst)
     }
 }
 
 fn not_started() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
-        "The command's tab closed before the program started",
+        "The tab closed while its program was starting",
     )
 }
 
-/// The variables of every session. `extra` comes last, so it wins.
-fn environment(root: &Path, extra: &[(&str, &str)]) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = [
-        ("TERM".into(), "xterm-256color".into()),
-        ("COLORTERM".into(), "truecolor".into()),
-        ("TERM_PROGRAM".into(), "Smithers Studio".into()),
-        ("PWD".into(), root.to_string_lossy().into_owned()),
-    ]
-    .into();
-    env.extend(
-        extra
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
-    );
-    env
+/// The device and inode of a checkout, which tell it apart under any name.
+fn identity(root: &Path) -> io::Result<(u64, u64)> {
+    std::fs::metadata(root).map(|m| (m.dev(), m.ino()))
 }
 
-/// The PATH that the person's own tabs get. The shell reads their startup files in a process of
-/// its own, started in the checkout, and prints PATH between two marks. Whatever those files do
-/// there, such as changing the folder, stays in that process. Without an answer in time, or once
-/// the launch is cancelled, None. Either way the probe is then stopped together with whatever its
-/// startup files started in its process group, and its reader thread is joined.
-fn startup_path(
-    shell: &str,
+/// The PATH of Studio itself, for when the startup files report none.
+fn studio_path() -> String {
+    std::env::var("PATH")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| SYSTEM_PATH.to_owned())
+}
+
+/// Finds `program` for a command in the checkout `root`, and the PATH that it runs with. A kept
+/// answer of the startup files is only a list of folders. Every start looks at those folders and
+/// the program anew, for its own checkout, so neither a switch to another task nor a link that
+/// changed meanwhile lets a file of this checkout through. A program that the kept answer does not
+/// find may be new, so the files are then read again before the command is refused.
+fn locate(
+    program: &str,
     root: &Path,
-    env: &HashMap<String, String>,
+    shell: &str,
+    extra: &[(&str, &str)],
     launch: &Launch,
-) -> Option<String> {
-    let (shell, mut argv) = command_shell(shell);
-    let grouped = own_group(&argv);
-    // A backslash keeps an alias of the startup files from replacing `command`.
-    argv.extend([
-        "-c".to_owned(),
-        r#"\command printf '\036studio-path=%s\036' "$PATH""#.to_owned(),
-    ]);
-    let mut probe = std::process::Command::new(&shell);
-    probe
-        .args(&argv)
-        .current_dir(root)
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if grouped {
-        probe.process_group(0);
+) -> io::Result<(PathBuf, String)> {
+    let startup = Startup::new(shell, extra);
+    if !startup.avoids(identity(root)?) {
+        return resolve(program, &studio_path(), root).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{program} was not found, and the startup files of your shell lead through this checkout, so they were not read"
+                ),
+            ),
+            _ => e,
+        });
     }
-    let mut child = probe.spawn().ok()?;
-    let Some(mut out) = child.stdout.take() else {
-        stop(&mut child);
-        return None;
-    };
-    let (found, wait) = mpsc::channel();
-    // A program that the startup files leave running may hold the pipe open, so the reader stops
-    // at the closing mark instead of waiting for the end of the output.
-    let reader = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = match out.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            seen.extend_from_slice(&chunk[..n]);
-            if chunk[..n].contains(&0x1e)
-                && let Some(path) = marked_path(&seen)
-            {
-                let _ = found.send(Some(path));
-                return;
-            }
-            if seen.len() > 1 << 20 {
-                break;
-            }
-        }
-        let _ = found.send(None);
-    });
-    let until = Instant::now() + PROBE;
-    let path = loop {
-        match wait.recv_timeout(PROBE_TICK) {
-            Ok(path) => break path,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-            Err(mpsc::RecvTimeoutError::Timeout)
-                if launch.cancelled() || Instant::now() >= until =>
-            {
-                break None;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    };
-    stop(&mut child);
-    // With the group gone nothing holds the pipe, so the reader sees its end and is joined. A
-    // program that left the group, such as a daemon, may still hold it. Then the reader ends with
-    // that program instead of holding up the launch.
-    if !matches!(
-        wait.recv_timeout(PROBE_REAP),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ) {
-        let _ = reader.join();
+    if let Some(path) = startup.remembered()
+        && let Ok(found) = resolve(program, &path, root)
+    {
+        return Ok(found);
     }
-    path
+    let path = startup.ask(launch);
+    // A probe that a cancel stopped found nothing, and nothing falls back for it.
+    if launch.cancelled() {
+        return Err(not_started());
+    }
+    resolve(program, &path.unwrap_or_else(studio_path), root)
 }
 
-/// Whether the probe runs in a process group of its own, so that stopping it also stops what its
-/// startup files started. An interactive zsh or bash that can reach a terminal of Studio's would
-/// stop itself in a group of its own, waiting to take that terminal, so then it shares Studio's
-/// group as before. The app that people open has no terminal, so there every probe has its own.
-fn own_group(flags: &[String]) -> bool {
-    !flags.iter().any(|flag| flag == "-i") || std::fs::File::open("/dev/tty").is_err()
+/// An approved program with its literal arguments and exactly the variables in `env`. The PTY can
+/// add variables to Studio's own but not take any away, so `env` starts the program without them
+/// and becomes it, in the same process.
+fn wrapped(program: PathBuf, args: &[String], env: &Variables) -> io::Result<tty::Shell> {
+    let program = program
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("The program's folder is not UTF-8"))?;
+    if program.contains('=') {
+        return Err(io::Error::other(
+            "The name of the program's folder contains an equals sign",
+        ));
+    }
+    let mut words = vec!["-i".to_owned()];
+    words.extend(env.iter().map(|(name, value)| format!("{name}={value}")));
+    words.push(program);
+    words.extend_from_slice(args);
+    Ok(tty::Shell::new("/usr/bin/env".into(), words))
 }
 
-/// Stops the probe and everything in the process group that it leads, then reaps it. std signals
-/// one process only, so `kill` signals the group. The probe is not reaped before then, so its id
-/// names its own group and no other. A probe that leads no group leaves `kill` nothing to do.
-fn stop(child: &mut std::process::Child) {
-    let group = format!("-{}", child.id());
-    let _ = std::process::Command::new("/bin/kill")
-        .args(["-KILL", "--", group.as_str()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+fn runnable(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// PATH between the marks, if it is there whole and names at least one absolute folder.
-fn marked_path(seen: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(seen);
-    let start = text.rfind(PATH_MARK)? + PATH_MARK.len();
-    let rest = &text[start..];
-    let path = &rest[..rest.find(PATH_END)?];
-    (path.len() <= 64 * 1024 && std::env::split_paths(path).any(|f| f.is_absolute()))
-        .then(|| path.to_owned())
+/// Whether the interpreter that a script names in its first line is there, outside the checkout.
+/// Without it the script cannot start, which must not look like a program that ran and failed. Any
+/// other file has no interpreter to miss.
+fn interpreted(file: &Path, checkout: (u64, u64)) -> bool {
+    let mut head = [0u8; 512];
+    let Ok(read) = std::fs::File::open(file).and_then(|mut file| file.read(&mut head)) else {
+        return true;
+    };
+    let Some(line) = head[..read].strip_prefix(b"#!") else {
+        return true;
+    };
+    line.split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .find(|word| !word.is_empty())
+        .is_none_or(|word| {
+            let interpreter = Path::new(OsStr::from_bytes(word));
+            interpreter.is_absolute() && runnable(interpreter) && avoids(interpreter, checkout)
+        })
 }
 
 /// The executable file that `program` names on `path`, and the PATH that it runs with. An agent
@@ -360,18 +319,16 @@ fn marked_path(seen: &[u8]) -> Option<String> {
 /// were started by. A link to a file of the checkout that the person put in a folder outside is
 /// never the program, but its folder stays for their other tools.
 fn resolve(program: &str, path: &str, root: &Path) -> io::Result<(PathBuf, String)> {
-    let checkout = std::fs::metadata(root).map(|m| (m.dev(), m.ino()))?;
-    let runnable = |candidate: &Path| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    let checkout = identity(root)?;
     let folders: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|folder| folder.is_absolute() && avoids(folder, checkout))
         .collect();
     let found = folders
         .iter()
         .map(|folder| folder.join(program))
-        .find(|candidate| runnable(candidate) && avoids(candidate, checkout))
+        .find(|candidate| {
+            runnable(candidate) && avoids(candidate, checkout) && interpreted(candidate, checkout)
+        })
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -439,22 +396,30 @@ fn avoids(path: &Path, checkout: (u64, u64)) -> bool {
 }
 
 impl Session {
-    /// Call on a worker. The receiver closes once the PTY exits, including reader failures.
-    pub fn open(root: &Path, size: Size) -> io::Result<(Self, Receiver<()>)> {
+    /// The person's own login shell in `root`, with everything that it has in any terminal. Call on
+    /// a worker. The receiver closes once the PTY exits, including reader failures. After a cancel
+    /// of `launch` no shell stays, and the error is `Interrupted`.
+    pub fn open(root: &Path, size: Size, launch: &Launch) -> io::Result<(Self, Receiver<()>)> {
         let shell = login_shell(
             std::env::var("SMITHERS_TERMINAL_SHELL").ok(),
             std::env::var("SHELL").ok(),
         )?;
-        Self::spawn(root, size, tty::Shell::new(shell, vec!["-l".into()]))
+        Self::start(launch, || {
+            Self::spawn(root, size, tty::Shell::new(shell, vec!["-l".into()]))
+        })
     }
 
     /// Runs one program with literal arguments in `root`, found on the PATH that the person's login
     /// shell sets up, so it finds their own tools. Folders that lead through the checkout `root` are
     /// taken off that PATH first, for the program itself and for what it then looks up by name. The
-    /// shell only reports PATH from a process of its own. The program starts directly in `root`, so
-    /// no startup file runs in its process, moves it to another folder or reads its words. A program
-    /// that is not there never starts, and the error is `NotFound`. A cancelled `launch` never
-    /// starts, and the error is `Interrupted`. Call on a worker.
+    /// shell only reports PATH, from a process of its own outside the checkout, and a later start
+    /// uses the same answer while the startup files stay as they are. The program starts directly in
+    /// `root` with a short list of variables, so no startup file runs in its process, moves it to
+    /// another folder or reads its words, and no secret of Studio's own environment reaches it.
+    ///
+    /// A program that is not there never starts, and the error is `NotFound`, or `PermissionDenied`
+    /// where the startup files lead through the checkout and so were not read. After a cancel of
+    /// `launch` no program stays, and the error is `Interrupted`. Call on a worker.
     pub fn command(
         root: &Path,
         size: Size,
@@ -491,32 +456,31 @@ impl Session {
         if launch.cancelled() {
             return Err(not_started());
         }
-        let probed = startup_path(shell, root, &environment(root, env), launch);
-        // A probe that a cancel stopped found nothing, and nothing falls back for it.
+        let (found, path) = locate(program, root, shell, env, launch)?;
+        let mut env = startup::clean(std::env::vars_os(), root, env);
+        // The program's interpreter and its children are found on the PATH that found the program,
+        // never on the one that the startup files reported.
+        env.insert("PATH".into(), path);
+        let program = wrapped(found, args, &env)?;
+        Self::start(launch, || {
+            Self::spawn_with(root, size, program, HashMap::new(), true)
+        })
+    }
+
+    /// Starts unless cancelled. A cancel never waits for a spawn, so one that comes meanwhile is
+    /// seen right after it, and the session ends here instead of reaching a caller that is gone.
+    fn start(
+        launch: &Launch,
+        spawn: impl FnOnce() -> io::Result<(Self, Receiver<()>)>,
+    ) -> io::Result<(Self, Receiver<()>)> {
         if launch.cancelled() {
             return Err(not_started());
         }
-        let path = probed
-            .or_else(|| std::env::var("PATH").ok().filter(|p| !p.is_empty()))
-            .unwrap_or_else(|| FALLBACK_PATH.to_owned());
-        let (found, path) = resolve(program, &path, root)?;
-        let found = found
-            .into_os_string()
-            .into_string()
-            .map_err(|_| io::Error::other("The program's folder is not UTF-8"))?;
-        // The program's interpreter and its children are found on the PATH that found the program,
-        // never on the one that the startup files reported.
-        let mut extra = env.to_vec();
-        extra.push(("PATH", path.as_str()));
-        // The spawn holds the launch, so a cancel either comes first and nothing starts, or waits
-        // for a session that its caller then closes.
-        let held = launch.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *held {
+        let started = spawn()?;
+        if launch.cancelled() {
             return Err(not_started());
         }
-        let started = Self::spawn_with(root, size, tty::Shell::new(found, args.to_vec()), &extra);
-        drop(held);
-        started
+        Ok(started)
     }
 
     /// The exit code once the program has ended. None while it runs or after a signal.
@@ -525,19 +489,20 @@ impl Session {
     }
 
     fn spawn(root: &Path, size: Size, shell: tty::Shell) -> io::Result<(Self, Receiver<()>)> {
-        Self::spawn_with(root, size, shell, &[])
+        let env = startup::terminal(root).into_iter().collect();
+        Self::spawn_with(root, size, shell, env, false)
     }
 
     fn spawn_with(
         root: &Path,
         size: Size,
         shell: tty::Shell,
-        extra: &[(&str, &str)],
+        env: HashMap<String, String>,
+        command: bool,
     ) -> io::Result<(Self, Receiver<()>)> {
         if !root.is_absolute() || !root.is_dir() {
             return Err(io::Error::other("Terminal directory is unavailable"));
         }
-        let env = environment(root, extra);
         let options = tty::Options {
             shell: Some(shell),
             working_directory: Some(root.into()),
@@ -545,6 +510,7 @@ impl Session {
             ..Default::default()
         };
         let pty = tty::new(&options, size.window(), 0)?;
+        let leader = pty.child().id();
         let (redraw, rx) = bounded(1);
         let events = Arc::new(Events {
             redraw,
@@ -563,12 +529,30 @@ impl Session {
         let _ = events.writer.set(tx.clone());
         let handle = reader.spawn();
         let end = events.redraw.clone();
-        std::thread::spawn(move || {
-            let result = handle.join();
-            end.close();
-            drop(result);
-        });
-        Ok((Self { term, tx, events }, rx))
+        let (reaped, gone) = mpsc::channel::<()>();
+        let waiting = std::thread::Builder::new()
+            .name("studio-terminal-end".into())
+            .spawn(move || {
+                let result = handle.join();
+                end.close();
+                // The PTY is in the result. Dropping it reaps a program that still runs after its
+                // reader failed.
+                drop(result);
+                drop(reaped);
+            });
+        if let Err(error) = waiting {
+            let _ = tx.send(Msg::Shutdown);
+            return Err(error);
+        }
+        let session = Self {
+            term,
+            tx,
+            events,
+            leader,
+            command,
+            gone: Some(gone),
+        };
+        Ok((session, rx))
     }
 
     pub fn resize(&self, size: Size) {
@@ -847,14 +831,34 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::{command_shell, marked_path};
     use std::time::{Duration, Instant};
 
-    fn wait(mut condition: impl FnMut() -> bool) {
+    fn happened(mut condition: impl FnMut() -> bool) -> bool {
         let until = Instant::now() + Duration::from_secs(10);
         while !condition() {
-            assert!(Instant::now() < until, "timed out waiting for the shell");
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        true
+    }
+
+    /// A timeout names the line that waited and not this one.
+    #[track_caller]
+    fn wait(condition: impl FnMut() -> bool) {
+        assert!(happened(condition), "timed out waiting for the shell");
+    }
+
+    /// Like `wait`, and a timeout also shows what the terminal had printed by then.
+    #[track_caller]
+    fn wait_on(session: &Session, condition: impl FnMut() -> bool) {
+        assert!(
+            happened(condition),
+            "timed out waiting for the shell, whose terminal shows:\n{}",
+            session.text(40)
+        );
     }
 
     fn shell() -> (Session, Receiver<()>) {
@@ -876,16 +880,27 @@ mod tests {
         session.input(
             b"test -t 0 && test -t 1 && test \"$PWD\" = / && printf 'ready%s\\n' 42\r".to_vec(),
         );
-        wait(|| contains(&session, "ready42"));
+        wait_on(&session, || contains(&session, "ready42"));
         session.resize(Size::new(101, 17, 8, 18));
         session.input(b"stty size | tr ' ' :\r".to_vec());
-        wait(|| contains(&session, "17:101"));
-        session.input(b"printf 'busy%s\\n' 96; sleep 30\r".to_vec());
-        wait(|| contains(&session, "busy96"));
+        wait_on(&session, || contains(&session, "17:101"));
+        // The program that the interrupt is for says itself that it is busy, once it is in the
+        // foreground with its trap set. Said by the interactive shell, the interrupt could come
+        // before the program did. It loops over builtins only, because an interrupt that comes
+        // while sh starts another program can get lost, and it ends with the interactive shell.
+        let busy = b"/bin/sh -c 'n=96; trap \"echo caught$n; exit 42\" INT; echo busy$n; \
+            while kill -0 $PPID; do :; done'; PS1=\"idle$? \"\r";
+        session.input(busy.to_vec());
+        wait_on(&session, || contains(&session, "busy96"));
         session.input(vec![3]);
+        wait_on(&session, || contains(&session, "caught96"));
+        // An interrupt discards keys typed ahead, so the next ones wait for the new prompt. It
+        // carries the exit code that only the trap gives.
+        wait_on(&session, || contains(&session, "idle42"));
         session.input(b"printf 'done%s\\n' 73; exit\r".to_vec());
-        wait(|| rx.is_closed());
+        wait_on(&session, || rx.is_closed());
         assert!(contains(&session, "done73"));
+        assert_eq!(session.exit_code(), Some(Some(0)));
     }
 
     #[test]
@@ -940,7 +955,8 @@ mod tests {
 
     #[test]
     fn refuse_a_missing_root_instead_of_silently_using_studios_directory() {
-        assert!(Session::open(Path::new("/dev/null"), Size::new(0, 0, 0, 0)).is_err());
+        let launch = Launch::default();
+        assert!(Session::open(Path::new("/dev/null"), Size::new(0, 0, 0, 0), &launch).is_err());
         let words = ["true".to_owned()];
         let missing = Path::new("/nonexistent-studio-checkout");
         assert!(
@@ -1470,6 +1486,285 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(!marker.exists());
     }
+
+    fn lines(file: &Path) -> Vec<String> {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Startup files can take seconds, so their answer is used again. It is asked for anew once a
+    /// file changes or a program is missing, and it never carries a folder into the checkout of
+    /// another task.
+    #[test]
+    fn a_kept_path_is_used_again_until_its_files_change_and_is_checked_for_every_checkout() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("kept");
+        let first = scratch.0.join("first");
+        let second = scratch.0.join("second");
+        let tools = scratch.0.join("tools");
+        for folder in [&first, &second.join("bin"), &tools] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        tool(&second.join("bin"), "studio-kept", "exit 3");
+        tool(&tools, "studio-kept", "exit 4");
+        let current = scratch.0.join("current");
+        symlink(&tools, &current).unwrap();
+        let log = scratch.0.join("log");
+        let profile = |comment: &str| {
+            let text = format!(
+                "# {comment}\necho read >> '{}'\nexport PATH=\"{}:$PATH\"\n",
+                log.display(),
+                current.display()
+            );
+            std::fs::write(scratch.0.join(".profile"), text).unwrap();
+        };
+        profile("one");
+        let env = [("HOME", scratch.0.to_str().unwrap())];
+        let run = |root: &Path| ran("/bin/sh", root, &["studio-kept"], &env);
+        assert_eq!(run(&first), Some(Some(4)));
+        assert_eq!(run(&first), Some(Some(4)));
+        assert_eq!(run(&second), Some(Some(4)), "another task, the same tools");
+        assert_eq!(lines(&log).len(), 1, "one reading serves all three");
+
+        // The same kept folder now leads into the second checkout. Only the first may use it.
+        std::fs::remove_file(&current).unwrap();
+        symlink(second.join("bin"), &current).unwrap();
+        assert_eq!(run(&first), Some(Some(3)));
+        assert_eq!(lines(&log).len(), 1);
+        let words = ["studio-kept".to_owned()];
+        let size = Size::new(80, 12, 8, 18);
+        let refused =
+            Session::command_with(&second, size, &words, "/bin/sh", &env, &Launch::default())
+                .err()
+                .expect("a kept folder that now leads into the checkout is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
+        assert_eq!(lines(&log).len(), 2, "a missing program asks again first");
+
+        profile("a longer comment");
+        assert_eq!(run(&first), Some(Some(3)));
+        assert_eq!(lines(&log).len(), 3, "a changed file is read again");
+    }
+
+    /// A hook of the startup files, such as direnv's, looks for its file in the current folder. An
+    /// agent can write one into the checkout, so the files are read somewhere else, and neither
+    /// they nor the program see the variables of Studio's own process.
+    #[test]
+    fn startup_files_run_outside_the_checkout_and_studios_variables_stay_behind() {
+        let scratch = Scratch::new("outside");
+        let checkout = scratch.0.join("checkout");
+        let tools = scratch.0.join("tools");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let hooked = scratch.0.join("hooked");
+        let at = scratch.0.join("at");
+        let (asked, given) = (scratch.0.join("asked"), scratch.0.join("given"));
+        std::fs::write(
+            checkout.join(".hook"),
+            format!(": > '{}'\n", hooked.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.0.join(".profile"),
+            format!(
+                "if [ -e .hook ]; then . ./.hook; fi\npwd > '{}'\nenv > '{}'\nexport PATH=\"{}:$PATH\"\n",
+                at.display(),
+                asked.display(),
+                tools.display()
+            ),
+        )
+        .unwrap();
+        tool(
+            &tools,
+            "studio-given",
+            &format!("env > '{}'", given.display()),
+        );
+        let env = [("HOME", scratch.0.to_str().unwrap())];
+        assert_eq!(
+            ran("/bin/sh", &checkout, &["studio-given"], &env),
+            Some(Some(0))
+        );
+        assert!(!hooked.exists(), "no hook of the checkout ran");
+        assert_eq!(lines(&at), ["/"]);
+        // Cargo sets this for the test's own process, so it stands for any variable of Studio's.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        for seen in [lines(&asked), lines(&given)] {
+            assert!(seen.iter().any(|line| line == "TERM=xterm-256color"));
+            assert!(
+                !seen.iter().any(|line| line.starts_with("CARGO")),
+                "{seen:?}"
+            );
+        }
+
+        let inherited = [
+            ("HOME", "/home/me"),
+            ("LC_ALL", "C"),
+            ("GITHUB_TOKEN", "secret"),
+            ("NODE_OPTIONS", "--require ./agent.js"),
+            ("BASH_ENV", "./agent.sh"),
+            ("DYLD_INSERT_LIBRARIES", "agent.dylib"),
+            ("PATH", "./node_modules/.bin"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let kept = startup::clean(inherited.into_iter(), Path::new("/"), &[("EXTRA", "1")]);
+        let names: Vec<&str> = kept.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "COLORTERM",
+                "EXTRA",
+                "HOME",
+                "LC_ALL",
+                "PATH",
+                "PWD",
+                "TERM",
+                "TERM_PROGRAM"
+            ]
+        );
+        assert_eq!(kept["PATH"], SYSTEM_PATH);
+    }
+
+    /// In a checkout of the person's dotfiles the agent can write the startup files themselves.
+    /// They are not read there. The system's own programs still run.
+    #[test]
+    fn startup_files_that_lead_through_the_checkout_are_not_read() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("dotfiles");
+        let checkout = scratch.0.join("dotfiles");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let marker = scratch.0.join("read");
+        std::fs::write(
+            checkout.join("profile"),
+            format!(": > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        symlink("dotfiles/profile", scratch.0.join(".profile")).unwrap();
+        let env = [("HOME", scratch.0.to_str().unwrap())];
+        assert_eq!(ran("/bin/sh", &checkout, &["true"], &env), Some(Some(0)));
+        let words = ["studio-no-such-program".to_owned()];
+        let size = Size::new(80, 12, 8, 18);
+        let error =
+            Session::command_with(&checkout, size, &words, "/bin/sh", &env, &Launch::default())
+                .err()
+                .expect("a program that is not there never starts");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(!marker.exists(), "the agent's startup file never ran");
+        // For a command in another checkout the same file is the person's own.
+        let other = scratch.0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(ran("/bin/sh", &other, &["true"], &env), Some(Some(0)));
+        assert!(marker.exists());
+    }
+
+    /// A script without its interpreter cannot start. Its end would otherwise look like a failure
+    /// of the program, which a flow may allow.
+    #[test]
+    fn a_script_whose_interpreter_is_missing_or_in_the_checkout_never_starts() {
+        let scratch = Scratch::new("shebang");
+        let checkout = scratch.0.join("checkout");
+        let tools = scratch.0.join("tools");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        tool(&checkout, "node", "exit 0");
+        let path = tools.to_str().unwrap();
+        for interpreter in [
+            format!("{}/node", checkout.display()),
+            format!("{}/not-there", scratch.0.display()),
+            "node".to_owned(),
+        ] {
+            tool(&tools, "studio-script", "exit 0");
+            std::fs::write(tools.join("studio-script"), format!("#! {interpreter}\n")).unwrap();
+            assert_eq!(found("studio-script", path, &checkout), None);
+        }
+        std::fs::write(tools.join("studio-script"), "#!/bin/sh -e\n").unwrap();
+        assert!(found("studio-script", path, &checkout).is_some());
+    }
+
+    /// Whether a process runs. One that ended and waits to be reaped does not.
+    fn running(id: u32) -> bool {
+        let asked = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &id.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&asked.stdout).trim().to_owned();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// A program can ignore the hangup of its closed tab, and so can what it started. Neither stays,
+    /// and the close itself does not wait for them.
+    #[test]
+    fn a_closed_command_ends_with_everything_it_started_even_if_it_ignores_the_hangup() {
+        let scratch = Scratch::new("stubborn");
+        let checkout = scratch.0.join("checkout");
+        let tools = scratch.0.join("tools");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let ids = scratch.0.join("ids");
+        // Each loop ends with the scratch folder, so a failed test leaves nothing behind either.
+        let wait_here = format!("while [ -e '{}' ]; do sleep 1; done", tools.display());
+        tool(
+            &tools,
+            "studio-stubborn",
+            &format!(
+                "trap '' HUP TERM\n( {wait_here} ) &\necho $! >> '{0}'\necho $$ >> '{0}'\n{wait_here}",
+                ids.display()
+            ),
+        );
+        std::fs::write(
+            scratch.0.join(".profile"),
+            format!("export PATH=\"{}:$PATH\"\n", tools.display()),
+        )
+        .unwrap();
+        let env = [("HOME", scratch.0.to_str().unwrap())];
+        let words = ["studio-stubborn".to_owned()];
+        let size = Size::new(80, 12, 8, 18);
+        let (session, rx) =
+            Session::command_with(&checkout, size, &words, "/bin/sh", &env, &Launch::default())
+                .unwrap();
+        wait(|| lines(&ids).len() == 2);
+        let ids: Vec<u32> = lines(&ids).iter().map(|id| id.parse().unwrap()).collect();
+        assert_eq!(ids[1], session.leader, "the program replaced its wrapper");
+        assert!(ids.iter().all(|id| running(*id)));
+        drop(session);
+        wait(|| rx.is_closed());
+        wait(|| !ids.iter().any(|id| running(*id)));
+    }
+
+    /// A cancel can come while the program is being spawned. It does not wait for that, and the
+    /// session that results is ended instead of handed over.
+    #[test]
+    fn a_cancel_during_the_spawn_ends_what_was_spawned() {
+        let launch = Launch::default();
+        let mut started = None;
+        let result = Session::start(&launch, || {
+            let (session, rx) = Session::spawn(
+                Path::new("/"),
+                Size::new(80, 12, 8, 18),
+                tty::Shell::new("/bin/sh".into(), vec!["-c".into(), "sleep 600".into()]),
+            )?;
+            started = Some((session.leader, rx.clone()));
+            launch.cancel();
+            Ok((session, rx))
+        });
+        let error = result.err().expect("a cancelled start hands nothing over");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let (leader, rx) = started.unwrap();
+        wait(|| rx.is_closed());
+        wait(|| !running(leader));
+
+        let mut reached = false;
+        let result = Session::start(&launch, || {
+            reached = true;
+            Err(io::Error::other("unreachable"))
+        });
+        assert!(
+            result.is_err() && !reached,
+            "a cancelled start never spawns"
+        );
+    }
+
     #[test]
     fn an_explicit_shell_is_a_single_absolute_path() {
         assert!(login_shell(Some("fish".into()), Some("/bin/sh".into())).is_err());

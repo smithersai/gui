@@ -1091,7 +1091,8 @@ impl Form {
     }
 
     /// The draft text. Includes come first, each once, then the recipe, separated by a blank line.
-    /// Values are inserted as they are and never expanded again.
+    /// Values are inserted as they are and never expanded again. An empty value takes one of the
+    /// spaces around it along, so `Review {{file}} for` without a file reads `Review for`.
     pub fn insert(&self) -> Result<String, String> {
         if let Some(reason) = &self.blocked {
             return Err(reason.clone());
@@ -1101,8 +1102,11 @@ impl Form {
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
+            // An empty value came right after a space, so the template's next space goes.
+            let mut gap = false;
             for piece in pieces(template.trim_end()) {
                 let text = match piece {
+                    Piece::Text(t) if gap => t.strip_prefix(' ').unwrap_or(t),
                     Piece::Text(t) => t,
                     Piece::Param(name) => match self.values.get(name) {
                         Some(ParamValue::Text(t)) => t.as_str(),
@@ -1121,7 +1125,11 @@ impl Form {
                 if out.len() + text.len() > MAX_OUTPUT {
                     return Err(format!("The recipe expands past {} KB.", MAX_OUTPUT / 1024));
                 }
+                gap = !matches!(piece, Piece::Text(_)) && text.is_empty() && out.ends_with(' ');
                 out.push_str(text);
+            }
+            if gap {
+                out.pop();
             }
         }
         Ok(out)
@@ -1665,6 +1673,29 @@ mod tests {
         assert_eq!(
             form.insert().as_deref(),
             Ok("{{note}} $1 $ARGUMENTS first0 {{ not a name }} {{x $ARGS $")
+        );
+    }
+
+    #[test]
+    fn an_empty_value_leaves_no_double_space_and_touches_nothing_else() {
+        let contents = json!({
+            "params": [{"name": "a", "type": "text"}, {"name": "b", "type": "text"}],
+            "template": "Review {{a}} for {{b}}.\n\n  Two  spaces {{a}} $ARGUMENTS"
+        });
+        let catalog = Catalog::load(&[repo("gap", &contents.to_string())]);
+        let mut form = catalog.open("/gap", &Context::default()).expect("opens");
+        assert_eq!(
+            form.insert().as_deref(),
+            Ok("Review for .\n\n  Two  spaces"),
+            "each empty value takes one space"
+        );
+        form.set("a", ParamValue::Text(" x ".into())).expect("text");
+        form.set("b", ParamValue::Text("speed".into()))
+            .expect("text");
+        assert_eq!(
+            form.insert().as_deref(),
+            Ok("Review  x  for speed.\n\n  Two  spaces  x "),
+            "a value keeps its own spaces, and only the empty arguments go"
         );
     }
 

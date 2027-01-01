@@ -6,7 +6,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { CHANGE_LIMITS, ChangeError, SourceChange } from "../src/changes.ts"
+import { CHANGE_LIMITS, ChangeError, isSourcePath, SourceChange } from "../src/changes.ts"
 import type { ChangeErrorCode, EarlierChange } from "../src/changes.ts"
 import { GitWorkspaces } from "../src/git.ts"
 import { marksOf, type Part, replyTo } from "./support/reply.ts"
@@ -256,6 +256,35 @@ test("only ordinary source paths in one spelling can be approved", async () => {
   expect(await refusal(open([], []))).toBe("invalid_input")
   const many = Array.from({ length: CHANGE_LIMITS.paths + 1 }, (_, index) => `src/n${index}.ts`)
   expect(await refusal(open([], many))).toBe("invalid_input")
+})
+
+test("the first-run page tells people which files a model can use", async () => {
+  const page = await readFile(new URL("../../protocol/FIRST-RUN.md", import.meta.url), "utf8")
+  const told = page.split("## Files that models can use\n")[1]?.split("\n## ")[0] ?? ""
+  const rows = told.split("\n").filter((line) => line.startsWith("| ")).slice(1).map((line) => line.split("|").slice(1, 3))
+  const column = (at: number) => rows.map((row) => row[at] ?? "").join("\n")
+  const can = column(0)
+  const never = column(1)
+  for (const [kind, name] of Object.entries({
+    TypeScript: "a.ts", JavaScript: "a.js", Python: "a.py", Rust: "a.rs", Go: "a.go", Swift: "a.swift", Java: "a.java",
+    Kotlin: "a.kt", "C,": "a.c", "C++": "a.cpp", "C#": "a.cs", Ruby: "a.rb", PHP: "a.php", SQL: "a.sql",
+    HTML: "a.html", CSS: "a.css", Markdown: "a.md", "plain text": "a.txt"
+  })) {
+    expect(can).toContain(kind)
+    expect([name, isSourcePath(`src/${name}`)]).toEqual([name, true])
+  }
+  for (const [kind, name] of Object.entries({
+    JSON: "a.json", YAML: "a.yml", TOML: "a.toml", "lock files": "Cargo.lock", "`package.json`": "package.json",
+    "Shell scripts": "a.sh", "`Dockerfile`": "Dockerfile", "project files": "a.csproj",
+    "`vite.config.ts`": "vite.config.ts", "`build.rs`": "build.rs", "`setup.py`": "setup.py",
+    "Hidden files": ".a.ts", images: "a.png", credentials: "credentials.ts"
+  })) {
+    expect(never).toContain(kind)
+    expect([name, isSourcePath(`src/${name}`)]).toEqual([name, false])
+  }
+  const { fileBytes, paths, promptBytes } = CHANGE_LIMITS
+  expect(told).toContain(`up to ${fileBytes / 1024} KiB`)
+  expect(told).toContain(`room for ${paths} files and ${promptBytes / 1024 ** 2} MiB`)
 })
 
 test("links, special files and unsupported content never enter a prompt", async () => {
@@ -540,6 +569,7 @@ test("an earlier change outside the scope, or one that does not fit the checkout
   const at = await checkoutWith(START)
   const scope = { ...at, request: "r", files: Object.keys(START), create: ["src/new.ts"] }
   const cases: Array<[ChangeErrorCode, Parameters<typeof earlierWith>[0]]> = [
+    // The folder still holds this file, so the list describes some other change. See delete-file.test.ts.
     ["out_of_scope", { "src/c.ts": ["deleted", ""] }],
     ["out_of_scope", { "src/c.ts": ["retyped", "x\n"] }],
     ["out_of_scope", { "src/other.ts": ["added", "x\n"] }],

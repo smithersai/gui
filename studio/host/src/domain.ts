@@ -186,13 +186,25 @@ export type Context = Infer<typeof isContext>;
 const origin = { run: id, task: id, revision, repo: id, base: oid };
 const sealed = { ...origin, candidate: digest, tree: oid };
 const proving = { ...sealed, requirement: id, spec: digest };
-export const isLaunch = anyOf(
+const plainLaunch = anyOf(
   record({ flow: oneOf("attempt"), ...origin, route: id, text: words, seed: nullable(digest) }),
   record({ flow: oneOf("check"), ...proving }),
   record({ flow: oneOf("review"), ...proving, route: id, text: words }),
   record({ flow: oneOf("apply"), ...sealed, branch, decision: id, subject: digest, by: id }),
 );
-export type Launch = Infer<typeof isLaunch>;
+/** 1 to 16 digests with a comma between them, oldest first. See protocol/TRAY.md. */
+const digests = matching(/^[0-9a-f]{64}(?:,[0-9a-f]{64}){0,15}$/, 16 * 65);
+type WithTray<L> = L extends { flow: "attempt" | "review" } ? L & { tray?: string } : L;
+/**
+ * `tray` names the context that the person attached. It is absent without any, never null, so a launch from before it
+ * existed is still exact. Only the two flows that send the request to a model can have it.
+ */
+export type Launch = WithTray<Infer<typeof plainLaunch>>;
+export const isLaunch: Guard<Launch> = (value): value is Launch => {
+  if (!isObject(value) || !Object.hasOwn(value, "tray")) return plainLaunch(value);
+  const { tray, ...rest } = value;
+  return digests(tray) && plainLaunch(rest) && (rest.flow === "attempt" || rest.flow === "review");
+};
 
 export type Refusal =
   | "bad_context" | "forbidden" | "invalid_payload" | "task_exists" | "not_found" | "stale_subject" | "plan_mismatch"

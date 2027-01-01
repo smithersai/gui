@@ -115,6 +115,7 @@ test("Models keeps the new request and its selection, and asks again when the ac
       await tab.until("resized", `innerWidth === ${width} && innerHeight === ${height}`);
       expect(await tab.read('document.querySelector(".top").scrollWidth <= innerWidth')).toBe(true);
       await tab.click("Models · 0/2 ready");
+      await tab.shows("ChatGPT Voice is optional and experimental.");
       await tab.click("Host setup · Personal Max");
       await tab.click("Host setup · Personal ChatGPT");
       expect(await tab.read(`${dialog}?.querySelectorAll("section details[open]").length`)).toBe(2);

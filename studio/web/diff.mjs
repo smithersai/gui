@@ -27,6 +27,42 @@ export function requestSize(text) {
   return { long: chars > 240, folds: chars > 600 || lines > 6 }
 }
 
+/**
+ * Where a new branch starts and what an approval can do, as far as this page knows. The host alone decides.
+ * After a crash or another problem it can count a refusal that the person never saw, so no line here promises
+ * that an approval creates nothing. `BranchStart` in review.rs has the same words. See protocol/BASE.md.
+ *
+ * @param {string} base The commit that the task starts from.
+ * @param {string | null | undefined} seen The repository row's commit, which is zeros when the host knows none.
+ * @param {string | null | undefined} problem The latest failure code of the task.
+ * @returns {{ moved: boolean, title: string, lines: string[] }}
+ */
+export function branchStart(base, seen, problem) {
+  const from = base.slice(0, 12)
+  const known = seen && /[^0]/.test(seen)
+  if (known && seen !== base) {
+    return {
+      moved: true,
+      title: "Your repository has moved to another commit",
+      lines: [
+        `The branch still starts from commit ${from}. Studio last saw your repository at commit ${seen.slice(0, 12)} and looks again when you approve.`,
+        "Later commits are not in the branch and can conflict with it.",
+        problem === "base_unconfirmed" ?
+          "The last approval created no branch, because your repository had moved. This approval can create it. If your repository has moved again since then, Studio asks once more." :
+          "Creating it needs two approvals. An earlier one can already count as the first, even if you saw no warning, so this approval can create the branch.",
+        `If your current branch does not contain commit ${from}, no approval creates the branch. Switch to a branch that contains it, or start new work.`
+      ]
+    }
+  }
+  return {
+    moved: false,
+    title: `The branch starts from commit ${from}`,
+    lines: [known ?
+      "Studio last saw your repository at this commit and looks again when you approve. If your repository has moved by then, Studio can refuse or ask for a second approval." :
+      "Studio does not know which commit your repository is at and looks when you approve. If your repository has moved, Studio can refuse or ask for a second approval."]
+  }
+}
+
 const bytes = new TextEncoder()
 export const sourceMarker = /\[Source\s|·\s*[A-Za-z0-9][\w.:-]*@[0-9a-f]{40}/
 const reference = /^([^:]+):([1-9]\d{0,15}) · ([a-zA-Z0-9][a-zA-Z0-9_.:-]*)@([0-9a-f]{40}(?:[0-9a-f]{24})?)\]/

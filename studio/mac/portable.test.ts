@@ -13,6 +13,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { SETTINGS } from "../host/acceptance/surfaces-memory.ts"
 import { makeProject } from "../host/test/support/scripted.ts"
 import { MINIMUM_SQLITE } from "../host/src/store.ts"
 import { canonicalHash, executionId, readBundle } from "../host/surfaces/runner.ts"
@@ -112,9 +113,19 @@ test("bundle.sh signs in a private folder beside the app and leaves only the app
   expect(readdirSync(output)).toEqual([NAME])
   const contents = join(output, NAME, "Contents")
   expect(run(join(contents, "Helpers/bun"), ["--version"], root)).toMatchObject({ code: 0, out: `${Bun.version}\n` })
-  for (const file of ["MacOS/smithers-studio", "Helpers/StudioDictation", "Resources/studio/host/src/main.js", "Resources/studio/web/main.mjs"]) {
+  const host = join(contents, "Resources/studio/host/src")
+  for (const file of ["MacOS/smithers-studio", "Helpers/StudioDictation", "Resources/studio/web/main.mjs"]) {
     expect(lstatSync(join(contents, file)).size).toBeGreaterThan(0)
   }
+  // The program only chooses. Everything else is in one of the two files beside it, and the one for the runner
+  // of Surface flows holds no command of the host.
+  expect(readdirSync(host).sort()).toEqual(["cli.js", "main.js", "surfaces.js"])
+  const [cli = "", main = "", surfaces = ""] = ["cli.js", "main.js", "surfaces.js"].map((name) => readFileSync(join(host, name), "utf8"))
+  expect(main.length).toBeLessThan(16 * 1024)
+  expect([cli.includes("Pairing code: "), surfaces.includes("Pairing code: ")]).toEqual([true, false])
+  expect([cli.includes("studio/SurfaceFlowV1"), surfaces.includes("studio/SurfaceFlowV1")]).toEqual([false, true])
+  const wrong = run(join(contents, "Helpers/bun"), ["--no-install", join(host, "main.js"), "fly"], root)
+  expect([wrong.code, wrong.out, wrong.err.startsWith("Usage: ")]).toEqual([2, "", true])
 
   // The helpers come before the app that covers them, and the last line is the final check.
   const lines = readFileSync(signed, "utf8").trimEnd().split("\n")
@@ -123,7 +134,7 @@ test("bundle.sh signs in a private folder beside the app and leaves only the app
   expect(lines).toEqual([`${app}/Contents/Helpers/bun`, `${app}/Contents/Helpers/StudioDictation`, app, app])
 
   // The app starts the runner of Surface flows from the same program, as the native app does, with nothing
-  // from this checkout. The flow engine and its store work from the single bundled file.
+  // from this checkout. The flow engine and its store work from the one file that `main.js` loads for them.
   const home = join(root, "home")
   const files = readBundle(join(import.meta.dir, "../protocol/surfaces/release-board"))
   const hash = canonicalHash(files)
@@ -141,8 +152,8 @@ test("bundle.sh signs in a private folder beside the app and leaves only the app
   }
   const runner = spawnSync(
     join(contents, "Helpers/bun"),
-    ["--no-install", "--no-env-file", join(contents, "Resources/studio/host/src/main.js"), "surfaces", "--home", home],
-    { cwd: home, encoding: "utf8", env: environment(root), input: `${JSON.stringify(call)}\n` }
+    ["--no-install", "--no-env-file", join(host, "main.js"), "surfaces", "--home", home],
+    { cwd: home, encoding: "utf8", env: { ...environment(root), ...SETTINGS }, input: `${JSON.stringify(call)}\n` }
   )
   const said = runner.stdout.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as unknown)
   expect([runner.status, runner.stderr, said[0]]).toEqual([0, "", { t: "ready" }])

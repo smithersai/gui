@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "identity": {
+    "repo": "orchard",
+    "task": "task-1",
+    "revision": 2,
+    "base": "0123456789abcdef0123456789abcdef01234567",
+    "candidate": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "tree": "89abcdef0123456789abcdef0123456789abcdef"
+  },
+  "named": "{\"repo\":\"orchard\",\"task\":\"task-1\",\"revision\":2,\"base\":\"0123456789abcdef0123456789abcdef01234567\",\"candidate\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tree\":\"89abcdef0123456789abcdef0123456789abcdef\"}",
+  "records": [
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"started\",\"summary\":\"Studio ended before this test did.\",\"unresolved\":false}",
+      "hold": "proposal_testing"
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"started\",\"summary\":\"Studio ended before this test did.\",\"unresolved\":true}",
+      "hold": "proposal_testing"
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+      "hold": null
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"failed\",\"summary\":\"2 passed, 1 failed.\",\"unresolved\":false}",
+      "hold": "proposal_unresolved"
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"failed\",\"summary\":\"2 passed, 1 failed.\",\"unresolved\":true}",
+      "hold": "proposal_unresolved"
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"unavailable\",\"summary\":\"Bun would also use /private/tmp/\\\"ä\\\"/package.json. Nothing was run.\",\"unresolved\":false}",
+      "hold": null
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"unavailable\",\"summary\":\"The test ran out of time.\",\"unresolved\":true}",
+      "hold": "proposal_unresolved"
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"stopped\",\"summary\":\"You stopped this test.\",\"unresolved\":false}",
+      "hold": null
+    },
+    {
+      "text": "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"stopped\",\"summary\":\"You stopped this test.\",\"unresolved\":true}",
+      "hold": "proposal_unresolved"
+    }
+  ],
+  "unreadable": [
+    "",
+    "{",
+    "null",
+    "[]",
+    "{\"version\":2,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":{\"repo\":\"orchard\"},\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":{\"repo\":\"orchard\",\"task\":\"task-1\",\"revision\":1,\"base\":\"0123456789abcdef0123456789abcdef01234567\",\"candidate\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tree\":\"89abcdef0123456789abcdef0123456789abcdef\"},\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"PASSED\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":true}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":0}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\"}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false,\"extra\":1}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"failed\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"two\\nlines\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed\\u200b\",\"unresolved\":false}",
+    "{\"version\":1,\"identity\":$IDENTITY,\"command\":\"bun --no-install test\",\"outcome\":\"passed\",\"summary\":\"3 passed, 0 failed.\",\"unresolved\":false}{}"
+  ]
+}

@@ -5,6 +5,7 @@
 //! Evaluation is deterministic and spends fuel, so a large or looping bundle ends with a visible
 //! error instead of a stalled window. Nothing here reads a clock, a file or the network.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde_json::{Map, Number, Value};
@@ -308,24 +309,34 @@ pub fn as_number(value: &Value) -> Outcome<f64> {
 
 /// A pointer from a string or from a list of segments.
 pub fn pointer(expr: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<String> {
-    match eval(expr, scope, fuel)? {
-        Value::String(s) if s.is_empty() || s.starts_with('/') => Ok(s),
+    let found = see(expr, scope, fuel)?;
+    match &*found {
+        Value::String(s) if s.is_empty() || s.starts_with('/') => Ok(s.clone()),
         Value::Array(parts) => Ok(parts
             .iter()
-            .map(|p| format!("/{}", escape(&text(p))))
+            .map(|p| format!("/{}", escape(&shown(p))))
             .collect()),
-        other => fault(format!("{} is not a JSON pointer.", short(&text(&other)))),
+        other => fault(format!("{} is not a JSON pointer.", short(&text(other)))),
     }
 }
 
+/// The value of an expression, as a copy to keep. Use [`see`] to only look at it.
 pub fn eval(expr: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Value> {
+    see(expr, scope, fuel).map(Cow::into_owned)
+}
+
+/// The value of an expression, borrowed from the state, the event, the context or the expression
+/// itself wherever it stands there as it is. A view reads the same lists and texts many times in
+/// one drawing, so a read costs its fuel but no copy. Pass the result on as `&*see(..)?`, because
+/// `?` inside a plain `&` does not coerce to `&Value`.
+pub fn see<'a>(expr: &'a Value, scope: Scope<'a>, fuel: &mut Fuel) -> Outcome<Cow<'a, Value>> {
     fuel.spend(1)?;
     match expr {
         Value::Array(items) => items
             .iter()
             .map(|e| eval(e, scope, fuel))
             .collect::<Outcome<Vec<_>>>()
-            .map(Value::Array),
+            .map(|items| Cow::Owned(Value::Array(items))),
         Value::Object(map) => {
             if map.len() == 1
                 && let Some((op, arg)) = map.iter().next()
@@ -339,19 +350,33 @@ pub fn eval(expr: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Value> {
                 fuel.spend(key.len() / 64)?;
                 out.insert(key.clone(), eval(value, scope, fuel)?);
             }
-            Ok(Value::Object(out))
+            Ok(Cow::Owned(Value::Object(out)))
         }
         Value::String(s) => {
             fuel.spend(s.len() / 64)?;
-            Ok(expr.clone())
+            Ok(Cow::Borrowed(expr))
         }
-        other => Ok(other.clone()),
+        other => Ok(Cow::Borrowed(other)),
+    }
+}
+
+/// [`text`] without a copy when the value is text already.
+pub fn shown(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(text(other)),
     }
 }
 
 /// What copying a value costs: one per node and one per 64 bytes of text. Reads and literals pay
-/// it before they copy, so no expression can repeat a read into more than a few megabytes.
+/// it even when they only borrow, so a bundle has the same budget wherever its values come from
+/// and no expression can repeat a read into more than a few megabytes.
 pub fn weight(value: &Value) -> usize {
+    match value {
+        Value::Array(_) | Value::Object(_) => {}
+        Value::String(s) => return 1 + s.len() / 64,
+        _ => return 1,
+    }
     let mut total = 0usize;
     let mut stack = vec![value];
     while let Some(here) = stack.pop() {
@@ -374,26 +399,26 @@ pub fn weight(value: &Value) -> usize {
     total
 }
 
-fn read(
-    root: Option<&Value>,
+fn read<'a>(
+    root: Option<&'a Value>,
     name: &str,
-    arg: &Value,
-    scope: Scope<'_>,
+    arg: &'a Value,
+    scope: Scope<'a>,
     fuel: &mut Fuel,
-) -> Outcome<Value> {
+) -> Outcome<Cow<'a, Value>> {
     let Some(root) = root else {
         return fault(format!("{name} is not available here."));
     };
     let at = match arg {
-        Value::String(s) => s.clone(),
-        other => pointer(other, scope, fuel)?,
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(pointer(other, scope, fuel)?),
     };
     if !at.is_empty() && !at.starts_with('/') {
         return fault(format!("{name} needs a JSON pointer."));
     }
     let found = root.pointer(&at);
     fuel.spend(found.map_or(0, weight))?;
-    Ok(found.cloned().unwrap_or(Value::Null))
+    Ok(found.map_or(Cow::Owned(Value::Null), Cow::Borrowed))
 }
 
 fn list(arg: &Value) -> Outcome<&Vec<Value>> {
@@ -401,59 +426,123 @@ fn list(arg: &Value) -> Outcome<&Vec<Value>> {
         .ok_or_else(|| Fault("An operator needs a list of operands.".into()))
 }
 
-fn pair(arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<(Value, Value)> {
+type Pair<'a> = (Cow<'a, Value>, Cow<'a, Value>);
+
+fn pair<'a>(arg: &'a Value, scope: Scope<'a>, fuel: &mut Fuel) -> Outcome<Pair<'a>> {
     match list(arg)?.as_slice() {
-        [a, b] => Ok((eval(a, scope, fuel)?, eval(b, scope, fuel)?)),
+        [a, b] => Ok((see(a, scope, fuel)?, see(b, scope, fuel)?)),
         _ => fault("An operator needs exactly two operands."),
     }
 }
 
 fn numbers(arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Vec<f64>> {
-    let values = match arg {
-        Value::Array(items) => items
+    if let Value::Array(items) = arg {
+        let values = items
             .iter()
-            .map(|e| eval(e, scope, fuel))
-            .collect::<Outcome<Vec<_>>>()?,
-        other => match eval(other, scope, fuel)? {
-            Value::Array(items) => items,
-            single => vec![single],
-        },
-    };
-    values.iter().map(as_number).collect()
+            .map(|e| see(e, scope, fuel))
+            .collect::<Outcome<Vec<_>>>()?;
+        return values.iter().map(|value| as_number(value)).collect();
+    }
+    let found = see(arg, scope, fuel)?;
+    match &*found {
+        Value::Array(items) => items.iter().map(as_number).collect(),
+        single => Ok(vec![as_number(single)?]),
+    }
 }
 
-struct Over<'m> {
-    items: Vec<Value>,
-    options: &'m Map<String, Value>,
+struct Over<'a> {
+    items: Cow<'a, [Value]>,
+    options: &'a Map<String, Value>,
 }
 
-fn over<'m>(arg: &'m Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Over<'m>> {
+fn over<'a>(arg: &'a Value, scope: Scope<'a>, fuel: &mut Fuel) -> Outcome<Over<'a>> {
     let Some(options) = arg.as_object() else {
         return fault("A list operator needs an object with “in”.");
     };
     let source = options
         .get("in")
         .ok_or_else(|| Fault("A list operator needs “in”.".into()))?;
-    let items = match eval(source, scope, fuel)? {
-        Value::Array(items) => items,
-        Value::Null => Vec::new(),
+    let items = match see(source, scope, fuel)? {
+        Cow::Borrowed(Value::Array(items)) => Cow::Borrowed(items.as_slice()),
+        Cow::Owned(Value::Array(items)) => Cow::Owned(items),
+        found if found.is_null() => Cow::Owned(Vec::new()),
         _ => return fault("“in” must be a list."),
     };
     fuel.spend(items.len())?;
     Ok(Over { items, options })
 }
 
-fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Value> {
+fn operator<'a>(
+    op: &str,
+    arg: &'a Value,
+    scope: Scope<'a>,
+    fuel: &mut Fuel,
+) -> Outcome<Cow<'a, Value>> {
     match op {
         "$lit" => {
             fuel.spend(weight(arg))?;
-            Ok(arg.clone())
+            Ok(Cow::Borrowed(arg))
         }
         "$state" => read(Some(scope.state), op, arg, scope, fuel),
         "$event" => read(Some(scope.event), op, arg, scope, fuel),
         "$context" => read(Some(scope.context), op, arg, scope, fuel),
         "$item" => read(scope.item, op, arg, scope, fuel),
         "$it" => read(scope.it, op, arg, scope, fuel),
+        "$if" => match list(arg)?.as_slice() {
+            [test, then, otherwise] => {
+                if truthy(&*see(test, scope, fuel)?) {
+                    see(then, scope, fuel)
+                } else {
+                    see(otherwise, scope, fuel)
+                }
+            }
+            _ => fault("$if needs a test, a result and an alternative."),
+        },
+        "$get" => {
+            let (container, key) = pair(arg, scope, fuel)?;
+            Ok(match container {
+                Cow::Borrowed(container) => {
+                    member(container, &key).map_or(Cow::Owned(Value::Null), Cow::Borrowed)
+                }
+                Cow::Owned(container) => {
+                    Cow::Owned(member(&container, &key).cloned().unwrap_or(Value::Null))
+                }
+            })
+        }
+        "$default" => {
+            let (value, fallback) = pair(arg, scope, fuel)?;
+            Ok(if value.is_null() { fallback } else { value })
+        }
+        "$find" => {
+            let Over { items, options } = over(arg, scope, fuel)?;
+            let test = test_of(op, options)?;
+            let mut found = None;
+            for (at, item) in items.iter().enumerate() {
+                if truthy(&*see(test, scope.with_it(item, at), fuel)?) {
+                    found = Some(at);
+                    break;
+                }
+            }
+            Ok(match (found, items) {
+                (None, _) => Cow::Owned(Value::Null),
+                (Some(at), Cow::Borrowed(items)) => Cow::Borrowed(&items[at]),
+                (Some(at), Cow::Owned(mut items)) => Cow::Owned(items.swap_remove(at)),
+            })
+        }
+        _ => compute(op, arg, scope, fuel).map(Cow::Owned),
+    }
+}
+
+/// The `where` of a list operator.
+fn test_of<'a>(op: &str, options: &'a Map<String, Value>) -> Outcome<&'a Value> {
+    options
+        .get("where")
+        .ok_or_else(|| Fault(format!("{op} needs “where”.")))
+}
+
+/// The operators whose result is always a new value.
+fn compute(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome<Value> {
+    match op {
         "$index" => scope
             .index
             .map(|i| Value::from(i as u64))
@@ -462,10 +551,10 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
             .at
             .map(|i| Value::from(i as u64))
             .ok_or_else(|| Fault("$at is only available inside a list operator.".into())),
-        "$not" => Ok(Value::Bool(!truthy(&eval(arg, scope, fuel)?))),
+        "$not" => Ok(Value::Bool(!truthy(&*see(arg, scope, fuel)?))),
         "$and" => {
             for e in list(arg)? {
-                if !truthy(&eval(e, scope, fuel)?) {
+                if !truthy(&*see(e, scope, fuel)?) {
                     return Ok(Value::Bool(false));
                 }
             }
@@ -473,22 +562,12 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
         }
         "$or" => {
             for e in list(arg)? {
-                if truthy(&eval(e, scope, fuel)?) {
+                if truthy(&*see(e, scope, fuel)?) {
                     return Ok(Value::Bool(true));
                 }
             }
             Ok(Value::Bool(false))
         }
-        "$if" => match list(arg)?.as_slice() {
-            [test, then, otherwise] => {
-                if truthy(&eval(test, scope, fuel)?) {
-                    eval(then, scope, fuel)
-                } else {
-                    eval(otherwise, scope, fuel)
-                }
-            }
-            _ => fault("$if needs a test, a result and an alternative."),
-        },
         "$eq" | "$ne" => {
             let (a, b) = pair(arg, scope, fuel)?;
             Ok(Value::Bool(equal(&a, &b) == (op == "$eq")))
@@ -525,8 +604,8 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
                 _ => a.rem_euclid(b),
             })
         }
-        "$floor" => number(as_number(&eval(arg, scope, fuel)?)?.floor()),
-        "$len" => Ok(Value::from(match eval(arg, scope, fuel)? {
+        "$floor" => number(as_number(&*see(arg, scope, fuel)?)?.floor()),
+        "$len" => Ok(Value::from(match &*see(arg, scope, fuel)? {
             Value::Array(items) => items.len(),
             Value::Object(map) => map.len(),
             Value::String(s) => s.chars().count(),
@@ -536,7 +615,8 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
         "$concat" => {
             let mut out = String::new();
             for e in list(arg)? {
-                let piece = text(&eval(e, scope, fuel)?);
+                let value = see(e, scope, fuel)?;
+                let piece = shown(&value);
                 if out.len().saturating_add(piece.len()) > MAX_TEXT {
                     return fault("Joined text is longer than 64 KiB.");
                 }
@@ -555,7 +635,7 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
             // result pays for every byte, however few bytes the expression itself has.
             let mut out = String::new();
             for (at, item) in items.iter().enumerate() {
-                let piece = text(item);
+                let piece = shown(item);
                 let gap = if at == 0 { 0 } else { sep.len() };
                 if out.len().saturating_add(gap).saturating_add(piece.len()) > MAX_TEXT {
                     return fault("Joined text is longer than 64 KiB.");
@@ -568,28 +648,20 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
             fuel.spend(out.len() / 64)?;
             Ok(Value::String(out))
         }
-        "$get" => {
-            let (container, key) = pair(arg, scope, fuel)?;
-            Ok(member(&container, &key).cloned().unwrap_or(Value::Null))
-        }
         "$has" => {
             let (container, key) = pair(arg, scope, fuel)?;
             Ok(Value::Bool(member(&container, &key).is_some()))
-        }
-        "$default" => {
-            let (value, fallback) = pair(arg, scope, fuel)?;
-            Ok(if value.is_null() { fallback } else { value })
         }
         "$path" => {
             let mut out = String::new();
             for e in list(arg)? {
                 out.push('/');
-                out.push_str(&escape(&text(&eval(e, scope, fuel)?)));
+                out.push_str(&escape(&shown(&*see(e, scope, fuel)?)));
             }
             Ok(Value::String(out))
         }
         "$range" => {
-            let count = as_number(&eval(arg, scope, fuel)?)?;
+            let count = as_number(&*see(arg, scope, fuel)?)?;
             if !(0. ..=MAX_RANGE as f64).contains(&count) {
                 return fault("$range allows 0 to 4096 items.");
             }
@@ -609,15 +681,13 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
             let to = bound("to", len, fuel)?.clamp(from, len);
             Ok(Value::Array(items[from..to].to_vec()))
         }
-        "$count" | "$any" | "$all" | "$filter" | "$find" | "$indexOf" => {
+        "$count" | "$any" | "$all" | "$filter" | "$indexOf" => {
             let Over { items, options } = over(arg, scope, fuel)?;
-            let test = options
-                .get("where")
-                .ok_or_else(|| Fault(format!("{op} needs “where”.")))?;
+            let test = test_of(op, options)?;
             let mut count = 0u64;
             let mut kept = Vec::new();
             for (at, item) in items.iter().enumerate() {
-                let hit = truthy(&eval(test, scope.with_it(item, at), fuel)?);
+                let hit = truthy(&*see(test, scope.with_it(item, at), fuel)?);
                 if !hit {
                     if op == "$all" {
                         return Ok(Value::Bool(false));
@@ -626,7 +696,6 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
                 }
                 match op {
                     "$any" => return Ok(Value::Bool(true)),
-                    "$find" => return Ok(item.clone()),
                     "$indexOf" => return Ok(Value::from(at as u64)),
                     "$filter" => kept.push(item.clone()),
                     _ => count += 1,
@@ -637,8 +706,7 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
                 "$any" => Value::Bool(false),
                 "$all" => Value::Bool(true),
                 "$filter" => Value::Array(kept),
-                "$indexOf" => Value::from(-1),
-                _ => Value::Null,
+                _ => Value::from(-1),
             })
         }
         "$map" => {
@@ -657,7 +725,7 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
             let mut total = 0.;
             for (at, item) in items.iter().enumerate() {
                 total += match options.get("of") {
-                    Some(of) => as_number(&eval(of, scope.with_it(item, at), fuel)?)?,
+                    Some(of) => as_number(&*see(of, scope.with_it(item, at), fuel)?)?,
                     None => as_number(item)?,
                 };
             }
@@ -669,7 +737,7 @@ fn operator(op: &str, arg: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Outcome
 
 fn member<'v>(container: &'v Value, key: &Value) -> Option<&'v Value> {
     match (container, key) {
-        (Value::Object(map), key) => map.get(&text(key)),
+        (Value::Object(map), key) => map.get(&*shown(key)),
         (Value::Array(items), Value::Number(n)) => {
             let i = n.as_f64()?;
             (i >= 0. && i.fract() == 0.).then(|| items.get(i as usize))?

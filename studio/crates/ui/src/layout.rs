@@ -542,7 +542,7 @@ impl<P: Port> WorkingPage<P> {
                 note("A run may still be active. Check Activity for details.").text_color(rgb(RED)),
             );
         }
-        let no_tests_pinned = review::pinned_no_tests(task);
+        let no_tests_pinned = review::pinned_no_tests(task) || self.proposal_named(task);
         if review::markers_only(task) && !order.contains(&Block::Evidence) {
             body = body.child(note(review::marker_scope(no_tests_pinned)));
         }

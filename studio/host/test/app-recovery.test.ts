@@ -1,9 +1,11 @@
 /** Ends whole hosts with SIGKILL and checks what the next one makes of the remains. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync } from "node:fs"
-import { join } from "node:path"
-import { branches, type Host, launch as start, makePlace } from "./support/hosts.ts"
-import { fingerprint, git, Peer } from "./support/scripted.ts"
+import { spawn } from "node:child_process"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { openStudio, type ProcessList, type Studio } from "../src/app.ts"
+import { branches, type Host, launch as start, makePlace, type Place } from "./support/hosts.ts"
+import { fingerprint, git, makeSettings, Peer, scripted } from "./support/scripted.ts"
 
 setDefaultTimeout(90_000)
 
@@ -52,6 +54,115 @@ test("a host that dies during a prompt never sends it again", async () => {
   expect(prompts()).toEqual(["builder", "builder", "second"])
   expect(branches(project)).toEqual(["main"])
   expect(fingerprint(project)).toEqual(before)
+})
+
+const isReady = (page: Peer): boolean =>
+  page.row("route", "builder")?.ready === true && page.row("repo", "orchard")?.ready === true
+const logged = (home: string, event: string): Array<Record<string, unknown>> =>
+  readFileSync(join(home, "logs/host.jsonl"), "utf8").trimEnd().split("\n")
+    .map((line): Record<string, unknown> => JSON.parse(line)).filter((line) => line.event === event)
+
+/** A task whose model had the prompt when the host died. */
+async function cutOff(): Promise<Place & { readonly id: string }> {
+  const made = place()
+  const first = await launch(made.home, made.project, 60_000)
+  const page = await Peer.native(first.socket, first.tokens.native)
+  await page.until(() => isReady(page))
+  const id = await page.start(REQUEST, made.base)
+  await page.until(() => made.prompts().length === 1)
+  await first.kill()
+  return { ...made, id }
+}
+
+/** Opens the next host in this process, so a test decides how it lists processes. `sent` holds each prompt that it sends. */
+async function reopen({ home, project }: Place, processes: ProcessList): Promise<{ studio: Studio; page: Peer; sent: string[] }> {
+  const sent: string[] = []
+  const studio = await openStudio({
+    home, settings: makeSettings(project), assets: new Map([["/index.html", "<!doctype html><title>Studio</title>"]]), processes,
+    connect: ({ route }) => scripted(route, (prompt) => {
+      sent.push(prompt)
+      throw new Error("no prompt was expected")
+    })
+  })
+  cleanups.push(() => studio.close())
+  const page = await Peer.native(studio.socket, studio.tokens.native)
+  await page.until(() => isReady(page))
+  return { studio, page, sent }
+}
+
+/** Stands in for ps. It hangs until `answer`, and from then on it finds no process. */
+function hangingList(home: string, limitMs: number): { list: ProcessList; looks: () => number; answer: () => void } {
+  const program = join(dirname(home), "ps")
+  const [looks, answers] = [`${program}.looks`, `${program}.answers`]
+  writeFileSync(program, `#!/bin/sh
+echo look >> "$0.looks"
+while [ ! -e "$0.answers" ]; do /bin/sleep 0.05; done
+`, { mode: 0o700 })
+  return {
+    list: { program, limitMs },
+    looks: () => (existsSync(looks) ? readFileSync(looks, "utf8").split("\n").length - 1 : 0),
+    answer: () => writeFileSync(answers, "")
+  }
+}
+
+/** The task says that nobody knows its outcome, and the host refuses to start it again. */
+async function expectHeld(page: Peer, id: string): Promise<void> {
+  expect(page.task(id)).toMatchObject({ phase: "unknown", problem: "host_lost", blocked: "outcome_unknown" })
+  const again = { text: REQUEST, route: "builder" }
+  expect(await page.ask({ t: "submit", tag: "task.revise", payload: again, expect: { task: id, revision: 1 } }))
+    .toMatchObject({ t: "refused", code: "outcome_unknown" })
+}
+
+test("a process listing that hangs settles nothing, and a later one that answers does", async () => {
+  const made = await cutOff()
+  const ps = hangingList(made.home, 2_000)
+  const { page, sent } = await reopen(made, ps.list)
+  // The second look proves that the first one did not hold up the recovery for good.
+  await page.until(() => ps.looks() >= 2, 45_000)
+  await expectHeld(page, made.id)
+  expect(logged(made.home, "inspect.waiting")[0]).toMatchObject({ code: "process_list_timed_out", ms: expect.any(Number) })
+  expect(logged(made.home, "launch.reconciled")).toEqual([])
+
+  ps.answer()
+  await page.until(() => page.task(made.id).phase === "failed", 45_000)
+  expect(page.task(made.id)).toMatchObject({ problem: "host_lost", candidate: null, applied: null, runs: [] })
+  expect(logged(made.home, "launch.reconciled")).toMatchObject([{ task: made.id, found: false, ms: expect.any(Number) }])
+  expect([made.prompts(), sent]).toEqual([["builder"], []])
+})
+
+test("a host that closes during a hanging look leaves the task to the next host", async () => {
+  const made = await cutOff()
+  const ps = hangingList(made.home, 600_000)
+  const second = await reopen(made, ps.list)
+  await second.page.until(() => ps.looks() === 1, 45_000)
+  await expectHeld(second.page, made.id)
+  expect(await second.studio.close()).toBe(true)
+  expect(logged(made.home, "launch.reconciled")).toEqual([])
+
+  ps.answer()
+  const third = await reopen(made, ps.list)
+  await third.page.until(() => third.page.task(made.id).phase === "failed", 45_000)
+  expect([made.prompts(), second.sent, third.sent]).toEqual([["builder"], [], []])
+})
+
+test("a process of the dead host keeps its task unknown until that process ends", async () => {
+  const { home, id, project, prompts } = await cutOff()
+  const { workspace }: { workspace: string } = JSON.parse(readFileSync(join(home, "run/session.json"), "utf8"))
+  // Its arguments name the folder, as those of a Git command do, and it is no child of the next host.
+  const left = spawn(process.execPath, ["--no-install", "-e", "setInterval(() => {}, 1_000)", join(home, "workspaces", workspace)], { stdio: "ignore" })
+  cleanups.push(() => left.kill("SIGKILL"))
+
+  const second = await launch(home, project, 0)
+  const page = await Peer.native(second.socket, second.tokens.native)
+  await page.until(() => isReady(page))
+  const waits = (): number => logged(home, "inspect.waiting").filter(({ code }) => code === "process_left").length
+  await page.until(() => waits() >= 2, 45_000)
+  await expectHeld(page, id)
+
+  left.kill("SIGKILL")
+  await page.until(() => page.task(id).phase === "failed", 45_000)
+  expect(page.task(id)).toMatchObject({ problem: "host_lost", runs: [] })
+  expect(prompts()).toEqual(["builder"])
 })
 
 /** Kills the host at one moment after the press, or after the branch appears. The branch must exist exactly when the task says so. */

@@ -404,6 +404,14 @@ pub fn shows_sidebar(chrome: Chrome, width: f32, hidden: bool) -> bool {
 /// The sidebar takes the full height at the left. The title row always spans the rest, so the
 /// traffic lights keep their place. The rail strip sits below it, at the left of the body.
 pub fn solve<'a>(layout: &'a Layout, class: Class, env: &Env<'_>) -> Solved<'a> {
+    solve_beside(layout, class, env, 0.)
+}
+
+/// [`solve`] with `dock` points kept at the right of the window for a panel beside the page. The
+/// title row and the body end where the panel begins. The class, the sidebar and every `when`
+/// still follow the window, as they do when the layout is drawn, so a panel that opens changes
+/// how much room each leaf has and never which leaves there are.
+pub fn solve_beside<'a>(layout: &'a Layout, class: Class, env: &Env<'_>, dock: f32) -> Solved<'a> {
     let chrome = layout.chrome;
     let sidebar = shows_sidebar(chrome, env.width, env.sidebar_hidden).then_some(Rect {
         x: 0.,
@@ -412,7 +420,7 @@ pub fn solve<'a>(layout: &'a Layout, class: Class, env: &Env<'_>) -> Solved<'a> 
         h: env.height,
     });
     let x = sidebar.map_or(0., |s| s.w);
-    let pane = (env.width - x).max(0.);
+    let pane = (env.width - x - dock).max(0.);
     let header = Rect {
         x,
         y: 0.,
@@ -762,6 +770,17 @@ mod tests {
 
     /// Solves with every `auto` leaf wanting no room, like a closed terminal, and no tab chosen.
     fn solve_at(layout: &Layout, width: f32, height: f32, sidebar_hidden: bool) -> Solved<'_> {
+        solve_docked(layout, width, height, sidebar_hidden, 0.)
+    }
+
+    /// [`solve_at`] with `dock` points kept for a panel beside the page.
+    fn solve_docked(
+        layout: &Layout,
+        width: f32,
+        height: f32,
+        sidebar_hidden: bool,
+        dock: f32,
+    ) -> Solved<'_> {
         let tabs = HashMap::new();
         let natural = |_: &Node, _: Axis| 0f32;
         let env = Env {
@@ -776,7 +795,7 @@ mod tests {
             tabs: &tabs,
             natural: &natural,
         };
-        solve(layout, Class::of(width), &env)
+        solve_beside(layout, Class::of(width), &env, dock)
     }
 
     fn rect(solved: &Solved<'_>, id: &str) -> Rect {
@@ -822,6 +841,34 @@ mod tests {
             sidebar_toggles(chrome, 1280.) && !shows_sidebar(chrome, 1280., true),
             "Show sidebar brings it back"
         );
+    }
+
+    #[test]
+    fn a_docked_panel_narrows_the_page_and_changes_nothing_else_about_the_layout() {
+        // The view shows only from a 1200-wide window. The window is 1280 wide, whatever the
+        // panel takes, so the view and the sidebar stay.
+        let mut notes = view("/v", Some(Size::Px(360.)));
+        notes.when.min_width = Some(1200.);
+        let layout = plan(
+            Chrome::default(),
+            split(
+                "/",
+                Axis::Row,
+                None,
+                vec![part("/c", None, Part::Conversation), notes],
+            ),
+        );
+        let alone = solve_at(&layout, 1280., 900., false);
+        assert_eq!((alone.header.w, alone.body.w), (1044., 1044.));
+        let beside = solve_docked(&layout, 1280., 900., false, 355.);
+        assert_eq!((beside.class, beside.sidebar), (alone.class, alone.sidebar));
+        assert_eq!((beside.header.w, beside.body.w), (689., 689.));
+        assert_eq!(beside.body.right() + 355., 1280.);
+        assert_eq!((rect(&beside, "/c").w, rect(&beside, "/v").w), (329., 360.));
+        assert!(beside.overflow.is_empty(), "{:?}", beside.overflow);
+        // 100 points more leave the conversation less than it needs, and the solver says so.
+        let tight = solve_docked(&layout, 1280., 900., false, 455.);
+        assert_eq!(tight.overflow, ["/c"]);
     }
 
     #[test]

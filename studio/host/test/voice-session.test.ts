@@ -336,6 +336,59 @@ test("a change of the commit, the model or the time ends a live connection for g
   expect(JSON.stringify(lines)).not.toMatch(/orchard|builder|[0-9a-f]{40}/)
 })
 
+test("the person can choose less than an hour, the host keeps to it, and no spelling gives more", async () => {
+  let skipped = 0
+  const f = await desk("home", () => Date.now() + skipped)
+  const studio = await f.open()
+  const task = await begins(studio, f.base)
+  const scope = (time: string) => ["orchard", "builder", `${f.base}${time}`]
+  const minutes = (count: number, { expiresAt }: { expiresAt: number | null }): void => {
+    const left = (expiresAt ?? 0) - Date.now() - skipped
+    expect(left).toBeLessThanOrEqual(count * 60_000)
+    expect(left).toBeGreaterThan((count - 1) * 60_000)
+  }
+
+  // The real command line hands the time on as a part of the commit, and every answer names the commit alone.
+  const opened = await cli(f.home, "voice-open", ...scope("+15m"))
+  expect(opened).toMatchObject({ code: 0, err: "" })
+  const shown = JSON.parse(opened.out)
+  expect(shown).toMatchObject({ active: true, repository: "orchard", model: "builder", base: f.base })
+  minutes(15, shown)
+  expect(await cli(f.home, "voice-status")).toEqual(opened)
+  // A longer time needs a close first, so nothing extends access that is open.
+  await expect(askVoice(f.home, "open", ...scope(""))).rejects.toThrow(VOICE_PROBLEMS.already_open)
+
+  const live = await attach(f.home)
+  skipped = 10 * 60_000
+  expect(await live.tool("task__status")).toMatchObject({ tasks: [{ task: `${task}@1` }] })
+  skipped = 15 * 60_000
+  expect(await live.ask("ping")).toMatchObject({ code: -32001 })
+  await until(live.isClosed)
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+
+  const focused = await cli(f.home, "voice-focus", ...scope("+30m"), task, "1")
+  expect(JSON.parse(focused.out)).toMatchObject({ base: f.base, focus: { task, revision: 1 } })
+  minutes(30, JSON.parse(focused.out))
+  await askVoice(f.home, "close")
+  for (const [time, count] of [["+1m", 1], ["+60m", 60], ["", 60]] as const) {
+    minutes(count, await askVoice(f.home, "open", ...scope(time)))
+    await askVoice(f.home, "close")
+  }
+
+  const times = [
+    "+", "+m", "+0m", "+00m", "+015m", "+61m", "+100m", "+15", "+15s", "+15M", "+1.5m", "+-5m", "+1e1m", " +15m", "+ 15m",
+    "+15m ", "+15m+15m", "15m", "-15m"
+  ]
+  for (const time of times) {
+    for (const words of [["open", ...scope(time)], ["focus", ...scope(time), task, "1"]]) {
+      expect([time, await control(f.home, ...words)]).toEqual([time, { ok: false, code: "invalid" }])
+    }
+  }
+  expect(await askVoice(f.home, "status")).toEqual(CLOSED)
+  expect(voiceLines(f.home).filter(({ event }) => event === "voice.ended").map(({ code }) => code))
+    .toEqual(["expired", "closed", "closed", "closed", "closed"])
+})
+
 test("a focus reaches one task through all its revisions while another on the same scope is out of reach", async () => {
   const f = await desk()
   const studio = await f.open()
@@ -1341,6 +1394,69 @@ test("access whose host keeps no tickets answers as before and takes none from t
   expect(shown.queued).toEqual({ id: queued.id, held: false })
   expect(shown).not.toHaveProperty("lastQueue")
   expect(live.heard()).not.toContain("rivate words")
+})
+
+test("a client that leaves ends nothing, one close ends it for all, and the old time never ends new access", async () => {
+  const lifetime = 6_000
+  const { gate, home } = await bench(lifetime)
+  gate.resolve()
+  const opened = await askVoice(home, ...SCOPE)
+  const left = await attach(home)
+  left.socket.destroy()
+  await until(() => voiceLines(home).some(({ event }) => event === "voice.disconnected"))
+  // Studio sees only that a client left. The person may still talk, so access stays with its time as it was.
+  expect(await askVoice(home, "status")).toEqual(opened)
+
+  const clients = [await attach(home), await attach(home)]
+  expect(await askVoice(home, "close")).toEqual(CLOSED)
+  for (const client of clients) await until(client.isClosed)
+  // Nobody comes back by connecting again, and a second close is safe.
+  expect(await raw(join(home, "run", VOICE_SOCKET), `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`)).toBe("")
+  expect(await askVoice(home, "close")).toEqual(CLOSED)
+
+  await askVoice(home, ...SCOPE)
+  await Bun.sleep(lifetime / 2)
+  await askVoice(home, "close")
+  const renewed = await askVoice(home, ...SCOPE)
+  // Past the end of the access before and well before the end of this one.
+  await Bun.sleep(lifetime / 2 + 500)
+  expect(await askVoice(home, "status")).toEqual(renewed)
+  await until(() => voiceLines(home).some(({ code }) => code === "expired"))
+  expect(await askVoice(home, "status")).toEqual(CLOSED)
+})
+
+test("the self-check in CHATGPT.md reaches Studio as it is written, without ChatGPT or a microphone", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const task = await begins(studio, f.base)
+  const page = readFileSync(new URL("../CHATGPT.md", import.meta.url), "utf8")
+  const block = page.split("```sh\n").map((part) => part.split("```")[0] ?? "").find((part) => part.includes("self-check"))
+  if (block === undefined) throw new Error("the page has no self-check")
+  const quoted = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`
+  const written = "bun --no-install src/main.ts voice-mcp"
+  expect(block.split(written)).toHaveLength(2)
+  const script = block.replace(written, () => [BUN, "--no-install", MAIN, "voice-mcp", "--home", f.home].map(quoted).join(" "))
+  const run = () => {
+    const { child, result } = begin("/bin/sh", ["-c", script], f.root)
+    child.stdin.end()
+    return result
+  }
+
+  // Without access it says so and reaches nothing.
+  expect(await run()).toMatchObject({ code: 1, out: "", err: `${VOICE_PROBLEMS.not_open}\n` })
+  await askVoice(f.home, "open", "orchard", "builder", `${f.base}+15m`)
+  expect(await askVoice(f.home, "inspect")).toMatchObject({ active: true, statusChecked: false })
+  const { code, err, out } = await run()
+  expect([code, err]).toEqual([0, ""])
+  const answers = out.trimEnd().split("\n").map((line): Record<string, any> => JSON.parse(line))
+  expect(answers.map(({ id }) => id)).toEqual([1, 2])
+  expect(answers[1]?.result.structuredContent).toMatchObject({ tasks: [{ task: `${task}@1`, phase: "review" }] })
+  expect(await askVoice(f.home, "inspect")).toMatchObject({ active: true, statusChecked: true })
+
+  // The live check starts over after a close, so this run can never pass for a spoken request.
+  await askVoice(f.home, "close")
+  await askVoice(f.home, "open", "orchard", "builder", `${f.base}+15m`)
+  expect(await askVoice(f.home, "inspect")).toMatchObject({ statusChecked: false })
 })
 
 test("an idle connection ends when its time is over", async () => {

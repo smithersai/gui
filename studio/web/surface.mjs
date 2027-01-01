@@ -1,5 +1,6 @@
 import {
-  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine, turnSeparator
+  node, button, icon, put, message, sheet, facts, phaseName, taskProblem, createApps, createReview, codeLine, turnSeparator,
+  attachedText
 } from "./review.mjs"
 import { compactReferences, matchingFiles, sourceMarker, visibleSource } from "./diff.mjs"
 
@@ -60,6 +61,8 @@ function followupIssue(task, text, bytes = draftBytes(text)) {
 }
 const short = text => text.replace(/\s+/gu, " ").trim().slice(0, 100)
 const reason = error => error?.message || "The host could not complete this request."
+/** The host refuses a branch while a test of the same proposal runs or stays unresolved on its Mac. Nothing was done then. */
+const heldByTest = error => ["proposal_testing", "proposal_unresolved", "proposal_unreadable"].includes(error?.code)
 const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
 /** False until the host has read the repository, and in one without a commit. */
 const hasCommit = repo => /[^0]/.test(repo.base)
@@ -74,6 +77,35 @@ const choiceOf = row => {
   return JSON.stringify(chosen)
 }
 const sameSelection = (a, b) => a.anchor === b.anchor && a.head === b.head
+
+/** What a correction sends besides its words. It can change while the request stays at the same revision. */
+const carriedStamp = (task, row) => JSON.stringify([
+  task.candidate?.digest ?? task.seed ?? null, (row?.sent ?? []).map(({ revision, digest }) => [revision, digest])
+])
+
+/** Names all of it before the words, because comparing the words cannot show it. `correction_carries` in
+ * crates/ui/src/attached.rs has the same sentences. See protocol/TRAY.md. */
+function carriedAlong(task, row, openNew) {
+  const attached = attachedText(row)
+  const change = task.candidate ? `The change from r${task.revision}` : task.seed ? "An earlier change of this task" : ""
+  if (!attached && !change) return null
+  const title = "Goes along with this correction"
+  const section = node("section", "stack carried", node("h3", "", title))
+  section.setAttribute("aria-label", title)
+  if (attached) section.append(
+    node("p", "", `${attached} A correction replaces only the words. Removing a file reference does not remove an attachment.`),
+    facts(row.sent.map(({ revision, names, files, blocks }) => {
+      const more = files + blocks - names.length
+      return [`r${revision}`, names.join(", ") + (more ? ` and ${more} more` : "")]
+    })),
+    node("p", "meta", "To read the exact text, choose Keep editing and open it under the current request."))
+  if (change) section.append(node("p", "", `${change} goes along, and the worker continues from it.`))
+  section.append(
+    node("p", "", "Only new work leaves this behind. It has a draft of its own, so copy the words you want first. " +
+      "Opening it sends nothing, and this correction stays here."),
+    node("div", "row", button("Open New work", openNew, "small", "plus")))
+  return section
+}
 
 function selection(field) {
   const { selectionStart: start, selectionEnd: end, selectionDirection: direction } = field
@@ -131,6 +163,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   const forward = []
   let tasks = new Map()
   let layouts = new Map()
+  let trays = new Map()
   let repos = new Map()
   let routes = new Map()
   let view
@@ -1375,7 +1408,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const status = node("strong")
     status.setAttribute("role", "status")
     const step = node("p")
-    const voice = node("p", "meta", "Set up ChatGPT Voice separately in Studio on Mac.")
+    const voice = node("p", "meta", "ChatGPT Voice is optional and experimental. Set it up separately in Studio on Mac.")
     const intro = node("div", "stack", status, step, voice)
     const catalog = node("div", "stack")
     const guidance = node("div", "stack")
@@ -1864,6 +1897,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const route = routes.get(state.route)
     const repoStamp = choiceOf(repo)
     const routeStamp = choiceOf(route)
+    const carries = carriedStamp(task, trays.get(task.id))
     const hints = new Map()
     const sizes = new ResizeObserver(entries => {
       for (const { target } of entries) {
@@ -1886,6 +1920,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         ["Destination", route.destination]
       ])
     )
+    const carried = carriedAlong(task, trays.get(task.id), () => {
+      dialog.close()
+      navigate(null)
+    })
+    if (carried) dialog.body.append(carried)
     for (const [label, text] of [["Current request", task.text], ["Complete replacement", state.draft.text]]) {
       const hint = node("span", "meta end", "Scroll to read")
       hint.hidden = true
@@ -1904,6 +1943,11 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
           latest.plan.repo !== repo.id || latest.plan.base !== plan.base ||
           choiceOf(repos.get(state.repo)) !== repoStamp || choiceOf(routes.get(state.route)) !== routeStamp || obstacle()) {
         state.error = "The request or destination changed. Review it again."
+        draw()
+        return
+      }
+      if (carriedStamp(latest, trays.get(latest.id)) !== carries) {
+        state.error = "What goes along with this correction changed. Review it again."
         draw()
         return
       }
@@ -1974,7 +2018,8 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       `${op.tag === "task.stop" ? "Stop not confirmed. " :
       op.tag === "task.unqueue" ? "Removal not confirmed. " :
       op.tag === "task.queue" ? "Queueing not confirmed. " :
-      op.tag === "press" ? "Branch creation not confirmed. " : ""}${reason(error)}`
+      op.tag === "press" ? heldByTest(error) ? "No branch was created. " : "Branch creation not confirmed. " : ""}${reason(error)}${
+      op.tag === "press" && error?.code === "proposal_unresolved" ? " Deny the request before you ask for a fix." : ""}`
     if (op.state !== current) localError = `Work ${op.state.id ?? "draft"} · ${op.state.error}`
     draw()
     scheduleList()
@@ -2131,7 +2176,10 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   function showMicPermission() {
     speaker?.stop()
     const dialog = openSheet("Dictation on this device")
-    dialog.body.append(node("p", "", "Audio stays on this device. Allowing the microphone does not start a recording."))
+    dialog.body.append(
+      node("p", "", "Dictation is experimental. It never starts work. Check the words before you send them."),
+      // dictation.ts asks for local recognition and cannot see whether the browser keeps to it.
+      node("p", "", "Studio uses only your browser’s on-device speech recognition and relies on it to keep audio here. Allowing the microphone does not start a recording."))
     explainVoice(dialog.body)
     const allow = button("Allow microphone", async () => {
       if (permissionPending) return
@@ -2631,7 +2679,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (restored) announce("Draft restored from this browser.")
     review.update(known, repo, {
       online: connected && !missing, busy: Boolean(op), dirty: !fresh && dirty(state), followup: turn,
-      showTurns: view.followup,
+      showTurns: view.followup, trays: trays.get(known?.id) ?? null,
       capture: Boolean(capture), stale: missing || !connected, memory: state.artifacts, prior: state.prior
     })
     syncMyView()
@@ -2646,6 +2694,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const workChanged = previous?.tasks !== view.tasks || layoutsChanged
     if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
     if (layoutsChanged) layouts = new Map(liveLayouts(view)?.map(row => [row.id, row]))
+    if (previous?.trays !== view.trays) trays = new Map(view.trays?.map(row => [row.id, row]))
     if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)

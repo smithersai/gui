@@ -49,7 +49,7 @@ export const MAX_CONCURRENCY = 32;
 export const CLOSE_LIMIT_MS = 10_000;
 
 /** Change this when the same journal position starts to produce different rows. */
-const PROJECTION_VERSION = 2;
+const PROJECTION_VERSION = 3;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SAFE_CODE = /^[A-Za-z0-9_]{1,64}$/;
 /** The run was withdrawn, replaced or never acknowledged, so its result cannot be used. */
@@ -79,6 +79,10 @@ export interface WorkspaceOptions {
   readonly person: PersonCredential;
   /** Asked only about a ready repository and a ready build or ui route from `rows`. */
   readonly resolve: CatalogOptions["resolve"];
+  /** Keeps what the person attaches to a message. Without it every attachment is refused. */
+  readonly trays?: CatalogOptions["trays"];
+  /** Why no branch of a proposal may be proposed or approved now. Give `openEnactment` the same one. */
+  readonly hold?: CatalogOptions["hold"];
   /** The public repo and route rows. */
   readonly rows: readonly Row[];
   /** Returns null unless the person may read the digest. */
@@ -225,6 +229,8 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     store,
     credentials: options.credentials,
     person,
+    trays: options.trays,
+    hold: options.hold,
     now: options.now,
     newId: options.newId,
     onFault: fault,
@@ -485,7 +491,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   const view = (): Projection => {
     const at = store.cursor();
     if (shown !== undefined && shown.seq === at.seq && shown.epoch === at.epoch) return shown.projection;
-    const { cursor, layouts, rows } = catalog.clients.tasks();
+    const { cursor, layouts, rows, trays } = catalog.clients.tasks();
     // The first configuration is part of the epoch and a later one is part of the cursor, so one
     // cursor never names two different views and a change reaches connected clients as a delta.
     const epoch = shown?.epoch === cursor.epoch
@@ -493,7 +499,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       : digest([PROJECTION_VERSION, cursor.epoch, initial]);
     const now = digest(config);
     const mark = now === initial ? String(cursor.seq) : `${cursor.seq}-${now.slice(0, 32)}`;
-    const projection: Projection = { epoch, cursor: mark, rows: [...config, ...rows, ...layouts] };
+    const projection: Projection = { epoch, cursor: mark, rows: [...config, ...rows, ...layouts, ...trays] };
     shown = { ...cursor, projection };
     return projection;
   };

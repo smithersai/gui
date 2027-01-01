@@ -266,7 +266,7 @@ fn marker_warning_stays_in_the_branch_bar_with_or_without_evidence(cx: &mut Test
         );
         assert!(cx.debug_bounds("branch-coverage").is_some());
         assert!(tree.contains("Merge marker check only"));
-        assert_eq!(tree.matches("No project tests run").count(), 1);
+        assert_eq!(tree.matches("Host ran no tests").count(), 1);
     }
 }
 

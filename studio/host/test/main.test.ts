@@ -4,6 +4,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { dirname, isAbsolute, join } from "node:path"
+import { SETTINGS } from "../acceptance/surfaces-memory.ts"
 import { canonicalHash, executionId, readBundle } from "../surfaces/runner.ts"
 import { fingerprint, git, makeProject, Peer } from "./support/scripted.ts"
 
@@ -27,9 +28,11 @@ interface Result {
 }
 function begin(home: string, ...words: string[]): { readonly child: ChildProcess; readonly result: Promise<Result>; readonly out: () => string } {
   // HOME is a folder of the fixture, so no command can find this computer's own accounts. Bun writes its cache
-  // there before the program runs, so it cannot be the Studio folder.
+  // there before the program runs, so it cannot be the Studio folder. Only the runner of Surface flows gets
+  // settings of Bun from the app.
+  const settings = words[0] === "surfaces" ? SETTINGS : {}
   const child = spawn(BUN, ["--no-install", MAIN, ...words, "--home", home], {
-    env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
+    env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp", ...settings }
   })
   let out = ""
   let err = ""
@@ -366,6 +369,21 @@ test("surfaces speaks JSON lines to the app and runs a shipped flow only after a
   expect(existsSync(join(home, "app/surfaces/engine/state/engine.db"))).toBe(true)
 })
 
+test("surfaces starts wherever its option stands, answers a call that is too long by its id and ends with its input", async () => {
+  const { home } = place()
+  const execution = "ab".repeat(32)
+  const long = `{"t":"call","execution":"${execution}","input":"${"x".repeat(1024 * 1024)}"}`
+  const { status, stderr, stdout } = spawnSync(BUN, ["--no-install", MAIN, "--home", home, "surfaces"], {
+    encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp", ...SETTINGS },
+    input: `not json\n${long}\n{"t":"call","execution":"${"cd".repeat(32)}"}\n`
+  })
+  expect([status, stderr]).toEqual([0, ""])
+  expect(stdout.trimEnd().split("\n").map((line) => JSON.parse(line))).toEqual([
+    { t: "ready" }, { t: "refused", execution, code: "invalid_call", detail: "The call is larger than 1 MiB." },
+    { t: "refused", execution: "cd".repeat(32), code: "invalid_call", detail: "The call is malformed." }
+  ])
+})
+
 test.if(APP !== undefined)("the app starts the host that it carries", async () => {
   const { home, project } = place()
   await studio(home, "init", "--repo", project)
@@ -378,7 +396,10 @@ test.if(APP !== undefined)("the app starts the host that it carries", async () =
 
 test("a wrong command explains itself and starts nothing", async () => {
   const { home } = place()
-  for (const words of [[], ["fly"], ["serve", "now"], ["mcp"], ["stop", "--repo", "/tmp"], ["serve", "--force"]]) {
+  for (const words of [
+    [], ["fly"], ["serve", "now"], ["mcp"], ["stop", "--repo", "/tmp"], ["serve", "--force"],
+    ["surfaces", "now"], ["surfaces", "--repo", "/tmp"], ["surfaces", "--force"]
+  ]) {
     const found = await studio(home, ...words)
     expect([found.code, found.out, found.err.startsWith("Usage: ")]).toEqual([2, "", true])
   }

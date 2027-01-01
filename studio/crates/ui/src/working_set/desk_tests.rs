@@ -489,6 +489,12 @@ fn a_tray_holding_a_source_reference_is_refused() {
             .unwrap_err()
             .contains("source reference")
     );
+    // Beside the words it is a quotation. The host never looks for references in it.
+    let manifest = desk.manifest(&None).unwrap().expect("the Tray has a file");
+    assert_eq!(
+        manifest.entries[0].text(),
+        "See [Source a.rs:1 · repo@abc]\n"
+    );
 }
 
 #[test]
@@ -1133,6 +1139,139 @@ fn a_write_the_disk_refused_is_tried_a_bounded_number_of_times_then_waits_for_re
     assert_eq!(saving.check(&done), None);
     assert_eq!(saving.status(&done), None, "saved, so nothing is said");
     assert!(!saving.due(false, &done));
+}
+
+#[test]
+fn a_change_and_a_try_due_at_the_same_time_are_one_save_that_carries_both() {
+    let full = "This disk is full, so the Working Set is not saved.";
+    let mut saving = Saving::default();
+    assert!(saving.due(true, &storage(0, 0, None)));
+    saving.answered(&Ok(()), 1);
+    let lost = storage(1, 0, Some(full));
+    assert!(saving.check(&lost).is_some());
+
+    // The person edits just as the try comes due. Neither hides the other.
+    saving.retried();
+    assert!(saving.due(true, &lost));
+    saving.answered(&Ok(()), 2);
+    assert!(
+        !saving.due(false, &lost),
+        "the try went with the change, so nothing is handed over twice"
+    );
+    let done = storage(2, 2, None);
+    assert_eq!(saving.check(&done), None);
+    assert_eq!(saving.status(&done), None);
+    assert!(!saving.due(false, &done));
+
+    // Refused at once, that one save leaves both waiting, and Retry hands them over.
+    saving.retried();
+    assert!(saving.due(true, &done));
+    saving.answered(&Err("The Working Set is closed.".into()), 2);
+    assert_eq!(saving.check(&done), None);
+    assert!(
+        matches!(saving.status(&done), Some(SaveStatus::Failed(_))),
+        "the change is still unsaved"
+    );
+    saving.retry();
+    assert!(saving.due(false, &done));
+}
+
+#[test]
+fn a_save_that_lands_starts_the_tries_over_even_when_a_newer_one_is_lost() {
+    let full = "This disk is full, so the Working Set is not saved.";
+    let mut saving = Saving::default();
+    assert!(saving.due(true, &storage(0, 0, None)));
+    saving.answered(&Ok(()), 1);
+    for sequence in 1..=3 {
+        assert!(saving.check(&storage(sequence, 0, Some(full))).is_some());
+        saving.retried();
+        assert!(saving.due(false, &storage(sequence, 0, Some(full))));
+        saving.answered(&Ok(()), sequence + 1);
+    }
+    let long = saving.check(&storage(4, 0, Some(full)));
+    assert_eq!(
+        long,
+        Some(Duration::from_millis(SAVE_RETRY_MS * 8)),
+        "the fourth wait is long"
+    );
+    let begun = saving.round();
+    assert_eq!(saving.check(&storage(4, 0, Some(full))), long);
+    assert_eq!(
+        saving.round(),
+        begun,
+        "the same failure keeps its one waiting try"
+    );
+
+    // The fourth save lands. A change after it is lost before the page looks.
+    assert!(saving.due(true, &storage(4, 4, None)));
+    saving.answered(&Ok(()), 5);
+    assert_eq!(
+        saving.check(&storage(5, 4, Some(full))),
+        Some(Duration::from_millis(SAVE_RETRY_MS)),
+        "the new failure is tried soon"
+    );
+    assert_ne!(
+        saving.round(),
+        begun,
+        "so the page drops the long wait of the old one"
+    );
+}
+
+#[test]
+fn storage_that_becomes_writable_takes_the_waiting_change_and_never_clears_it() {
+    let closed = Storage {
+        read_only: true,
+        ..storage(0, 0, Some("Saving is off for now."))
+    };
+    let mut saving = Saving::default();
+    assert!(!saving.due(true, &closed));
+    assert!(matches!(saving.status(&closed), Some(SaveStatus::Off(_))));
+
+    // A look before the save clears nothing, and the save then hands the change over.
+    let open = storage(0, 0, None);
+    assert_eq!(saving.check(&open), None);
+    assert!(saving.due(false, &open), "the change was waiting");
+    saving.answered(&Ok(()), 1);
+    assert_eq!(saving.status(&open), None, "on its way");
+
+    // A newer change that the port refuses stays unsaved when the older write lands.
+    assert!(saving.due(true, &open));
+    saving.answered(&Err("The Working Set is closed.".into()), 1);
+    let landed = storage(1, 1, None);
+    assert_eq!(saving.check(&landed), None);
+    assert!(
+        matches!(saving.status(&landed), Some(SaveStatus::Failed(_))),
+        "an older write never counts for a newer change"
+    );
+}
+
+#[test]
+fn the_views_a_person_keeps_are_durable_and_only_known_ones_count() {
+    let mut desk = Desk::default();
+    assert!(
+        VIEWS.iter().all(|view| !desk.keeps_view(view)),
+        "only Lists and Tray are there at first"
+    );
+    desk.keep_view("recipes", true);
+    desk.keep_view("layout", true);
+    assert!(desk.take_dirty());
+    desk.keep_view("recipes", true);
+    desk.keep_view("lists", true);
+    desk.keep_view("compare", false);
+    assert!(!desk.take_dirty(), "none of these changes anything");
+    let mut value = desk.to_value();
+    let back = Desk::restore(&value);
+    let kept = |desk: &Desk| -> Vec<&'static str> {
+        VIEWS
+            .into_iter()
+            .filter(|view| desk.keeps_view(view))
+            .collect()
+    };
+    assert_eq!(kept(&back), ["recipes", "layout"]);
+    value["views"] = json!(["layout", "unknown", 7]);
+    assert_eq!(kept(&Desk::restore(&value)), ["layout"]);
+    value["views"] = json!("layout");
+    assert!(kept(&Desk::restore(&value)).is_empty());
 }
 
 #[test]

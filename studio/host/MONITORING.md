@@ -57,6 +57,16 @@ An alternate that took over looks like this. Each entry is one line in the file.
 | Several requests | Each one before the last was `not_sent`. No request follows one that may have been sent |
 | An `alternate` without a `builder` line | The requested route had no client, so `reason` is `route_unavailable` |
 
+After a crash the host settles a cut-off launch only when a complete process listing shows that nothing of it is left. Each look that settles nothing writes one `inspect.waiting` line. It names no run, because one look covers all of them. The launch stays unknown, and the host looks again two seconds later, for about 150 looks. A restart begins anew.
+
+| `code` in `inspect.waiting` | Meaning |
+|---|---|
+| `process_left` | A process of the earlier host still runs in this workspace |
+| `process_list_timed_out` | The listing gave no answer within a minute and was ended |
+| `process_list_failed` | The listing could not start or ended with an error |
+
+`ms` in `inspect.waiting` and in `launch.reconciled` is the time that the process listing took. A large value means that the computer was busy, and the task was on hold for at least that long.
+
 A Codex failure ends its launch as `worker_failed`. The request holds the client's own code, such as `account_unavailable`. If that failure comes after admission and before sending, the launch still ends as `unknown` while the request says `not_sent`.
 
 ## Limits

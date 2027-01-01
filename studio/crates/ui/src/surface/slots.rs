@@ -7,6 +7,7 @@
 //! and a command id names one command, so a click or a chord always runs what the person sees.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use super::ir::{Bundle, Step, Studio};
 use super::layout::Part;
@@ -218,10 +219,15 @@ impl Chord {
     }
 
     pub fn reserved(&self) -> bool {
-        RESERVED
-            .iter()
-            .filter_map(|r| Chord::parse(r).ok())
-            .any(|reserved| self.collides(&reserved))
+        // Every frame asks this for every command, so the list is parsed once.
+        static PRESSES: LazyLock<BTreeSet<Chord>> = LazyLock::new(|| {
+            RESERVED
+                .iter()
+                .filter_map(|r| Chord::parse(r).ok())
+                .map(|chord| chord.press())
+                .collect()
+        });
+        PRESSES.contains(&self.press())
     }
 
     /// Whether two chords are one press on some platform. Ctrl stands for the secondary modifier
@@ -242,11 +248,17 @@ impl Chord {
     /// The Working Set verb that `studio.coding` runs on this chord. Another Surface may bind the
     /// chord to exactly that verb, and to nothing else, so Studio's keys mean one thing everywhere.
     pub fn studio_verb(&self) -> Option<Verb> {
-        Verb::ALL.into_iter().find(|verb| {
-            verb.default_key()
-                .and_then(|key| Chord::parse(key).ok())
-                .is_some_and(|key| key.collides(self))
-        })
+        static PRESSES: LazyLock<Vec<(Chord, Verb)>> = LazyLock::new(|| {
+            Verb::ALL
+                .into_iter()
+                .filter_map(|verb| Some((Chord::parse(verb.default_key()?).ok()?.press(), verb)))
+                .collect()
+        });
+        let press = self.press();
+        PRESSES
+            .iter()
+            .find(|(key, _)| *key == press)
+            .map(|(_, verb)| *verb)
     }
 
     /// `platform` is ⌘ or the Windows key. Off a Mac, Ctrl is the secondary modifier.
@@ -350,6 +362,20 @@ impl<'a> Active<'a> {
     }
 }
 
+/// The replacements that can draw. A view that did not load leaves the built-in part in place.
+fn replacements(bundle: &Bundle) -> impl Iterator<Item = &Replacement> {
+    bundle
+        .manifest
+        .replacements
+        .iter()
+        .filter(|r| matches!(bundle.views.get(&r.view), Some(Ok(_))))
+}
+
+/// The same answer as [`Active::replacement`], without resolving slots, commands and chords.
+pub fn replacement(bundle: &Bundle, part: Part) -> Option<&Replacement> {
+    replacements(bundle).find(|r| r.part == part)
+}
+
 fn live(mounted: &Option<String>, views: &BTreeSet<String>) -> bool {
     mounted
         .as_deref()
@@ -436,11 +462,7 @@ pub fn active<'a>(bundle: &'a Bundle, views: &BTreeSet<String>) -> Active<'a> {
         }
     }
     out.commands = commands;
-    out.replacements = manifest
-        .replacements
-        .iter()
-        .filter(|r| matches!(bundle.views.get(&r.view), Some(Ok(_))))
-        .collect();
+    out.replacements = replacements(bundle).collect();
     // Settings lists each sentence once, in the order it was found.
     let mut said = BTreeSet::new();
     out.conflicts.retain(|c| said.insert(c.clone()));

@@ -41,13 +41,13 @@ The rest is the same as for `task.revise`, in one transaction.
 The seed decides what the model reads as the current files. This holds for `task.followup`, `task.revise` and a message that waited.
 
 - The host writes the sealed Git tree of the seed into a new private folder and checks that the files match it. It never reads the checkout of an earlier attempt.
-- The model edits those files and sends only what is new. The host carries over every other part of the last change byte for byte, including files that an earlier turn created.
+- The model edits those files and sends only what is new. The host carries over every other part of the last change byte for byte, including files that an earlier turn created or deleted.
 - Checks, reviews and the person still get the whole difference from the starting commit, and so does the branch.
 - The model can edit an earlier change again or put the original text of a file back. A file without a difference leaves the change.
 - When the answer adds nothing, or takes everything back, the attempt ends with `no_change`. The last sealed change stays the seed of the next message.
 - When the sealed tree is missing or damaged, the attempt ends with `workspace_damaged` before any model is asked. The host never continues from the starting commit instead.
 
-A model cannot delete a file. To undo a turn that created one, it can only empty that file.
+The model can also delete a file that an earlier turn created, or an approved source file of the starting commit. A created file then leaves the change, and a starting file shows as deleted until a later turn brings it back. [File edits](FILE-EDITS.md) holds the rules and limits.
 
 ### Repeats
 
@@ -65,7 +65,7 @@ A refusal changes nothing.
 |---|---|
 | `invalid_payload` | The message is empty, the joined text exceeds 16,384 bytes of UTF-8, or the source references would change |
 | `stale_subject` | The task has another revision |
-| `plan_mismatch` | The route is not the one of the task, or its base or route is no longer offered |
+| `plan_mismatch` | The route is not the one of the task, or the repository or route is not ready. For a frame also when the repository has moved on from the base of the task. A person [can continue it then](BASE.md) |
 | `outcome_unknown` | A run ended in an unknown way |
 | `busy` | The branch is being created |
 | `over_limit` | Too many withdrawn runs have not ended |
@@ -79,6 +79,8 @@ A refusal changes nothing.
 ## Source
 
 A [reference](../host/CONTEXT.md) decides which files the model receives, so a follow-up never brings one. That includes a repeated reference and a damaged one. A follow-up is also refused when the request itself holds a damaged reference. Use `task.revise` to choose other source.
+
+A person can send [attached context](TRAY.md) beside the words of a follow-up or of a message that waits. It has limits of its own, and a reference inside it is only quoted text.
 
 ## A message that waits
 
@@ -143,7 +145,7 @@ The rest is the same as for a follow-up. The text is joined in the same way, the
 
 ### When it is held
 
-In every other case `held` becomes `true` and the message stays. That covers a stop, a failed or interrupted attempt, an unknown outcome, a check that failed, was limited or gave no result, and a changed plan. Nothing sets `held` back, not even a late report that everything ended well. A person removes the message and then sends what they want now.
+In every other case `held` becomes `true` and the message stays. That covers a stop, a failed or interrupted attempt, an unknown outcome, a check that failed, was limited or gave no result, and a changed plan. A commit of the person counts as a changed plan here, because the message would [run on the earlier commit](BASE.md) without anybody being asked. Nothing sets `held` back, not even a late report that everything ended well. A person removes the message and then sends what they want now.
 
 Two cases hold a message although the work itself is complete.
 
@@ -164,7 +166,7 @@ A refusal changes nothing. The first cause in this order is named.
 | `busy` | The branch is being created |
 | `proof_failed` | A check or review of this change has already failed |
 | `proof_missing` | A check of this change was already limited, or ended without a result |
-| `plan_mismatch` | The route is not the one of the task, or the plan changed since the task started |
+| `plan_mismatch` | The route is not the one of the task, the plan changed since the task started, or the repository has moved on from its base |
 | `invalid_payload` | The same causes as for `task.followup`. The message is judged with the request that it will join |
 
 A client must not turn `nothing_running` into a follow-up by itself, because the person has not seen the finished change.

@@ -119,10 +119,10 @@ export interface Job {
   readonly end: (ending: Ending) => void
 }
 
-/** Opens a host on `base` without starting it. Opening the same folder again is a restart. */
-export async function openDesk(base: string, offer: Offer = usual(), concurrency = 16) {
+/** Opens a host on `base` without starting it. Opening the same folder again is a restart. `name` names its journal. */
+export async function openDesk(base: string, offer: Offer = usual(), concurrency = 16, name = "orchard") {
   const directory = join(base, "state")
-  const store = StateStore.open({ directory, outside: [], workspace: "orchard", owner: OWNER })
+  const store = StateStore.open({ directory, outside: [], workspace: name, owner: OWNER })
   const jobs = new Map<string, Job>()
   const launched: Launch[] = []
   const faults: string[] = []

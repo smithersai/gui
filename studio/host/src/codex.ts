@@ -6,6 +6,9 @@
  * service trace. Anything missing, ambiguous or different stops the attempt. Nothing here
  * chooses another model, retries a prompt, changes the login or reads a credential.
  *
+ * Before anyone attests, `createCodexLoginCheck` runs the same checks up to the live catalog. It returns
+ * an object that can only inspect, so it cannot send a prompt and it approves nothing for the host.
+ *
  * Remaining limits
  * 1. The client reports only that a ChatGPT login exists. Which person, payer and usage limit
  *    stand behind it comes from the operator's attestation.
@@ -26,7 +29,7 @@ import { lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { ServiceAnswer, TextWorker, WorkerRoute } from "./worker.ts";
+import type { LoginCheck, ServiceAnswer, TextWorker, WorkerRoute } from "./worker.ts";
 
 /** The only client release whose output format has been observed. */
 export const CODEX_VERSION = "0.169.1";
@@ -122,6 +125,11 @@ export interface CodexWorkerConfig {
   readonly limits?: Partial<CodexLimits>;
 }
 
+/** What the client proves by itself. It names no account or payer, so it needs no attestation. */
+export type CodexLoginOptions =
+  & Pick<CodexWorkerConfig, "executable" | "profile" | "limits">
+  & Pick<WorkerRoute, "model" | "effort">;
+
 const MIB = 1024 * 1024;
 
 export const CODEX_DEFAULT_LIMITS: CodexLimits = {
@@ -177,11 +185,17 @@ const TRACE_FIELD = /(?:^|\s)model=("(?:[^"\\]|\\.)*")(?=\s|$)|"(?:[^"\\]|\\.)*"
 const TOOL_USE =
   /^(?:exec|apply patch|file update.*|tool \S+\(.*|(?:mcp|web search|patch|collab|hook): .*)$/;
 
-interface Settings {
-  readonly route: WorkerRoute;
+/** All that the checks before admission read. */
+interface Target {
+  readonly route: Pick<WorkerRoute, "family" | "model" | "effort">;
   readonly executable: string;
   readonly profile: string;
   readonly limits: CodexLimits;
+}
+
+/** Only `readConfig` makes one, and only with every attestation. */
+interface Settings extends Target {
+  readonly route: WorkerRoute;
 }
 
 interface Slug {
@@ -295,10 +309,8 @@ function decodeText(bytes: Buffer, refusal: CodexFailureCode): string {
   }
 }
 
-function readConfig(config: CodexWorkerConfig): Settings {
-  const { executable, profile, attestation } = config;
-  const { id, provider, family, account, payer, destination, model, effort } = config.route;
-  const limits: CodexLimits = { ...CODEX_DEFAULT_LIMITS, ...config.limits };
+function isTarget({ route, executable, profile, limits }: Target): boolean {
+  const { family, model, effort } = route;
   const limitsHold = Object.entries(limits).every(
     ([name, value]) =>
       Object.hasOwn(LIMIT_CEILINGS, name) &&
@@ -306,11 +318,32 @@ function readConfig(config: CodexWorkerConfig): Settings {
       value >= 1 &&
       value <= LIMIT_CEILINGS[name as keyof CodexLimits],
   );
-  const routeHolds =
-    [id, provider, family, account, payer, destination, model, effort].every(isLabel) &&
-    provider === CODEX_PROVIDER &&
+  const pinHolds =
+    [family, model, effort].every(isLabel) &&
     parseSlug(model)?.family === family &&
     EFFORT.test(effort);
+  return limitsHold && pinHolds && isPlainPath(executable) && isPlainPath(profile);
+}
+
+function readTarget({ executable, profile, model, effort, limits }: CodexLoginOptions): Target {
+  const family = parseSlug(model)?.family ?? "";
+  const target: Target = {
+    route: Object.freeze({ family, model, effort }),
+    executable,
+    profile,
+    limits: { ...CODEX_DEFAULT_LIMITS, ...limits },
+  };
+  if (!isTarget(target)) throw new CodexFailure("config_invalid");
+  return target;
+}
+
+function readConfig(config: CodexWorkerConfig): Settings {
+  const { executable, profile, attestation } = config;
+  const { id, provider, family, account, payer, destination, model, effort } = config.route;
+  const limits: CodexLimits = { ...CODEX_DEFAULT_LIMITS, ...config.limits };
+  const route = Object.freeze({ id, provider, family, account, payer, destination, model, effort });
+  const settings: Settings = { route, executable, profile, limits };
+  const routeHolds = Object.values(route).every(isLabel) && provider === CODEX_PROVIDER;
   const attested =
     attestation.account === account &&
     attestation.payer === payer &&
@@ -319,10 +352,8 @@ function readConfig(config: CodexWorkerConfig): Settings {
     attestation.profileLocked === true &&
     attestation.noLocalExtensions === true &&
     attestation.noAutoUpdate === true;
-  if (!limitsHold || !routeHolds || !attested || !isPlainPath(executable) || !isPlainPath(profile))
-    throw new CodexFailure("config_invalid");
-  const route = Object.freeze({ id, provider, family, account, payer, destination, model, effort });
-  return { route, executable, profile, limits };
+  if (!isTarget(settings) || !routeHolds || !attested) throw new CodexFailure("config_invalid");
+  return settings;
 }
 
 function confirmPrompt(prompt: string, limit: number): void {
@@ -350,7 +381,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /** Checks the binary and the profile, and returns an identity for the exact binary seen. */
-async function confirmInstallation({ executable, profile }: Settings): Promise<string> {
+async function confirmInstallation({ executable, profile }: Target): Promise<string> {
   const uid = process.getuid?.();
   // A client that is gone is only unavailable. One that others can change is a danger, so nothing stands in for it.
   const binary = await lstat(executable).catch((error: unknown) => {
@@ -571,7 +602,7 @@ function isCurrent(fetchedAt: number, startedAt: number): boolean {
 }
 
 /** Requires the approved model to be the one newest member of its family, with its effort. */
-function confirmNewest(models: readonly Model[], route: WorkerRoute): void {
+function confirmNewest(models: readonly Model[], route: Target["route"]): void {
   const relatives = models.filter(({ slug }) =>
     slug.toLowerCase().split("-").includes(route.family),
   );
@@ -668,29 +699,25 @@ function confirmRun(route: WorkerRoute, run: AnswerRun): ServiceAnswer {
   return { model, effort, text: run.text };
 }
 
-/** Creates the worker for one approved route. It touches nothing until the first check. */
-export function createCodexWorker(config: CodexWorkerConfig): TextWorker {
-  let settings: Settings;
-  try {
-    settings = readConfig(config);
-  } catch {
-    throw new CodexFailure("config_invalid");
-  }
-  const { route, executable, profile, limits } = settings;
-
-  const run = (space: Workspace, command: Command, signal: AbortSignal) =>
-    launch({ ...command, executable, profile, cwd: space.cwd }, signal);
+/**
+ * Builds the checks that come before admission. Their commands are fixed words and get no input, so
+ * nothing that they start can carry a prompt.
+ */
+function createPreflight(target: Target): (signal: AbortSignal) => Promise<Evidence> {
+  const { route, executable, profile, limits } = target;
 
   const ask = (args: readonly string[], signal: AbortSignal) =>
     withWorkspace((space) =>
-      run(
-        space,
+      launch(
         {
           args,
           input: "",
           log: QUIET_LOG,
           outputBytes: METADATA_BYTES,
           timeoutMs: limits.metadataMs,
+          executable,
+          profile,
+          cwd: space.cwd,
         },
         signal,
       ),
@@ -728,15 +755,54 @@ export function createCodexWorker(config: CodexWorkerConfig): TextWorker {
     }
   };
 
-  const check = async (signal: AbortSignal): Promise<Evidence> => {
+  return async (signal) => {
     confirmActive(signal);
     const startedAt = Date.now();
-    const client = await confirmInstallation(settings);
+    const client = await confirmInstallation(target);
     await confirmVersion(signal);
     await confirmAccount(signal);
     const fetchedAt = await confirmCatalog(startedAt, signal);
     return { client, fetchedAt };
   };
+}
+
+const inspectionOf =
+  (check: (signal: AbortSignal) => Promise<Evidence>): LoginCheck["inspect"] =>
+  async (signal) => {
+    try {
+      await check(signal);
+    } catch (error) {
+      throw toFailure(error, false);
+    }
+  };
+
+/**
+ * Checks a login before anybody confirms anything. It runs exactly what `inspect` of the worker runs,
+ * with the same exact client version and the same limits on the program and the profile.
+ */
+export function createCodexLoginCheck(options: CodexLoginOptions): LoginCheck {
+  let target: Target;
+  try {
+    target = readTarget(options);
+  } catch {
+    throw new CodexFailure("config_invalid");
+  }
+  return Object.freeze<LoginCheck>({ inspect: inspectionOf(createPreflight(target)) });
+}
+
+/** Creates the worker for one approved route. It touches nothing until the first check. */
+export function createCodexWorker(config: CodexWorkerConfig): TextWorker {
+  let settings: Settings;
+  try {
+    settings = readConfig(config);
+  } catch {
+    throw new CodexFailure("config_invalid");
+  }
+  const { route, executable, profile, limits } = settings;
+  const check = createPreflight(settings);
+
+  const run = (space: Workspace, command: Command, signal: AbortSignal) =>
+    launch({ ...command, executable, profile, cwd: space.cwd }, signal);
 
   /** Admission can take a while, so the evidence must still hold when it ends. */
   const confirmUnchanged = async (evidence: Evidence, signal: AbortSignal): Promise<void> => {
@@ -777,14 +843,7 @@ export function createCodexWorker(config: CodexWorkerConfig): TextWorker {
 
   return {
     route,
-
-    async inspect(signal) {
-      try {
-        await check(signal);
-      } catch (error) {
-        throw toFailure(error, false);
-      }
-    },
+    inspect: inspectionOf(check),
 
     async answer(prompt, signal, admitted) {
       let evidence: Evidence;

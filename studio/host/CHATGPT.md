@@ -1,6 +1,8 @@
 # Use Studio from ChatGPT voice
 
-Talk to [ChatGPT voice](https://learn.chatgpt.com/docs/features/voice) in the ChatGPT desktop app and let it start, correct, continue and stop coding tasks in Studio. ChatGPT reaches Studio through a [local MCP server](https://learn.chatgpt.com/docs/extend/mcp) that you register once. It works only while you have opened access.
+**Experimental.** We have not verified a complete spoken session with a live microphone. Studio works without voice, so type a request when it matters. To try voice, use a project without secrets, go through [the check with your voice](#with-your-voice) first and compare every spoken result with the task in Studio.
+
+With [ChatGPT voice](https://learn.chatgpt.com/docs/features/voice) in the ChatGPT desktop app, you can ask to start, correct, continue and stop coding tasks in Studio. ChatGPT reaches Studio through a [local MCP server](https://learn.chatgpt.com/docs/extend/mcp) that you register once. It works only while you have opened access.
 
 | ChatGPT desktop owns | Studio owns |
 |---|---|
@@ -44,8 +46,8 @@ bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app re
 |---|---|
 | `voice-status` | Shows whether access is open |
 | `voice-inspect` | Shows the same and [whether a status check reached Studio](#see-whether-a-status-check-reached-studio) |
-| `voice-open REPO MODEL BASE` | Opens access for 60 minutes. `REPO` and `MODEL` are ids from `settings.json`. `BASE` is the full current commit |
-| `voice-focus REPO MODEL BASE TASK REVISION` | Opens access for 60 minutes to [one task](#limit-access-to-one-task) and nothing else |
+| `voice-open REPO MODEL BASE` | Opens access for 60 minutes or [a shorter time](#choose-how-long-access-lasts). `REPO` and `MODEL` are ids from `settings.json`. `BASE` is the full current commit |
+| `voice-focus REPO MODEL BASE TASK REVISION` | Opens access for the same time to [one task](#limit-access-to-one-task) and nothing else |
 | `voice-close` | Ends access and drops every connection. Without open access it changes nothing |
 | `voice-mcp` | Connects ChatGPT over standard input and output. ChatGPT starts this one |
 
@@ -68,6 +70,29 @@ If the host is not running, `voice-mcp` ends with the next step on standard erro
 
 A problem prints one line to standard error and nothing to standard output. The exit code is then 1, or 2 for a wrong command.
 
+### Choose how long access lasts
+
+In the app, each button grants the time that it names. **15 min** is recommended. **30 min** and **1 hour** are beside it. The host keeps the time, so access ends even if Studio is closed by then. Nothing extends open access. For more time, disconnect and allow it again, then start a new chat.
+
+In a terminal, add the minutes to `BASE`, from `+1m` to `+60m`. Without them, access lasts 60 minutes.
+
+```sh
+bun --no-install src/main.ts voice-open my-app opus "$(git -C /path/to/my-app rev-parse HEAD)+15m"
+```
+
+A host from before this choice refuses the shorter time and opens nothing. Studio then shows **Access unknown** and does not ask for an hour instead. Run `bun --no-install src/main.ts stop`, open Studio again and choose the time once more. You can also choose **1 hour**, which every host knows.
+
+### End access when you are done
+
+**Closing the chat, ending Voice or quitting either app does not end access.** Studio sees when a client connects or leaves, but a client can leave in the middle of a conversation. So Studio never guesses that you are done.
+
+- While access is active, the button beside your request shows the time that is left, such as **ChatGPT Voice · 12 min left**. Choose **Disconnect** next to it. The sheet has the same button.
+- Studio shows **Access off** once the host has confirmed it. Every client is dropped at once, and no chat can reach Studio until you allow access again.
+- If the host does not confirm it, the sheet shows **Access unknown** and **Disconnect** stays. Choose it again. Without open access it changes nothing.
+- When the time is over, the button shows **Access expired**.
+- After you quit and reopen Studio, open **ChatGPT Voice** once. Until then the button does not know whether access from before is still open. The same holds for access that you opened in a terminal.
+- Running and queued work continues. Stop or discard it in the task.
+
 ### If status works but a task does not start
 
 Check the local ChatGPT conversation for a request to approve the action. A client can read status while its approval rules prevent it from starting a worker. Review the project and request before approving. If the answer got lost, ask for the current status and check the task in Studio before trying again.
@@ -83,7 +108,7 @@ Check the local ChatGPT conversation for a request to approve the action. A clie
 
 ### Limit access to one task
 
-Open the task in Studio and choose **ChatGPT Voice**. If access is already active, disconnect it first. Check the title and task ID, then choose **Allow this task for 1 hour**. Selecting a different task in Studio leaves access where you granted it.
+Open the task in Studio and choose **ChatGPT Voice**. If access is already active, disconnect it first. Check the title and task ID, then choose **Allow this task for 15 min** or [a longer time](#choose-how-long-access-lasts) beside it. Selecting a different task in Studio leaves access where you granted it.
 
 Then choose **Open ChatGPT**. On a Mac it opens a new local chat with this draft.
 
@@ -127,6 +152,7 @@ bun --no-install src/main.ts voice-focus my-app opus "$(git -C /path/to/my-app r
 - After a lost reply, ChatGPT repeats the same call with the same key, and Studio acts on it only once. Keys end with access. After you open it again, let ChatGPT read the status before it repeats a request.
 - A check proves less when the change edits its definition or the check did not get every changed file. Studio counts it as `definitionsChanged` and not as `passed`. ChatGPT is told [which of the two applies](VOICE-ATTACHMENT.md#when-a-pass-proves-less), or both, and to send you to the changed tests, check definitions and check log. It hears this before you approve a branch and also afterwards, because an approval proves nothing more.
 - The built-in check only looks for merge markers. When it is the only check and it passed, ChatGPT is told to say exactly that, and that Studio did not run your project tests. The numbers in `checks` alone never prove that tests ran. To run your own, [add a project check](CHECKS.md).
+- ChatGPT cannot start **Test proposal** in the Mac app, and its answers never include that result. It also cannot see tests that you ran in your own checkout. [What each test covers](../README.md#what-each-test-covers)
 - A failed check and a check without a result are two different things, and so are checks and reviews. ChatGPT is told which of them it is, also when several apply. It cannot see why something failed, so it is told not to name a test or cause. Read the log in Studio for that. No result, for example after an interruption, is neither a pass nor a failure.
 - After `voice-open`, it sees every task on that repository, commit and model, including those you started, and it can follow up or stop them. After `voice-focus`, it sees only the one task.
 - After `voice-open`, a list of tasks leaves out those whose branch Studio has created. ChatGPT can still read such a task by its name. After `voice-focus`, `task__status` with `{}` always shows the one task.
@@ -274,8 +300,8 @@ While access is [limited to one task](#limit-access-to-one-task), ChatGPT can su
 
 Access ends at the first of these, and every connection is dropped.
 
-- 60 minutes have passed.
-- You close it.
+- The time that you chose has passed, 60 minutes at most.
+- You choose **Disconnect** or run `voice-close`. The end of a conversation [does not count](#end-access-when-you-are-done).
 - The host stops or crashes. Access is never written to disk, so a new host always starts without it.
 - The current commit of the repository changes, or Studio cannot read the repository.
 - The model becomes unavailable. A configured alternate does not take its place here. Open access for the alternate instead.
@@ -285,10 +311,52 @@ Access that ended stays closed, even if the old commit, model or task comes back
 
 `voice-mcp` exits when access ends, so ChatGPT has to start the server again after you open new access. Start a new chat for that. When we closed and reopened access with the ChatGPT app's own client, chats from before failed 4 of 4 times. New chats worked 4 of 4 times without a restart of the app.
 
+## Check it yourself
+
+Studio's own tests use a stand-in for ChatGPT. They never open the ChatGPT app, use a microphone or send audio, so they cannot show that a spoken request arrives. Only you can check that, with your own account and your own voice.
+
+### Without a microphone
+
+This optional check sends one status request through the registered server, the way ChatGPT does. It starts no task, opens no app and uses no audio. Open access first, then run it from `studio/host`. Add `--home PATH` at the end if you use another private folder.
+
+```sh
+{
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"self-check","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task__status","arguments":{}}}'
+  sleep 5
+} | bun --no-install src/main.ts voice-mcp
+```
+
+It prints two lines. The second one holds your tasks, or an empty list. `voice-inspect` then shows `"statusChecked":true`. This proves the path from the server to Studio. It proves nothing about ChatGPT, its registration or your microphone.
+
+**Disconnect and allow access again before the live check.** Otherwise this request already counts as the status check.
+
+### With your voice
+
+Use a project without secrets. What you say and what the tools answer goes to OpenAI.
+
+| Do this | Expect this | If not |
+|---|---|---|
+| 1. Run `codex mcp list` | `smithers-studio` is there | [Register Studio](#register-studio-once) |
+| 2. In Studio, open **ChatGPT Voice** and allow 15 minutes | **Access active** and about 15 min left | Choose **Refresh**. If it stays unknown, disconnect |
+| 3. Choose **Open ChatGPT** and start Voice in the new chat | macOS may ask about the microphone for ChatGPT, not for Studio | Look under System Settings › Privacy & Security › Microphone. If there is no Voice, your app or plan may not offer it |
+| 4. Say “Use Smithers Studio to check task status. Change nothing.” | You hear the project that you allowed | Look in the chat for a request to approve the tool. Then try a new chat |
+| 5. Return to Studio | **Studio handled a status check after you allowed access** | Choose **Refresh**. If it says **No status check**, the spoken request did not reach Studio |
+| 6. End Voice and close the chat | Studio still shows active access and the time left | |
+| 7. Choose **Disconnect** | **Access off** | Choose it again until Studio confirms it |
+| 8. Ask for the status in the same chat once more | ChatGPT cannot reach Studio | Run `voice-status`. If `active` is `true`, run `voice-close` |
+
+A complete spoken session means that all eight steps went as expected, with your own voice. Voice stays experimental until we have verified one.
+
+Steps 4 and 5 count only together. Studio cannot tell who asked, and ChatGPT can answer without Studio. Write down the date, the versions of macOS, ChatGPT and Studio, and the steps that failed. One pass says nothing about a later version of ChatGPT.
+
 ## Limits
 
+- Studio cannot see whether a conversation is open, whether the microphone works or whether you heard an answer.
 - Only ChatGPT desktop tasks that support local MCP servers can use this. OpenAI decides which ones do, and other ChatGPT apps cannot reach your computer this way.
-- The microphone inside Studio is separate. It writes into your draft and is not ChatGPT voice.
+- The microphone inside Studio is separate. It writes into your draft and is not ChatGPT voice. That dictation is [experimental too](../mac/README.md#not-verified).
 - Every program that runs as you can run `voice-open` and `voice-focus`, just as it can read your other private files. Do not give an agent an unrestricted shell on this account if it must not be able to do that.
 
 ## In the host log

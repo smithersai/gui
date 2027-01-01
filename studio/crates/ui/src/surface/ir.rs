@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use serde_json::error::Category;
 use serde_json::{Map, Value};
 
 use super::expr;
@@ -453,9 +455,11 @@ pub fn valid_surface_id(id: &str) -> bool {
     valid_id(id, 2) && !id.starts_with("studio")
 }
 
-/// Text that a person reads: no controls, no line or direction marks, never only spaces.
+/// Text that a person reads: no controls, no line or direction marks, never only spaces. A byte
+/// order mark draws nothing, so text of nothing else is as empty as spaces, here as in the runner.
 pub fn plain_text(text: &str, max: usize) -> bool {
-    !text.trim().is_empty() && text.len() <= max && !text.chars().any(hidden)
+    let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+    !text.chars().all(blank) && text.len() <= max && !text.chars().any(hidden)
 }
 
 /// Controls and the marks that reorder text or break a line. A person reads commands, paths and
@@ -463,6 +467,36 @@ pub fn plain_text(text: &str, max: usize) -> bool {
 pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// What draws nothing or looks like an ordinary space: soft hyphens, fillers, joiners, selectors,
+/// tags, a byte order mark and every space but U+0020. Only the arguments of a command refuse
+/// these, because a person approves exactly those words. A title may need them, for example for an
+/// emoji, and nothing runs by its title.
+pub fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}'
+            | '\u{ad}'
+            | '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{1680}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{2000}'..='\u{200d}'
+            | '\u{202f}'
+            | '\u{205f}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3000}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 struct Cx<'a> {
@@ -2426,7 +2460,7 @@ fn flow(cx: &mut Cx<'_>, id: &str, value: &Value) -> Option<Flow> {
                 match command {
                     Some(words) if valid_command(&words) => FlowKind::Terminal { command: words },
                     _ => {
-                        cx.say(&format!("{at}/command"), "command is a literal list of 1 to 16 words. The program is a plain name.");
+                        cx.say(&format!("{at}/command"), "command is a literal list of 1 to 16 words. The program is a plain name, and no argument holds a character that cannot be seen.");
                         continue;
                     }
                 }
@@ -2464,15 +2498,19 @@ fn flow(cx: &mut Cx<'_>, id: &str, value: &Value) -> Option<Flow> {
             Some(Value::Array(ops)) if ops.len() <= 64 => {
                 for (i, op) in ops.iter().enumerate() {
                     let kind = op.get("op").and_then(Value::as_str);
+                    let names = |key: &str| op.get(key).is_some_and(Value::is_string);
                     if !matches!(
                         kind,
                         Some("add" | "remove" | "replace" | "move" | "copy" | "test")
-                    ) || !op.get("path").is_some_and(Value::is_string)
+                    ) || !names("path")
                     {
                         cx.say(
                             &format!("/{key}/{i}"),
                             "A patch operation needs op and path.",
                         );
+                    } else if matches!(kind, Some("move" | "copy")) && !names("from") {
+                        // The runner refuses such a flow whole, so it is a problem here first.
+                        cx.say(&format!("/{key}/{i}"), "move and copy need from.");
                     }
                 }
             }
@@ -2502,7 +2540,8 @@ pub fn command_line(words: &[String]) -> String {
         .join(" ")
 }
 
-/// A program name and literal arguments. Nothing is interpreted by a shell.
+/// A program name and literal arguments. Nothing is interpreted by a shell. Every character of an
+/// argument can be seen, so two commands that look the same to a person are the same.
 pub fn valid_command(words: &[String]) -> bool {
     let Some((program, args)) = words.split_first() else {
         return false;
@@ -2517,21 +2556,84 @@ pub fn valid_command(words: &[String]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
         && args
             .iter()
-            .all(|a| a.len() <= 256 && !a.chars().any(hidden))
+            .all(|a| a.len() <= 256 && !a.chars().any(|c| hidden(c) || unseen(c)))
+}
+
+/// A JSON value of a bundle. `Value` alone keeps the last of two members with one name and drops
+/// the first without a word, so a file could show a reviewer one command and declare another. Here
+/// such a file is an error, as it is in the runner.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictReader).map(Self)
+    }
+}
+
+struct StrictReader;
+
+impl<'de> Visitor<'de> for StrictReader {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(Strict(item)) = items.next_element()? {
+            list.push(item);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut map = Map::new();
+        while let Some(name) = members.next_key::<String>()? {
+            let Strict(value) = members.next_value()?;
+            if map.insert(name, value).is_some() {
+                return Err(A::Error::custom("two members have one name"));
+            }
+        }
+        Ok(Value::Object(map))
+    }
 }
 
 fn json(cx: &mut Cx<'_>, bytes: &[u8]) -> Option<Value> {
-    match serde_json::from_slice::<Value>(bytes) {
-        Ok(value) => Some(value),
+    match serde_json::from_slice::<Strict>(bytes) {
+        Ok(Strict(value)) => Some(value),
         Err(error) => {
-            cx.say(
-                "",
-                format!(
-                    "This file is not JSON (line {}, column {}).",
-                    error.line(),
-                    error.column()
-                ),
-            );
+            // The reader takes every kind of value, so a name that comes twice is its only error.
+            let problem = match error.classify() {
+                Category::Data => "An object in this file names one member twice",
+                _ => "This file is not JSON",
+            };
+            let (line, column) = (error.line(), error.column());
+            cx.say("", format!("{problem} (line {line}, column {column})."));
             None
         }
     }

@@ -1,0 +1,307 @@
+/**
+ * Every command of main.ts but `surfaces`, which surfaces.ts runs. main.ts lists them all with their exit codes
+ * and loads this file only for these.
+ */
+import { spawnSync } from "node:child_process"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
+import { homedir } from "node:os"
+import { basename, join, relative, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
+import { type Arguments, HOME } from "./arguments.ts"
+import { loadBrowser } from "./assets.ts"
+import { ProposalTestError, serveProposalTest } from "./proposal-test.ts"
+import { LOOPBACK } from "./server.ts"
+import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
+import { askVoice, bridgeVoice, registration } from "./voice-client.ts"
+import { VoiceError } from "./voice-session.ts"
+
+const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
+/** Studio installs no command of its own, so a next step repeats the way that the person started this one. */
+const quoted = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
+const ENTRY = resolve(process.argv[1] ?? "")
+const near = relative(process.cwd(), ENTRY)
+/**
+ * ChatGPT starts `voice-mcp` in `/`, and a person then pastes the next step in any folder. So from there both
+ * paths are absolute, and Bun is kept out of that folder as in `registration`.
+ */
+const PROGRAM = (process.cwd() === "/"
+  ? [process.execPath, "--cwd=/", "--no-env-file", "--no-install", ENTRY]
+  : [process.argv0, near.startsWith("..") ? ENTRY : near]).map(quoted).join(" ")
+const IN_APP = ENTRY.endsWith(".app/Contents/Resources/studio/host/src/main.js")
+const next = (home: string, command: string): string =>
+  `${PROGRAM} ${command}${home === HOME ? "" : ` --home ${quoted(home)}`}`
+const USAGE = `Usage: ${PROGRAM} <command> [--home PATH]
+  init --repo PATH   write a settings file for one repository, then review it
+  check              explain the settings and test every account
+  serve              run the host until it is stopped
+  pair               print the browser address and its pairing code
+  mcp AGENT          connect an agent from settings over standard input and output
+  status             show whether the host runs
+  stop               end the host and keep all work
+
+ChatGPT voice, explained in CHATGPT.md
+  voice-status       print whether access is open, and the command that registers Studio once
+  voice-inspect      print the same, and whether a task status was read through this access
+  voice-open REPO MODEL BASE
+                     let ChatGPT start, follow up and stop tasks there for up to 60 minutes
+  voice-focus REPO MODEL BASE TASK REVISION
+                     let ChatGPT follow up and stop only this task for up to 60 minutes
+  voice-close        end that access and drop its connections
+  voice-mcp          connect ChatGPT over standard input and output while access is open`
+/** How many words a command takes, including its own name. Every other one stands alone. */
+const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4, "voice-focus": 6 }
+const GPUI_PAGE = "/gpui/index.html"
+const GPUI_SERVED = "HTTP/1.1 200 "
+/** How long `pair` waits for the host to say whether it serves that page. */
+const GPUI_MS = 1_000
+
+/** Carries a message for the person who typed the command. */
+class Stop extends Error {}
+const say = (line: string): void => void process.stdout.write(`${line}\n`)
+
+interface Session {
+  readonly pid: number
+  readonly url: string
+  readonly socket: string
+}
+
+/**
+ * The running host, or null. Only an answer on its private socket counts. The process id alone proves
+ * nothing, because after a crash the system may give it to a program that `stop` must never end.
+ */
+async function readSession(home: string): Promise<Session | null> {
+  let found: Session
+  try {
+    found = JSON.parse(readFileSync(join(home, "run", SESSION_FILE), "utf8")) as Session
+  } catch {
+    return null
+  }
+  const socket = connect(found.socket)
+  const answers = await new Promise<boolean>((done) => {
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+  socket.destroy()
+  return answers ? found : null
+}
+
+async function requireSession(home: string): Promise<Session> {
+  const session = await readSession(home)
+  if (session !== null) return session
+  // The app starts the host of the usual folder by itself. Any other folder needs the command.
+  throw new Stop(`Studio is not running. ${IN_APP && home === HOME
+    ? "Open Smithers Studio, or choose Reconnect if it is already open."
+    : `Start it with: ${next(home, "serve")}`}`)
+}
+
+const settingsFile = (home: string): string => join(home, "settings.json")
+
+async function serve(home: string): Promise<void> {
+  const studio = await openStudio({ home, settings: readSettings(settingsFile(home)), assets: await loadBrowser(STUDIO) })
+  const done = Promise.withResolvers<void>()
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(name, () => done.resolve())
+  // One line for the app that started this process. It holds no token.
+  say(JSON.stringify({ ready: true, url: studio.url, socket: studio.socket }))
+  await done.promise
+  await studio.close()
+}
+
+/**
+ * Whether the host at this address serves the optional GPUI page. The question goes over a plain socket to this
+ * computer alone, so it uses no proxy and follows no redirect. Any doubt counts as no.
+ */
+async function servesGpui(url: string): Promise<boolean> {
+  const port = Number(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(url)?.[1])
+  if (!(port <= 65_535)) return false
+  const socket = connect({ host: LOOPBACK, port })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const served = await new Promise<boolean>((done) => {
+    timer = setTimeout(() => done(false), GPUI_MS)
+    let answer = ""
+    socket.on("connect", () => socket.write(`HEAD ${GPUI_PAGE} HTTP/1.1\r\nHost: ${LOOPBACK}:${port}\r\nConnection: close\r\n\r\n`))
+    socket.on("data", (chunk: Buffer) => {
+      answer += chunk.toString("latin1")
+      if (answer.length >= GPUI_SERVED.length) done(answer.startsWith(GPUI_SERVED))
+    })
+    socket.on("error", () => done(false))
+    socket.on("close", () => done(false))
+  })
+  clearTimeout(timer)
+  socket.destroy()
+  return served
+}
+
+async function pair(home: string): Promise<void> {
+  const { url } = await requireSession(home)
+  const { web } = JSON.parse(readFileSync(join(home, "run", "identity.json"), "utf8")) as { web: string }
+  say(`Open ${url}`)
+  say(`Pairing code: ${web}`)
+  say("Give this code to nobody. Whoever has it can approve work as you.")
+  // Alone on its line, so a terminal makes it a link. The person enters the code on the page.
+  if (await servesGpui(url)) say(`${url}${GPUI_PAGE}`)
+}
+
+async function mcp(home: string, agent: string): Promise<void> {
+  if (!/^[a-z0-9-]{1,40}$/.test(agent)) throw new Stop("Name an agent from settings.json.")
+  await requireSession(home)
+  const path = join(home, "run", `agent-${agent}.sock`)
+  if (!existsSync(path)) throw new Stop("Settings do not list this agent.")
+  const socket = connect(path)
+  const done = Promise.withResolvers<void>()
+  socket.once("error", () => done.reject(new Stop("The Studio host ended this connection.")))
+  socket.once("close", () => done.resolve())
+  process.stdin.pipe(socket)
+  socket.pipe(process.stdout)
+  await done.promise
+}
+
+/** The folder as the host names it. Links are resolved, so `--home /tmp/x` finds the same sockets. */
+async function voiceHome(home: string): Promise<string> {
+  await requireSession(home)
+  return realpathSync(home)
+}
+
+/** Prints one line for the native app. Only the person runs its `connect`, once, and nothing here ever does. */
+async function voice(home: string, ...words: readonly string[]): Promise<void> {
+  const folder = await voiceHome(home)
+  const { active, base, expiresAt, focus, model, repository, statusChecked } = await askVoice(folder, ...words)
+  const register = registration(process.execPath, ENTRY, folder)
+  // Without a focus the line has no such key at all. The same holds for `statusChecked` outside `voice-inspect`.
+  say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register, focus, statusChecked }))
+}
+
+/** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
+function find(name: string): string | null {
+  for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
+    const path = resolve(folder, name)
+    if (folder !== "" && existsSync(path)) return path
+  }
+  return null
+}
+
+const gitConfig = (repo: string, key: string): string =>
+  spawnSync(GIT, ["-C", repo, "config", "--get", key], { encoding: "utf8" }).stdout.trim()
+
+/** Writes what this computer can tell and leaves every permission open for the person to give. */
+function init(home: string, repo: string | undefined): void {
+  if (repo === undefined) throw new Stop("Name the repository with --repo PATH.")
+  const file = settingsFile(home)
+  if (existsSync(file)) throw new Stop(`Settings already exist at ${file}. Edit that file.`)
+  const path = realpathSync(resolve(repo))
+  if (!existsSync(join(path, ".git")) || !lstatSync(join(path, ".git")).isDirectory()) {
+    throw new Stop("That folder is not the main checkout of a Git repository.")
+  }
+  const folders = ["src/", "lib/", "app/", "test/", "tests/", "docs/"].filter((name) => existsSync(join(path, name)))
+  const claude = find("claude")
+  const [name, email] = [gitConfig(path, "user.name"), gitConfig(path, "user.email")]
+  const id = basename(path).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "repository"
+  const settings = {
+    version: 1,
+    author: { name: name || "Your name", email: email || "you@example.com" },
+    repositories: [{ id, name: basename(path), path, folders: folders.length > 0 ? folders : ["./"] }],
+    models: [{
+      id: "opus", name: "Claude Opus", role: "build", family: "opus", model: "claude-opus-5-6", effort: "xhigh",
+      account: "Personal Max", client: { kind: "claude-max", program: claude ?? "/path/to/claude", login: "you@example.com" },
+      confirmed: []
+    }],
+    checks: ["merge-markers"], reviewer: null, agents: []
+  }
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" })
+  say(`Wrote ${file}`)
+  say("Review it before you start.")
+  const steps = [
+    `${settings.repositories[0]?.folders.join(" ")} in ${id} may be sent to the model and changed in private copies.`,
+    name === "" || email === "" ? "Set author to your name and address, because the commits carry them." : "",
+    claude === null ? "Set client.program to the path of Claude Code. It was not found." : "",
+    "Set client.login to the address that is signed in to Claude Code.",
+    `Add these words to "confirmed" once each one is true. ${CONFIRMATIONS["claude-max"].join(", ")}`
+  ].filter((step) => step !== "")
+  for (const [index, step] of steps.entries()) say(`${index + 1}. ${step}`)
+  say(`Then run: ${next(home, "check")}`)
+}
+
+async function check(home: string): Promise<void> {
+  const settings = readSettings(settingsFile(home))
+  for (const { files, create, folders, name, path } of settings.repositories) {
+    say(`${name} at ${path}`)
+    say(`  models may read and change: ${[...folders, ...files, ...create].join(" ")}`)
+  }
+  const scratch = join(home, "check")
+  let ready = 0
+  for (const model of settings.models) {
+    const { name, role, route, unconfirmed } = model
+    say(`${name} (${role}) ${route.model} at ${route.effort} on ${route.account}, paid by ${route.payer}`)
+    if (unconfirmed.length > 0) {
+      say(`  not ready: confirm ${unconfirmed.join(", ")} in settings.json`)
+      continue
+    }
+    mkdirSync(scratch, { recursive: true, mode: 0o700 })
+    try {
+      await connectClient(model, realpathSync(scratch)).inspect(new AbortController().signal)
+      ready += 1
+      say("  ready: the account, model and effort were confirmed. No prompt was sent.")
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unexpected"
+      say(`  not ready: ${code}`)
+    }
+  }
+  if (ready === 0) throw new Stop("No model is ready yet, so tasks cannot start. Everything else works.")
+}
+
+async function status(home: string): Promise<void> {
+  const { pid, url } = await requireSession(home)
+  say(`Studio runs at ${url} (process ${pid})`)
+  const log = join(home, "logs", "host.jsonl")
+  if (existsSync(log)) for (const line of readFileSync(log, "utf8").trimEnd().split("\n").slice(-8)) say(line)
+}
+
+async function stop(home: string): Promise<void> {
+  const { pid } = await requireSession(home)
+  process.kill(pid, "SIGTERM")
+  for (let waited = 0; waited < 15_000; waited += 50) {
+    if ((await readSession(home)) === null) return say("Studio stopped. Unfinished work is kept and shown at the next start.")
+    await Bun.sleep(50)
+  }
+  throw new Stop("Studio is still ending its work. Check again shortly.")
+}
+
+/** Runs one command. Null stands for words that could not be read. Returns the exit code. */
+export async function main(asked: Arguments | null): Promise<number> {
+  const [command, name] = asked?.words ?? []
+  if (asked === null || asked.words.length !== (WORDS[command ?? ""] ?? 1) || (asked.repo !== undefined && command !== "init")) {
+    process.stderr.write(`${USAGE}\n`)
+    return 2
+  }
+  const { home, repo, words } = asked
+  try {
+    switch (command) {
+      case "init": init(home, repo); break
+      case "check": await check(home); break
+      case "serve": await serve(home); break
+      case "test-proposal": await serveProposalTest(home); break
+      case "pair": await pair(home); break
+      case "mcp": await mcp(home, name ?? ""); break
+      case "status": await status(home); break
+      case "stop": await stop(home); break
+      case "voice-status": await voice(home, "status"); break
+      case "voice-inspect": await voice(home, "inspect"); break
+      case "voice-open": await voice(home, "open", ...words.slice(1)); break
+      case "voice-focus": await voice(home, "focus", ...words.slice(1)); break
+      case "voice-close": await voice(home, "close"); break
+      case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
+      default:
+        process.stderr.write(`${USAGE}\n`)
+        return 2
+    }
+    return 0
+  } catch (error) {
+    const known = error instanceof Stop || error instanceof SettingsError || error instanceof AppError ||
+      error instanceof VoiceError || error instanceof ProposalTestError
+    process.stderr.write(`${known ? error.message : "Studio stopped because of an unexpected problem."}\n`)
+    if (!known && process.env.STUDIO_DEBUG === "1") console.error(error)
+    return error instanceof VoiceError && error.code === "not_inspectable" ? 2 : 1
+  }
+}

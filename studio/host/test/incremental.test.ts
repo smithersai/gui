@@ -287,7 +287,16 @@ test("a sealed change that is lost or damaged in the repository ends the turn be
   }
 })
 
-test("a later turn stays in its scope and still answers to a stop and to the starting commit", async () => {
+test("work that came too late for its commit starts there once the person sends it again", async () => {
+  const f = await fixture()
+  git(f.project, "commit", "--quiet", "--allow-empty", "--message", "mine")
+  expect(await f.run(null, [LIMIT])).toMatchObject({ outcome: "ended", code: "head_moved" })
+  expect([f.prompts.length, f.checkouts(), f.seals()]).toEqual([0, [], 0])
+  const again = candidateOf(await f.run(null, [LIMIT]))
+  expect(f.changed(again)).toBe("M\tsrc/App.tsx")
+})
+
+test("a later turn stays in its scope, still answers to a stop and keeps its starting commit", async () => {
   const f = await fixture()
   const first = candidateOf(await f.run(null, [LIMIT, ADD_TESTS]))
   for (const part of [ADD_TESTS, { path: "docs/a.md", kind: "create", content: "x\n" }] satisfies Part[]) {
@@ -296,10 +305,19 @@ test("a later turn stays in its scope and still answers to a stop and to the sta
   const stopping = new AbortController()
   expect(await f.run(first, [ADD_MORE], () => stopping.abort(), stopping.signal)).toMatchObject({ outcome: "ended", code: "cancelled" })
 
-  // The answer was good, and the person committed something of their own while the model worked.
-  const commit = (): string => git(f.project, "commit", "--quiet", "--allow-empty", "--message", "mine")
-  expect(await f.run(first, [ADD_MORE], commit)).toMatchObject({ outcome: "ended", code: "head_moved" })
-  const asked = f.prompts.length
-  expect(await f.run(first, [ADD_MORE])).toMatchObject({ outcome: "ended", code: "head_moved" })
-  expect([f.prompts.length, f.seals(), f.scratch()]).toEqual([asked, 1, []])
+  // The person commits another text of the same file while the model works. Neither this turn nor the next one
+  // takes anything from there, and both say where they start.
+  const commit = (): void => {
+    writeFileSync(join(f.project, "src/App.tsx"), "export const mine = true\n")
+    git(f.project, "commit", "--quiet", "--all", "--message", "mine")
+  }
+  const second = candidateOf(await f.run(first, [ADD_MORE], commit))
+  const third = candidateOf(await f.run(second, [UNLIMIT]))
+  expect(git(f.project, "rev-parse", "HEAD")).not.toBe(f.base)
+  expect([second, third].map(f.changed)).toEqual(["A\tsrc/App.test.tsx\nM\tsrc/App.tsx", "A\tsrc/App.test.tsx"])
+  expect(f.blob(second.tree, "src/App.tsx")).toBe(f.idOf(LIMITED))
+  expect(f.prompts.at(-1)).toContain(current(f.prompts.at(-1) ?? "", "src/App.tsx", LIMITED))
+  const told = `Your repository has moved to another commit. This change still starts from commit ${f.base.slice(0, 12)}. Done.`
+  expect(f.notes.slice(-2)).toEqual([told, told])
+  expect([f.seals(), f.scratch()]).toEqual([3, []])
 })

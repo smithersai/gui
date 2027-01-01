@@ -1,0 +1,137 @@
+# Builds Smithers Studio for the Mac, signs it with the Developer ID, has Apple notarize it and returns the ZIP
+# encrypted to one person. It publishes nothing. studio/mac/RELEASE.md explains how to start it and read the result.
+#
+# Everything in a run is public, including its inputs, its log and its artifact. The artifact can be opened only
+# with the private key that belongs to `recipient_cert`. Never enter a private key here.
+name: Studio notarize
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: Full SHA of the newest commit on main. The run is skipped if main has another one.
+        required: true
+        type: string
+      recipient_cert:
+        description: Public X.509 certificate with an RSA key, as DER in base64. Never the private key.
+        required: true
+        type: string
+      macos:
+        description: Oldest macOS. auto picks 26 if this machine has a suitable SQLite, and otherwise 27.
+        required: true
+        default: auto
+        type: choice
+        options: ["auto", "26", "27"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-notarize
+  cancel-in-progress: false
+
+jobs:
+  notarize:
+    # A run that fails this test never enters the environment, so no key reaches its machine.
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.expected_commit
+    runs-on: xcode-27
+    environment: macos-release
+    timeout-minutes: 240
+    env:
+      # Only programs of macOS and Xcode. Each call of release.sh gets exactly this PATH.
+      SYSTEM_PATH: /usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      # Only yes or no reaches this step, so a missing secret shows before the long build.
+      - name: Check that the keys are configured
+        env:
+          CONFIGURED: ${{ secrets.APPLE_TEAM_ID != '' && secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' && secrets.MACOS_DEVELOPER_ID_P12_PASSWORD != '' && secrets.APP_STORE_CONNECT_API_KEY_P8 != '' && secrets.APP_STORE_CONNECT_KEY_ID != '' && secrets.APP_STORE_CONNECT_ISSUER_ID != '' }}
+        run: |
+          if [[ "$CONFIGURED" != true ]]; then
+            echo "The macos-release environment lacks at least one of the six secrets." >&2
+            exit 1
+          fi
+
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the machine and the return certificate
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          RECIPIENT_CERT: ${{ inputs.recipient_cert }}
+        run: |
+          PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh machine
+          PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh recipient
+
+      # Without the cache, because another workflow could have written to it.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.1
+          no-cache: true
+
+      - name: Install Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+
+      - name: Prepare the build account
+        run: |
+          bun="$(command -v bun)"
+          rust="$(rustup run 1.100.0 rustc --print sysroot)"
+          PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh account "$bun" "$rust"
+
+      # Dependencies and their build scripts run here, under an account that can reach no key.
+      - name: Build without keys
+        timeout-minutes: 90
+        env:
+          OLDEST_MACOS: ${{ inputs.macos }}
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh build "$OLDEST_MACOS"
+
+      - name: Sign
+        timeout-minutes: 15
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh sign
+
+      - name: Notarize and staple
+        timeout-minutes: 75
+        env:
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh notarize
+
+      - name: Pack and verify
+        timeout-minutes: 10
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh pack
+
+      # The app holds downloaded code too, so it starts under the build account as well.
+      - name: Start the packaged host
+        timeout-minutes: 15
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh check
+
+      - name: Encrypt for the recipient
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh encrypt
+
+      - name: Return the encrypted ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: studio-notarized-encrypted
+          path: ${{ runner.temp }}/studio-release/return/Smithers-Studio-${{ github.sha }}.zip.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Remove keys and builds
+        if: always()
+        run: |
+          if [[ -f studio/mac/release.sh ]]; then
+            PATH="$SYSTEM_PATH" /bin/bash studio/mac/release.sh clean
+          fi

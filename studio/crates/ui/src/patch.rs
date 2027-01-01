@@ -266,6 +266,11 @@ impl Diff {
         self.starts.len()
     }
 
+    /// The whole file as it came, without the visual wraps.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Search the original file so a match may cross a visual wrap. Return one stop
     /// per matching row, including a match that starts at its first byte.
     pub fn matching_rows(&self, query: &str) -> Vec<usize> {

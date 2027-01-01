@@ -253,15 +253,355 @@ fn the_switcher_and_reset_are_always_reachable(cx: &mut TestAppContext) {
     assert!(shown.contains("Layout · Studio"), "{shown}");
     page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
     let shown = tree(cx);
-    for example in [
+    for name in [
+        "Add a layout",
+        "Bug intake",
+        "Examples and authoring",
+        "Reset to Studio layout",
+    ] {
+        assert!(shown.contains(name), "{name} is missing");
+    }
+    for name in [
         "Release board",
         "Tic-tac-toe",
         "Focus gauge",
+        "see the drafts",
+        "Hash ",
+    ] {
+        assert!(
+            !shown.contains(name),
+            "{name} waits under Examples and authoring"
+        );
+    }
+
+    page.update(cx, |p, cx| {
+        p.surfaces.chooser.more = true;
+        cx.notify();
+    });
+    let shown = tree(cx);
+    for name in [
         "Bug intake",
+        "Release board",
+        "Focus gauge",
+        "Tic-tac-toe",
+        "see the drafts",
+        "Hash ",
         "Reset to Studio layout",
     ] {
-        assert!(shown.contains(example), "{example} is missing");
+        assert!(shown.contains(name), "{name} is missing");
     }
+    #[cfg(debug_assertions)]
+    {
+        let first = cx.debug_bounds("shipped-intake-form").expect("Bug intake");
+        let second = cx
+            .debug_bounds("shipped-release-board")
+            .expect("Release board");
+        assert!(first.bottom() <= second.top(), "Bug intake comes first");
+    }
+
+    // The sheet opens simple every time.
+    page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+    let shown = tree(cx);
+    assert!(!shown.contains("Tic-tac-toe") && !shown.contains("Release board"));
+}
+
+/// Layout, the Working Set's arrangement, My view and Apps each have one plain sentence. Apps
+/// leave no sign without the capability.
+#[gpui::test]
+fn the_sheet_tells_a_layout_from_other_arrangements(cx: &mut TestAppContext) {
+    let (page, _, cx) = mount(cx, Catalog::default());
+    page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+    let shown = tree(cx);
+    for words in [
+        "A layout arranges this window",
+        "Working Set › Layout moves controls",
+        "My view, inside an open task",
+    ] {
+        assert!(shown.contains(words), "{words} is missing {shown}");
+    }
+    assert!(!shown.contains("Apps, inside"), "{shown}");
+}
+
+/// An installed layout has one plain action. Wider defaults and Remove are one step away, and a
+/// layout that is installed as it ships is not offered a second time.
+#[gpui::test]
+fn wider_defaults_and_remove_wait_behind_more_choices(cx: &mut TestAppContext) {
+    let catalog = Catalog {
+        listings: vec![installed("intake-form")],
+        ..Catalog::default()
+    };
+    let (page, port, cx) = mount(cx, catalog);
+    page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+    let shown = tree(cx);
+    assert!(
+        shown.contains("Use for new work") && shown.contains("More choices"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Default everywhere") && !shown.contains("Remove"),
+        "{shown}"
+    );
+    // Bug intake is the only layout offered there, so an installed one leaves no empty heading.
+    assert!(!shown.contains("Add a layout"), "{shown}");
+    #[cfg(debug_assertions)]
+    {
+        assert!(
+            cx.debug_bounds("shipped-intake-form").is_none()
+                && cx.debug_bounds("shipped-release-board").is_none(),
+            "an installed layout is not offered again, and no sample takes its place"
+        );
+        page.update(cx, |p, cx| {
+            p.surfaces.chooser.more = true;
+            cx.notify();
+        });
+        tree(cx);
+        assert!(
+            cx.debug_bounds("shipped-intake-form").is_none()
+                && cx.debug_bounds("shipped-release-board").is_some(),
+            "only what is not installed is offered"
+        );
+    }
+    page.update(cx, |p, cx| {
+        p.surfaces.chooser.more = false;
+        p.surfaces.chooser.options = Some("intake-form".into());
+        cx.notify();
+    });
+    let shown = tree(cx);
+    assert!(
+        shown.contains("Default everywhere")
+            && shown.contains("Remove")
+            && shown.contains("Version 1."),
+        "{shown}"
+    );
+    assert!(
+        port.borrow().requests.is_empty(),
+        "looking at the choices changes nothing"
+    );
+}
+
+/// The label of the control that has the keyboard, as a screen reader says it.
+#[cfg(debug_assertions)]
+fn keyboard_on(cx: &mut VisualTestContext) -> String {
+    let shown: serde_json::Value = serde_json::from_str(&tree(cx)).unwrap();
+    let label = shown["gpui_focus"]
+        .as_str()
+        .and_then(|id| shown["nodes"][id]["aria"]["label"].as_str());
+    label.unwrap_or_default().to_owned()
+}
+
+/// Tab until the control with this label has the keyboard.
+#[cfg(debug_assertions)]
+fn tab_until(cx: &mut VisualTestContext, label: &str) {
+    for _ in 0..40 {
+        if keyboard_on(cx) == label {
+            return;
+        }
+        press(cx, "tab");
+    }
+    panic!("Tab never reached {label}: {}", tree(cx));
+}
+
+/// Bug intake is the only layout that the sheet features. Release board waits with the samples,
+/// and its Preview and Install are reached, seen and used by keyboard in narrow and wide windows.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn release_board_waits_with_the_samples_and_opens_by_keyboard(cx: &mut TestAppContext) {
+    const MORE: &str = "Examples and authoring";
+    let featured: Vec<&str> = surface::EXAMPLES
+        .iter()
+        .filter(|example| example.shelf == surface::Shelf::Ready)
+        .map(|example| example.id)
+        .collect();
+    assert_eq!(featured, ["intake-form"]);
+
+    let (page, port, cx) = mount(cx, Catalog::default());
+    for (width, height) in [(390., 544.), (390., 900.), (1280., 544.), (1280., 900.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for action in ["Preview", "Install…"] {
+            let at = format!("for {action} at {width}×{height}");
+            page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+            let shown = tree(cx);
+            assert!(
+                shown.contains("Bug intake") && !shown.contains("Release board"),
+                "only Bug intake is featured {at}: {shown}"
+            );
+            let intake = inside(cx, "shipped-intake-form", width, &at);
+            let more = inside(cx, "layouts-more", width, &at);
+            assert!(intake.bottom() <= more.top(), "{at}");
+            assert!(cx.debug_bounds("shipped-release-board").is_none(), "{at}");
+
+            tab_until(cx, MORE);
+            let more = inside(cx, "layouts-more", width, &at);
+            assert!(
+                more.top() >= px(44.) && more.bottom() <= px(height),
+                "Tab scrolls the section into view {at}: {more:?}"
+            );
+            press(cx, "enter");
+            assert_eq!(keyboard_on(cx), MORE, "opening keeps the keyboard {at}");
+            let shown = tree(cx);
+            assert!(
+                shown.contains("It never tests a proposal, which has its own checkout."),
+                "the sample says what it does not test {at}: {shown}"
+            );
+
+            // Release board is the first sample, so its two buttons are the next two stops.
+            press(cx, "tab");
+            assert_eq!(keyboard_on(cx), "Preview", "{at}");
+            if action == "Install…" {
+                press(cx, "tab");
+                assert_eq!(keyboard_on(cx), action, "{at}");
+            }
+            let more = inside(cx, "layouts-more", width, &at);
+            let board = inside(cx, "shipped-release-board", width, &at);
+            assert!(more.bottom() <= board.top(), "{at}");
+            // The buttons are the last 32 points of the entry.
+            assert!(
+                board.bottom() - px(32.) >= px(44.) && board.bottom() <= px(height),
+                "the button with the keyboard is in view {at}: {board:?}"
+            );
+            press(cx, "enter");
+
+            if action == "Preview" {
+                tree(cx);
+                let snapshot = page.update(cx, |p, _| p.surface_snapshot());
+                assert_eq!(
+                    (snapshot.id.as_str(), snapshot.origin),
+                    ("release-board", Origin::Preview),
+                    "{at}"
+                );
+                assert!(port.borrow().requests.is_empty(), "{at}");
+                page.update(cx, |p, cx| {
+                    p.surfaces.preview = None;
+                    cx.notify();
+                });
+                continue;
+            }
+            let (source, hash) = page
+                .update(cx, |p, _| match &p.sheet {
+                    Some(crate::Sheet::SurfaceInstall(install)) => {
+                        Some((install.source.clone(), install.bundle.hash.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("the install review opens {at}"));
+            assert_eq!(source, surface::Source::Example("release-board".into()));
+            assert!(
+                tree(cx).contains("terminal.run"),
+                "the review names the grant {at}"
+            );
+            assert!(
+                port.borrow().requests.is_empty(),
+                "nothing is installed before the review ends {at}"
+            );
+            tab_until(cx, "Install");
+            press(cx, "enter");
+            let requests = std::mem::take(&mut port.borrow_mut().requests);
+            assert_eq!(
+                requests,
+                [Request::Install {
+                    source,
+                    hash,
+                    develop: false,
+                }],
+                "installing changes no default {at}"
+            );
+        }
+    }
+}
+
+/// A person who already installed Release board keeps it. It stays in use and stays their default
+/// with every choice, and opening the sheet installs, removes and changes nothing.
+#[gpui::test]
+fn an_installed_release_board_stays_the_default_with_every_choice(cx: &mut TestAppContext) {
+    let (page, port, cx) = mount(cx, board_everywhere());
+    tree(cx);
+    let snapshot = page.update(cx, |p, _| p.surface_snapshot());
+    assert_eq!(
+        (snapshot.id.as_str(), snapshot.origin, snapshot.reason),
+        ("release-board", Origin::Installed, surface::Reason::User)
+    );
+    page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+    let shown = tree(cx);
+    for words in [
+        "Release board · In use",
+        "Your default · Installed",
+        "Bug intake",
+    ] {
+        assert!(shown.contains(words), "{words} is missing {shown}");
+    }
+    #[cfg(debug_assertions)]
+    assert!(
+        cx.debug_bounds("shipped-release-board").is_none(),
+        "the closed section offers no second copy"
+    );
+    page.update(cx, |p, cx| {
+        p.surfaces.chooser.options = Some("release-board".into());
+        cx.notify();
+    });
+    let shown = tree(cx);
+    assert!(
+        shown.contains("Use for new work")
+            && shown.contains("Default everywhere")
+            && shown.contains("Remove"),
+        "{shown}"
+    );
+    let port = port.borrow();
+    assert!(
+        !port.requests.iter().any(|r| matches!(
+            r,
+            Request::Install { .. } | Request::Remove { .. } | Request::Default { .. }
+        )),
+        "{:?}",
+        port.requests
+    );
+    assert_eq!(port.catalog.defaults.user.as_deref(), Some("release-board"));
+}
+
+/// A watched folder is named and can be stopped without a repository and with everything closed.
+/// Drafts are counted, and nothing of them is named, until the person opens their place.
+#[gpui::test]
+fn a_watched_draft_and_waiting_drafts_are_never_out_of_sight(cx: &mut TestAppContext) {
+    let draft = |name: &str| surface::DraftCard {
+        repo: "orchard".into(),
+        name: name.into(),
+    };
+    let catalog = Catalog {
+        developing: Some(surface::Source::Draft {
+            repo: "orchard".into(),
+            name: "desk".into(),
+        }),
+        ..Catalog::default()
+    };
+    let (page, _, cx) = mount_with(cx, live(vec![built_in_pair("a")]), catalog);
+    page.update_in(cx, |p, w, cx| p.open_layouts(w, cx));
+    let shown = tree(cx);
+    assert!(
+        shown.contains("Studio watches .smithers/surfaces/desk")
+            && shown.contains("Stop developing"),
+        "{shown}"
+    );
+
+    page.update_in(cx, |p, w, cx| {
+        p.go(Some("a".into()), w, cx);
+        p.surfaces
+            .drafts
+            .insert("orchard".into(), vec![draft("triage"), draft("desk")]);
+        p.open_layouts(w, cx);
+    });
+    let shown = tree(cx);
+    assert!(
+        shown.contains("2 drafts in") && !shown.contains("surfaces/triage"),
+        "{shown}"
+    );
+    page.update(cx, |p, cx| {
+        p.surfaces.chooser.more = true;
+        cx.notify();
+    });
+    let shown = tree(cx);
+    assert!(
+        shown.contains("surfaces/triage") && shown.contains("surfaces/desk · Developing"),
+        "{shown}"
+    );
 }
 
 #[gpui::test]
@@ -2150,3 +2490,263 @@ fn a_list_of_embeds_refuses_a_replacement_studio_keeps_by_place() {
         assert!(custom(m, views).is_ok(), "{name} repeats");
     }
 }
+
+/// `bundle` for every place, in a window with task a open and task b beside it. Both belong to
+/// one repository.
+fn in_task_a(
+    cx: &mut TestAppContext,
+    bundle: surface::Bundle,
+) -> (
+    Entity<WorkingPage<Surfaced>>,
+    Rc<RefCell<Surfaced>>,
+    &mut VisualTestContext,
+) {
+    let id = bundle.id().to_owned();
+    let mut catalog = Catalog {
+        listings: vec![Listing {
+            bundle: Rc::new(bundle),
+            origin: Origin::Installed,
+        }],
+        ..Catalog::default()
+    };
+    catalog.defaults.set(Scope::User, Some(id));
+    let model = live(vec![built_in_pair("a"), built_in_pair("b")]);
+    let (page, port, cx) = mount_with(cx, model, catalog);
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    visit(&page, cx, "a");
+    (page, port, cx)
+}
+
+fn visit(page: &Entity<WorkingPage<Surfaced>>, cx: &mut VisualTestContext, task: &str) {
+    page.update_in(cx, |p, w, cx| p.go(Some(task.into()), w, cx));
+    tree(cx);
+}
+
+/// The small sample of `surface/limits.rs`.
+fn sample() -> surface::Bundle {
+    (*surface::limits::sample(4, 0).0).clone()
+}
+
+fn note_key() -> String {
+    surface::page::input_key("desk", surface::limits::NOTE, None)
+}
+
+/// Types into the note of the sample, which sends what is typed after 100 ms.
+fn type_note(page: &Entity<WorkingPage<Surfaced>>, cx: &mut VisualTestContext, text: &str) {
+    page.update_in(cx, |p, w, cx| {
+        let field = p.surfaces.field(&note_key()).expect("the note is a field");
+        w.focus(&field.focus_handle(cx), cx);
+    });
+    tree(cx);
+    cx.simulate_input(text);
+    cx.run_until_parked();
+}
+
+fn noted(page: &Entity<WorkingPage<Surfaced>>, cx: &mut VisualTestContext) -> String {
+    page.update(cx, |p, cx| {
+        let field = p.surfaces.field(&note_key()).expect("the note is a field");
+        field.read(cx).text().to_owned()
+    })
+}
+
+fn state_of(
+    page: &Entity<WorkingPage<Surfaced>>,
+    cx: &mut VisualTestContext,
+    instance: &str,
+) -> serde_json::Value {
+    page.update(cx, |p, _| p.surfaces.engine.view(instance).cloned())
+        .unwrap_or_default()
+}
+
+fn command(page: &Entity<WorkingPage<Surfaced>>, cx: &mut VisualTestContext, id: &str) {
+    page.update_in(cx, |p, w, cx| {
+        p.surface_dispatch(Trigger::Command { id: id.into() }, json!({ "n": 1 }), w, cx)
+    });
+    cx.run_until_parked();
+}
+
+fn settle(
+    page: &Entity<WorkingPage<Surfaced>>,
+    cx: &mut VisualTestContext,
+    call: &surface::runtime::Call,
+) {
+    let settled = Reply::Settled {
+        execution: call.execution.clone(),
+        ok: true,
+        patch: vec![],
+        reason: None,
+    };
+    page.update_in(cx, |p, w, cx| p.observe(Event::Surface(settled), w, cx));
+    tree(cx);
+}
+
+fn wait(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// Words typed in task a belong to task a, also when the person opens task b before the words
+/// were sent. They used to go to whichever task was open when the delay ended.
+#[gpui::test]
+fn typed_words_land_in_the_task_they_were_typed_in(cx: &mut TestAppContext) {
+    let mut bundle = sample();
+    bundle.manifest.instance = surface::ir::Instance::Task;
+    let (page, port, cx) = in_task_a(cx, bundle);
+    type_note(&page, cx, "for a");
+    assert_eq!(state_of(&page, cx, "sample@task:a")["note"], "");
+    visit(&page, cx, "b");
+    assert_eq!(state_of(&page, cx, "sample@task:a")["note"], "for a");
+    assert_eq!(noted(&page, cx), "", "task b has its own note");
+    wait(cx, 500);
+    assert_eq!(state_of(&page, cx, "sample@task:b")["note"], "");
+    assert!(
+        port.borrow().requests.iter().any(|r| matches!(
+            r,
+            Request::Save { instance, stored } if instance == "sample@task:a" && stored.value["note"] == "for a"
+        )),
+        "the words are saved for task a"
+    );
+    visit(&page, cx, "a");
+    assert_eq!(noted(&page, cx), "for a");
+}
+
+/// While a flow runs, only the newest words of a field wait, outside the queue of actions. An
+/// action sends them first, so it never runs before the words that were typed before it.
+#[gpui::test]
+fn typed_words_wait_for_a_flow_and_keep_their_place(cx: &mut TestAppContext) {
+    let (page, port, cx) = in_task_a(cx, sample());
+    let instance = surface::limits::INSTANCE;
+    let waiting = |cx: &mut VisualTestContext| {
+        page.update(cx, |p, _| {
+            p.surfaces.engine.waiting(surface::limits::INSTANCE)
+        })
+    };
+    command(&page, cx, "launch");
+    let call = calls(&port).pop().expect("the flow started");
+    for word in ["one", " two", " three"] {
+        type_note(&page, cx, word);
+        wait(cx, 150);
+    }
+    assert_eq!(waiting(cx), 0, "typing takes no room from actions");
+    assert_eq!(state_of(&page, cx, instance)["note"], "");
+    // The field keeps the words without the keyboard, although the state does not have them yet.
+    page.update_in(cx, |p, w, cx| {
+        let root = p.root.clone();
+        w.focus(&root, cx);
+    });
+    tree(cx);
+    assert_eq!(noted(&page, cx), "one two three");
+    settle(&page, cx, &call);
+    let state = state_of(&page, cx, instance);
+    assert_eq!(
+        (&state["note"], &state["typed"]),
+        (&json!("one two three"), &json!(1)),
+        "the newest words are one edit"
+    );
+
+    command(&page, cx, "launch");
+    let call = calls(&port).pop().unwrap();
+    type_note(&page, cx, " four");
+    command(&page, cx, "copy");
+    assert_eq!(waiting(cx), 2, "the words, then the copy of them");
+    page.update_in(cx, |p, w, cx| {
+        let root = p.root.clone();
+        w.focus(&root, cx);
+    });
+    tree(cx);
+    assert_eq!(noted(&page, cx), "one two three four");
+    settle(&page, cx, &call);
+    settle(&page, cx, &call);
+    let state = state_of(&page, cx, instance);
+    assert_eq!(state["copied"], "one two three four");
+    assert_eq!(state["typed"], 2, "a repeated answer sends nothing again");
+    assert_eq!(calls(&port).len(), 2);
+}
+
+/// A button that follows typing at once reads the words that were just typed.
+#[gpui::test]
+fn an_action_reads_the_words_typed_just_before_it(cx: &mut TestAppContext) {
+    let (page, _, cx) = in_task_a(cx, sample());
+    type_note(&page, cx, "quick");
+    command(&page, cx, "copy");
+    let state = state_of(&page, cx, surface::limits::INSTANCE);
+    assert_eq!(
+        (&state["note"], &state["copied"], &state["typed"]),
+        (&json!("quick"), &json!("quick"), &json!(1))
+    );
+    wait(cx, 500);
+    let state = state_of(&page, cx, surface::limits::INSTANCE);
+    assert_eq!(state["typed"], 1, "the delay does not send them again");
+}
+
+/// A report that is half filled in stays with its task and never shows in another one.
+#[gpui::test]
+fn a_half_filled_form_stays_with_its_task(cx: &mut TestAppContext) {
+    let mut bundle = (*installed("intake-form").bundle).clone();
+    bundle.manifest.instance = surface::ir::Instance::Task;
+    let Ok(view) = &bundle.views["intake"] else {
+        panic!("the intake view parses")
+    };
+    let mut form = String::new();
+    view.root.walk(&mut |el| {
+        if matches!(el.kind, surface::ir::Kind::Form { .. }) {
+            form = el.key.clone();
+        }
+    });
+    let (page, _, cx) = in_task_a(cx, bundle);
+    let title = |cx: &mut VisualTestContext| {
+        page.update(cx, |p, cx| {
+            let drafted =
+                p.surfaces.forms[&surface::page::form_key("intake", &form)].value["title"].clone();
+            let key = surface::page::input_key("intake", &form, Some("title"));
+            let field = p.surfaces.field(&key).expect("the title is a field");
+            (drafted, field.read(cx).text().to_owned())
+        })
+    };
+    page.update(cx, |p, cx| {
+        p.surface_form_set("intake", &form, "title", json!("Crash on save"), cx)
+    });
+    tree(cx);
+    assert_eq!(title(cx), (json!("Crash on save"), "Crash on save".into()));
+    visit(&page, cx, "b");
+    assert_eq!(title(cx).1, "", "task b starts its own report");
+    visit(&page, cx, "a");
+    assert_eq!(title(cx), (json!("Crash on save"), "Crash on save".into()));
+}
+
+/// A timer that ticks while a flow runs leaves half of the queue to the person.
+#[gpui::test]
+fn a_timer_never_takes_the_whole_queue(cx: &mut TestAppContext) {
+    let (page, port, cx) = in_task_a(cx, sample());
+    command(&page, cx, "launch");
+    let call = calls(&port).pop().unwrap();
+    for _ in 0..80 {
+        wait(cx, 1_000);
+    }
+    let waiting = |cx: &mut VisualTestContext| {
+        page.update(cx, |p, _| {
+            p.surfaces.engine.waiting(surface::limits::INSTANCE)
+        })
+    };
+    assert_eq!(waiting(cx), 32);
+    command(&page, cx, "add");
+    assert_eq!(waiting(cx), 33, "an action of the person still has room");
+    settle(&page, cx, &call);
+    let state = state_of(&page, cx, surface::limits::INSTANCE);
+    assert_eq!(state["log"], json!([1]));
+}
+
+/// Leaving while a layout holds something that is not saved.
+#[path = "surface/leave_tests.rs"]
+mod leave;
+
+/// The lines of a `scroll`, built only in sight.
+#[cfg(debug_assertions)]
+#[path = "surface/lines_tests.rs"]
+mod lines;
+
+/// The opt-in benchmark, and its fast runs in every test run.
+#[cfg(unix)]
+#[path = "surface/bench.rs"]
+mod bench;

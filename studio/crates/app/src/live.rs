@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender, unbounded};
 use studio_link::{Local, Lost, Observation, Reason, SendError, Session, Ticket};
 use studio_model::{Command, Found, Lookup, Model, Status};
+use studio_ui::proposal::{Evidence, Identity};
 use studio_ui::{Draft, Event, Microphone, Port, Speech};
-use studio_wire::Token;
+use studio_wire::{Door, Token};
 
 use crate::drafts::Drafts;
 use crate::host::Host;
+use crate::proposal::{Patience, Proposals};
 use crate::read_aloud::{self, ReadAloud};
 use crate::surfaces::Surfaces;
 use crate::voice::{Limits, Report, Voice};
@@ -52,6 +54,8 @@ pub enum Message {
     SurfaceReady,
     /// Working Set news from its writer or its watcher.
     WorkingSet(crate::working_set::Inbound),
+    /// A proposal test ended. The port already knows its result. A sentence is for the person.
+    Proposal(Option<String>),
 }
 
 pub struct Live {
@@ -60,6 +64,7 @@ pub struct Live {
     drafts: Drafts,
     surfaces: Surfaces,
     working_set: WorkingSet,
+    proposals: Proposals,
     ready: Events,
     voice: Voice,
     /// From an accepted start to the final words or the failure.
@@ -118,12 +123,19 @@ impl Live {
         );
         let surfaces = Surfaces::open(folder.join("surfaces"), host.clone(), inbox.clone())?;
         let working_set = WorkingSet::open(&folder, host.clone(), inbox.clone())?;
+        let proposals = Proposals::new(
+            folder.join("proposals"),
+            host.clone(),
+            inbox.clone(),
+            Patience::HELPER,
+        );
         let live = Self {
             session: Session::default(),
             host,
             drafts,
             surfaces,
             working_set,
+            proposals,
             ready: Vec::new(),
             voice,
             dictating: false,
@@ -163,6 +175,21 @@ impl Live {
         self.drafts.close();
         self.surfaces.close();
         self.working_set.close();
+        // Last, because a test can take a moment to end and everything above is then safe.
+        self.proposals.close();
+    }
+
+    /// Lets a test put a slow or failing disk behind the real port.
+    #[cfg(test)]
+    pub(crate) fn surfaces_mut(&mut self) -> &mut Surfaces {
+        &mut self.surfaces
+    }
+
+    /// Why this app creates no branch from the current change of a task. The page asks too. This
+    /// check stands between every native approval and the host, whatever the page drew.
+    fn branch_hold(&self, task: &str) -> Option<&'static str> {
+        let identity = self.model().task(task).and_then(Identity::of)?;
+        self.proposals.evidence(&identity)?.hold()
     }
 
     fn look(&mut self, wait: Duration) {
@@ -218,6 +245,10 @@ impl Live {
             Message::Surface(inbound) => (self.surfaces.handle(inbound), None),
             Message::SurfaceReady => (std::mem::take(&mut self.ready), None),
             Message::WorkingSet(inbound) => (self.working_set.handle(inbound), None),
+            Message::Proposal(notice) => {
+                let notice = notice.map(Event::Notice);
+                (notice.into_iter().chain([Event::Updated]).collect(), None)
+            }
         }
     }
 
@@ -350,6 +381,11 @@ impl Port for Live {
     }
 
     fn send(&mut self, command: Command<'_>) -> Result<Ticket, String> {
+        if let Command::Propose { expect, .. } | Command::Press { expect, .. } = &command
+            && let Some(reason) = self.branch_hold(&expect.task)
+        {
+            return Err(reason.into());
+        }
         self.session.send(command).map_err(said)
     }
 
@@ -459,6 +495,34 @@ impl Port for Live {
     ) -> Result<(), String> {
         self.working_set.request(request)
     }
+
+    fn tests_proposals(&self) -> bool {
+        self.proposals.available()
+    }
+
+    fn proposal_evidence(&self, identity: &Identity) -> Option<Evidence> {
+        self.proposals.evidence(identity)
+    }
+
+    fn active_proposal(&self) -> Option<Identity> {
+        self.proposals.active()
+    }
+
+    fn test_proposal(&mut self, identity: Identity) -> Result<(), String> {
+        // The host's current row decides, not what the page remembers.
+        let model = self.session.model();
+        let current = model.is_live()
+            && model.door() == Some(Door::Person)
+            && model.task(&identity.task).and_then(Identity::of).as_ref() == Some(&identity);
+        if !current {
+            return Err("This proposal changed. Review it again before you test it.".into());
+        }
+        self.proposals.start(identity)
+    }
+
+    fn stop_proposal_test(&mut self, identity: &Identity) {
+        self.proposals.stop(identity);
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +600,88 @@ mod tests {
         });
         assert_eq!(port.borrow().search, 1);
         port.borrow_mut().close();
+    }
+
+    #[test]
+    fn the_port_itself_refuses_a_branch_from_a_failed_proposal() {
+        let folder = Folder::new();
+        let checkout = folder.0.join("orchard");
+        fs::create_dir(&checkout).unwrap();
+        let settings = json!({ "repositories": [{ "id": "orchard", "path": checkout }] });
+        fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+        // It repeats the identity that it read and adds a failure.
+        let fail = r#"read -r line
+printf '%s' "${line%?}"
+printf ',"status":"failed","summary":"1 failed"}\n'"#;
+        let host = Host {
+            home: folder.0.clone(),
+            program: Some(Program {
+                bun: folder.program("bun", fail),
+                entry: "/entry.ts".into(),
+            }),
+        };
+        let (mut live, inbox) =
+            Live::open(host, folder.0.join("app"), None, Limits::HELPER).unwrap();
+
+        let example = include_str!("../../../protocol/TASKS.md");
+        let row = example.split_once("```row\n").unwrap().1;
+        let row: serde_json::Value = row.lines().next().unwrap().parse().unwrap();
+        let (transport, port) = Transport::pair("proposalconnect1").unwrap();
+        let (mut events, _) = live.session.connect(transport);
+        for frame in [
+            json!({
+                "t": "welcome", "proto": 1, "epoch": "e1", "door": "person", "capabilities": []
+            }),
+            json!({
+                "t": "snapshot", "epoch": "e1", "cursor": "c1", "part": 0, "parts": 1,
+                "rows": [{ "table": "task", "id": "t1", "rev": 5, "row": row }]
+            }),
+        ] {
+            let frame = decode_host(canonical(&frame).unwrap()).unwrap();
+            port.events.try_send(frame).unwrap();
+            let mut next = pin!(events.recv());
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(event)) = next.as_mut().poll(&mut context) else {
+                panic!("the frame did not arrive");
+            };
+            live.receive(event);
+        }
+
+        let task = live.model().task("t1").unwrap();
+        let (expect, identity) = (task.binding(), Identity::of(task).unwrap());
+        let mut other = identity.clone();
+        other.tree = "e".repeat(40);
+        assert!(live.test_proposal(other).is_err());
+        assert!(live.active_proposal().is_none());
+
+        live.test_proposal(identity.clone()).unwrap();
+        until("the test ends", || live.active_proposal().is_none());
+        let evidence = live.proposal_evidence(&identity).unwrap();
+        let hold = evidence.hold().unwrap();
+        let candidate = identity.candidate.clone();
+        for command in [
+            Command::Propose {
+                expect: expect.clone(),
+                candidate: &candidate,
+            },
+            Command::Press {
+                expect,
+                decision: "d1",
+                subject: "unused",
+            },
+        ] {
+            assert_eq!(live.send(command).unwrap_err(), hold);
+        }
+        let mut told = false;
+        while let Ok(message) = inbox.try_recv() {
+            told |= matches!(message, Message::Proposal(None));
+        }
+        assert!(told);
+
+        // Without the host's current row nobody can say that this is still the proposal.
+        let _ = live.session.disconnect();
+        assert!(live.test_proposal(identity).is_err());
+        live.close();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Studio's own typed methods. A Surface gains no authority here that the person does not have.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode, Selection};
 
 use super::expr::{self, Fuel, Scope};
-use super::ir::{Bundle, El, Grant, Kind, Studio};
+use super::ir::{Bundle, Grant, Kind, Studio};
 use super::layout::{self, Class, Node, Part, Tree};
 use super::reduce::{self, Mismatch};
 use super::runtime::{Destination, Effect, Engine};
@@ -25,7 +25,11 @@ use super::{
     Request, Scope as Choice, Snapshot, Source, Trigger, instance_of, resolve,
 };
 use crate::workspace::View;
-use crate::{Cx, Port, Sheet, WorkingPage};
+use crate::{Cx, Model, Port, Sheet, Task, WorkingPage};
+
+/// What quitting would lose, and the question before it. It reads the private fields here.
+#[path = "leave.rs"]
+mod leave;
 
 /// The Surface in use and why.
 #[derive(Clone, Debug)]
@@ -63,6 +67,7 @@ pub(crate) struct Install {
 
 struct Field {
     entity: Entity<Composer>,
+    /// The text that the state gave this field or took from it. Other text in it is not sent yet.
     loaded: String,
     _events: Subscription,
 }
@@ -71,6 +76,171 @@ struct Field {
 pub(crate) struct Form {
     pub(crate) value: Map<String, Value>,
     pub(crate) errors: Vec<Mismatch>,
+    /// The values that the form started with or was last sent with. What differs is not sent yet.
+    sent: Map<String, Value>,
+}
+
+/// Text on its way from a field to its binding. It names the instance, version and context of the
+/// moment it was typed, so wherever the person goes before the debounce ends, the edit lands in
+/// the state it was typed for.
+struct Typed {
+    key: String,
+    view: String,
+    el: String,
+    hash: String,
+    instance: String,
+    context: Value,
+    text: String,
+    /// The debounce ended while a flow ran. The text goes out when the flow ends.
+    due: bool,
+    _timer: gpui::Task<()>,
+}
+
+/// What a person typed and did not send yet in one instance, kept while another one is open.
+#[derive(Default)]
+struct Drafts {
+    forms: HashMap<String, Form>,
+    /// Text of inputs that wait for Return, by field key.
+    unsent: HashMap<String, String>,
+}
+
+/// Instances whose unsent drafts this window keeps. The oldest leave first.
+const MAX_PARKED: usize = 32;
+
+/// Waiting bindings at which a timer skips its turn, so ticks never take the whole queue from the
+/// person.
+const TIMER_ROOM: usize = 32;
+
+static NOTHING: Value = Value::Null;
+
+/// Where the text of a mounted field comes from.
+enum Origins {
+    State(String),
+    Form { form: String, name: String },
+}
+
+struct Wanted {
+    key: String,
+    label: String,
+    placeholder: String,
+    from: Origins,
+}
+
+struct Ticker {
+    /// The version and the field key, as `Surfaces::timers` names a running timer.
+    key: String,
+    view: String,
+    el: String,
+    every: u32,
+    running: Value,
+}
+
+/// What a frame needs from the mounted views, found in one walk for each version and set of
+/// views. A view can have 4,000 elements, and every frame asks.
+#[derive(Default)]
+struct Index {
+    hash: String,
+    mounted: BTreeSet<String>,
+    scrolls: HashSet<String>,
+    lists: HashSet<String>,
+    grids: HashSet<String>,
+    fields: Vec<Wanted>,
+    /// The keys of `fields`.
+    keys: HashSet<String>,
+    /// Each form with the values it starts with.
+    forms: Vec<(String, Map<String, Value>)>,
+    timers: Vec<Ticker>,
+}
+
+impl Index {
+    fn of(bundle: &Bundle, mounted: &BTreeSet<String>) -> Self {
+        let mut out = Self {
+            hash: bundle.hash.clone(),
+            mounted: mounted.clone(),
+            scrolls: HashSet::from(["part:changes".to_owned(), "part:my-view".to_owned()]),
+            ..Self::default()
+        };
+        for id in mounted {
+            let Some(Ok(view)) = bundle.views.get(id) else {
+                continue;
+            };
+            view.root.walk(&mut |el| {
+                let key = || field_key(id, &el.key, None);
+                match &el.kind {
+                    Kind::Scroll { .. } => {
+                        out.scrolls.insert(key());
+                    }
+                    // A table that runs steps is also one keyboard stop for its rows.
+                    Kind::Table { on, .. } => {
+                        if !on.is_empty() {
+                            out.grids.insert(key());
+                        }
+                        out.lists.insert(key());
+                    }
+                    Kind::Cellgrid { .. } => {
+                        out.grids.insert(key());
+                    }
+                    // So is a list that runs steps.
+                    Kind::List { on, .. } if !on.is_empty() => {
+                        out.grids.insert(key());
+                    }
+                    Kind::Input {
+                        bind,
+                        label,
+                        placeholder,
+                        ..
+                    } => out.fields.push(Wanted {
+                        key: key(),
+                        label: label.clone(),
+                        placeholder: placeholder.clone(),
+                        from: Origins::State(bind.clone()),
+                    }),
+                    Kind::Form { fields, .. } => {
+                        let start = fields
+                            .iter()
+                            .map(|f| (f.name.clone(), reduce::default_of(&f.schema)))
+                            .collect();
+                        out.forms.push((key(), start));
+                        for f in fields {
+                            if f.schema.get("type").and_then(Value::as_str) == Some("string")
+                                && f.schema.get("enum").is_none()
+                            {
+                                let title = f.schema.get("title").and_then(Value::as_str);
+                                out.fields.push(Wanted {
+                                    key: field_key(id, &el.key, Some(&f.name)),
+                                    label: title.unwrap_or(f.name.as_str()).to_owned(),
+                                    placeholder: String::new(),
+                                    from: Origins::Form {
+                                        form: key(),
+                                        name: f.name.clone(),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    Kind::Timer { every, running, .. } => out.timers.push(Ticker {
+                        key: format!("{}{SEP}{}", bundle.hash, key()),
+                        view: id.clone(),
+                        el: el.key.clone(),
+                        every: *every,
+                        running: running.clone(),
+                    }),
+                    _ => {}
+                }
+            });
+        }
+        out.keys = out.fields.iter().map(|f| f.key.clone()).collect();
+        out
+    }
+}
+
+/// What the Layouts sheet has open. It starts closed each time the sheet opens.
+#[derive(Default)]
+pub(crate) struct Chooser {
+    /// Examples and authoring are shown.
+    pub(crate) more: bool,
+    /// The layout whose further choices are shown.
+    pub(crate) options: Option<String>,
 }
 
 pub(crate) struct Surfaces {
@@ -93,7 +263,16 @@ pub(crate) struct Surfaces {
     fields: HashMap<String, Field>,
     pub(crate) forms: HashMap<String, Form>,
     timers: HashMap<String, (u32, gpui::Task<()>)>,
-    debounce: HashMap<String, gpui::Task<()>>,
+    /// In the order of the last key press in each field.
+    typed: Vec<Typed>,
+    unsent: HashMap<String, String>,
+    parked: VecDeque<(String, Drafts)>,
+    /// Instances whose last save the port refused or could not write.
+    failed: BTreeSet<String>,
+    index: Rc<Index>,
+    /// Another instance opened in this frame, so every field shows its text anew.
+    moved: bool,
+    pub(crate) chooser: Chooser,
     pub(crate) cursors: HashMap<String, usize>,
     pub(crate) focus: HashMap<String, FocusHandle>,
     /// The key of the handle in `focus` that has the keyboard at the start of this frame.
@@ -121,6 +300,14 @@ fn field_key(view: &str, el: &str, name: Option<&str>) -> String {
         Some(name) => format!("{view}{SEP}{el}{SEP}{name}"),
         None => format!("{view}{SEP}{el}"),
     }
+}
+
+/// Shows `text` in a field with the caret at its end.
+fn load<P: Port>(field: &Entity<Composer>, text: &str, w: &mut Window, cx: &mut Cx<P>) {
+    let caret = Selection::caret(text.encode_utf16().count());
+    field.update(cx, |input, cx| {
+        let _ = input.load_draft(text, caret, w, cx);
+    });
 }
 
 /// The view, element key and form field of a field key.
@@ -160,7 +347,13 @@ impl Surfaces {
             fields: HashMap::new(),
             forms: HashMap::new(),
             timers: HashMap::new(),
-            debounce: HashMap::new(),
+            typed: Vec::new(),
+            unsent: HashMap::new(),
+            parked: VecDeque::new(),
+            failed: BTreeSet::new(),
+            index: Rc::default(),
+            moved: false,
+            chooser: Chooser::default(),
             cursors: HashMap::new(),
             focus: HashMap::new(),
             focused: None,
@@ -187,11 +380,64 @@ impl Surfaces {
         self.active.listing.origin == Origin::Preview
     }
 
-    pub(crate) fn state(&self) -> Value {
+    /// The state that the views draw. It is shared with the engine, so a frame never copies it.
+    pub(crate) fn state(&self) -> Rc<Value> {
         self.engine
-            .view(&self.active.instance)
-            .cloned()
-            .unwrap_or(Value::Null)
+            .shared(&self.active.instance)
+            .unwrap_or_default()
+    }
+
+    /// The text on its way from this field of the active instance.
+    fn typing(&self, key: &str) -> Option<&Typed> {
+        self.typed
+            .iter()
+            .find(|t| t.key == key && t.instance == self.active.instance)
+    }
+
+    /// The text of this field went out, so the field holds nothing newer than the state.
+    fn sent(&mut self, instance: &str, key: &str, text: &str) {
+        if self.active.instance == instance
+            && let Some(field) = self.fields.get_mut(key)
+        {
+            field.loaded = text.to_owned();
+        }
+    }
+
+    /// Whether the engine took a binding: it ran, or it waits for a flow. A refused one has only a
+    /// notice, and then the words stay with the person. `waited` counts what waited before it.
+    fn taken(&self, instance: &str, waited: usize, effects: &[Effect]) -> bool {
+        self.engine.waiting(instance) > waited
+            || effects.is_empty()
+            || effects.iter().any(|e| !matches!(e, Effect::Notice(_)))
+    }
+
+    /// Keeps the drafts of the instance that leaves and brings back those of the next one. What a
+    /// person typed for one repository or task never shows, or goes out, in another.
+    fn park(&mut self, next: &str, unsent: HashMap<String, String>) {
+        let old = self.active.instance.clone();
+        let drafts = Drafts {
+            forms: std::mem::take(&mut self.forms),
+            unsent,
+        };
+        // A layout that was tried in Preview keeps its draft when the person installs it, unless
+        // the installed one already has a draft of its own.
+        let (name, keeps) = match old.strip_prefix("preview:") {
+            Some(name) => (name, !self.parked.iter().any(|(id, _)| id == name)),
+            None => (old.as_str(), self.engine.is_open(&old)),
+        };
+        if keeps && !(drafts.forms.is_empty() && drafts.unsent.is_empty()) {
+            self.parked.retain(|(id, _)| id != name);
+            self.parked.push_back((name.to_owned(), drafts));
+            if self.parked.len() > MAX_PARKED {
+                self.parked.pop_front();
+            }
+        }
+        let back = self.parked.iter().position(|(id, _)| id == next);
+        let back = back.and_then(|at| self.parked.remove(at));
+        let (_, back) = back.unwrap_or_default();
+        self.forms = back.forms;
+        self.unsent = back.unsent;
+        self.moved = true;
     }
 
     /// The Surface that the person can switch to, in a stable order.
@@ -228,7 +474,7 @@ impl<P: Port> WorkingPage<P> {
         self.surfaces.drawn.borrow_mut().clear();
         self.surface_resolve(cx);
         self.surfaces.mounted = self.surface_mounted();
-        self.surface_handles(cx);
+        self.surface_index(cx);
         // The request takes the keyboard when the page opens. A layout with no place for it would
         // leave the keyboard with an editor nobody sees, where Tab cannot start and every single
         // key counts as typing. The keyboard continues from the page instead, as it does when a
@@ -250,6 +496,15 @@ impl<P: Port> WorkingPage<P> {
         self.surface_fields(w, cx);
         self.surface_timers(cx);
         self.surface_task_events(cx);
+        // Words whose delay ended while Studio asked before quitting go out once the person stays.
+        let s = &self.surfaces;
+        if !matches!(self.sheet, Some(Sheet::Leave(_)))
+            && s.typed
+                .iter()
+                .any(|t| t.due && s.engine.running(&t.instance) == 0)
+        {
+            self.surface_send_typed(|t| t.due, false, cx);
+        }
         for (action, argument, to) in std::mem::take(&mut self.surfaces.deferred) {
             self.surface_studio_at(action, argument, &to, w, cx);
         }
@@ -297,6 +552,17 @@ impl<P: Port> WorkingPage<P> {
         } else {
             base
         };
+        // Text typed for the place or the version that leaves goes out first, into the state it was
+        // typed for. It can start a flow, so this comes before the version is chosen.
+        let moved = instance != s.active.instance;
+        let replaced = s.engine.running(&instance) == 0
+            && s.engine
+                .bundle(&instance)
+                .is_some_and(|open| open.hash != listing.bundle.hash);
+        if moved || replaced {
+            self.surface_flush(cx);
+        }
+        let s = &self.surfaces;
         // In-flight executions finish on the version that started them, wherever the person went in
         // the meantime. This place keeps that version until they end, then opens the new one.
         let staged = match s.engine.bundle(&instance) {
@@ -347,6 +613,11 @@ impl<P: Port> WorkingPage<P> {
         if self.surfaces.active.listing.bundle.hash != listing.bundle.hash {
             // More belongs to the header of one Surface. Another one starts with it closed.
             self.surfaces.header_more = false;
+        }
+        if moved {
+            let mut unsent = std::mem::take(&mut self.surfaces.unsent);
+            unsent.extend(self.surface_unsent(cx));
+            self.surfaces.park(&instance, unsent);
         }
         self.surfaces.active = Active {
             listing,
@@ -538,147 +809,129 @@ impl<P: Port> WorkingPage<P> {
         out
     }
 
-    /// Scroll, list and focus handles of mounted elements. They outlive frames, so positions,
-    /// cursors and keyboard focus stay put while the state changes.
-    fn surface_handles(&mut self, cx: &mut Cx<P>) {
-        let bundle = self.surfaces.bundle().clone();
-        let mut scrolls = vec!["part:changes".to_owned(), "part:my-view".to_owned()];
-        let mut lists = Vec::new();
-        let mut grids = Vec::new();
-        for id in &self.surfaces.mounted {
-            if let Some(Ok(view)) = bundle.views.get(id) {
-                view.root.walk(&mut |el| {
-                    let key = field_key(id, &el.key, None);
-                    match el.kind {
-                        Kind::Scroll { .. } => scrolls.push(key),
-                        // A table that runs steps is also one keyboard stop for its rows.
-                        Kind::Table { ref on, .. } => {
-                            if !on.is_empty() {
-                                grids.push(key.clone());
-                            }
-                            lists.push(key);
-                        }
-                        Kind::Cellgrid { .. } => grids.push(key),
-                        // So is a list that runs steps.
-                        Kind::List { ref on, .. } if !on.is_empty() => grids.push(key),
-                        _ => {}
-                    }
-                });
-            }
+    /// Walks the mounted views when the version or the set of views changed, and keeps the scroll,
+    /// list and focus handles of their elements. Handles outlive frames, so positions, cursors and
+    /// keyboard focus stay put while the state changes.
+    fn surface_index(&mut self, cx: &mut Cx<P>) {
+        let s = &self.surfaces;
+        if s.index.hash == s.bundle().hash && s.index.mounted == s.mounted {
+            return;
+        }
+        let index = Index::of(s.bundle(), &s.mounted);
+        // Text on its way in a field that leaves the screen goes out now. The field that comes
+        // back later then starts from it.
+        let leaving: Vec<(String, String)> = s
+            .typed
+            .iter()
+            .filter(|t| t.instance == s.active.instance && !index.keys.contains(&t.key))
+            .map(|t| (t.instance.clone(), t.key.clone()))
+            .collect();
+        for (instance, key) in leaving {
+            self.surface_typed(&instance, &key, true, cx);
+        }
+        // Text that waits for Return stays with this window until its field comes back. When
+        // another instance opened, `park` already kept it there.
+        if !self.surfaces.moved {
+            let mut unsent = self.surface_unsent(cx);
+            unsent.retain(|key, _| !index.keys.contains(key));
+            self.surfaces.unsent.extend(unsent);
         }
         let s = &mut self.surfaces;
-        s.scrolls.retain(|k, _| scrolls.contains(k));
-        for key in scrolls {
-            s.scrolls.entry(key).or_default();
+        s.fields.retain(|k, _| index.keys.contains(k));
+        s.scrolls.retain(|k, _| index.scrolls.contains(k));
+        for key in &index.scrolls {
+            s.scrolls.entry(key.clone()).or_default();
         }
-        s.lists.retain(|k, _| lists.contains(k));
-        for key in lists {
-            s.lists.entry(key).or_default();
+        s.lists.retain(|k, _| index.lists.contains(k));
+        for key in &index.lists {
+            s.lists.entry(key.clone()).or_default();
         }
-        s.focus.retain(|k, _| grids.contains(k));
-        for key in grids {
+        s.focus.retain(|k, _| index.grids.contains(k));
+        for key in &index.grids {
             s.focus
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| cx.focus_handle().tab_stop(true));
         }
+        s.index = Rc::new(index);
     }
 
-    fn surface_elements(&self) -> Vec<(String, El)> {
-        let bundle = self.surfaces.bundle();
-        let mut out = Vec::new();
-        for id in &self.surfaces.mounted {
-            if let Some(Ok(view)) = bundle.views.get(id) {
-                view.root.walk(&mut |el| {
-                    if matches!(
-                        el.kind,
-                        Kind::Input { .. } | Kind::Form { .. } | Kind::Timer { .. }
-                    ) {
-                        out.push((id.clone(), el.clone()));
-                    }
-                });
+    /// Text of the fields on screen that differs from the state and waits for Return, by field key.
+    fn surface_unsent(&self, cx: &Cx<P>) -> HashMap<String, String> {
+        let s = &self.surfaces;
+        let mut unsent = HashMap::new();
+        for wanted in &s.index.fields {
+            if matches!(wanted.from, Origins::State(_))
+                && let Some(field) = s.fields.get(&wanted.key)
+                && s.typing(&wanted.key).is_none()
+            {
+                let text = field.entity.read(cx).text();
+                if text != field.loaded {
+                    unsent.insert(wanted.key.clone(), text.to_owned());
+                }
             }
         }
-        out
+        unsent
     }
 
+    /// Keeps one native field for each mounted input and text field of a form, and shows the
+    /// state in every field that the person is not typing in.
     fn surface_fields(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        let index = self.surfaces.index.clone();
         let state = self.surfaces.state();
-        let mut wanted: Vec<(String, String, String, String)> = Vec::new();
-        for (view, el) in self.surface_elements() {
-            match &el.kind {
-                Kind::Input {
-                    bind,
-                    label,
-                    placeholder,
-                    ..
-                } => {
-                    let text = expr::text(state.pointer(bind).unwrap_or(&Value::Null));
-                    wanted.push((
-                        field_key(&view, &el.key, None),
-                        label.clone(),
-                        placeholder.clone(),
-                        text,
-                    ));
-                }
-                Kind::Form { fields, .. } => {
-                    let form_key = field_key(&view, &el.key, None);
-                    let form = self.surfaces.forms.entry(form_key).or_insert_with(|| Form {
-                        value: fields
-                            .iter()
-                            .map(|f| (f.name.clone(), reduce::default_of(&f.schema)))
-                            .collect(),
-                        errors: Vec::new(),
-                    });
-                    for f in fields {
-                        if f.schema.get("type").and_then(Value::as_str) == Some("string")
-                            && f.schema.get("enum").is_none()
-                        {
-                            let title = f
-                                .schema
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .unwrap_or(f.name.as_str())
-                                .to_owned();
-                            let text = expr::text(form.value.get(&f.name).unwrap_or(&Value::Null));
-                            wanted.push((
-                                field_key(&view, &el.key, Some(&f.name)),
-                                title,
-                                String::new(),
-                                text,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
+        let s = &mut self.surfaces;
+        let moved = std::mem::take(&mut s.moved);
+        // A sent edit that waits for a flow is newer than the state. Nothing else can change the
+        // state until the flow ends, so the field keeps what the person typed.
+        let waiting = s.engine.waiting(&s.active.instance) > 0;
+        for (key, start) in &index.forms {
+            if !s.forms.contains_key(key) {
+                let form = Form {
+                    value: start.clone(),
+                    errors: Vec::new(),
+                    sent: start.clone(),
+                };
+                s.forms.insert(key.clone(), form);
             }
         }
-        self.surfaces
-            .fields
-            .retain(|key, _| wanted.iter().any(|(k, ..)| k == key));
-        for (key, label, placeholder, text) in wanted {
-            if let Some(field) = self.surfaces.fields.get_mut(&key) {
-                let focused = field.entity.focus_handle(cx).is_focused(w);
-                if field.loaded != text && !focused && field.entity.read(cx).text() != text {
-                    field.loaded = text.clone();
-                    field.entity.update(cx, |input, cx| {
-                        let _ = input.load_draft(
-                            &text,
-                            Selection::caret(text.encode_utf16().count()),
-                            w,
-                            cx,
-                        );
-                    });
+        for wanted in &index.fields {
+            let s = &mut self.surfaces;
+            let (source, unsent) = match &wanted.from {
+                Origins::State(bind) => (state.pointer(bind), s.unsent.remove(&wanted.key)),
+                Origins::Form { form, name } => {
+                    (s.forms.get(form).and_then(|f| f.value.get(name)), None)
+                }
+            };
+            let text = expr::shown(source.unwrap_or(&NOTHING));
+            // Words on their way are in the field already. They are not the state's until they are
+            // taken, so `loaded` never claims them. Refused ones then still count as not sent.
+            let typed = s
+                .typed
+                .iter()
+                .find(|t| t.key == wanted.key && t.instance == s.active.instance)
+                .map(|t| t.text.as_str());
+            if let Some(field) = s.fields.get_mut(&wanted.key) {
+                let held = waiting && matches!(wanted.from, Origins::State(_));
+                if moved
+                    || (typed.is_none()
+                        && field.loaded != *text
+                        && !held
+                        && !field.entity.focus_handle(cx).is_focused(w))
+                {
+                    let shows = unsent.as_deref().or(typed).unwrap_or(&text);
+                    if field.entity.read(cx).text() != shows {
+                        load(&field.entity, shows, w, cx);
+                    }
+                    field.loaded = text.into_owned();
                 }
                 continue;
             }
+            let (label, placeholder) = (wanted.label.clone(), wanted.placeholder.clone());
             let entity = cx.new(|cx| {
                 Composer::new(Buffer::default(), Mode::Field, placeholder, cx).with_label(label)
             });
-            entity.update(cx, |input, cx| {
-                let _ =
-                    input.load_draft(&text, Selection::caret(text.encode_utf16().count()), w, cx);
-            });
-            let owner = key.clone();
+            let shows = unsent.as_deref().or(typed).unwrap_or(&text);
+            load(&entity, shows, w, cx);
+            let owner = wanted.key.clone();
             let events = cx.subscribe_in(
                 &entity,
                 w,
@@ -686,14 +939,12 @@ impl<P: Port> WorkingPage<P> {
                     page.surface_field_event(&owner, field, event, w, cx);
                 },
             );
-            self.surfaces.fields.insert(
-                key,
-                Field {
-                    entity,
-                    loaded: text,
-                    _events: events,
-                },
-            );
+            let field = Field {
+                entity,
+                loaded: text.into_owned(),
+                _events: events,
+            };
+            s.fields.insert(wanted.key.clone(), field);
         }
     }
 
@@ -724,35 +975,39 @@ impl<P: Port> WorkingPage<P> {
                     form.value.insert(name, Value::String(text));
                     form.errors.clear();
                     cx.notify();
-                } else if let Some(ms) = self.surface_debounce(&view, &el) {
-                    let owner = key.to_owned();
-                    let task = cx.spawn(async move |page, cx| {
+                } else if let Some((bind, ms)) = self.surface_debounce(&view, &el) {
+                    let s = &mut self.surfaces;
+                    let instance = s.active.instance.clone();
+                    s.typed.retain(|t| t.key != key || t.instance != instance);
+                    // Showing the state in a field also reports a change. What the state already
+                    // holds needs no edit, and sending it later could undo a newer one.
+                    let holds = s.engine.view(&instance).and_then(|v| v.pointer(&bind));
+                    if s.engine.waiting(&instance) == 0
+                        && expr::shown(holds.unwrap_or(&NOTHING)) == text
+                    {
+                        return;
+                    }
+                    let owner = (instance.clone(), key.to_owned());
+                    let timer = cx.spawn(async move |page, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(u64::from(ms)))
                             .await;
                         let _ = page.update(cx, |page, cx| {
-                            let Some(entity) = page.surfaces.field(&owner).cloned() else {
-                                return;
-                            };
-                            let value = entity.read(cx).text().to_owned();
-                            if let Some(field) = page.surfaces.fields.get_mut(&owner) {
-                                field.loaded = value.clone();
-                            }
-                            let trigger = Trigger::Element {
-                                view: view.clone(),
-                                key: el.clone(),
-                                handler: Handler::Submit,
-                            };
-                            page.surface_fire(
-                                Some(&hash),
-                                trigger,
-                                json!({ "value": value }),
-                                None,
-                                cx,
-                            );
+                            page.surface_typed(&owner.0, &owner.1, false, cx);
                         });
                     });
-                    self.surfaces.debounce.insert(key.to_owned(), task);
+                    let context = self.surface_context();
+                    self.surfaces.typed.push(Typed {
+                        key: key.to_owned(),
+                        view,
+                        el,
+                        hash,
+                        instance,
+                        context,
+                        text,
+                        due: false,
+                        _timer: timer,
+                    });
                 }
             }
             ComposerEvent::SubmitRequested(asked)
@@ -761,35 +1016,100 @@ impl<P: Port> WorkingPage<P> {
                 if name.is_some() {
                     self.surface_submit_form(&view, &el, w, cx);
                 } else {
-                    self.surfaces.debounce.remove(key);
-                    if let Some(f) = self.surfaces.fields.get_mut(key) {
-                        f.loaded = text.clone();
-                    }
+                    let s = &mut self.surfaces;
+                    s.typed
+                        .retain(|t| t.key != key || t.instance != s.active.instance);
+                    let instance = s.active.instance.clone();
                     let trigger = Trigger::Element {
                         view,
                         key: el,
                         handler: Handler::Submit,
                     };
-                    self.surface_fire(Some(&hash), trigger, json!({ "value": text }), Some(w), cx);
+                    let event = json!({ "value": text });
+                    // Words that were refused stay in the field as words that are not sent.
+                    if self.surface_deliver(Some(&hash), trigger, event, Some(w), cx) {
+                        self.surfaces.sent(&instance, key, &text);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn surface_debounce(&self, view: &str, key: &str) -> Option<u32> {
+    /// The state pointer and the debounce of an input that sends what is typed without Return.
+    fn surface_debounce(&self, view: &str, key: &str) -> Option<(String, u32)> {
         let Some(Ok(found)) = self.surfaces.bundle().views.get(view) else {
             return None;
         };
         let mut out = None;
         found.root.walk(&mut |el| {
             if el.key == key
-                && let Kind::Input { debounce, .. } = &el.kind
+                && let Kind::Input { bind, debounce, .. } = &el.kind
             {
-                out = *debounce;
+                out = debounce.map(|ms| (bind.clone(), ms));
             }
         });
         out
+    }
+
+    /// Runs the binding of text that was typed into a field, in the instance and on the version
+    /// it was typed for. While a flow runs only the newest text of a field waits, so typing never
+    /// fills the queue that holds the person's other actions. `now` queues it at once, because
+    /// the field leaves or another action of the person must come after it. While Studio asks
+    /// before it quits, the end of a delay starts nothing. `surface_prepare` sends it afterwards.
+    fn surface_typed(&mut self, instance: &str, key: &str, now: bool, cx: &mut Cx<P>) {
+        let asking = matches!(self.sheet, Some(Sheet::Leave(_)));
+        let s = &mut self.surfaces;
+        let Some(at) = s
+            .typed
+            .iter()
+            .position(|t| t.key == key && t.instance == instance)
+        else {
+            return;
+        };
+        if s.engine.full(instance)
+            || (!now && (s.engine.running(instance) > 0 || (asking && !s.only_saves(&s.typed[at]))))
+        {
+            s.typed[at].due = true;
+            return;
+        }
+        let typed = s.typed.remove(at);
+        // A layout that was removed or replaced meanwhile takes its edit with it.
+        let Some(steps) = s.steps_of(&typed) else {
+            s.sent(instance, key, &typed.text);
+            return;
+        };
+        let waited = s.engine.waiting(instance);
+        let context = self.surface_context_at(instance, &typed.context);
+        let event = json!({ "value": typed.text });
+        let preview = instance.starts_with("preview:");
+        let effects = self
+            .surfaces
+            .engine
+            .dispatch(instance, &steps, &event, &context, preview);
+        // Words that were refused stay in the field as words that are not sent.
+        if self.surfaces.taken(instance, waited, &effects) {
+            self.surfaces.sent(instance, key, &typed.text);
+        }
+        self.surface_apply(effects, None, cx);
+    }
+
+    /// Sends every text that still waits for its debounce, in the order it was typed.
+    fn surface_flush(&mut self, cx: &mut Cx<P>) {
+        self.surface_send_typed(|_| true, true, cx);
+    }
+
+    fn surface_send_typed(&mut self, which: fn(&Typed) -> bool, now: bool, cx: &mut Cx<P>) {
+        let waiting: Vec<(String, String)> = self
+            .surfaces
+            .typed
+            .iter()
+            .filter(|t| which(t))
+            .map(|t| (t.instance.clone(), t.key.clone()))
+            .collect();
+        for (instance, key) in waiting {
+            self.surface_typed(&instance, &key, now, cx);
+        }
     }
 
     /// Validates a form against its schema and runs its steps with the value.
@@ -841,19 +1161,44 @@ impl<P: Port> WorkingPage<P> {
             return;
         }
         form.errors.clear();
-        if *reset {
-            form.value = fields
+        let sent: Map<String, Value> = if *reset {
+            fields
                 .iter()
                 .map(|f| (f.name.clone(), reduce::default_of(&f.schema)))
-                .collect();
-        }
+                .collect()
+        } else {
+            form.value.clone()
+        };
         let trigger = Trigger::Element {
             view: view.to_owned(),
             key: key.to_owned(),
             handler: Handler::Submit,
         };
         let hash = bundle.hash.clone();
-        self.surface_fire(Some(&hash), trigger, json!({ "value": value }), Some(w), cx);
+        let event = json!({ "value": value });
+        // A form that was refused keeps what the person filled in.
+        if !self.surface_deliver(Some(&hash), trigger, event, Some(&mut *w), cx) {
+            return;
+        }
+        // A field that still has the keyboard shows the reset as well. Otherwise it would hold words
+        // that the form no longer has.
+        for f in fields {
+            let field = self
+                .surfaces
+                .fields
+                .get_mut(&field_key(view, key, Some(&f.name)));
+            if let Some(field) = field {
+                let text = expr::shown(sent.get(&f.name).unwrap_or(&NOTHING));
+                if field.entity.read(cx).text() != &*text {
+                    load(&field.entity, &text, w, cx);
+                }
+                field.loaded = text.into_owned();
+            }
+        }
+        if let Some(form) = self.surfaces.forms.get_mut(&form_key) {
+            form.value.clone_from(&sent);
+            form.sent = sent;
+        }
     }
 
     /// Changes one typed form field that is not text.
@@ -876,40 +1221,44 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn surface_timers(&mut self, cx: &mut Cx<P>) {
+        let index = self.surfaces.index.clone();
+        if index.timers.is_empty() {
+            self.surfaces.timers.clear();
+            return;
+        }
         let state = self.surfaces.state();
         let context = self.surface_context();
-        let hash = self.surfaces.bundle().hash.clone();
-        let none = Value::Null;
-        let mut wanted = Vec::new();
-        for (view, el) in self.surface_elements() {
-            if let Kind::Timer { every, running, .. } = &el.kind {
-                let scope = Scope::new(&state, &none, &context);
-                if expr::eval(running, scope, &mut Fuel::default()).is_ok_and(|v| expr::truthy(&v))
-                {
-                    wanted.push((field_key(&view, &el.key, None), *every));
-                }
+        let mut wanted: HashMap<&str, &Ticker> = HashMap::new();
+        for ticker in &index.timers {
+            let scope = Scope::new(&state, &NOTHING, &context);
+            if expr::see(&ticker.running, scope, &mut Fuel::default())
+                .is_ok_and(|v| expr::truthy(&v))
+            {
+                wanted.insert(&ticker.key, ticker);
             }
         }
-        let prefix = format!("{hash}{SEP}");
         self.surfaces.timers.retain(|key, (every, _)| {
-            key.starts_with(&prefix)
-                && wanted
-                    .iter()
-                    .any(|(k, e)| key[prefix.len()..] == *k.as_str() && *e == *every)
+            wanted
+                .get(key.as_str())
+                .is_some_and(|ticker| ticker.every == *every)
         });
-        for (key, every) in wanted {
-            let full = format!("{prefix}{key}");
-            if self.surfaces.timers.contains_key(&full) {
+        for ticker in &index.timers {
+            let key = &ticker.key;
+            if !wanted.contains_key(key.as_str()) || self.surfaces.timers.contains_key(key) {
                 continue;
             }
-            let (view, el, _) = split_key(&key);
-            let hash = hash.clone();
+            let (view, el) = (ticker.view.clone(), ticker.el.clone());
+            let (hash, every) = (index.hash.clone(), ticker.every);
             let task = cx.spawn(async move |page, cx| {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(u64::from(every)))
                         .await;
                     let alive = page.update(cx, |page, cx| {
+                        let s = &page.surfaces;
+                        if s.engine.waiting(&s.active.instance) >= TIMER_ROOM {
+                            return;
+                        }
                         let trigger = Trigger::Element {
                             view: view.clone(),
                             key: el.clone(),
@@ -928,7 +1277,7 @@ impl<P: Port> WorkingPage<P> {
                     }
                 }
             });
-            self.surfaces.timers.insert(full, (every, task));
+            self.surfaces.timers.insert(key.clone(), (every, task));
         }
     }
 
@@ -983,16 +1332,9 @@ impl<P: Port> WorkingPage<P> {
             Origin::Develop => "develop",
             Origin::Preview => "preview",
         };
-        let summary = task.filter(|_| granted).map(|t| {
-            json!({
-                "id": t.id,
-                "title": self.workspace.task_title(t, model),
-                "phase": crate::controls::phase(t),
-                "revision": t.revision,
-                "branch": t.branch,
-                "repo": t.plan.repo,
-            })
-        });
+        let summary = task
+            .filter(|_| granted)
+            .map(|t| self.surface_summary(t, model));
         json!({
             "surface": { "id": bundle.id(), "version": bundle.manifest.version, "hash": bundle.hash, "origin": origin },
             "root": root,
@@ -1003,6 +1345,71 @@ impl<P: Port> WorkingPage<P> {
             "task": summary,
             "running": self.surfaces.engine.running(&self.surfaces.active.instance),
         })
+    }
+
+    /// What a Surface with the task.read grant sees of a task.
+    fn surface_summary(&self, task: &Task, model: &Model) -> Value {
+        json!({
+            "id": task.id,
+            "title": self.workspace.task_title(task, model),
+            "phase": crate::controls::phase(task),
+            "revision": task.revision,
+            "branch": task.branch,
+            "repo": task.plan.repo,
+        })
+    }
+
+    /// A context from when a binding was typed or queued, as it reads when the binding runs. In
+    /// the same place it is today's context. When the person is somewhere else, it keeps its own
+    /// repository, path and route, and its task is read again, or is nothing once it is gone.
+    fn surface_context_at(&self, instance: &str, captured: &Value) -> Value {
+        let (task, repo, _) = self.surface_place();
+        let named = |key: &str| captured.get(key).and_then(Value::as_str);
+        if instance == self.surfaces.active.instance
+            && named("focusedItem") == task.as_deref()
+            && named("root") == repo.as_deref()
+        {
+            return self.surface_context();
+        }
+        let mut now = captured.clone();
+        if let Some(id) = captured.pointer("/task/id").and_then(Value::as_str) {
+            let live = self.port.borrow();
+            let model = live.model();
+            now["task"] = model
+                .task(id)
+                .map_or(Value::Null, |task| self.surface_summary(task, model));
+        }
+        now["running"] = json!(self.surfaces.engine.running(instance));
+        now
+    }
+
+    /// Ends a flow in the engine. Bindings that waited for it read the context of this moment,
+    /// so a flow that one of them starts is never called with the task as it was before.
+    fn surface_settle(
+        &mut self,
+        execution: &str,
+        ok: bool,
+        patch: &[Value],
+        reason: Option<&str>,
+    ) -> Vec<Effect> {
+        let engine = &self.surfaces.engine;
+        let instance = engine
+            .pending()
+            .find(|p| p.execution == execution)
+            .map(|p| p.instance.clone());
+        if let Some(instance) = instance {
+            let mut fresh: Vec<Value> = engine
+                .waited(execution)
+                .into_iter()
+                .map(|captured| self.surface_context_at(&instance, captured))
+                .collect();
+            // The flow has ended by the time they run.
+            for context in &mut fresh {
+                context["running"] = json!(0);
+            }
+            self.surfaces.engine.refresh(execution, fresh);
+        }
+        self.surfaces.engine.settle(execution, ok, patch, reason)
     }
 
     /// Runs a trigger of the active Surface. Public so hosts and tests can drive a Surface.
@@ -1025,26 +1432,47 @@ impl<P: Port> WorkingPage<P> {
         w: Option<&mut Window>,
         cx: &mut Cx<P>,
     ) {
+        self.surface_deliver(hash, trigger, event, w, cx);
+    }
+
+    /// The same, and says whether the binding ran or waits for a flow. A caller that holds words
+    /// of the person keeps them when it did not.
+    fn surface_deliver(
+        &mut self,
+        hash: Option<&str>,
+        trigger: Trigger,
+        event: Value,
+        w: Option<&mut Window>,
+        cx: &mut Cx<P>,
+    ) -> bool {
         // While a new version waits, the one on screen keeps running: the engine lets actions that
         // name no position wait for its flow and refuses the rest, on the version the person saw.
         if hash.is_some_and(|h| h != self.surfaces.bundle().hash) {
-            return;
+            return false;
         }
         let bundle = self.surfaces.bundle().clone();
         let Some(steps) = super::steps_for(&bundle, &trigger, &self.surfaces.mounted) else {
-            return;
+            return false;
         };
         if steps.is_empty() {
-            return;
+            return true;
+        }
+        // What the person typed just before comes first, so a button never reads the state from
+        // before the last words.
+        if w.is_some() {
+            self.surface_flush(cx);
         }
         let context = self.surface_context();
         let preview = self.surfaces.previewing();
         let instance = self.surfaces.active.instance.clone();
+        let waited = self.surfaces.engine.waiting(&instance);
         let effects = self
             .surfaces
             .engine
             .dispatch(&instance, &steps, &event, &context, preview);
+        let taken = self.surfaces.taken(&instance, waited, &effects);
         self.surface_apply(effects, w, cx);
+        taken
     }
 
     fn surface_apply(&mut self, effects: Vec<Effect>, mut w: Option<&mut Window>, cx: &mut Cx<P>) {
@@ -1054,23 +1482,29 @@ impl<P: Port> WorkingPage<P> {
                     if instance.starts_with("preview:") {
                         continue;
                     }
-                    let saved = self
-                        .port
-                        .borrow_mut()
-                        .surface(Request::Save { instance, stored });
-                    if let Err(error) = saved {
-                        self.surfaces.notice = Some(error);
+                    let request = Request::Save {
+                        instance: instance.clone(),
+                        stored,
+                    };
+                    let saved = self.port.borrow_mut().surface(request);
+                    // Each save holds the whole state, so the newest one decides.
+                    match saved {
+                        Ok(()) => {
+                            self.surfaces.failed.remove(&instance);
+                        }
+                        Err(error) => {
+                            self.surfaces.failed.insert(instance);
+                            self.surfaces.notice = Some(error);
+                        }
                     }
                 }
                 Effect::Call(call) => {
                     let execution = call.execution.clone();
                     let sent = self.port.borrow_mut().surface(Request::Call(call));
                     if let Err(reason) = sent {
-                        let more =
-                            self.surfaces
-                                .engine
-                                .settle(&execution, false, &[], Some(&reason));
+                        let more = self.surface_settle(&execution, false, &[], Some(&reason));
                         self.surface_apply(more, w.as_deref_mut(), cx);
+                        self.surface_send_typed(|t| t.due, false, cx);
                     }
                 }
                 Effect::Studio(action, argument, to) => match w.as_deref_mut() {
@@ -1100,6 +1534,14 @@ impl<P: Port> WorkingPage<P> {
                     &removed,
                     "This layout was removed, so the command did not run.",
                 );
+                // So do the words that were typed into it and not sent.
+                let s = &mut self.surfaces;
+                s.typed.retain(|t| s.engine.is_open(&t.instance));
+                s.failed.retain(|instance| s.engine.is_open(instance));
+                s.parked.retain(|(instance, _)| {
+                    let id = instance.split('@').next().unwrap_or_default();
+                    id == CODING || s.catalog.get(id).is_some()
+                });
             }
             Reply::Drafts { repo, drafts } => {
                 self.surfaces.drafts.insert(repo, drafts);
@@ -1186,11 +1628,10 @@ impl<P: Port> WorkingPage<P> {
                     self.sheet = None;
                     self.show(None, w, cx);
                 }
-                let effects =
-                    self.surfaces
-                        .engine
-                        .settle(&execution, ok, &patch, reason.as_deref());
+                let effects = self.surface_settle(&execution, ok, &patch, reason.as_deref());
                 self.surface_apply(effects, Some(w), cx);
+                // Text typed while the flow ran comes after everything that waited before it.
+                self.surface_send_typed(|t| t.due, false, cx);
                 self.surface_next_ask(w, cx);
             }
             Reply::Lost => {
@@ -1201,11 +1642,23 @@ impl<P: Port> WorkingPage<P> {
                 self.surfaces.engine.resent();
                 self.surfaces.runner_lost = false;
             }
-            Reply::Saved { result, .. } => {
-                if let Err(error) = result {
-                    self.surfaces.notice = Some(format!("Surface state not saved · {error}"));
+            Reply::Saved {
+                instance,
+                rev,
+                result,
+            } => match result {
+                Ok(()) => {
+                    // An older save that reached the disk says nothing about a newer one that did not.
+                    let newest = self.surfaces.engine.committed(&instance);
+                    if newest.is_none_or(|(now, _)| rev >= now) {
+                        self.surfaces.failed.remove(&instance);
+                    }
                 }
-            }
+                Err(error) => {
+                    self.surfaces.notice = Some(format!("Surface state not saved · {error}"));
+                    self.surfaces.failed.insert(instance);
+                }
+            },
             Reply::Reprompt { source, bundle } => {
                 let previous = self
                     .surfaces
@@ -1588,7 +2041,7 @@ impl<P: Port> WorkingPage<P> {
         let s = &self.surfaces;
         let bundle = s.bundle();
         let active = slots::active(bundle, &s.mounted);
-        let stored = s.engine.stored(&s.active.instance);
+        let committed = s.engine.committed(&s.active.instance);
         Snapshot {
             id: bundle.id().to_owned(),
             version: bundle.manifest.version.clone(),
@@ -1598,8 +2051,8 @@ impl<P: Port> WorkingPage<P> {
             instance: s.active.instance.clone(),
             class: Class::of(s.viewport.0),
             context: self.surface_context(),
-            state: s.state(),
-            rev: stored.map_or(0, |st| st.rev),
+            state: Rc::unwrap_or_clone(s.state()),
+            rev: committed.map_or(0, |(rev, _)| rev),
             mounted: s.mounted.iter().cloned().collect(),
             commands: active.commands.iter().map(|c| c.title.clone()).collect(),
             keys: active

@@ -30,7 +30,10 @@ mod app {
 
     use gpui::{App, KeyBinding, Menu, MenuItem, actions};
     use studio_app::{Host, Limits, Live, Program, show, usual_home};
-    use studio_ui::window::Assets;
+    use studio_ui::window::{self, Assets};
+
+    #[cfg(test)]
+    mod quit_tests;
 
     actions!(studio, [CloseWindow, Quit]);
 
@@ -57,12 +60,7 @@ mod app {
             .run(move |cx| {
                 menus(cx);
                 let port = Rc::new(RefCell::new(live));
-                let leaving = port.clone();
-                cx.on_app_quit(move |_| {
-                    leaving.borrow_mut().close();
-                    async {}
-                })
-                .detach();
+                leaving(cx, port.clone());
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
                 let shown = if first_run {
                     super::welcome::open(cx, home, port, inbox)
@@ -170,12 +168,33 @@ mod app {
         )
     }
 
+    /// The last step of every quit, also of one that nobody was asked about, such as a log out.
+    /// Words that only wait for a delay reach the port first, because it takes nothing after it
+    /// closed. Then the port writes what is left and installs a layout version that waited.
+    fn leaving(cx: &mut App, port: Rc<RefCell<Live>>) {
+        cx.on_app_quit(move |cx| {
+            window::keep_words::<Live>(cx);
+            port.borrow_mut().close();
+            async {}
+        })
+        .detach();
+    }
+
     fn menus(cx: &mut App) {
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // An action arrives while its window is being updated. The window can answer after that.
+        cx.on_action(|_: &Quit, cx| {
+            cx.defer(|cx| {
+                if window::may_quit::<Live>(cx) {
+                    cx.quit();
+                }
+            });
+        });
         cx.on_action(|_: &CloseWindow, cx| {
-            if let Some(window) = cx.active_window() {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
-            }
+            cx.defer(|cx| {
+                if let Some(window) = cx.active_window() {
+                    window::close::<Live>(window, cx);
+                }
+            });
         });
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),

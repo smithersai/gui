@@ -4,6 +4,8 @@ Studio looks for leftover merge markers on your own machine. That is the only ch
 
 You can add your own command, such as your tests. Studio never runs it on your machine. It uses a `cfbox` that you already installed to send the files you list to Cloudflare, and the command runs in a box there. Studio does not install `cfbox`, sign it in or turn this on for you.
 
+**Test proposal** in the Mac app is separate. It runs your Bun tests on this Mac, in a sandbox, after you confirm it. It never replaces a check from this page. See [PROPOSAL-TESTS.md](../protocol/PROPOSAL-TESTS.md).
+
 ## Turn it on
 
 Add up to six entries to `checks` of one repository in your private `settings.json`.

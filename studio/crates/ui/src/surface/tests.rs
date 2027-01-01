@@ -9,7 +9,7 @@ use super::expr::{Fuel, Scope as ExprScope, eval};
 use super::ir::{self, Bundle, Kind};
 use super::layout::{self, Axis, Class, Env, Node, Part, Rect, Tree};
 use super::reduce::{self, Local};
-use super::runtime::{Effect, Engine, Stored, execution_id, migrate};
+use super::runtime::{Effect, Engine, Stored, UNAPPLIED, execution_id, migrate};
 use super::slots::{self, Chord, Item, SlotName};
 use super::*;
 
@@ -1136,8 +1136,8 @@ fn intake_form_submission_pushes_a_typed_report_and_composes() {
         &mounted,
     );
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice(_)]),
-        "the state schema refuses a bad report"
+        matches!(effects.as_slice(), [Effect::Notice(n)] if n.ends_with(" Nothing changed.")),
+        "the state schema refuses a bad report, and no command can have run: {effects:?}"
     );
 }
 
@@ -1265,10 +1265,26 @@ fn release_board_round_trip_commits_rolls_back_and_refuses_stale_patches() {
     )
     .unwrap();
     engine.dispatch(instance, &reset, &json!({}), &json!({}), false);
-    let execution = run_checks(&mut engine, &board, instance);
-    let stale = [json!({"op": "test", "path": "/lanes/1/cards/0/id", "value": "someone else"})];
-    let effects = engine.settle(&execution, true, &stale, None);
-    assert!(matches!(effects.as_slice(), [Effect::Notice(n)] if n.contains("Nothing was applied")));
+    // A command of the flow can have run before its patch does not apply or its result misses the
+    // schema. So the notice speaks of the layout alone and says where to look before a retry.
+    for (patch, problem) in [
+        (
+            json!({"op": "test", "path": "/lanes/1/cards/0/id", "value": "someone else"}),
+            "The state changed while the flow ran.",
+        ),
+        (
+            json!({"op": "add", "path": "/history/-", "value": "x"}),
+            "must be a whole number.",
+        ),
+    ] {
+        let execution = run_checks(&mut engine, &board, instance);
+        let effects = engine.settle(&execution, true, &[patch], None);
+        let [Effect::Notice(said)] = effects.as_slice() else {
+            panic!("{effects:?}")
+        };
+        assert!(said.ends_with(&format!("{problem} {UNAPPLIED}")), "{said}");
+        assert!(!said.contains("Nothing"), "{said}");
+    }
     assert_eq!(
         engine.stored(instance).unwrap().rev,
         before.rev + 1,
@@ -1769,6 +1785,67 @@ fn commands_and_paths_refuse_marks_that_reorder_what_a_person_reads() {
     assert!(
         !ir::valid_command(&words(&["-c", "true"])),
         "a leading dash is an option of exec, not a program"
+    );
+}
+
+#[test]
+fn an_argument_that_cannot_be_seen_is_refused_and_named_as_such() {
+    // Each of these lines looks like `bun test` or like an ordinary space on the sheet.
+    for code in [
+        0xa0_u32, 0xad, 0x115f, 0x2003, 0x200b, 0x200d, 0x2060, 0x2800, 0x3164, 0xfe0f, 0xfeff,
+        0xe0041,
+    ] {
+        let unseen = char::from_u32(code).unwrap();
+        let words = ["bun".to_owned(), format!("test{unseen}")];
+        assert!(!ir::valid_command(&words), "{code:x}");
+        // A title is no command, so an emoji in it may keep its joiners.
+        assert!(ir::plain_text(&format!("Test{unseen}"), 64), "{code:x}");
+    }
+    let flow = r#"{ "flow": 1, "id": "go", "title": "Run", "steps": [{ "id": "a", "run": "terminal.run", "title": "Run", "command": ["bun", "te\u200bst"] }], "success": [] }"#;
+    let problems = mini_flow("terminal.run", flow).unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.pointer == "/steps/0/command" && p.message.contains("cannot be seen")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_file_that_names_a_member_twice_is_refused_wherever_it_is() {
+    let main = view(r#"{"type": "text", "text": "x"}"#);
+    let refused = |manifest: &str, main: &str, file: &str| {
+        let problems = ir::parse(
+            &files(&[("surface.json", manifest), ("views/main.json", main)]),
+            "h",
+        )
+        .unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.file == file && p.message.contains("names one member twice (line ")),
+            "{problems:?}"
+        );
+    };
+    // The last one would count, so a reviewer could read the wrong list of grants.
+    let grants = MINIMAL.replace(
+        r#""title": "Mini","#,
+        r#""title": "Mini", "grants": [], "grants": ["terminal.run"],"#,
+    );
+    refused(&grants, &main, "surface.json");
+    let twice = view(r#"{"type": "text", "text": "x", "t\u0065xt": "y"}"#);
+    refused(MINIMAL, &twice, "views/main.json");
+    // A file that is no JSON still says so.
+    let broken = ir::parse(
+        &files(&[("surface.json", MINIMAL), ("views/main.json", "{")]),
+        "h",
+    )
+    .unwrap_err();
+    assert!(
+        broken
+            .iter()
+            .any(|p| p.message.starts_with("This file is not JSON (line 1")),
+        "{broken:?}"
     );
 }
 

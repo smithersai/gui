@@ -2,9 +2,10 @@
 //! title-row switcher and the sheets that install a Surface, ask before a command or explain a
 //! problem. Every element is drawn by Studio with Studio's own styles.
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::ops::Range;
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 use gpui::{
@@ -15,13 +16,17 @@ use serde_json::{Map, Value, json};
 use studio_model::Model;
 
 use super::expr::{self, Fuel, Scope};
-use super::ir::{Align, Bundle, El, Field, Kind, TextSize, Tone};
+use super::ir::{Align, Bundle, El, Field, Kind, Tone};
 use super::layout::{self, Anchor, Axis, Class, Env, Node, Part, Rect, Size, Tree};
-use super::page::{Ask, Install, form_key, input_key};
+use super::lines::{self, Block, Lines, Look};
+use super::page::{Ask, Chooser, Install, form_key, input_key};
 use super::slots::{self, Content, Entry, Item, SlotName};
-use super::{CODING, EXAMPLES, Handler, Origin, Reason, Request, Scope as Choice, Source, Trigger};
+use super::{Handler, Origin, Reason, Request, Scope as Choice, Shelf, Source, Trigger};
 use crate::controls::*;
 use crate::{Cx, Port, Sheet, WorkingPage, code};
+
+#[cfg(all(test, debug_assertions))]
+pub(crate) use super::lines::Whole;
 
 /// What the solver decided for this frame.
 pub(crate) struct Frame {
@@ -111,13 +116,36 @@ struct Left {
     fuel: Option<Fuel>,
 }
 
+/// The items of a list, table or board as its drawing found them. Handlers keep them, so a click
+/// names what the person saw. Items that stand in the state as they are stay there: a commit
+/// replaces the shared state and never changes it, so keeping it costs no copy.
+#[derive(Clone)]
+enum Items {
+    State(Rc<Value>, Rc<str>),
+    Own(Rc<[Value]>),
+}
+
+impl Deref for Items {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::State(state, at) => state
+                .pointer(at)
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice),
+            Self::Own(items) => items,
+        }
+    }
+}
+
 /// What the rows of one drawn table need when its list lays them out: the rows and columns as its
 /// drawing found them, and what that drawing left.
 struct Rows {
     hash: String,
     view: String,
     key: String,
-    data: Rc<Vec<Value>>,
+    data: Items,
     columns: Vec<super::ir::Column>,
     clickable: bool,
     claimed: bool,
@@ -168,7 +196,7 @@ struct Draw {
     /// The element that finished last drew a fault tile in its own place.
     faulted: bool,
     /// Focus handles tracked in this drawing. A handle tracks one element.
-    claimed: Vec<String>,
+    claimed: HashSet<String>,
     /// The solved layout for embeds, solved once a drawing.
     frame: Option<Frame>,
     /// Where this drawing leaves what it did not spend, for the rows of its tables.
@@ -194,7 +222,7 @@ impl Draw {
             fuel: Fuel::default(),
             replacing: Vec::new(),
             faulted: false,
-            claimed: Vec::new(),
+            claimed: HashSet::new(),
             frame: None,
             rows: Rc::default(),
         }
@@ -212,7 +240,7 @@ impl Draw {
             fuel,
             replacing: Vec::new(),
             faulted: false,
-            claimed: Vec::new(),
+            claimed: HashSet::new(),
             frame: None,
             rows: rows.clone(),
         })
@@ -248,11 +276,7 @@ impl Draw {
 
     /// The first element of this drawing that asks for the handle of `key` tracks it.
     fn claim(&mut self, key: &str) -> bool {
-        if self.claimed.iter().any(|k| k == key) {
-            return false;
-        }
-        self.claimed.push(key.to_owned());
-        true
+        self.claimed.insert(key.to_owned())
     }
 }
 
@@ -289,7 +313,7 @@ pub(crate) fn text_room(text: &str, size: f32) -> f32 {
 /// wrap their lanes onto new rows, down to one lane a row with cards as wide as the board.
 pub(crate) const LANE: f32 = 220.;
 
-fn tone_color(tone: Tone) -> u32 {
+pub(super) fn tone_color(tone: Tone) -> u32 {
     match tone {
         Tone::Plain | Tone::Strong => INK,
         Tone::Dim => DIM,
@@ -338,7 +362,7 @@ fn glyph_of(name: &str) -> Glyph {
     }
 }
 
-fn id_of(parts: &[&str]) -> String {
+pub(super) fn id_of(parts: &[&str]) -> String {
     let mut out = String::from("surface");
     for part in parts {
         out.push('-');
@@ -781,9 +805,8 @@ impl<P: Port> WorkingPage<P> {
         draw: Option<&mut Draw>,
         cx: &Cx<P>,
     ) -> AnyElement {
-        let active = slots::active(&frame.bundle, &self.surfaces.mounted);
         let mut failed = None;
-        if let Some(replacement) = active.replacement(part) {
+        if let Some(replacement) = slots::replacement(&frame.bundle, part) {
             let nested = draw.is_some();
             let mut own = None;
             let draw = match draw {
@@ -1024,13 +1047,39 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn eval_text(&self, expr: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Result<String, String> {
-        expr::eval(expr, scope, fuel)
+        expr::see(expr, scope, fuel)
             .map(|v| expr::text(&v))
             .map_err(|f| f.0)
     }
 
     fn eval(&self, expr: &Value, scope: Scope<'_>, fuel: &mut Fuel) -> Result<Value, String> {
         expr::eval(expr, scope, fuel).map_err(|f| f.0)
+    }
+
+    /// A list to draw, or `None` when the value is not one.
+    fn eval_items(
+        &self,
+        expr: &Value,
+        scope: Scope<'_>,
+        fuel: &mut Fuel,
+    ) -> Result<Option<Items>, String> {
+        let own = match expr::see(expr, scope, fuel).map_err(|f| f.0)? {
+            Cow::Owned(Value::Array(items)) => items,
+            Cow::Borrowed(Value::Array(items)) => {
+                // `{"$state": "/path"}` names a place in the state that this frame shares.
+                let state = self.surfaces.state();
+                if let Value::Object(read) = expr
+                    && read.len() == 1
+                    && let Some(at) = read.get("$state").and_then(Value::as_str)
+                    && std::ptr::eq(Rc::as_ptr(&state), scope.state)
+                {
+                    return Ok(Some(Items::State(state, at.into())));
+                }
+                items.clone()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Items::Own(own.into())))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1057,18 +1106,17 @@ impl<P: Port> WorkingPage<P> {
             fault_tile(id("fault"), title, message).into_any_element()
         };
         if let Some(when) = &el.when {
-            match self.eval(when, scope, &mut draw.fuel) {
+            match expr::see(when, scope, &mut draw.fuel) {
                 Ok(v) if !expr::truthy(&v) => return div().into_any_element(),
                 Ok(_) => {}
                 Err(message) => {
                     draw.faulted = true;
-                    return fault("Condition", &message);
+                    return fault("Condition", &message.0);
                 }
             }
         }
-        let hash = bundle.hash.clone();
         let fire = |handler: Handler, event: Value| {
-            let hash = hash.clone();
+            let hash = bundle.hash.clone();
             let trigger = Trigger::Element {
                 view: view.to_owned(),
                 key: el.key.clone(),
@@ -1086,24 +1134,12 @@ impl<P: Port> WorkingPage<P> {
                 mono,
             } => match self.eval_text(text, scope, &mut draw.fuel) {
                 Ok(text) => {
-                    let (size, line) = match size {
-                        TextSize::Small => (12., 17.),
-                        TextSize::Body => (14., 20.),
-                        TextSize::Title => (17., 24.),
-                        TextSize::Heading => (22., 30.),
+                    let look = Look {
+                        tone: *tone,
+                        size: *size,
+                        mono: *mono,
                     };
-                    div()
-                        .id(id("text"))
-                        .min_w_0()
-                        .text_size(px(size))
-                        .line_height(px(line))
-                        .text_color(rgb(tone_color(*tone)))
-                        .when(*tone == Tone::Strong || size >= 17., |s| {
-                            s.font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(*mono, |s| s.font_family("Geist Mono"))
-                        .child(words(text))
-                        .into_any_element()
+                    lines::line(id("text"), text, look).into_any_element()
                 }
                 Err(message) => fault("Text", &message),
             },
@@ -1184,11 +1220,10 @@ impl<P: Port> WorkingPage<P> {
                     .flex_1()
                     .when_some(*height, |s, h| s.flex_none().h(px(h)))
                     .child(
-                        column().flex_none().gap(px(8.)).children(
-                            children
-                                .iter()
-                                .map(|c| self.grown(bundle, view, c, scope, draw, cx)),
-                        ),
+                        column()
+                            .flex_none()
+                            .gap(px(lines::GAP))
+                            .children(self.scrolled(bundle, view, children, scope, draw, cx)),
                     )
                     .into_any_element()
             }
@@ -1198,13 +1233,13 @@ impl<P: Port> WorkingPage<P> {
                 empty,
                 on,
                 label,
-            } => match self.eval(items, scope, &mut draw.fuel) {
-                Ok(Value::Array(rows)) if rows.is_empty() => {
+            } => match self.eval_items(items, scope, &mut draw.fuel) {
+                Ok(Some(rows)) if rows.is_empty() => {
                     note(empty.clone().unwrap_or_else(|| "Nothing here yet.".into()))
                         .id(id("empty"))
                         .into_any_element()
                 }
-                Ok(Value::Array(rows)) => self.surface_list(
+                Ok(Some(rows)) => self.surface_list(
                     bundle,
                     view,
                     el,
@@ -1216,7 +1251,7 @@ impl<P: Port> WorkingPage<P> {
                     draw,
                     cx,
                 ),
-                Ok(_) => fault("List", "items must be a list."),
+                Ok(None) => fault("List", "items must be a list."),
                 Err(message) => fault("List", &message),
             },
             Kind::Table {
@@ -1225,9 +1260,9 @@ impl<P: Port> WorkingPage<P> {
                 height,
                 on,
                 label,
-            } => match self.eval(rows, scope, &mut draw.fuel) {
-                Ok(Value::Array(data)) => self.surface_table(
-                    &hash,
+            } => match self.eval_items(rows, scope, &mut draw.fuel) {
+                Ok(Some(data)) => self.surface_table(
+                    &bundle.hash,
                     view,
                     el,
                     data,
@@ -1238,7 +1273,7 @@ impl<P: Port> WorkingPage<P> {
                     draw,
                     cx,
                 ),
-                Ok(_) => fault("Table", "rows must be a list."),
+                Ok(None) => fault("Table", "rows must be a list."),
                 Err(message) => fault("Table", &message),
             },
             Kind::Form {
@@ -1249,7 +1284,15 @@ impl<P: Port> WorkingPage<P> {
                 ..
             } => self
                 .surface_form(
-                    view, &el.key, fields, required, submit, label, &hash, draw, cx,
+                    view,
+                    &el.key,
+                    fields,
+                    required,
+                    submit,
+                    label,
+                    &bundle.hash,
+                    draw,
+                    cx,
                 )
                 .into_any_element(),
             Kind::Input { label, bind, .. } => {
@@ -1536,8 +1579,8 @@ impl<P: Port> WorkingPage<P> {
                 actions,
                 label,
                 ..
-            } => match self.eval(lanes, scope, &mut draw.fuel) {
-                Ok(Value::Array(lanes)) => self.surface_board(
+            } => match self.eval_items(lanes, scope, &mut draw.fuel) {
+                Ok(Some(lanes)) => self.surface_board(
                     bundle,
                     view,
                     el,
@@ -1552,7 +1595,7 @@ impl<P: Port> WorkingPage<P> {
                     draw,
                     cx,
                 ),
-                Ok(_) => fault("Board", "lanes must be a list."),
+                Ok(None) => fault("Board", "lanes must be a list."),
                 Err(message) => fault("Board", &message),
             },
             Kind::Cellgrid {
@@ -1563,8 +1606,8 @@ impl<P: Port> WorkingPage<P> {
                 color,
                 label,
                 ..
-            } => match self.eval(cells, scope, &mut draw.fuel) {
-                Ok(Value::Array(cells)) => self.surface_cellgrid(
+            } => match self.eval_items(cells, scope, &mut draw.fuel) {
+                Ok(Some(cells)) => self.surface_cellgrid(
                     bundle,
                     view,
                     el,
@@ -1578,7 +1621,7 @@ impl<P: Port> WorkingPage<P> {
                     draw,
                     cx,
                 ),
-                Ok(_) => fault("Grid", "cells must be a list."),
+                Ok(None) => fault("Grid", "cells must be a list."),
                 Err(message) => fault("Grid", &message),
             },
             Kind::Timer { .. } => div().into_any_element(),
@@ -1639,6 +1682,44 @@ impl<P: Port> WorkingPage<P> {
         }
     }
 
+    /// The children of a `scroll`. Text elements that follow each other become one block, which
+    /// builds only the lines in sight. Everything else is built whole, because Tab also reaches a
+    /// control out of sight and a field keeps its words there.
+    fn scrolled(
+        &self,
+        bundle: &Rc<Bundle>,
+        view: &str,
+        children: &[El],
+        scope: Scope<'_>,
+        draw: &mut Draw,
+        cx: &Cx<P>,
+    ) -> Vec<AnyElement> {
+        #[cfg(all(test, debug_assertions))]
+        if Whole::on() {
+            return children
+                .iter()
+                .map(|c| self.grown(bundle, view, c, scope, draw, cx))
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut block = Block::default();
+        for child in children {
+            let other = match text_line(view, child, scope, draw, &mut block) {
+                Some(Ok(())) => continue,
+                Some(Err(tile)) => tile,
+                None => self.grown(bundle, view, child, scope, draw, cx),
+            };
+            if !block.is_empty() {
+                out.push(Lines::new(view, std::mem::take(&mut block)).into_any_element());
+            }
+            out.push(other);
+        }
+        if !block.is_empty() {
+            out.push(Lines::new(view, block).into_any_element());
+        }
+        out
+    }
+
     /// A list. When it runs steps, it is one keyboard stop: Up and Down move between its items,
     /// Return or Space opens the item, and a click opens it too.
     #[allow(clippy::too_many_arguments)]
@@ -1647,7 +1728,7 @@ impl<P: Port> WorkingPage<P> {
         bundle: &Rc<Bundle>,
         view: &str,
         el: &El,
-        rows: Vec<Value>,
+        rows: Items,
         item: &El,
         clickable: bool,
         label: &str,
@@ -1696,11 +1777,11 @@ impl<P: Port> WorkingPage<P> {
                 .child(inner);
             list = list.child(if clickable {
                 let active = i == cursor;
-                let (hash, view_id, el_key, event) = (
+                let (hash, view_id, el_key, rows) = (
                     bundle.hash.clone(),
                     view.to_owned(),
                     el.key.clone(),
-                    json!({ "item": it, "index": i }),
+                    rows.clone(),
                 );
                 entry
                     .aria_selected(active)
@@ -1710,28 +1791,14 @@ impl<P: Port> WorkingPage<P> {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(WASH)))
                     .on_click(cx.listener(move |page, _: &ClickEvent, w, cx| {
-                        page.surface_row_click(
-                            &hash,
-                            &view_id,
-                            &el_key,
-                            i,
-                            event.clone(),
-                            claimed,
-                            w,
-                            cx,
-                        );
+                        page.surface_row_click(&hash, &view_id, &el_key, i, &rows, claimed, w, cx);
                     }))
             } else {
                 entry
             });
         }
         if let Some(handle) = handle {
-            let (hash, view_id, el_key, rows) = (
-                bundle.hash.clone(),
-                view.to_owned(),
-                el.key.clone(),
-                Rc::new(rows),
-            );
+            let (hash, view_id, el_key) = (bundle.hash.clone(), view.to_owned(), el.key.clone());
             list = list
                 .track_focus(&handle)
                 .aria_description(ROW_KEYS)
@@ -1755,7 +1822,7 @@ impl<P: Port> WorkingPage<P> {
         hash: &str,
         view: &str,
         el: &El,
-        data: Vec<Value>,
+        data: Items,
         columns: &[super::ir::Column],
         height: f32,
         clickable: bool,
@@ -1797,7 +1864,6 @@ impl<P: Port> WorkingPage<P> {
         };
         let claimed = handle.is_some();
         // The rows draw, are clicked and are opened by keyboard as this drawing found them.
-        let data = Rc::new(data);
         let drew = Rc::new(Cell::new(Drew::NOTHING));
         let body = if count == 0 {
             note("No rows yet.").p(px(8.)).into_any_element()
@@ -1878,7 +1944,7 @@ impl<P: Port> WorkingPage<P> {
         let (view, key, data, columns, clickable, claimed) = (
             rows.view.as_str(),
             rows.key.as_str(),
-            &rows.data,
+            &*rows.data,
             &rows.columns,
             rows.clickable,
             rows.claimed,
@@ -1953,11 +2019,11 @@ impl<P: Port> WorkingPage<P> {
                 .border_color(rgb(WASH))
                 .children(cells);
             out.push(if clickable {
-                let (hash, view_id, el_key, event) = (
+                let (hash, view_id, el_key, seen) = (
                     rows.hash.clone(),
                     view.to_owned(),
                     key.to_owned(),
-                    json!({ "item": item, "index": i }),
+                    rows.data.clone(),
                 );
                 line.aria_selected(active)
                     .when(active && focused, |s| {
@@ -1966,16 +2032,7 @@ impl<P: Port> WorkingPage<P> {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(WASH)))
                     .on_click(cx.listener(move |page, _: &ClickEvent, w, cx| {
-                        page.surface_row_click(
-                            &hash,
-                            &view_id,
-                            &el_key,
-                            i,
-                            event.clone(),
-                            claimed,
-                            w,
-                            cx,
-                        );
+                        page.surface_row_click(&hash, &view_id, &el_key, i, &seen, claimed, w, cx);
                     }))
                     .into_any_element()
             } else {
@@ -2006,7 +2063,8 @@ impl<P: Port> WorkingPage<P> {
         out
     }
 
-    /// A click on a row of a list or table: the row becomes the keyboard's row and opens.
+    /// A click on a row of a list or table: the row becomes the keyboard's row and opens. `rows`
+    /// are the rows as the person saw them.
     #[allow(clippy::too_many_arguments)]
     fn surface_row_click(
         &mut self,
@@ -2014,11 +2072,12 @@ impl<P: Port> WorkingPage<P> {
         view: &str,
         key: &str,
         index: usize,
-        event: Value,
+        rows: &[Value],
         claimed: bool,
         w: &mut gpui::Window,
         cx: &mut Cx<P>,
     ) {
+        let event = json!({ "item": rows.get(index), "index": index });
         let cursor_key = input_key(view, key, None);
         if claimed && let Some(focus) = self.surfaces.focus.get(&cursor_key).cloned() {
             w.focus(&focus, cx);
@@ -2280,7 +2339,7 @@ impl<P: Port> WorkingPage<P> {
         // the board as it is when the handler runs, so a click or a drag that started before the
         // board changed runs for that card or for none.
         let card_handler =
-            |handler: Handler, lane: usize, index: usize, card: &Value, to: Option<usize>| {
+            |handler: Handler, lane: usize, index: usize, card: &Rc<Value>, to: Option<usize>| {
                 let (hash, view, key, card) =
                     (hash.clone(), view.to_owned(), el.key.clone(), card.clone());
                 cx.listener(move |page, _: &ClickEvent, w, cx| {
@@ -2363,8 +2422,7 @@ impl<P: Port> WorkingPage<P> {
                     .enumerate()
                     .filter(|(_, action)| {
                         action.when.as_ref().is_none_or(|w| {
-                            self.eval(w, card_scope, &mut draw.fuel)
-                                .is_ok_and(|v| expr::truthy(&v))
+                            expr::see(w, card_scope, &mut draw.fuel).is_ok_and(|v| expr::truthy(&v))
                         })
                     })
                     .map(|(ai, _)| ai)
@@ -2383,6 +2441,8 @@ impl<P: Port> WorkingPage<P> {
                             .unwrap_or_else(|m| m)
                     })
                     .filter(|d| !d.is_empty());
+                // Its buttons, its arrows and its drag all name one copy of the card.
+                let card = &Rc::new(card.clone());
                 let mut tools = row().flex_wrap().gap(px(4.));
                 for ai in shown {
                     tools = tools.child(
@@ -3028,12 +3088,11 @@ impl<P: Port> WorkingPage<P> {
         let label = format!("Layout · {title}");
         let open = cx.listener(|p, _, w, cx| p.open_layouts(w, cx));
         let switcher = if compact {
-            tool("layouts", label.clone(), LAYOUT_GLYPH, true, open).tooltip(tip(format!(
-                "{label} · Choose, preview or install a layout"
-            )))
+            tool("layouts", label.clone(), LAYOUT_GLYPH, true, open)
+                .tooltip(tip(format!("{label} · Choose how this window is arranged")))
         } else {
             hit("layouts", label, true, open)
-                .tooltip(tip("Choose, preview or install a layout"))
+                .tooltip(tip("Choose how this window is arranged"))
                 .max_w(px(210.))
                 .hover(|s| s.bg(rgb(WASH)))
                 .child(icon(LAYOUT_GLYPH).text_color(rgb(DIM)))
@@ -3147,6 +3206,7 @@ impl<P: Port> WorkingPage<P> {
         if let Some(repo) = repo {
             let _ = self.port.borrow_mut().surface(Request::Drafts { repo });
         }
+        self.surfaces.chooser = Chooser::default();
         self.show(Some(Sheet::Layouts), w, cx);
     }
 
@@ -3301,236 +3361,182 @@ impl<P: Port> WorkingPage<P> {
             "Use for new work"
         };
         let mut body = column().gap(px(14.)).child(note(
-            "Choose how this window is arranged. Layouts are data that Studio draws. Your choices stay on this Mac.",
+            "A layout arranges this window around your work. Switching keeps your tasks, drafts and history. Your choices stay on this Mac.",
         ));
         // In use.
-        let mut current = column()
-            .gap(px(4.))
-            .pt(px(12.))
-            .border_t_1()
-            .border_color(rgb(RULE))
-            .child(label_text("In use"))
-            .child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(words(format!(
-                        "{} {}",
-                        bundle.manifest.title, bundle.manifest.version
-                    ))),
-            )
-            .child(note(format!(
-                "{} · {}",
-                s.active.reason.describe(),
-                origin_name(s.active.listing.origin)
-            )))
-            .children(
-                (!bundle.manifest.description.is_empty())
-                    .then(|| note(bundle.manifest.description.clone())),
-            )
-            .children(
-                s.active
-                    .skipped
-                    .iter()
-                    .map(|why| note(why.clone()).text_color(rgb(RED))),
-            );
-        if bundle.id() != CODING {
-            current = current
-                .child(note(format!("Hash {}", bundle.short_hash())).font_family("Geist Mono"));
-        }
-        body = body.child(current);
-        // Choices.
-        let mut choices = column()
-            .gap(px(8.))
-            .pt(px(12.))
-            .border_t_1()
-            .border_color(rgb(RULE))
-            .child(label_text("Layouts"));
-        for (i, listing) in s.choices().into_iter().enumerate() {
-            let b = listing.bundle.clone();
-            let id = b.id().to_owned();
-            let in_use = id == bundle.id() && !s.previewing() && !s.safe;
-            let mut actions = row().flex_wrap().gap(px(4.));
-            let (scope, pick) = (here.clone(), id.clone());
-            actions = actions.child(
-                button(
-                    ("use-layout", i),
-                    here_label,
-                    !in_use || s.active.reason != Reason::Task,
-                    cx.listener(move |p, _, w, cx| {
-                        p.surface_choose(scope.clone(), Some(pick.clone()), cx);
-                        p.show(None, w, cx);
-                    }),
+        body = body.child(
+            sheet_block("In use")
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(words(bundle.manifest.title.clone())),
                 )
-                .border_color(rgb(EDGE)),
-            );
-            if let (Some(repo), Some(name)) = (&repo, &repo_name) {
-                let (glob, pick) = (format!("{repo}/**"), id.clone());
-                actions = actions.child(
-                    button(
-                        ("repo-layout", i),
-                        format!("Default for {name}"),
-                        true,
-                        cx.listener(move |p, _, w, cx| {
-                            p.surface_choose(Choice::Path(glob.clone()), Some(pick.clone()), cx);
-                            p.show(None, w, cx);
-                        }),
-                    )
-                    .border_color(rgb(EDGE)),
-                );
-            }
-            let pick = id.clone();
-            actions = actions.child(
-                button(
-                    ("user-layout", i),
-                    "Default everywhere",
-                    true,
-                    cx.listener(move |p, _, w, cx| {
-                        p.surface_choose(Choice::User, Some(pick.clone()), cx);
-                        p.show(None, w, cx);
-                    }),
+                .child(note(format!(
+                    "{} · {}",
+                    s.active.reason.describe(),
+                    origin_name(s.active.listing.origin)
+                )))
+                .children(
+                    (!bundle.manifest.description.is_empty())
+                        .then(|| note(bundle.manifest.description.clone())),
                 )
-                .border_color(rgb(EDGE)),
-            );
-            if listing.origin != Origin::BuiltIn {
-                let pick = id.clone();
-                actions = actions.child(button(
-                    ("remove-layout", i),
-                    "Remove",
-                    true,
-                    cx.listener(move |p, _, _, cx| {
-                        p.surface_request(Request::Remove { id: pick.clone() }, cx);
-                    }),
-                ));
-            }
-            choices = choices.child(
-                column()
-                    .id(("layout", i))
-                    .gap(px(2.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(words(format!(
-                        "{}{}",
-                        b.manifest.title,
-                        if in_use { " · In use" } else { "" }
-                    ))))
-                    .child(note(format!(
-                        "{} · {}",
-                        b.manifest.version,
-                        origin_name(listing.origin)
-                    )))
-                    .child(actions),
-            );
-        }
-        body = body.child(choices);
-        // Drafts.
-        if let (Some(repo), Some(name)) = (&repo, &repo_name) {
-            let drafts = s.drafts.get(repo).cloned().unwrap_or_default();
-            let mut section = column()
-                .gap(px(6.))
-                .pt(px(12.))
-                .border_t_1()
-                .border_color(rgb(RULE))
-                .child(label_text(format!("Drafts in {name}")))
-                .child(note("An agent can write a draft to .smithers/surfaces/<name>/. Studio lists it and reads nothing until you preview it. Only you can install it."));
-            if drafts.is_empty() {
-                section = section.child(note("No drafts yet."));
-            }
-            for (i, draft) in drafts.into_iter().enumerate() {
-                let source = Source::Draft {
-                    repo: draft.repo.clone(),
-                    name: draft.name.clone(),
-                };
-                let developing = s.catalog.developing.as_ref() == Some(&source);
-                section = section.child(
+                .children(
+                    s.active
+                        .skipped
+                        .iter()
+                        .map(|why| note(why.clone()).text_color(rgb(RED))),
+                )
+                // A folder that Studio watches is never out of sight, and stopping it needs no
+                // repository and no open section.
+                .children(s.catalog.developing.as_ref().map(|source| {
                     row()
-                        .id(("draft", i))
+                        .id("developing")
                         .flex_wrap()
                         .gap(px(6.))
                         .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex_1()
-                                .min_w_0()
-                                .child(words(format!(
-                                    ".smithers/surfaces/{}{}",
-                                    draft.name,
-                                    if developing { " · Developing" } else { "" }
-                                ))),
+                            note(format!(
+                                "Studio watches {} and loads each change.",
+                                source.label()
+                            ))
+                            .flex_1()
+                            .min_w_0(),
                         )
-                        .child(button(
-                            ("draft-preview", i),
-                            "Preview",
-                            true,
-                            cx.listener(move |p, _, _, cx| {
-                                p.surface_request(Request::Preview(source.clone()), cx);
-                            }),
-                        ))
-                        .when(developing, |s| {
-                            s.child(button(
-                                ("draft-stop", i),
+                        .child(
+                            button(
+                                "stop-developing",
                                 "Stop developing",
                                 true,
                                 cx.listener(|p, _, _, cx| {
                                     p.surface_request(Request::StopDeveloping, cx);
                                 }),
-                            ))
+                            )
+                            .border_color(rgb(EDGE)),
+                        )
+                })),
+        );
+        // Choices. Each layout has one plain action. Wider defaults and Remove are one step away.
+        let mut choices = sheet_block("Your layouts");
+        for (i, listing) in s.choices().into_iter().enumerate() {
+            let b = listing.bundle.clone();
+            let id = b.id().to_owned();
+            let in_use = id == bundle.id() && !s.previewing() && !s.safe;
+            let chosen = in_use
+                && match s.active.reason {
+                    Reason::Task => true,
+                    Reason::Home => self.key.is_none(),
+                    Reason::BuiltIn => self.key.is_none() && s.active.skipped.is_empty(),
+                    _ => false,
+                };
+            let open = s.chooser.options.as_deref() == Some(id.as_str());
+            let (scope, pick, turned) = (here.clone(), id.clone(), id.clone());
+            let actions = row()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(
+                    button(
+                        ("use-layout", i),
+                        here_label,
+                        !chosen,
+                        cx.listener(move |p, _, w, cx| {
+                            p.surface_choose(scope.clone(), Some(pick.clone()), cx);
+                            p.show(None, w, cx);
                         }),
-                );
-            }
-            body = body.child(section);
-        }
-        // Examples.
-        let mut examples = column()
-            .gap(px(8.))
-            .pt(px(12.))
-            .border_t_1()
-            .border_color(rgb(RULE))
-            .child(label_text("Examples"))
-            .child(note("These ship with Studio. Preview one with no grants, or install it to use it everywhere."));
-        for (i, example) in EXAMPLES.iter().enumerate() {
-            let Ok(found) = example.bundle() else {
-                continue;
-            };
-            let found = Rc::new(found);
-            let id = example.id;
-            examples = examples.child(
-                column()
-                    .id(("example", i))
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(words(found.manifest.title.clone())),
                     )
-                    .child(note(found.manifest.description.clone()))
-                    .child(
-                        row()
-                            .gap(px(4.))
-                            .child(button(
-                                ("example-preview", i),
-                                "Preview",
-                                true,
-                                cx.listener(move |p, _, w, cx| {
-                                    p.surface_preview_example(id, w, cx);
-                                }),
-                            ))
-                            .child(button(
-                                ("example-install", i),
-                                "Install…",
-                                true,
-                                cx.listener(move |p, _, w, cx| {
-                                    p.surface_install_sheet(
-                                        Source::Example(id.to_owned()),
-                                        found.clone(),
-                                        false,
-                                        w,
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    ),
+                    .border_color(rgb(EDGE)),
+                )
+                .child(
+                    button(
+                        ("layout-options", i),
+                        if open {
+                            "Fewer choices"
+                        } else {
+                            "More choices"
+                        },
+                        true,
+                        cx.listener(move |p, _, _, cx| {
+                            let options = &mut p.surfaces.chooser.options;
+                            *options = match options.take() {
+                                Some(shown) if shown == turned => None,
+                                _ => Some(turned.clone()),
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .aria_expanded(open),
+                );
+            let developing = listing.origin == Origin::Develop;
+            choices = choices.child(
+                column()
+                    .id(("layout", i))
+                    .role(Aria::Group)
+                    .aria_label(b.manifest.title.clone())
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(words(format!(
+                        "{}{}{}",
+                        b.manifest.title,
+                        if in_use { " · In use" } else { "" },
+                        if developing {
+                            " · Developing from folder"
+                        } else {
+                            ""
+                        }
+                    ))))
+                    .children(
+                        (!in_use && !b.manifest.description.is_empty())
+                            .then(|| note(b.manifest.description.clone())),
+                    )
+                    .child(actions)
+                    .children(open.then(|| {
+                        self.layout_options(
+                            i,
+                            &listing,
+                            repo.as_deref().zip(repo_name.as_deref()),
+                            cx,
+                        )
+                    })),
             );
         }
-        body = body.child(examples);
+        body = body.child(choices);
+        // Layouts for daily work that ship with Studio and are not in the list above yet.
+        let shipped = super::examples();
+        let mut ready = shipped
+            .iter()
+            .filter(|(_, example, found)| {
+                let installed = s.catalog.get(example.id);
+                example.shelf == Shelf::Ready
+                    && installed.is_none_or(|l| l.bundle.hash != found.hash)
+            })
+            .peekable();
+        if ready.peek().is_some() {
+            body = body.child(
+                sheet_block("Add a layout")
+                    .child(note(
+                        "Comes with Studio. Preview before you install. A preview saves nothing and runs no commands.",
+                    ))
+                    .children(ready.map(|(i, _, found)| self.shipped_layout(*i, found, cx))),
+            );
+        }
+        // Three other things are also called an arrangement or a view. Each is named with what it
+        // moves. Apps leave no sign until the person has one, as `protocol/APPS.md` promises.
+        let apps = model.capability("studio.apps") == studio_wire::CapabilityState::Proven;
+        body = body.child(
+            sheet_block("Looking for something else?")
+                .child(note(
+                    "Working Set › Layout moves controls and floating parts inside the layout in use.",
+                ))
+                .child(note(
+                    "My view, inside an open task, orders the parts of that one task.",
+                ))
+                .children(apps.then(|| {
+                    note("Apps, inside an open task, show the views that you added yourself.")
+                })),
+        );
+        body = body.child(self.layouts_advanced(
+            &shipped,
+            repo.as_deref().zip(repo_name.as_deref()),
+            cx,
+        ));
         // Settings of the active Surface.
         let active = slots::active(&bundle, &s.mounted);
         let settings: Vec<Entry> = active
@@ -3617,7 +3623,239 @@ impl<P: Port> WorkingPage<P> {
                         p.show(None, w, cx);
                     }))
                     .border_color(rgb(EDGE)),
-                )),
+                ).children(s.safe.then(|| {
+                    button("layouts-leave-safe", "Leave safe layout", true, cx.listener(|p, _, w, cx| {
+                        p.surface_leave_safe(cx);
+                        p.show(None, w, cx);
+                    }))
+                    .border_color(rgb(EDGE))
+                }))),
+        )
+    }
+
+    /// The further choices of one layout: wider defaults, its version and Remove.
+    fn layout_options(
+        &self,
+        i: usize,
+        listing: &super::Listing,
+        repo: Option<(&str, &str)>,
+        cx: &Cx<P>,
+    ) -> Div {
+        let id = listing.bundle.id().to_owned();
+        let mut actions = row().flex_wrap().gap(px(4.));
+        if let Some((repo, name)) = repo {
+            let (glob, pick) = (format!("{repo}/**"), id.clone());
+            actions = actions.child(
+                button(
+                    ("repo-layout", i),
+                    format!("Default for {name}"),
+                    true,
+                    cx.listener(move |p, _, w, cx| {
+                        p.surface_choose(Choice::Path(glob.clone()), Some(pick.clone()), cx);
+                        p.show(None, w, cx);
+                    }),
+                )
+                .border_color(rgb(EDGE)),
+            );
+        }
+        let pick = id.clone();
+        actions = actions.child(
+            button(
+                ("user-layout", i),
+                "Default everywhere",
+                true,
+                cx.listener(move |p, _, w, cx| {
+                    p.surface_choose(Choice::User, Some(pick.clone()), cx);
+                    p.show(None, w, cx);
+                }),
+            )
+            .border_color(rgb(EDGE)),
+        );
+        if listing.origin != Origin::BuiltIn {
+            actions = actions.child(button(
+                ("remove-layout", i),
+                "Remove",
+                true,
+                cx.listener(move |p, _, _, cx| {
+                    p.surface_request(Request::Remove { id: id.clone() }, cx);
+                }),
+            ));
+        }
+        column()
+            .gap(px(2.))
+            .child(note(format!(
+                "Version {} · {}",
+                listing.bundle.manifest.version,
+                origin_name(listing.origin)
+            )))
+            .child(actions)
+    }
+
+    /// A layout that comes with Studio, to preview or install.
+    fn shipped_layout(&self, i: usize, found: &Rc<Bundle>, cx: &Cx<P>) -> Stateful<Div> {
+        let title = found.manifest.title.clone();
+        let (preview, install) = (found.id().to_owned(), found.clone());
+        let selector = format!("shipped-{preview}");
+        column()
+            .id(("example", i))
+            .debug_selector(move || selector)
+            .role(Aria::Group)
+            .aria_label(title.clone())
+            .gap(px(2.))
+            .child(div().font_weight(FontWeight::MEDIUM).child(words(title)))
+            .child(note(found.manifest.description.clone()))
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(
+                        button(
+                            ("example-preview", i),
+                            "Preview",
+                            true,
+                            cx.listener(move |p, _, w, cx| {
+                                p.surface_preview_example(&preview, w, cx);
+                            }),
+                        )
+                        .border_color(rgb(EDGE)),
+                    )
+                    .child(button(
+                        ("example-install", i),
+                        "Install…",
+                        true,
+                        cx.listener(move |p, _, w, cx| {
+                            p.surface_install_sheet(
+                                Source::Example(install.id().to_owned()),
+                                install.clone(),
+                                false,
+                                w,
+                                cx,
+                            );
+                        }),
+                    )),
+            )
+    }
+
+    /// Examples and authoring: samples, drafts from the repository and the exact version in use.
+    /// Nobody needs it to work, so it starts closed and says what it holds.
+    fn layouts_advanced(
+        &self,
+        shipped: &[(usize, &'static super::Embedded, Rc<Bundle>)],
+        repo: Option<(&str, &str)>,
+        cx: &Cx<P>,
+    ) -> Div {
+        const TITLE: &str = "Examples and authoring";
+        let s = &self.surfaces;
+        let open = s.chooser.more;
+        let drafts = repo
+            .and_then(|(id, _)| s.drafts.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut section = column()
+            .gap(px(8.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .child(
+                row().child(
+                    hit(
+                        "layouts-more",
+                        TITLE,
+                        true,
+                        cx.listener(|p, _, _, cx| {
+                            p.surfaces.chooser.more = !p.surfaces.chooser.more;
+                            cx.notify();
+                        }),
+                    )
+                    .debug_selector(|| "layouts-more".into())
+                    .aria_expanded(open)
+                    .px(px(4.))
+                    .gap(px(4.))
+                    .hover(|s| s.bg(rgb(WASH)))
+                    .child(
+                        icon(if open {
+                            Glyph::ChevronDown
+                        } else {
+                            Glyph::ChevronRight
+                        })
+                        .size(px(13.))
+                        .text_color(rgb(DIM)),
+                    )
+                    .child(TITLE),
+                ),
+            );
+        if !open {
+            let waiting = match (drafts.len(), repo) {
+                (0, _) | (_, None) => String::new(),
+                (1, Some((_, name))) => format!(" 1 draft in {name} is ready to preview."),
+                (n, Some((_, name))) => format!(" {n} drafts in {name} are ready to preview."),
+            };
+            return section.child(note(format!(
+                "Sample layouts and tools for people who write their own.{waiting}"
+            )));
+        }
+        section = section
+            .child(label_text("Samples"))
+            .child(note(
+                "These show what a layout can do. They are not made for daily work.",
+            ))
+            .children(
+                shipped
+                    .iter()
+                    .filter(|(_, example, _)| example.shelf == Shelf::Example)
+                    .map(|(i, _, found)| self.shipped_layout(*i, found, cx)),
+            );
+        section = match repo {
+            Some((_, name)) => section.child(label_text(format!("Drafts in {name}"))).child(note(
+                "An agent can write a draft to .smithers/surfaces/<name>/. Studio lists it and reads nothing until you preview it. Only you can install it.",
+            )),
+            None => section
+                .child(label_text("Drafts"))
+                .child(note("Choose a repository to see the drafts in it.")),
+        };
+        if drafts.is_empty() && repo.is_some() {
+            section = section.child(note("No drafts yet."));
+        }
+        for (i, draft) in drafts.iter().enumerate() {
+            let source = Source::Draft {
+                repo: draft.repo.clone(),
+                name: draft.name.clone(),
+            };
+            let developing = s.catalog.developing.as_ref() == Some(&source);
+            section = section.child(
+                row()
+                    .id(("draft", i))
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .child(words(format!(
+                                ".smithers/surfaces/{}{}",
+                                draft.name,
+                                if developing { " · Developing" } else { "" }
+                            ))),
+                    )
+                    .child(button(
+                        ("draft-preview", i),
+                        "Preview",
+                        true,
+                        cx.listener(move |p, _, _, cx| {
+                            p.surface_request(Request::Preview(source.clone()), cx);
+                        }),
+                    )),
+            );
+        }
+        let bundle = s.bundle();
+        section.child(label_text("Version in use")).child(
+            note(format!(
+                "{} {} · Hash {}",
+                bundle.id(),
+                bundle.manifest.version,
+                bundle.short_hash()
+            ))
+            .font_family("Geist Mono"),
         )
     }
 
@@ -3823,6 +4061,16 @@ fn origin_name(origin: Origin) -> &'static str {
     }
 }
 
+/// A titled block of the Layouts sheet, under a rule.
+fn sheet_block(title: &str) -> Div {
+    column()
+        .gap(px(8.))
+        .pt(px(12.))
+        .border_t_1()
+        .border_color(rgb(RULE))
+        .child(label_text(title))
+}
+
 fn label_text(text: impl Into<String>) -> Div {
     div()
         .text_size(px(13.))
@@ -3869,6 +4117,58 @@ fn manifest_diff(old: &Bundle, new: &Bundle) -> Vec<String> {
         out.push("Layout or view content changed.".into());
     }
     out
+}
+
+/// Adds a text element of a `scroll` to `block`, or returns its fault tile. `None` when `el` is
+/// anything else. It pays and evaluates exactly as it would on its own, also out of sight, so a
+/// view stops and reports a fault in the same place wherever it is scrolled to.
+fn text_line(
+    view: &str,
+    el: &El,
+    scope: Scope<'_>,
+    draw: &mut Draw,
+    block: &mut Block,
+) -> Option<Result<(), AnyElement>> {
+    let Kind::Text {
+        text,
+        tone,
+        size,
+        mono,
+    } = &el.kind
+    else {
+        return None;
+    };
+    if el.grow {
+        return None;
+    }
+    let look = Look {
+        tone: *tone,
+        size: *size,
+        mono: *mono,
+    };
+    let mut line = |text: Option<&str>| {
+        block.push(&el.key, text, look);
+        Some(Ok(()))
+    };
+    let fault = |title: &str, message: &str| {
+        let tile = fault_tile(id_of(&[view, &el.key, "fault"]), title, message);
+        Some(Err(tile.into_any_element()))
+    };
+    // Nothing of a spent drawing is shown.
+    if !draw.take(1) {
+        return line(None);
+    }
+    if let Some(when) = &el.when {
+        match expr::see(when, scope, &mut draw.fuel) {
+            Ok(v) if !expr::truthy(&v) => return line(None),
+            Ok(_) => {}
+            Err(message) => return fault("Condition", &message.0),
+        }
+    }
+    match expr::see(text, scope, &mut draw.fuel) {
+        Ok(v) => line(Some(&*expr::shown(&v))),
+        Err(message) => fault("Text", &message.0),
+    }
 }
 
 /// The panel around a view's content, named by the view's title.
@@ -4114,7 +4414,7 @@ pub(crate) struct Dragged {
     lane: usize,
     index: usize,
     title: String,
-    item: Value,
+    item: Rc<Value>,
 }
 
 impl gpui::Render for Dragged {

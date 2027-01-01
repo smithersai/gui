@@ -505,11 +505,14 @@ fn work_title(title: &str, suggested: bool) -> Div {
 
 impl<P: Port> Render for WorkingPage<P> {
     fn render(&mut self, window: &mut Window, cx: &mut Cx<P>) -> impl IntoElement {
-        if let Some(setup) = self.setup_view() {
+        // The question before quitting covers the setup as well, and the setup returns after it.
+        let leaving = matches!(self.sheet, Some(Sheet::Leave(_)));
+        if let Some(setup) = self.setup_view().filter(|_| !leaving) {
             // No hidden editor shortcuts, focus targets or accessibility nodes.
             return div().id("draft-setup").size_full().child(setup.clone());
         }
         self.surface_prepare(window, cx);
+        self.working_follow_surface(window, cx);
         let live = self.port.borrow();
         let model = live.model();
         let viewport = window.viewport_size();
@@ -518,7 +521,10 @@ impl<P: Port> Render for WorkingPage<P> {
         let rail = frame.sidebar;
         // A layout without sidebar chrome offers no sidebar toggle at any width.
         let toggles = self.sidebar_toggles(viewport.width);
-        let available = viewport.width - px(if rail { RAIL_WIDTH } else { 0. });
+        // The title row and everything below it end where a docked Working Set begins. The frame's
+        // body still counts that room, so it is taken off once, here.
+        let sidebar = if rail { RAIL_WIDTH } else { 0. };
+        let available = viewport.width - px(sidebar + self.working_dock(&frame));
         let narrow = available < px(646.);
         let mut page = row()
             .id("studio")
@@ -574,8 +580,9 @@ impl<P: Port> Render for WorkingPage<P> {
         if self.terminal.expanded() {
             // A zoomed terminal fills the pane in every layout, also one without a terminal
             // part, where it would otherwise dock below. The Working Set's keys still work over
-            // it, so what they open is drawn above it too. The terminal is drawn here, so a
-            // floated terminal says where it is instead of drawing it twice.
+            // it, so what they open is drawn beside it, or in its place where both do not fit.
+            // The terminal is drawn here, so a floated terminal says where it is instead of
+            // drawing it twice.
             self.surfaces
                 .drawn
                 .borrow_mut()
@@ -584,9 +591,11 @@ impl<P: Port> Render for WorkingPage<P> {
                 pane = pane.child(banner);
             }
             let layers = self.working_layers(&frame, model, cx);
-            return page
-                .child(pane.child(self.terminal_panel(None, available, cx)))
-                .children(layers);
+            pane = match self.working_instead(&frame, model, cx) {
+                Some(panel) => pane.child(panel),
+                None => pane.child(self.terminal_panel(None, available, cx)),
+            };
+            return page.child(pane).children(layers);
         }
         if self.local_draft.is_none() && !model.is_live() {
             let status = match model.status() {
@@ -661,7 +670,8 @@ impl<P: Port> Render for WorkingPage<P> {
         if let Some(banner) = self.surface_banner(cx) {
             pane = pane.child(banner);
         }
-        // The Working Set floats above the page. With nothing open, nothing is added.
+        // A docked Working Set sits beside the page and a floated one above it. Without room for
+        // both, the body draws it in its own place. With nothing open, nothing is added.
         let layers = self.working_layers(&frame, model, cx);
         pane = pane.child(self.surface_body(&frame, model, viewport, cx));
         // The layout, a view's embed or a float drew the terminal, or none did. Without a place
@@ -715,6 +725,19 @@ impl<P: Port> WorkingPage<P> {
         viewport: gpui::Size<gpui::Pixels>,
         cx: &Cx<P>,
     ) -> Stateful<Div> {
+        use crate::surface::layout::Part;
+        let available = self.working_width(model, Part::Composer, available);
+        self.request_dock(model, available, viewport, cx)
+    }
+
+    /// The request in the width it really has, which a docked Working Set already left.
+    fn request_dock(
+        &self,
+        model: &Model,
+        available: gpui::Pixels,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &Cx<P>,
+    ) -> Stateful<Div> {
         let narrow = available < px(646.);
         let inset = px(if available > px(800.) { 24. } else { 14. });
         let dock = self.composer(model, self.microphone_state(cx), narrow, cx);
@@ -739,6 +762,8 @@ impl<P: Port> WorkingPage<P> {
         dock: bool,
         cx: &Cx<P>,
     ) -> Div {
+        use crate::surface::layout::Part;
+        let available = self.working_width(model, Part::Conversation, available);
         let narrow = available < px(646.);
         let margin = available > px(800.);
         let mut pane = column().flex_1().min_h_0().gap_0();
@@ -748,7 +773,8 @@ impl<P: Port> WorkingPage<P> {
             (_, Some(r)) if r.listening => "Listening",
             (_, Some(_)) => "Starting microphone",
             (Microphone::Ready, _) if self.here.transcript.is_none() => "Hold F8 to speak",
-            (Microphone::NeedsPermission, _) => "Speak or type a request",
+            // Typing works now. Dictation still needs a permission, so it comes second.
+            (Microphone::NeedsPermission, _) => "Type or dictate a request",
             _ if self.local_draft.is_some() => "Type a request",
             _ => "New work",
         };
@@ -760,7 +786,7 @@ impl<P: Port> WorkingPage<P> {
         });
         if let Some(work) = active {
             pane = pane.child(work).when(dock, |s| {
-                s.child(self.composer_part(model, available, viewport, cx))
+                s.child(self.request_dock(model, available, viewport, cx))
             });
         } else {
             let dock = dock.then(|| self.composer(model, mic, narrow, cx));
@@ -1291,6 +1317,7 @@ impl<P: Port> WorkingPage<P> {
                     | Sheet::SurfaceInstall(_)
                     | Sheet::SurfaceAsk(_)
                     | Sheet::SurfaceProblems
+                    | Sheet::Leave(_)
             )
         ) && !m.modified()
         {
@@ -1863,6 +1890,8 @@ impl<P: Port> WorkingPage<P> {
         if matches!(self.sheet, Some(Sheet::SurfaceAsk(_))) {
             // Leaving a request to run a command declines it, so no flow waits unseen.
             self.surface_answer(false, w, cx);
+        } else if matches!(self.sheet, Some(Sheet::Leave(_))) {
+            self.surface_stay(w, cx);
         } else if matches!(self.sheet, Some(Sheet::VoiceModels)) {
             // Check access again without replacing the reviewed task or terms.
             self.show(Some(Sheet::ChatGpt), w, cx);
@@ -1899,6 +1928,7 @@ impl<P: Port> WorkingPage<P> {
             Sheet::SurfaceInstall(_) => "Install layout",
             Sheet::SurfaceAsk(_) => "Run a command?",
             Sheet::SurfaceProblems => "Layout problems",
+            Sheet::Leave(_) => "Quit Smithers?",
         };
         let frame = column().size_full().gap_0().items_center().child(
             drag_area()
@@ -2074,7 +2104,7 @@ impl<P: Port> WorkingPage<P> {
                 let ready = mic == Microphone::NeedsPermission;
                 body = body
                     .child(div().text_size(px(16.)).line_height(px(25.)).child(words(
-                        "Audio stays on this device. Dictation edits your draft. Voice shortcuts only show information.",
+                        "Dictation is experimental. It only edits your draft, so check the words before you start work. Audio stays on this device. Voice shortcuts only show information.",
                     )))
                     .child(note(if self.local_draft.is_some() { DRAFT_EXAMPLE } else { voice::HELP }))
                     .child(note(format!(
@@ -2100,6 +2130,7 @@ impl<P: Port> WorkingPage<P> {
             Sheet::SurfaceInstall(install) => body = body.child(self.install_sheet(install, cx)),
             Sheet::SurfaceAsk(ask) => body = body.child(self.ask_sheet(ask, model, cx)),
             Sheet::SurfaceProblems => body = body.child(self.problems_sheet(cx)),
+            Sheet::Leave(_) => body = body.child(self.leave_sheet(cx)),
             Sheet::Work => {}
         }
         frame.child(

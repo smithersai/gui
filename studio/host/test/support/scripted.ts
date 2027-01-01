@@ -48,7 +48,8 @@ export function fingerprint(project: string): Record<string, string> {
   return Object.fromEntries([...files, ...own].sort().map((path) => [path, readFileSync(join(project, path), "hex")]))
 }
 
-export function makeSettings(project: string, changes: Record<string, unknown> = {}): Settings {
+/** What a person would write to settings.json. */
+export function rawSettings(project: string, changes: Record<string, unknown> = {}): Record<string, unknown> {
   const model = (id: string, role: string, kind: "claude-max" | "codex-chatgpt") => ({
     id, name: id, role, family: "scripted", model: `${id}-1`, effort: "high", account: "Fixture",
     client: kind === "claude-max"
@@ -58,15 +59,17 @@ export function makeSettings(project: string, changes: Record<string, unknown> =
       ? ["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile"]
       : ["account-names-login", "plan-covers-use", "extra-usage-off", "profile-locked", "no-local-extensions", "no-auto-update"]
   })
-  return parseSettings({
+  return {
     version: 1, author: { name: "Fixture Person", email: "person@example.invalid" },
     repositories: [{ id: "orchard", name: "Orchard", path: project, folders: ["src/"] }],
     models: [model("builder", "build", "claude-max"), model("second", "review", "codex-chatgpt")],
     checks: ["merge-markers"], reviewer: "second",
     agents: [{ id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start", "stop", "propose"] }],
     ...changes
-  })
+  }
 }
+export const makeSettings = (project: string, changes: Record<string, unknown> = {}): Settings =>
+  parseSettings(rawSettings(project, changes))
 
 function between(text: string, from: string, to: string): string {
   const start = text.indexOf(from) + from.length

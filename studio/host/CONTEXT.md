@@ -42,7 +42,9 @@ Studio checks these before it starts a model. One bad reference refuses the whol
 3. `REFERENCED LINES` with the text of each line at the base commit, because the files carry no line numbers. A line over 200 characters is cut there and says so.
 4. On a correction, `EARLIER CHANGE` with the full sealed diff from the base commit. `CURRENT FILES` already contain it.
 
-With references, the model can edit only the files in step 2. An edit elsewhere or a new file ends the attempt as `out_of_scope`.
+With references, the model can edit or [delete](../protocol/FILE-EDITS.md) only the files in step 2. An edit elsewhere or a new file ends the attempt as `out_of_scope`. A correction can also bring back a referenced file that an earlier turn deleted.
+
+What a person attached with the [Tray](../protocol/SURFACES.md#tray) follows as [`ATTACHED CONTEXT`](../protocol/TRAY.md#what-a-model-reads). These are copies to read, also of files that the request does not reference. They add nothing to `CURRENT FILES` and never change what the model can edit. A source reference inside them is only quoted text. Each attached file must be one that the settings let a model read. Otherwise the host refuses the message as `tray_denied`.
 
 ## Corrections
 
@@ -75,11 +77,13 @@ If an earlier turn created a file, the base commit has no line to reference for 
 
 A reference always names a line of the base commit, also on a correction. Studio checks the line and quotes its text from that commit. An earlier turn may have moved or changed the line in `CURRENT FILES`, and the prompt tells the model so. To point at newer text, describe it in the request.
 
+After a commit of your own, the source reader shows the new commit, and the task [keeps the one it started from](../protocol/BASE.md). A reference from the reader then ends a correction of that task as `reference_moved`. Start new work to refer to current source.
+
 ### Undoing and changing nothing
 
 - The model can put a file back to its base text. That file then leaves the change.
-- The model cannot delete a file. It can empty one that an earlier turn created, and the empty file stays in the change.
-- An attempt ends as `no_change` when the answer has no edit, when one of its edits leaves the text as it was, or when every file is back at its base text. Nothing is sealed, and the next correction continues from the same sealed change. When the model sends no edit and explains why, the task shows its words.
+- The model can delete a file that an earlier turn created. That file then leaves the change too. A deleted file of the base commit stays in the change as a deletion.
+- An attempt ends as `no_change` when the answer has no edit, when one of its edits leaves the text as it was, or when nothing differs from the base commit any more. Nothing is sealed, and the next correction continues from the same sealed change. When the model sends no edit and explains why, the task shows its words.
 
 ## Sealing and review
 

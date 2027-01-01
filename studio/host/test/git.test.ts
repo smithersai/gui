@@ -238,6 +238,78 @@ test("a restarted host finds the same work, and a moved HEAD is reported", async
   expect(() => git(project, ["rev-parse", "--verify", ref])).toThrow()
 })
 
+test("a branch may start behind HEAD only for the commit that the person was told about", async () => {
+  const { project, head, host, work } = await repository()
+  // The person's checkout is dirty before and after their own commit.
+  await put(project, { "mine.txt": "staged\n", "src/a.txt": "unstaged\n", "notes.txt": "untracked\n" })
+  git(project, ["add", "mine.txt"])
+  const { checkout } = await host.prepare(work, head)
+  await put(checkout, { "src/b.txt": "agent\n" })
+  expect(await host.compare(project, head)).toEqual({ head, contains: true })
+
+  git(project, ["commit", "--quiet", "--message", "mine"])
+  const moved = git(project, ["rev-parse", "HEAD"])
+  const candidate = await host.seal(work)
+  expect(candidate).toMatchObject({ base: head, headMoved: false, blockers: [] })
+  expect(candidate.files.map(({ path }) => path)).toEqual(["src/b.txt"])
+  const commit = await host.commit(work, candidate.digest, DETAILS)
+  const target = { digest: candidate.digest, commit, task: "slugs", revision: 1, branch: "smithers/slugs-r1" }
+  const ref = "refs/heads/smithers/slugs-r1"
+  expect(await host.compare(project, head)).toEqual({ head: moved, contains: true })
+  expect(await host.apply(work, target)).toEqual({ kind: "head_moved", ref, found: moved })
+  expect(await host.apply(work, { ...target, head: commit })).toEqual({ kind: "head_moved", ref, found: moved })
+  expect((await failure(host.apply(work, { ...target, head: "main" }))).code).toBe("invalid_input")
+
+  // The person rewrites the commit that the work started from, so their history no longer contains it.
+  git(project, ["reset", "--quiet", "--soft", head])
+  git(project, ["commit", "--quiet", "--amend", "--message", "rewritten"])
+  const rewritten = git(project, ["rev-parse", "HEAD"])
+  expect(await host.compare(project, head)).toEqual({ head: rewritten, contains: false })
+  expect(await host.apply(work, { ...target, head: moved })).toEqual({ kind: "head_moved", ref, found: rewritten })
+  expect(await host.apply(work, { ...target, head: rewritten })).toEqual({ kind: "base_diverged", ref, found: rewritten })
+  expect(await host.compare(project, "1".repeat(40))).toEqual({ head: rewritten, contains: false })
+  expect(git(project, ["for-each-ref", "--format=%(refname)"])).toBe("refs/heads/main")
+
+  git(project, ["reset", "--quiet", "--soft", moved])
+  const before = await fingerprint(project)
+  expect(await host.apply(work, { ...target, head: moved })).toEqual({ kind: "applied", ref, commit })
+  expect(git(project, ["rev-parse", `${ref}^`])).toBe(head)
+  expect(git(project, ["diff", "--name-only", head, ref])).toBe("src/b.txt")
+  expect(await fingerprint(project)).toEqual(before)
+})
+
+test("later work starts at its pinned commit, and every other rule still holds there", async () => {
+  const { project, stateDir, head, host, work } = await repository()
+  // Studio cannot work on the new commit at all. The pinned one is as good as before.
+  await symlink("/etc/hosts", join(project, "link"))
+  const moved = commitAll(project)
+  expect((await failure(host.inspect(project))).detail).toBe("tracked symbolic links")
+  expect(await host.compare(project, head)).toEqual({ head: moved, contains: true })
+  expect((await failure(host.prepare(work, head))).code).toBe("unsupported")
+  const { base, checkout } = await host.prepare(work, head, { pinned: true })
+  expect(base).toBe(head)
+  expect(await readdir(checkout)).not.toContain("link")
+  expect((await host.seal(work)).base).toBe(head)
+
+  const other = { project, workId: "attempt-2" }
+  expect((await failure(host.prepare(other, "1".repeat(40), { pinned: true }))).code).toBe("not_found")
+  expect((await failure(host.prepare(other, moved, { pinned: true }))).detail).toBe("tracked symbolic links")
+  // What the person changes in Git itself counts for the finished checkout as much as for a new one.
+  const refused = async (detail: string) => {
+    expect((await failure(host.prepare(work, head))).detail).toBe(detail)
+    expect((await failure(host.prepare(other, head, { pinned: true }))).detail).toBe(detail)
+  }
+  git(project, ["config", "remote.origin.promisor", "true"])
+  await refused("partial clone")
+  expect((await failure(host.compare(project, head))).detail).toBe("partial clone")
+  git(project, ["config", "--unset", "remote.origin.promisor"])
+  await put(project, { ".git/info/attributes": "*.txt filter=trap\n" })
+  await refused("content filters")
+  await rm(join(project, ".git/info/attributes"))
+  expect((await host.prepare(work, head)).checkout).toBe(checkout)
+  expect(await readdir(join(stateDir, "checkouts"))).toHaveLength(1)
+})
+
 test("apply refuses edited candidates, foreign commits and occupied names", async () => {
   const { project, head, host, work } = await repository()
   const { checkout } = await host.prepare(work, head)

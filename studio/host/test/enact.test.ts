@@ -17,6 +17,7 @@ import { type Apply, type Attempt, EvidenceStore } from "../src/evidence.ts"
 import type { TerminalReport } from "../src/flows.ts"
 import { GitError, GitWorkspaces } from "../src/git.ts"
 import type { ModelRequest, RequestOutcome } from "../src/monitor.ts"
+import { holdOf, type ProposalIdentity, recordPath } from "../src/proposal-hold.ts"
 import type { SubmitCommand } from "../src/server.ts"
 import { StateStore } from "../src/store.ts"
 import type { Row } from "../src/wire.ts"
@@ -24,6 +25,7 @@ import {
   type ServiceAnswer, type TextWorker, WorkerError, type WorkerErrorCode, type WorkerPhase, type WorkerRoute
 } from "../src/worker.ts"
 import { openWorkspace } from "../src/workspace.ts"
+import { save } from "./support/proposals.ts"
 import { marksOf, type Part, replyTo } from "./support/reply.ts"
 
 setDefaultTimeout(120_000)
@@ -438,6 +440,14 @@ test("only the exact approved route, scope and base reach a model", async () => 
       .toMatchObject({ outcome: "ended", code: "base" in change ? "head_moved" : "not_granted" })
   }
 
+  // A person who continues a task keeps its commit. That opens no other repository or model, and nothing at all
+  // while the repository itself is not ready.
+  const pinned = { ...request, base: "0".repeat(40), continues: true }
+  expect(enactment.resolve(pinned)).toMatchObject({ repo: "orchard", base: pinned.base, route: { id: "builder" } })
+  for (const change of [{ route: "reviewer" }, { repo: "meadow" }]) expect(enactment.resolve({ ...pinned, ...change })).toBeNull()
+  const unready = await direct(f, { baseOf: () => null })
+  for (const each of [request, pinned]) expect(unready.enactment.resolve(each)).toBeNull()
+
   const other = fake({ ...BUILDER, effort: "high" }, build)
   const drifted = await direct(f, { workers: [other, f.reviewer] })
   expect(drifted.enactment.resolve(request)).toBeNull()
@@ -445,28 +455,40 @@ test("only the exact approved route, scope and base reach a model", async () => 
   expect(other.prompts).toEqual([])
   expect(checkouts(f)).toEqual([])
 
-  const moved = { outcome: "ended", code: "head_moved" }
+  // Work without a checkout needs the exact commit, and nobody is asked without it.
   move(f)
-  expect(await run(attemptOf(f))).toMatchObject(moved)
+  expect(await run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "head_moved" })
+  expect([f.builder.prompts, acknowledged, checkouts(f)]).toEqual([[], [], []])
+  expect(seals()).toBe(0)
   restore(f)
+
+  // With a checkout it keeps that commit, also when the person commits before the prompt leaves or while the
+  // model works. base.test.ts looks at what comes of it.
   const { answer } = f.builder
   f.builder.answer = (...call) => {
     move(f)
     return answer(...call)
   }
-  expect(await run(attemptOf(f))).toMatchObject(moved)
-  expect(f.builder.prompts).toEqual([])
+  candidateOf(await run(attemptOf(f)))
   restore(f)
-
-  // The base can also move while the model works. The answer was read and is still not published.
   f.builder.answer = answer
   f.builder.reply = (prompt) => {
     move(f)
     return build(prompt)
   }
-  expect(await run(attemptOf(f))).toMatchObject(moved)
-  expect(acknowledged).toHaveLength(1)
-  expect(seals()).toBe(0)
+  candidateOf(await run(attemptOf(f)))
+  expect(acknowledged).toHaveLength(2)
+  expect(seals()).toBe(2)
+
+  // A repository that stops being supported is another matter. Its change is seen right before the prompt leaves.
+  restore(f)
+  f.builder.answer = (...call) => {
+    git(f.project, ["config", "remote.origin.promisor", "true"])
+    return answer(...call)
+  }
+  expect(await run(attemptOf(f))).toMatchObject({ outcome: "ended", code: "unsupported" })
+  expect(f.builder.prompts).toHaveLength(2)
+  expect(seals()).toBe(2)
 })
 
 /** A model that fails before it asks for permission to send, which is where a client checks its account. */
@@ -626,16 +648,16 @@ test("a record tells a prompt that was not sent from one that may have been, and
   const stopped = attemptOf(f)
   expect(await run(stopped, stopping.signal)).toMatchObject({ outcome: "ended", code: "cancelled" })
   // The host refuses admission itself, so the record names its reason and not the client's.
-  const moved = attemptOf(f)
+  const changed = attemptOf(f)
   Object.assign(builder, honest, {
     answer: async (_prompt: string, _signal: AbortSignal, ready: () => Promise<void>) => {
-      move(f)
+      git(f.project, ["config", "remote.origin.promisor", "true"])
       await ready().catch(() => { throw new WorkerError("admission_refused") })
     }
   })
-  expect(await run(moved)).toMatchObject({ outcome: "ended", code: "head_moved" })
+  expect(await run(changed)).toMatchObject({ outcome: "ended", code: "unsupported" })
   expect(seen).toEqual([
-    requestOf(stopped, { outcome: "rejected", code: "cancelled" }), requestOf(moved, { outcome: "not_sent", code: "head_moved" })
+    requestOf(stopped, { outcome: "rejected", code: "cancelled" }), requestOf(changed, { outcome: "not_sent", code: "unsupported" })
   ])
 })
 
@@ -1278,8 +1300,9 @@ test("a branch is planned before it exists and an unclear result is never repeat
   await refused("cancelled", applyOf(), AbortSignal.abort())
   await refused("candidate_mismatch", applyOf({ tree: base }))
   await refused("wrong_branch", applyOf({ branch: "main" }))
+  // The repository moved on, so the first approval only says so. base.test.ts looks at what follows.
   move(f)
-  await refused("head_moved")
+  await refused("base_unconfirmed")
   restore(f)
   const file = join(checkouts(f)[0] ?? "", "src/slug.ts")
   const reviewed = readFileSync(file, "utf8")
@@ -1306,8 +1329,8 @@ test("a branch is planned before it exists and an unclear result is never repeat
 
   // Git finishes its work here and only the reply is lost.
   const lossy: EnactOptions["git"] = {
-    inspect: (project) => f.git.inspect(project),
-    prepare: (work, commit) => f.git.prepare(work, commit),
+    compare: (project, commit) => f.git.compare(project, commit),
+    prepare: (work, commit, options) => f.git.prepare(work, commit, options),
     tracked: (project, commit) => f.git.tracked(project, commit),
     seal: (work) => f.git.seal(work),
     commit: (work, candidate, details) => f.git.commit(work, candidate, details),
@@ -1329,7 +1352,106 @@ test("a branch is planned before it exists and an unclear result is never repeat
   expect(git(f.project, ["rev-parse", ref])).toBe(planned)
 })
 
-test("a person's own commit keeps earlier work and offers the new base", async () => {
+test("a commit right before the branch is created is noticed, and the person decides about it too", async () => {
+  const f = await fixture()
+  const { git: real } = f
+  let races = 0
+  const racing: EnactOptions["git"] = {
+    compare: (project, commit) => real.compare(project, commit),
+    prepare: (work, commit, options) => real.prepare(work, commit, options),
+    tracked: (project, commit) => real.tracked(project, commit),
+    seal: (work) => real.seal(work),
+    export: (project, tree, folder) => real.export(project, tree, folder),
+    apply: (work, target) => real.apply(work, target),
+    // The host has looked at HEAD by now, and the person commits while Git writes the new commit.
+    commit: async (work, candidate, details) => {
+      const commit = await real.commit(work, candidate, details)
+      if (races > 0) {
+        races -= 1
+        move(f)
+      }
+      return commit
+    }
+  }
+  const { accepted, run } = await direct(f, { git: racing })
+  const launch = attemptOf(f)
+  const { digest, tree } = candidateOf(await run(launch))
+  const { base, repo, revision, task } = launch
+  const branch = taskBranch(task, 1, TEXT)
+  const approve = (): Promise<TerminalReport> => run({
+    flow: "apply", run: fresh("run"), task, revision, repo, base, candidate: digest, tree, branch,
+    decision: fresh("decision"), subject: hex("a"), by: PERSON.actor
+  })
+
+  // HEAD leaves the base, and then it leaves the commit that the person was told about.
+  races = 2
+  for (const moves of [1, 2]) {
+    expect(await approve()).toMatchObject({ t: "settled", outcome: "ended", code: "base_unconfirmed" })
+    expect(accepted).toHaveLength(moves)
+    expect(refs(f)).toEqual(["refs/heads/main"])
+  }
+  const head = git(f.project, ["rev-parse", "HEAD"])
+  const report = await approve()
+  if (report.t !== "applied") throw new Error(`expected a branch and got ${JSON.stringify(report)}`)
+  expect(git(f.project, ["rev-parse", `refs/heads/${branch}^`])).toBe(base)
+  expect(git(f.project, ["rev-parse", "HEAD"])).toBe(head)
+})
+
+test("a proposal test that begins after the approval ends it before Git creates the branch", async () => {
+  const f = await fixture()
+  const { git: real } = f
+  let begins: ProposalIdentity | null = null
+  let commits = 0
+  const racing: EnactOptions["git"] = {
+    compare: (project, commit) => real.compare(project, commit),
+    prepare: (work, commit, options) => real.prepare(work, commit, options),
+    tracked: (project, commit) => real.tracked(project, commit),
+    seal: (work) => real.seal(work),
+    export: (project, tree, folder) => real.export(project, tree, folder),
+    apply: (work, target) => real.apply(work, target),
+    // The host has looked for a test by now, and the app saves that one begins while Git writes the new commit.
+    commit: async (work, candidate, details) => {
+      const commit = await real.commit(work, candidate, details)
+      commits += 1
+      if (begins !== null) save(f.root, begins, "started")
+      return commit
+    }
+  }
+  const { accepted, evidence, run } = await direct(f, { git: racing, hold: (proposal) => holdOf(f.root, proposal) })
+  const launch = attemptOf(f)
+  const { digest, tree } = candidateOf(await run(launch))
+  const { base, repo, revision, task } = launch
+  const branch = taskBranch(task, 1, TEXT)
+  const identity: ProposalIdentity = { repo, task, revision, base, candidate: digest, tree }
+  const applyOf = (): Apply => ({
+    flow: "apply", run: fresh("run"), task, revision, repo, base, candidate: digest, tree, branch,
+    decision: fresh("decision"), subject: hex("a"), by: PERSON.actor
+  })
+
+  begins = identity
+  const late = applyOf()
+  expect(await run(late)).toEqual({ t: "settled", task, run: late.run, outcome: "ended", code: "proposal_testing" })
+  expect(evidence.planned(late)).toBeNull()
+  expect(commits).toBe(1)
+
+  // A test that is known before the launch ends it earlier, so Git writes no commit for it either.
+  begins = null
+  save(f.root, identity, "failed")
+  expect(await run(applyOf())).toMatchObject({ outcome: "ended", code: "proposal_unresolved" })
+  writeFileSync(recordPath(f.root, identity), "{")
+  expect(await run(applyOf())).toMatchObject({ outcome: "ended", code: "proposal_unreadable" })
+  expect(commits).toBe(1)
+  expect(accepted).toEqual([])
+  expect(refs(f)).toEqual(["refs/heads/main"])
+
+  // A failure of another revision has no part in this one.
+  save(f.root, { ...identity, revision: revision + 1 }, "failed")
+  save(f.root, identity, "passed")
+  expect((await run(applyOf())).t).toBe("applied")
+  expect(refs(f)).toEqual(["refs/heads/main", `refs/heads/${branch}`])
+})
+
+test("a person's own commit keeps earlier work, and its branch then needs a second approval", async () => {
   const f = await fixture()
   const app = await openApp(f)
   expect(await app.service.submit(start(f, "r1", TEXT))).toMatchObject({ ok: true })
@@ -1338,21 +1460,35 @@ test("a person's own commit keeps earlier work and offers the new base", async (
   expect(reviewed.phase).toBe("review")
 
   move(f)
-  // The old base is no longer offered, and the change that was reviewed on it cannot create a branch.
+  const before = fingerprint(f)
+  const approve = async (host: App, req: string): Promise<TaskRow> => {
+    expect(await host.service.submit(propose(req, taskAt(host)))).toMatchObject({ ok: true })
+    const { decision } = taskAt(host)
+    if (decision === null) throw new Error("expected a decision")
+    await host.service.press({ ...caller(`${req}-yes`), decision: decision.id, subject: decision.subject })
+    await host.idle()
+    return taskAt(host)
+  }
+  // The old base is no longer offered for new work. The change that was made on it stays and can still be used.
   expect(await app.service.submit(start(f, "r2", TEXT))).toMatchObject({ ok: false, code: "plan_mismatch" })
-  expect(await app.service.submit(propose("r3", reviewed))).toMatchObject({ ok: true })
-  const { decision } = taskAt(app)
-  if (decision === null) throw new Error("expected a decision")
-  await app.service.press({ ...caller("r4"), decision: decision.id, subject: decision.subject })
-  await app.idle()
-  expect(taskAt(app)).toMatchObject({ applied: null, problem: "head_moved" })
+  expect(await approve(app, "r3")).toMatchObject({
+    phase: "review", blocked: null, applied: null, problem: "base_unconfirmed", candidate: reviewed.candidate
+  })
   expect(refs(f)).toEqual(["refs/heads/main"])
 
-  // The same permission opens the same state again, because the base is not part of it.
+  // The same permission opens the same state again, because the base is not part of it. The next host also knows
+  // what the person was told.
   await app.shut()
   const again = await openApp(f)
   expect(taskAt(again).id).toBe(reviewed.id)
   expect(again.evidence.read(reviewed.candidate?.diff ?? "")).not.toBeNull()
+  const { applied, branch, phase, problem } = await approve(again, "r4")
+  expect([phase, problem]).toEqual(["applied", null])
+  const ref = `refs/heads/${branch}`
+  expect(refs(f)).toEqual(["refs/heads/main", ref])
+  expect(git(f.project, ["rev-parse", ref])).toBe(applied?.commit ?? "")
+  expect(git(f.project, ["rev-parse", `${ref}^`])).toBe(f.base)
+  expect(fingerprint(f)).toEqual(before)
 })
 
 test("a folder grant covers tracked source files and new ones", async () => {

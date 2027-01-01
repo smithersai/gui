@@ -13,6 +13,8 @@
  *   way to press or to save a view. Before `press`, check the acknowledged cursor and the focus lockout.
  * - Repeating a request with the same content returns its first answer, even after a restart.
  *   `unavailable` leaves the outcome open, so repeat the same request. A person presses again.
+ * - Only the person can attach context to a message. tray.ts holds its rules, and the text is stored before the
+ *   command that names it by digest.
  *
  * `workers` is for the launcher and must never reach a connection.
  * - `store.outbox()` holds each launch with its run as `id`, its flow as `kind` and the complete
@@ -35,7 +37,12 @@ import { ContextError, referencesIn } from "./context.ts";
 import {
   arrange, isLayout, isLayoutCommand, type Layout, LAYOUT_TABLE, type LayoutCommand, readLayoutCommand, SUGGESTER,
 } from "./layout.ts";
+import { type Hold, HOLD_DETAILS, type HoldCode } from "./proposal-hold.ts";
 import { bindRequest, type Cursor, type Flow, type StateStore, StoreError, type Tx } from "./store.ts";
+import {
+  carry, isTrayRow, readTray, splitTray, summaryOf, type Tray, TRAY_DETAILS, TRAY_TABLE, type TrayRow, type TrayStore,
+  trayText, withTrays,
+} from "./tray.ts";
 import { canonical, type ClientFrame, type HostFrame } from "./wire.ts";
 
 /** Leaves the name to the host. `task.start` accepts nothing else. */
@@ -51,11 +58,17 @@ export const QUEUE_CAPABILITY = "task.queue";
 export type SubmitFrame = Extract<ClientFrame, { t: "submit" }>;
 export type PressFrame = Extract<ClientFrame, { t: "press" }>;
 export type Reply = Extract<HostFrame, { t: "accepted" | "refused" }>;
-export type PlanRequest = { repo: string; base: string; route: string };
+/**
+ * `continues` is set only when a person revises or adds to a task, and `base` is then the commit that the task started
+ * from. The repository may have moved on since. Everything else needs its current commit. See protocol/BASE.md.
+ */
+export type PlanRequest = { repo: string; base: string; route: string; continues?: boolean };
 /** Fits the wire's `Row`. `rev` equals the task's own `rev`. */
 export type TaskEnvelope = { table: string; id: string; rev: number; row: TaskRow };
 /** The view of the task with the same `id`. `rev` equals the view's own `rev` and says nothing about the task. */
 export type LayoutEnvelope = { table: string; id: string; rev: number; row: Layout };
+/** What a person attached to the task with the same `id`. `rev` equals the row's own `rev`. */
+export type TrayEnvelope = { table: string; id: string; rev: number; row: TrayRow };
 export type ActiveRun = Run & { task: string };
 /** The answer to a report. `code` is exact and may name a host fault. */
 export type Outcome = { ok: true; task: string; seq: number } | { ok: false; code: string };
@@ -76,6 +89,13 @@ export interface CatalogOptions {
   readonly person: PersonCredential;
   /** Returns the approved plan for a known repository, base and consented route, or null. */
   readonly resolve: (request: PlanRequest) => Plan | null;
+  /** Keeps what a person attaches to a message. Without it every attachment is refused, as by an older host. */
+  readonly trays?: TrayStore;
+  /**
+   * Why no branch of this exact proposal may be proposed or approved now, or null. The product always gives one, see
+   * proposal-hold.ts. Without it nothing is held, as by an older host.
+   */
+  readonly hold?: Hold;
   readonly now?: () => number;
   /** Must never return the same identifier twice. */
   readonly newId?: () => string;
@@ -97,9 +117,10 @@ export interface Clients {
   readonly frame: (credential: FrameCredential, client: string) => FrameClient;
   /**
    * Every public task and the journal position it reflects. Treat the rows as read only. `layouts` holds the views
-   * that a person saved or was offered. They are for the person's own clients and never for a frame.
+   * that a person saved or was offered, and `trays` what they attached. Both are for the person's own clients and
+   * never for a frame.
    */
-  readonly tasks: () => { cursor: Cursor; rows: TaskEnvelope[]; layouts: LayoutEnvelope[] };
+  readonly tasks: () => { cursor: Cursor; rows: TaskEnvelope[]; layouts: LayoutEnvelope[]; trays: TrayEnvelope[] };
 }
 
 export interface Workers {
@@ -193,6 +214,8 @@ const DETAILS: Readonly<Record<string, string>> = {
   decision_open: "A decision is already open.",
   decision_closed: "That decision is closed.",
   queue_pending: "A follow-up already waits on this task. Remove it before you change anything else.",
+  ...TRAY_DETAILS,
+  ...HOLD_DETAILS,
 };
 const UNAVAILABLE = "Smithers could not confirm this request. Try it again.";
 /** `busy` speaks of running work everywhere else, and here work may be running or not. */
@@ -207,6 +230,12 @@ const strings = (...names: string[]): Core.Flow["payload"] => ({
   required: names,
   additionalProperties: false,
 });
+/**
+ * The same fields and at most the digest of an attachment. app-core bounds a payload to less than an attachment can
+ * hold, and a command without one keeps the exact payload, and so the identity, that it always had.
+ */
+const withTray = (schema: Core.Flow["payload"]): Core.Flow["payload"] =>
+  ({ ...schema, properties: { ...schema.properties, tray: { type: "string" as const } } });
 
 function checkedActor(actor: string): string {
   if (!IDENTIFIER.test(actor)) throw new StoreError("invalid_input", "actor");
@@ -260,7 +289,7 @@ function codeOf(error: unknown): string {
 
 /** Restores all state and takes over the store. Rejects when the person session is not the owner's. */
 export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
-  const { credentials, resolve, store } = options;
+  const { credentials, resolve, store, trays } = options;
   const now = options.now ?? Date.now;
   const newId = options.newId ?? randomUUID;
   const actor = checkedActor(options.person.actor);
@@ -293,14 +322,54 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     return isDue ? task.plan.route.id : null;
   }
 
-  function planFor(task: Task | null, input: Input): Plan | null {
+  function planFor(task: Task | null, input: Input, door: Door): Plan | null {
     if (input.t === "start") return resolve({ repo: input.repo, base: input.base, route: input.route });
     const route = task === null ? null : routeFor(task, input);
-    return task === null || route === null ? null : resolve({ repo: task.plan.repo, base: task.plan.base, route });
+    if (task === null || route === null) return null;
+    const request = { repo: task.plan.repo, base: task.plan.base, route };
+    // These are sent to run now, so the person decides at this moment. A waiting message would run later, when they
+    // may have committed since, and agents and voice only ever work on the commit that the repository is at.
+    const isDecided = door === "person" && (input.t === "revise" || input.t === "followup");
+    return resolve(isDecided ? { ...request, continues: true } : request);
+  }
+
+  /** An attachment that was stored before its command, read again and named by the digest that was asked for. */
+  interface Brought {
+    readonly digest: string;
+    readonly tray: Tray;
+  }
+  function broughtBy(digest: string): Brought | null {
+    const text = trays?.read(digest) ?? null;
+    const tray = text === null ? null : readTray(text);
+    return tray === null ? null : { digest, tray };
+  }
+
+  /** The row of attachments after this step, or the code that refuses it. */
+  function trayAfter(tx: Tx, before: Task | null, after: Task, brought: Brought | null): TrayRow | null | Core.Failed {
+    const held = tx.get(TRAY_TABLE, after.id);
+    // A damaged row would hide what the person attached, so no work goes on without it.
+    if (held !== undefined && !isTrayRow(held)) return failed("store_failed");
+    const isAllowed = brought === null || brought.tray.entries.every((entry) =>
+      entry.kind !== "file" || trays?.allows(after.plan.repo, entry) === true);
+    if (!isAllowed) return failed("tray_denied");
+    const carried = carry(held ?? null, before, after, brought === null ? null : summaryOf(brought.tray, brought.digest));
+    if (!carried.ok) return failed(carried.code);
+    if (carried.row !== null && carried.row !== held) tx.put(TRAY_TABLE, carried.row.id, carried.row);
+    return carried.row;
+  }
+
+  /** Asks about the stored proposal and never about values of a request. */
+  function heldBy({ candidate, id, plan: { base, repo }, revision }: Task): HoldCode | null {
+    if (candidate === null || options.hold === undefined) return null;
+    return options.hold({ repo, task: id, revision, base, candidate: candidate.digest, tree: candidate.tree });
   }
 
   /** Runs inside one app-core commit. Everything written here becomes durable together or not at all. */
-  function decide(tx: Tx, door: Door, by: string, asked: Input): Core.Json | Core.Failed {
+  function decide(
+    tx: Tx, door: Door, by: string, asked: Input, brought: Brought | null = null,
+  ): Core.Json | Core.Failed {
+    // Agents and voice may ask for work. Only the person adds to what a model reads beside the request.
+    if (brought !== null && door !== "person") return failed("forbidden");
     const first = newId();
     const ids = [first, ...Array.from({ length: LIMITS.requirements - 1 }, () => newId())];
     const stored = tx.get(TASK_TABLE, asked.t === "start" ? first : asked.task);
@@ -313,13 +382,19 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
       door,
       actor: by,
       ids,
-      plan: planFor(task, input),
+      plan: planFor(task, input, door),
       subject: input.t === "propose" ? subjectOf(task, first)
         : input.t === "press" ? subjectOf(task, input.decision)
         : null,
     });
     if (!decided.ok) return failed(decided.code);
     if (input.t === "propose" && input.branch !== task?.branch) return failed("stale_subject");
+    // Every other refusal comes first, and declining is always possible. A refusal is not stored, so the same request
+    // counts once the hold is gone. A repeated one that was accepted before is answered without coming here.
+    if (task !== null && (input.t === "propose" || input.t === "press")) {
+      const code = heldBy(task);
+      if (code !== null) return failed(code);
+    }
     // A waiting message is judged here with the request that it will join, because nobody is asked again later.
     if (isMessage(input) && task !== null && !keepsSource(task.text, continued(task.text, input.text))) {
       return failed("invalid_payload");
@@ -330,10 +405,17 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
       ? decided.task
       : { ...decided.task, branch: taskBranch(decided.task.id, decided.task.revision, decided.task.text) };
     if (!isTask(next)) return failed("bad_context");
+    // A stop or a report that starts nothing never depends on what was attached, so it always gets through.
+    const isCarried = brought !== null || next.queued?.id !== task?.queued?.id ||
+      decided.launches.some(({ flow }) => flow === "attempt" || flow === "review");
+    const row = isCarried ? trayAfter(tx, task, next, brought) : null;
+    if (row instanceof Core.Failed) return row;
     // Every run in `decided.halts` is stored in this task as withdrawn, which is the halt instruction.
     tx.put(TASK_TABLE, next.id, next);
     if (next.decision !== null) tx.put(DECISIONS, next.decision.id, next.id);
-    for (const launch of decided.launches) tx.launch({ id: launch.run, kind: launch.flow, input: launch });
+    for (const launch of decided.launches) {
+      tx.launch({ id: launch.run, kind: launch.flow, input: withTrays(launch, row) });
+    }
     return { task: next.id };
   }
 
@@ -354,12 +436,15 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
     ...Object.entries(COMMANDS).map(([t, { fields, title }]): Flow => ({
       tag: `task/${t}`,
       title,
-      payload: strings("actor", ...fields),
-      run: ({ actor: by, ...rest }, tx) => {
+      payload: withTray(strings("actor", ...fields)),
+      run: ({ actor: by, tray, ...rest }, tx) => {
         const revision = rest.revision === undefined ? {} : { revision: Number(rest.revision) };
         const command: unknown = { ...rest, ...revision, t };
         if (!isCommand(command)) return failed("invalid_payload");
-        return decide(tx, tx.act === undefined ? "person" : "frame", String(by), command);
+        const brought = tray === undefined ? null : broughtBy(String(tray));
+        // The text was stored just before this commit, so it can only be missing because the store failed.
+        if (tray !== undefined && brought === null) return failed("store_failed");
+        return decide(tx, tx.act === undefined ? "person" : "frame", String(by), command, brought);
       },
     })),
     ...Object.entries(LAYOUTS).map(([t, { fields, ...about }]): Flow => ({
@@ -439,20 +524,33 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   }
 
   // The actor is part of the client identity, so delegates that pick the same client name stay apart.
-  const submitAs = (by: string, client: string, send: Send): FrameClient["submit"] => {
+  const submitAs = (by: string, client: string, send: Send, door: "person" | "frame"): FrameClient["submit"] => {
     const identity = digest([by, client]);
     return async ({ expect, payload, req, tag }) => {
       const name = tag.startsWith(TAG_PREFIX) ? tag.slice(TAG_PREFIX.length) : "";
       const isView = Object.hasOwn(LAYOUTS, name);
       if (!isView && !Object.hasOwn(COMMANDS, name)) return reply(tag, req, { ok: false, code: "unknown_tag" });
-      const command = isView ? readLayoutCommand(tag, payload, expect) : readCommand(tag, payload, expect);
-      if (command === null || !branchAllowed(command)) {
+      const split = splitTray(tag, payload);
+      const command = split === null ? null
+        : isView ? readLayoutCommand(tag, split.rest, expect) : readCommand(tag, split.rest, expect);
+      if (split === null || command === null || !branchAllowed(command)) {
         return reply(tag, req, { ok: false, code: "invalid_payload" });
       }
       const { t, ...fields } = command;
       const operation = `task/${t}`;
       const text = Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, String(value)]));
-      return reply(operation, req, await call(identity, req, operation, { ...text, actor: by }, send));
+      if (split.tray === null) return reply(operation, req, await call(identity, req, operation, { ...text, actor: by }, send));
+      // Nothing of a delegate is stored, not even for a command that would be refused later.
+      if (door !== "person") return reply(operation, req, { ok: false, code: "forbidden" });
+      if (trays === undefined) return reply(operation, req, { ok: false, code: "invalid_payload" });
+      let tray: string;
+      try {
+        // It is durable before the command that names it. After a refusal the text stays behind and nothing uses it.
+        tray = trays.keep(trayText(split.tray));
+      } catch (error) {
+        return reply(operation, req, { ok: false, code: codeOf(error) });
+      }
+      return reply(operation, req, await call(identity, req, operation, { ...text, tray, actor: by }, send));
     };
   };
 
@@ -486,6 +584,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   // Follows the journal. No row is ever removed, so the epoch holds and `seen` stays valid.
   const view = new Map<string, TaskEnvelope>();
   const layouts = new Map<string, LayoutEnvelope>();
+  const attached = new Map<string, TrayEnvelope>();
   let seen: Cursor | null = null;
   function refresh(): Cursor {
     for (;;) {
@@ -495,6 +594,11 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
           // It is only a preference, so a damaged one is left out and never hides the tasks.
           if (isLayout(row) && row.id === id) layouts.set(id, { table, id, rev: row.rev, row });
           else options.onFault?.(LAYOUT_TABLE, "store_failed");
+        }
+        if (table === TRAY_TABLE) {
+          // A damaged one cannot be shown. `trayAfter` then also refuses to start more work for that task.
+          if (isTrayRow(row) && row.id === id) attached.set(id, { table, id, rev: row.rev, row });
+          else options.onFault?.(TRAY_TABLE, "store_failed");
         }
         if (table !== TASK_TABLE) continue;
         const task = readTask(row);
@@ -511,7 +615,7 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
   return {
     clients: {
       person: (client) => ({
-        submit: submitAs(actor, client, asPerson),
+        submit: submitAs(actor, client, asPerson, "person"),
         press: async ({ decision, req, subject }) =>
           reply(PRESS, req, await call(digest([actor, client]), req, PRESS, { actor, decision, subject }, asPress)),
       }),
@@ -524,12 +628,12 @@ export async function openCatalog(options: CatalogOptions): Promise<Catalog> {
         const from = { session: credential.session, plugin: credential.plugin };
         return {
           submit: submitAs(checkedActor(credential.actor), client, (engine, intent) =>
-            Effect.flatMap(engine.openFrame(from), (core) => core.submit(intent))),
+            Effect.flatMap(engine.openFrame(from), (core) => core.submit(intent)), "frame"),
         };
       },
       tasks: () => {
         const cursor = refresh();
-        return { cursor, rows: [...view.values()], layouts: [...layouts.values()] };
+        return { cursor, rows: [...view.values()], layouts: [...layouts.values()], trays: [...attached.values()] };
       },
     },
     workers: {

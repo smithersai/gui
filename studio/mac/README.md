@@ -1,12 +1,16 @@
 # StudioDictation
 
-A small macOS helper that turns one push-to-talk gesture into text on this Mac. The app starts it for a single action and it exits when that action ends. This file defines the protocol between the two.
+A small macOS helper that turns one push-to-talk gesture into text on this Mac. The app starts it for a single action and it exits when that action ends. This file defines the protocol between the two. It also covers the app's [macOS versions](#build-the-app-for-macos-26).
+
+**Dictation is experimental.** No complete session with a signed app, a person and a live microphone has been verified yet. [What is not verified](#not-verified) lists the gaps. Typing needs neither this helper nor a permission.
+
+**The app needs Apple silicon and macOS 27.** Only an app that was built [with a compatible SQLite](#build-the-app-for-macos-26) also runs on macOS 26. The older version under [Build](#build) is for this helper alone.
 
 Audio is recognized on the device or not at all. The helper checks `supportsOnDeviceRecognition` directly before it creates each request, because the framework ignores `requiresOnDeviceRecognition` when that check is false. Audio is never written to disk and the helper opens no network connection of its own.
 
 ## Build
 
-Requires macOS 14 or later on Apple silicon and the Xcode command line tools. There are no other dependencies. Run from the directory that contains `mac`.
+The helper alone requires macOS 14 or later on Apple silicon and the Xcode command line tools. There are no other dependencies. Run from the directory that contains `mac`.
 
 ```sh
 xcrun swiftc -O -swift-version 5 -parse-as-library \
@@ -14,7 +18,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library \
   mac/Dictation.swift -o StudioDictation
 ```
 
-[`bundle.sh`](bundle.sh) builds the helper with its embedded `Info.plist` and puts it at `Contents/Helpers/StudioDictation` in the app bundle. The same script can build an [app for macOS 26](#build-the-app-for-macos-26).
+[`bundle.sh`](bundle.sh) builds the helper with its embedded `Info.plist` and puts it at `Contents/Helpers/StudioDictation` in the app bundle. The same script can build an [app for macOS 26](#build-the-app-for-macos-26). To sign and notarize the app, see [RELEASE.md](RELEASE.md). That workflow is started by hand and still being tested. No notarized app is published.
 
 ## Test
 
@@ -47,7 +51,7 @@ With the hardened runtime, sign the helper and the app with the `com.apple.secur
 ./StudioDictation listen
 ```
 
-`probe` is always safe to run. `allow` can show system prompts. `listen` opens the microphone, so run it only on purpose. A loose binary without an embedded plist reports `unsupported` for all three.
+`probe` shows no prompt and never touches the microphone. `allow` can show system prompts. `listen` opens the microphone, so run it only on purpose. A loose binary without an embedded plist reports `unsupported` for all three.
 
 ## Protocol
 
@@ -102,6 +106,7 @@ A framework crash ends the process by signal. The parent should treat a signal, 
 
 The automated tests do not cover these. They need a signed app and a person at a real Mac.
 
+* A complete session in the app, from the first spoken word to a draft that a person checked and started.
 * Capture from a physical microphone, transcript quality and time to final text.
 * Release of the microphone after a cancel, a lost parent or a stuck framework.
 * Permission prompts, which app name they show and whether a grant to the app covers the helper. When started from a terminal, macOS may attribute the request to the terminal.
@@ -124,7 +129,7 @@ mac/bundle.sh ~/Applications --sqlite /opt/homebrew/opt/sqlite/lib/libsqlite3.0.
 - The path must be absolute, and only you or root may be able to change the file. The script never downloads or looks for a library.
 - The build stops if the library is older than `MINIMUM_SQLITE` in [`store.ts`](../host/src/store.ts). It also stops if the library, the app, Bun or the dictation helper needs a newer system than macOS 26.0, or a library that is not part of macOS.
 - The copy is signed with the same identity as the app, at `Contents/Frameworks/libstudio-sqlite3.dylib`. `LSMinimumSystemVersion` becomes 26.0 in this app only.
-- `main.js` in the app is then [`portable.js`](portable.js). It loads the library through [`sqlite.js`](sqlite.js) and only then the host. No setting or environment variable names another library.
+- `main.js` in the app is then [`portable.js`](portable.js). It loads the library through [`sqlite.js`](sqlite.js) and only then `host.js`, the usual program, which loads `cli.js` or `surfaces.js` beside it. So the runner of layouts uses this library too. No setting or environment variable names another library.
 - If the library does not load, the host ends with an error. It never uses the system's SQLite instead, and the version check in the host stays in place.
 - Without `--sqlite` nothing changes. That app needs macOS 27 and uses the system's SQLite.
 
@@ -167,7 +172,7 @@ With a checkout, its host dependencies and Bun 1.4.1 on the second Mac, the test
 
 ### Limits
 
-- An ad hoc signature is meant for the Mac that built the app. macOS may refuse a copy that arrives through a browser or a message. Use `--sign` with a Developer ID to give the app to others.
+- An ad hoc signature is meant for the Mac that built the app. macOS may refuse a copy that arrives through a browser or a message. To give the app to others, it needs a Developer ID signature, which `--sign` adds, and notarization, which `bundle.sh` never does. [RELEASE.md](RELEASE.md) covers both.
 - `--sign` turns on the hardened runtime, which loads the library only if both signatures name the same team. A self-signed certificate names none, so the build stops with that error.
 - Security fixes for this SQLite arrive only when you build the app again.
 - SQLite built from the public source leaves `checkpoint_fullfsync` off, and Apple's build is expected to turn it on. The host does not set it, so this app may protect recent work less well when the power fails. Compare `PRAGMA checkpoint_fullfsync` in both before you rely on it.

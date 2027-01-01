@@ -41,19 +41,20 @@ function install(home: string, id: string, grants: readonly string[], change?: (
   return hash
 }
 
-async function start(home: string) {
+async function start(home: string, limits: { flowMs?: number; abandonedMs?: number } = {}) {
   const sent: Out[] = []
   const waiters: Array<() => void> = []
   const runner = await openRunner({
-    home, send: (message) => {
+    ...limits, home, send: (message) => {
       sent.push(message)
       for (const wake of waiters.splice(0)) wake()
     }
   })
   cleanups.push(() => runner.close())
-  const next = async (kind: Out["t"], execution?: string): Promise<Out> => {
+  /** The next message of a kind, or of any kind when it is null. */
+  const next = async (kind: Out["t"] | null, execution?: string): Promise<Out> => {
     for (;;) {
-      const found = sent.find((m) => m.t === kind && (execution === undefined || ("execution" in m && m.execution === execution)))
+      const found = sent.find((m) => (kind === null || m.t === kind) && (execution === undefined || ("execution" in m && m.execution === execution)))
       if (found !== undefined) {
         sent.splice(sent.indexOf(found), 1)
         return found
@@ -73,6 +74,9 @@ function call(hash: string, seq: number, input: unknown, overrides: Record<strin
 }
 
 const input = { card: "checks", fromLane: 0, fromIndex: 0, greenAfter: 1 }
+
+/** What a person reads when a flow ended and Studio cannot tell what became of a command that they approved. */
+const check = "If you approved a command, it may have run or may still be running. Check its terminal tab and its effects before you try again."
 
 test("the execution id is sha256 of instance, base revision and sequence", () => {
   expect(executionId("a", 0, 1)).toBe(new Bun.CryptoHasher("sha256").update("a\n0\n1").digest("hex"))
@@ -228,6 +232,11 @@ test("text, paths and commands refuse controls and the marks that reorder or bre
     // The consent sheet shows a command's words literally, so no argument may reorder them.
     expect([code, validCommand(["bun", `te${unseen}st`])]).toEqual([code, false])
     expect([code, safePath(`docs/a${unseen}b.md`)]).toEqual([code, false])
+  }
+  // An argument also refuses what draws nothing or looks like a space. A title may hold it, as some emoji do.
+  for (const code of [0xa0, 0xad, 0x115f, 0x2003, 0x200b, 0x200d, 0x2060, 0x2800, 0x3164, 0xfe0f, 0xfeff, 0xe0041]) {
+    const unseen = String.fromCodePoint(code)
+    expect([code, validCommand(["bun", `test${unseen}`]), plain(`Test${unseen}`, 64)]).toEqual([code, false, true])
   }
   expect(plain("Test the local checkout, not the proposal", 64)).toBe(true)
   expect(plain("   ", 64)).toBe(false)
@@ -425,7 +434,7 @@ test("a resumed flow whose earlier read changed fails before it asks, so a kept 
   writeFileSync(join(checkout, "VERSION"), "1.3.0")
   const third = await start(home)
   third.runner.receive(pending)
-  const changed = "A file that this flow read changed while the flow was interrupted."
+  const changed = `A file that this flow read changed while the flow was interrupted. ${check}`
   expect(await third.next("done", pending.execution)).toEqual({
     t: "done", execution: pending.execution, ok: false, reason: changed, patch: [{ op: "add", path: "/error", value: changed }]
   })
@@ -459,9 +468,7 @@ test("a damaged record of earlier reads refuses to ask instead of guessing", asy
   const pending = call(hash, 1, input, { workspace: checkout })
   writeFileSync(join(home, "app", "surfaces", "engine", "asked", `${pending.execution}.json`), "{not json")
   runner.receive(pending)
-  expect(await next("done", pending.execution)).toMatchObject({
-    ok: false, reason: "Studio cannot tell what this flow read before it stopped, so the command did not run."
-  })
+  expect(await next("done", pending.execution)).toMatchObject({ ok: false, reason: unsure })
   expect(sent.filter((m) => m.t === "ask")).toEqual([])
 })
 
@@ -477,7 +484,8 @@ const twoQuestions = {
   success: [{ op: "add", path: "/checked", value: { $concat: [{ $step: "/tests/log" }, " · ", { $step: "/lint/log" }] } }],
   failure: [{ op: "add", path: "/error", value: { $error: "" } }]
 }
-const unsure = "Studio cannot tell what this flow read before it stopped, so the command did not run."
+/** The question may have reached the app before the runner stopped, so this never says that its command did not run. */
+const unsure = `Studio cannot tell what this flow read before it stopped, so it did not go on. ${check}`
 
 /** A checkout for `twoQuestions`. */
 function versioned(): string {
@@ -647,7 +655,9 @@ const hidden = (text: string): number[] => [...text].map((char) => char.codePoin
   code === 0x200f || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069))
 
 test("the runner's source and every example hold no invisible controls or marks", () => {
-  const paths = [fileURLToPath(new URL("../surfaces/runner.ts", import.meta.url))]
+  const sources = fileURLToPath(new URL("../surfaces/", import.meta.url))
+  const paths = readdirSync(sources).map((name) => join(sources, name))
+  expect(paths).toContain(join(sources, "runner.ts"))
   for (const id of readdirSync(EXAMPLES)) for (const name of readBundle(join(EXAMPLES, id)).keys()) paths.push(join(EXAMPLES, id, name))
   for (const path of paths) expect([path, hidden(readFileSync(path, "utf8"))]).toEqual([path, []])
 })
@@ -691,6 +701,191 @@ test("closing stores nothing for an open question, so the same call asks again w
   expect(await second.next("ask", pending.execution)).toMatchObject({ step: "tests", command: ["bun", "test"] })
   second.runner.receive({ t: "answer", execution: pending.execution, step: "tests", approved: true, exit: 0, log: "Terminal 4 · exit 0" })
   expect(await second.next("done", pending.execution)).toMatchObject({ ok: true })
+})
+
+test("a flow that takes too long takes its question back, and a late answer starts no further step", async () => {
+  const home = privateDirectory()
+  const checkout = versioned()
+  const hash = installFlow(home, ["files.read", "terminal.run"], twoQuestions)
+  const { runner, next, sent } = await start(home, { flowMs: 300 })
+  const slow = call(hash, 1, input, { workspace: checkout })
+  runner.receive(slow)
+  expect(await next("ask", slow.execution)).toMatchObject({ step: "tests" })
+  const ended = await next("done", slow.execution)
+  // A command that the person let run can outlast its flow, so the sentence says where to look before a retry.
+  const reason = `The flow took longer than an hour, so it ended. This flow did not change the layout. ${check}`
+  expect(ended).toEqual({ t: "done", execution: slow.execution, ok: false, patch: [], reason })
+  runner.receive({ t: "answer", execution: slow.execution, step: "tests", approved: true, exit: 0, log: "Terminal 1 · exit 0" })
+  await Bun.sleep(200)
+  // The second step would have read its file, recorded the read and asked.
+  expect(sent.filter((m) => m.t === "ask")).toEqual([])
+  expect(readdirSync(join(home, "app", "surfaces", "engine", "asked"))).toEqual([])
+  // The end is stored like any other, so the same call gets it again.
+  runner.receive(slow)
+  expect(await next("done", slow.execution)).toEqual(ended)
+})
+
+test("a question that reached the app is never asked again once its record is gone", async () => {
+  const home = privateDirectory()
+  const checkout = versioned()
+  const hash = installFlow(home, ["files.read", "terminal.run"], twoQuestions)
+  const asked = join(home, "app", "surfaces", "engine", "asked")
+  const [lost, kept] = [call(hash, 1, input, { workspace: checkout }), call(hash, 2, input, { workspace: checkout })]
+  const first = await start(home)
+  for (const pending of [lost, kept]) {
+    first.runner.receive(pending)
+    await first.next("ask", pending.execution)
+  }
+  await first.runner.close()
+  rmSync(join(asked, `${lost.execution}.json`))
+  const second = await start(home)
+  second.runner.receive({ ...lost, asked: ["tests"] })
+  expect(await second.next("done", lost.execution)).toMatchObject({ ok: false, reason: unsure })
+  expect(second.sent.filter((m) => m.t === "ask")).toEqual([])
+  // With its record the same words change nothing. They are no part of the call either.
+  second.runner.receive({ ...kept, asked: ["tests"] })
+  expect(await second.next("ask", kept.execution)).toMatchObject({ step: "tests" })
+})
+
+test("a runner that stops at any point of a flow starts no command twice and ends it the same way", async () => {
+  const checkout = versioned()
+  // After the call, each question and each answer, and last a run that nothing stops.
+  for (let stop = 0; stop <= 5; stop++) {
+    const home = privateDirectory()
+    const hash = installFlow(home, ["files.read", "terminal.run"], twoQuestions)
+    const pending = call(hash, 1, input, { workspace: checkout, session: "5e".repeat(16) })
+    // What the app remembers: the questions that it got, and the person's first answer to each.
+    const asked = new Set<string>()
+    const answers = new Map<string, Record<string, unknown>>()
+    const started: string[] = []
+    let app = await start(home)
+    let point = 0
+    const stops = async (): Promise<boolean> => {
+      if (point++ !== stop) return false
+      await app.runner.close()
+      app = await start(home)
+      app.runner.receive({ ...pending, asked: [...asked] })
+      return true
+    }
+    app.runner.receive(pending)
+    await stops()
+    let end: Out | undefined
+    while (end === undefined) {
+      const message = await app.next(null, pending.execution)
+      if (message.t !== "ask") {
+        end = message
+        break
+      }
+      asked.add(message.step)
+      if (await stops()) continue
+      if (!answers.has(message.step)) {
+        started.push(message.step)
+        answers.set(message.step, {
+          t: "answer", execution: pending.execution, step: message.step, approved: true, exit: 0, log: `Terminal ${started.length}`
+        })
+      }
+      app.runner.receive(answers.get(message.step))
+      await stops()
+    }
+    expect([stop, started, end]).toEqual([stop, ["tests", "lint"], {
+      t: "done", execution: pending.execution, ok: true, patch: [{ op: "add", path: "/checked", value: "Terminal 1 · Terminal 2" }]
+    }])
+    await app.runner.close()
+  }
+})
+
+test("an id of another session of the app is refused, whether its flow ended or not", async () => {
+  const home = privateDirectory()
+  const hash = install(home, "release-board", ["terminal.run"])
+  const [before, now] = [{ session: "0a".repeat(16) }, { session: "1b".repeat(16) }]
+  const first = await start(home)
+  const ended = call(hash, 1, input, before)
+  first.runner.receive(ended)
+  await first.next("ask", ended.execution)
+  first.runner.receive({ t: "answer", execution: ended.execution, step: "tests", approved: true, exit: 0, log: "Terminal 1 · exit 0" })
+  expect(await first.next("done", ended.execution)).toMatchObject({ ok: true })
+  const open = call(hash, 2, input, before)
+  first.runner.receive(open)
+  await first.next("ask", open.execution)
+  await first.runner.close()
+  // The app lost its state, so it counts from the start again.
+  const second = await start(home)
+  for (const seq of [1, 2]) {
+    const again = call(hash, seq, input, now)
+    second.runner.receive(again)
+    expect(await second.next("refused", again.execution)).toEqual({
+      t: "refused", execution: again.execution, code: "invalid_call", detail: "Another call used this execution."
+    })
+  }
+  expect(second.sent.filter((m) => m.t === "ask" || m.t === "done")).toEqual([])
+  const fresh = call(hash, 3, input, now)
+  second.runner.receive(fresh)
+  expect(await second.next("ask", fresh.execution)).toMatchObject({ step: "tests" })
+})
+
+test("a session or a list of asked steps that the app cannot have written is refused", async () => {
+  const home = privateDirectory()
+  const hash = install(home, "release-board", ["terminal.run"])
+  const { runner, next, sent } = await start(home)
+  const malformed: Array<Record<string, unknown>> = [
+    { session: "" }, { session: "me" }, { session: 7 }, { session: null }, { session: "AB".repeat(16) }, { session: "ab".repeat(32) },
+    { asked: "tests" }, { asked: null }, { asked: [1] }, { asked: ["../tests"] }, { asked: Array.from({ length: 9 }, (_, n) => `s${n}`) }
+  ]
+  for (const [index, change] of malformed.entries()) {
+    const wrong = call(hash, index + 1, input, change)
+    runner.receive(wrong)
+    expect([change, await next("refused", wrong.execution)]).toEqual([change, {
+      t: "refused", execution: wrong.execution, code: "invalid_call", detail: "The call is malformed."
+    }])
+  }
+  expect(sent.filter((m) => m.t === "ask")).toEqual([])
+})
+
+test("old ends are removed and an execution that is still open never is", async () => {
+  const home = privateDirectory()
+  const hash = install(home, "release-board", ["terminal.run"])
+  const { runner, next } = await start(home)
+  const answer = { t: "answer", step: "tests", approved: true, exit: 0, log: "Terminal 1 · exit 0" }
+  const [ended, open] = [call(hash, 1, input), call(hash, 2, input)]
+  for (const pending of [ended, open]) {
+    runner.receive(pending)
+    await next("ask", pending.execution)
+  }
+  runner.receive({ ...answer, execution: ended.execution })
+  await next("done", ended.execution)
+  // A week has not passed, so a runner that restarts now still finds this end.
+  expect(await runner.tidy()).toBe(0)
+  const later = Date.now() + 60_000
+  expect(await runner.tidy(later)).toBeGreaterThan(0)
+  expect(await runner.tidy(later)).toBe(0)
+  runner.receive({ ...answer, execution: open.execution })
+  expect(await next("done", open.execution)).toMatchObject({ ok: true })
+})
+
+test("an execution that an earlier session left open ends by itself and is removed then", async () => {
+  const home = privateDirectory()
+  const hash = install(home, "release-board", ["terminal.run"])
+  const first = await start(home)
+  const left = call(hash, 1, input)
+  first.runner.receive(left)
+  await first.next("ask", left.execution)
+  await first.runner.close()
+  const later = (): number => Date.now() + 60_000
+  // The engine starts it again at its next heartbeat, a second after the start. Within its ten minutes it
+  // stays open, because the app may still send its call.
+  const second = await start(home)
+  await Bun.sleep(2_000)
+  expect(await second.runner.tidy(later())).toBe(0)
+  await second.runner.close()
+  const third = await start(home, { abandonedMs: 50 })
+  let removed = 0
+  for (const end = Date.now() + 30_000; removed === 0 && Date.now() < end;) {
+    await Bun.sleep(50)
+    removed = await third.runner.tidy(later())
+  }
+  expect(removed).toBeGreaterThan(0)
+  // It asked nobody and told nobody.
+  expect(third.sent.filter((m) => m.t !== "ready")).toEqual([])
 })
 
 test("every example bundle hashes the same way as Studio reads it", () => {

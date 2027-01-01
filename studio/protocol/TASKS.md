@@ -47,7 +47,7 @@ A person or a delegated frame such as MCP, speech or a subapp may submit these. 
 | `task.propose` | `candidate` `branch` | Opens the one decision to create that local branch |
 | `task.deny` | `decision` | Closes the decision |
 
-For start and revise, `text` is the full scope. A [follow-up](FOLLOWUP.md) carries only the additional words. The combined request must fit in 16 KiB. `branch` holds up to 200 ASCII characters under rules stricter than Git's.
+For start and revise, `text` is the full scope. A [follow-up](FOLLOWUP.md) carries only the additional words. The combined request must fit in 16 KiB. Start, follow-up and queue also take [attached context](TRAY.md) in an optional field `tray`, which has limits of its own. `branch` holds up to 200 ASCII characters under rules stricter than Git's.
 
 The host names every branch `smithers/<words>-<id>-r<revision>`: words of the request, the start of the task id and the revision. `task.start` sends `smithers/auto`. `task.propose` sends the task's `branch`, or `smithers/auto` for the same name.
 
@@ -75,7 +75,7 @@ Reports never come from a client frame.
 | `t` | Door | Fields after `t` and `task` | Meaning |
 |---|---|---|---|
 | `acknowledge` | worker | `revision` `run` | The worker has read this revision. Only this sets **Workers updated** |
-| `progress` | worker | `revision` `run` `note` | Up to 2,048 bytes, displayed as literal text. It carries what the model says about its change, and which alternate did the work |
+| `progress` | worker | `revision` `run` `note` | Up to 2,048 bytes, displayed as literal text. It carries what the model says about its change, which alternate did the work, and that the repository has moved on from the base |
 | `candidate` | host | `revision` `run` `candidate` | The host sealed the attempt's result. This ends the run |
 | `edited` | host | `revision` `previous` `candidate` | The host sealed a person's edit. All evidence expires |
 | `proved` | host | `run` `candidate` `verdict` `log` | `passed`, `consistent` or `failed`. This ends the run |
@@ -104,6 +104,8 @@ Every launch has `flow` `run` `task` `revision` `repo` `base`.
 | `check` | `candidate` `tree` `requirement` `spec` |
 | `review` | `candidate` `tree` `requirement` `spec` `route` `text` |
 | `apply` | `candidate` `tree` `branch` `decision` `subject` `by` |
+
+An attempt and a review also name the [attached context](TRAY.md#what-a-model-reads) of the task in `tray`. Without any the field is absent.
 
 ```launch
 {"base":"0123456789abcdef0123456789abcdef01234567","flow":"attempt","repo":"orchard","revision":1,"route":"opus","run":"a1","seed":null,"task":"t1","text":"Make project slugs unique"}
@@ -157,6 +159,7 @@ In `evidence`, `checks` is the number required, while `passed` and `consistent` 
 | `nothing_running` `nothing_to_check` | There is nothing to stop or recheck |
 | `no_candidate` `already_applied` | There is no sealed change, or this one already has a branch |
 | `proof_failed` `proof_missing` | A required check or review failed or has no verdict |
+| `proposal_testing` `proposal_unresolved` `proposal_unreadable` | A [test of this proposal](PROPOSAL-UI.md#when-a-branch-has-to-wait) on the host's Mac runs or was interrupted, is unresolved, or left a record that cannot be read. The host adds these to `propose` and `press`. `step` never returns them, so `blocked` does not name them |
 | `decision_open` `decision_closed` | Another decision is open, or the named one is not |
 | `stale_run` | The run has ended, was withdrawn, or cannot send this report now |
 | `not_acknowledged` | The worker has not acknowledged this revision |
@@ -175,6 +178,7 @@ The last four concern the host and its workers. Log them and do not show them as
 - **Stopping.** Drop an undelivered launch when its run is halted, then report `ended`. Otherwise report `ended` only after the process group is confirmed empty, or `unknown` when it cannot be confirmed.
 - **Late results.** Archive evidence refused as `stale_run` or `stale_subject`, then settle its run.
 - **Unknown.** Leave this state only with evidence. Compare the branch with the journaled commit, then report `applied` when it matches or `ended` when it is absent. There is no manual override. A person can start another task.
-- **Apply.** Create a new branch with an expected-absent update. Never write to the user's checkout.
+- **Base.** Resolve `start` only for the commit at `HEAD`. Keep every later attempt, check and review on `plan.base`, also when `HEAD` moves. Only a person may continue a task whose base `HEAD` has left. See [BASE.md](BASE.md).
+- **Apply.** Create a new branch from `plan.base` with an expected-absent update. When `HEAD` has moved on, report `settled` with `base_unconfirmed` first and create the branch only after another press. Never create it while `HEAD` does not contain the base. Look for a [proposal test](PROPOSAL-UI.md#when-a-branch-has-to-wait) that holds it right before the branch, and report `settled` with its code when there is one. Never write to the user's checkout.
 
 History, logs, findings and diffs stay in host storage and are referenced by digest.

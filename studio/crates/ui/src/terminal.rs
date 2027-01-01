@@ -7,9 +7,12 @@ use gpui::{
     Bounds, ClipboardItem, Entity, FontWeight, KeyDownEvent, MouseButton, Pixels, Point,
     ScrollEvent, TextAlign, TextRun, canvas, div, fill, font, point, px, rgb, size,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use studio_composer::{Buffer, Composer, ComposerEvent, Mode};
-use studio_terminal::{BACKGROUND, Key, Launch, Scroll, Session, Size};
+use studio_terminal::{BACKGROUND, Key, Launch, Scroll, Session, Size, Updates};
 
 gpui::actions!(studio, [CloseTerminal]);
 
@@ -91,6 +94,48 @@ impl Dock {
             w.focus(&tab.screen.read(cx).focus.clone(), cx);
         }
     }
+}
+
+const HERE: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else {
+    "this computer"
+};
+
+/// What the line above a terminal says. A tab stays in the checkout `own` that it opened in, or in
+/// the home folder, whatever comes into view later. `viewed` names the repository in view if that
+/// is another one. Otherwise the line says that the folder is not where the task's proposal is
+/// made, so a command in it tells nothing about that proposal.
+fn place(own: Option<&str>, viewed: Option<&str>, folder: Option<&str>) -> String {
+    let mut line = match own {
+        Some(name) => format!("{name} checkout on {HERE}"),
+        None => format!("Home folder on {HERE}"),
+    };
+    match (own, viewed) {
+        (_, Some(name)) => {
+            line.push_str(" · You are viewing ");
+            line.push_str(name);
+        }
+        (Some(_), None) => line.push_str(", not the proposal"),
+        (None, None) => {}
+    }
+    if let Some(folder) = folder {
+        line.push_str(" · ");
+        line.push_str(folder);
+    }
+    line
+}
+
+/// A folder as the line above a terminal shows it, short within the person's home and without
+/// characters that would change how the rest of the line reads.
+fn shown_folder(folder: &Path) -> String {
+    let home = std::env::home_dir().filter(|home| home.is_absolute());
+    let text = match home.and_then(|home| folder.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
+        Some(inside) => format!("~/{}", inside.display()),
+        None => folder.display().to_string(),
+    };
+    workspace::reader::visible(&text)
 }
 
 // Make captures plain, visibly quoted lines. Shell output cannot insert a
@@ -298,16 +343,20 @@ impl<P: Port> WorkingPage<P> {
         self.open_shell(false, Some(folder.to_owned()), w, cx);
     }
 
+    /// The repository of the task in view, or the one that new work is for.
+    fn viewed_repo(&self, model: &Model) -> Option<String> {
+        self.current(model)
+            .map(|task| task.plan.repo.clone())
+            .or_else(|| self.here.draft.target.as_ref().map(|(id, _)| id.clone()))
+    }
+
     fn open_shell(&mut self, split: bool, folder: Option<PathBuf>, w: &mut Window, cx: &mut Cx<P>) {
         let Some(directory) = self.terminal.directory.clone() else {
             return;
         };
         let port = self.port.borrow();
         let model = port.model();
-        let repo = self
-            .current(model)
-            .map(|task| task.plan.repo.clone())
-            .or_else(|| self.here.draft.target.as_ref().map(|(id, _)| id.clone()));
+        let repo = self.viewed_repo(model);
         let name = repo
             .as_ref()
             .map_or("Home", |id| model.repo(id).map_or(id.as_str(), |r| &r.name));
@@ -540,6 +589,24 @@ impl<P: Port> WorkingPage<P> {
         cx: &Cx<P>,
     ) -> impl IntoElement {
         let dock = &self.terminal;
+        let port = self.port.borrow();
+        let model = port.model();
+        let viewed = self.viewed_repo(model);
+        let name = |id: &String| {
+            model
+                .repo(id)
+                .map_or_else(|| id.clone(), |r| r.name.clone())
+        };
+        // Where a tab is, and whether that is another repository than the one in view.
+        let whereabouts = |tab: &Tab| {
+            let away = viewed.as_ref().filter(|id| tab.repo.as_ref() != Some(*id));
+            let line = place(
+                tab.repo.as_ref().map(name).as_deref(),
+                away.map(name).as_deref(),
+                tab.screen.read(cx).folder.as_deref(),
+            );
+            (line, away.is_some())
+        };
         let tabs = row()
             .id("terminal-tabs")
             .track_scroll(&dock.scroll)
@@ -560,6 +627,7 @@ impl<P: Port> WorkingPage<P> {
                 )
                 .flex_none()
                 .max_w(px(154.))
+                .tooltip(tip(whereabouts(tab).0))
                 .when(id == dock.active, |s| s.bg(rgb(RULE)))
             }));
         let bar = row()
@@ -651,7 +719,31 @@ impl<P: Port> WorkingPage<P> {
                 dock.tabs
                     .iter()
                     .filter(|t| t.id == dock.active || Some(t.id) == dock.split)
-                    .map(|t| t.screen.clone()),
+                    .map(|t| {
+                        let (line, away) = whereabouts(t);
+                        // Each terminal of a split says its own place. The id keeps two equal
+                        // lines apart.
+                        column()
+                            .id(("terminal-pane", t.id))
+                            .flex_1()
+                            .min_h_0()
+                            .gap_0()
+                            .child(
+                                div()
+                                    .id("terminal-place")
+                                    .flex_none()
+                                    .min_w_0()
+                                    .px(px(8.))
+                                    .bg(rgb(PAPER))
+                                    .tooltip(tip(line.clone()))
+                                    .child(
+                                        note(line)
+                                            .truncate()
+                                            .when(away, |s| s.text_color(rgb(GOLD))),
+                                    ),
+                            )
+                            .child(t.screen.clone())
+                    }),
             );
         column()
             .id("terminal")
@@ -707,6 +799,9 @@ struct Screen {
     /// Cancelled when the tab closes, so a command still starting never starts afterwards.
     launch: Launch,
     session: Option<Session>,
+    /// The local folder that it opened in, once that is known. It never changes afterwards, even
+    /// if the repository's settings name another folder by then.
+    folder: Option<String>,
     status: Option<&'static str>,
     /// Set once a command tab has ended.
     finished: Option<Ended>,
@@ -718,6 +813,33 @@ struct Screen {
     dragging: bool,
     scroll: f32,
     font_size: f32,
+}
+
+/// Starts an approved command or the person's own shell in `root`, on a worker. An error is one
+/// sentence for the tab.
+fn begin(
+    root: &Path,
+    command: Option<&[String]>,
+    launch: &Launch,
+) -> Result<(Session, Updates), &'static str> {
+    let size = Size::new(80, 24, 8, 18);
+    let Some(words) = command else {
+        return Session::open(root, size, launch).map_err(
+            |_| "Could not open the shell. Check the directory, login shell or SMITHERS_TERMINAL_SHELL.",
+        );
+    };
+    // A program that is not on PATH never starts, so it fails its step instead of ending like a
+    // program that ran and exited with a failure.
+    Session::command(root, size, words, launch).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            "The program is not on the PATH of your login shell, so nothing ran."
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            "Your shell's startup files are in this checkout, so Studio did not read them. The program was not found without them, so nothing ran."
+        }
+        std::io::ErrorKind::Interrupted => "The tab closed while the command was starting.",
+        _ => "The command could not start in its checkout.",
+    })
 }
 
 impl Drop for Screen {
@@ -739,42 +861,44 @@ impl Screen {
         let runs = command.is_some();
         let launch = Launch::default();
         let starting = launch.clone();
-        let loading = cx.background_executor().spawn(async move {
+        let locating = cx.background_executor().spawn(async move {
             // An approved command runs in its repository's checkout, never in the home folder.
-            if command.is_some() && repo.is_none() {
+            if runs && repo.is_none() {
                 return Err("This command has no repository checkout to run in.");
             }
             let root = directory(repo.as_deref())
                 .ok_or("Checkout unavailable. Check your repository settings.")?;
-            let root = match folder {
-                None => root,
+            match folder {
+                None => Ok(root),
                 Some(folder) => {
                     let path = root
                         .join(folder)
                         .canonicalize()
                         .ok()
                         .filter(|p| p.starts_with(&root));
-                    path.ok_or("This folder is not available in the local checkout.")?
+                    path.ok_or("This folder is not available in the local checkout.")
                 }
-            };
-            let size = Size::new(80, 24, 8, 18);
-            match &command {
-                // A program that is not on PATH never starts, so it fails its step instead of
-                // ending like a program that ran and exited with a failure.
-                Some(words) => Session::command(&root, size, words, &starting).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        "The program is not on the PATH of your login shell, so nothing ran."
-                    }
-                    std::io::ErrorKind::Interrupted => "The tab closed before the command started, so nothing ran.",
-                    _ => "The command could not start in its checkout.",
-                }),
-                None => Session::open(&root, size).map_err(
-                    |_| "Could not open the shell. Check the directory, login shell or SMITHERS_TERMINAL_SHELL.",
-                ),
             }
         });
         cx.spawn(async move |screen, cx| {
-            let result = loading.await;
+            let result = match locating.await {
+                Ok(root) => {
+                    // The folder shows while the program still starts. A tab that closed by now
+                    // starts nothing.
+                    let shown = shown_folder(&root);
+                    let open = screen.update(cx, |screen, cx| {
+                        screen.folder = Some(shown);
+                        cx.notify();
+                    });
+                    if open.is_err() {
+                        return;
+                    }
+                    cx.background_executor()
+                        .spawn(async move { begin(&root, command.as_deref(), &starting) })
+                        .await
+                }
+                Err(message) => Err(message),
+            };
             let Ok(Some(events)) = screen.update(cx, |screen, cx| {
                 cx.notify();
                 match result {
@@ -848,6 +972,7 @@ impl Screen {
             focus: cx.focus_handle().tab_stop(true),
             launch,
             session: None,
+            folder: None,
             status: Some(if runs {
                 "Starting command…"
             } else {
@@ -1132,6 +1257,41 @@ impl Render for Screen {
                 self.status
                     .map(|status| note(status).flex_none().px(px(8.)).text_color(rgb(PAPER))),
             )
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{HERE, place, shown_folder};
+    use std::path::Path;
+
+    #[test]
+    fn the_line_names_the_tabs_own_checkout_and_never_reads_as_the_proposal() {
+        assert_eq!(
+            place(Some("Orchard"), None, Some("~/code/orchard")),
+            format!("Orchard checkout on {HERE}, not the proposal · ~/code/orchard")
+        );
+        assert_eq!(
+            place(Some("Orchard"), Some("Grove"), Some("~/code/orchard")),
+            format!("Orchard checkout on {HERE} · You are viewing Grove · ~/code/orchard")
+        );
+        assert_eq!(place(None, None, None), format!("Home folder on {HERE}"));
+        assert_eq!(
+            place(None, Some("Grove"), Some("~")),
+            format!("Home folder on {HERE} · You are viewing Grove · ~")
+        );
+    }
+
+    #[test]
+    fn a_folder_is_short_within_the_home_and_cannot_change_how_the_line_reads() {
+        let home = std::env::home_dir().expect("this test needs a home folder");
+        assert_eq!(shown_folder(&home), "~");
+        assert_eq!(shown_folder(&home.join("code/orchard")), "~/code/orchard");
+        assert_eq!(
+            shown_folder(Path::new("/nonexistent/orchard")),
+            "/nonexistent/orchard"
+        );
+        assert!(!shown_folder(Path::new("/nonexistent/\u{202e}a\nb")).contains(['\u{202e}', '\n']));
     }
 }
 

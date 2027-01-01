@@ -672,6 +672,7 @@ impl<P: Port> WorkingPage<P> {
             .bg(rgb(if queued.held { 0xfff1cb } else { WASH }))
             .flex_none()
             .child(line)
+            .children(self.attached_to_queue(task, queued, model, cx))
             .when(queued.held, |s| {
                 let draft = &self.here.draft;
                 let staged = !draft.follow_up

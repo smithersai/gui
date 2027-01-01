@@ -97,6 +97,64 @@ fn tabs_survive_hiding_and_split_without_sending_keys_to_the_draft(cx: &mut Test
     assert!(f.port.borrow().actions.is_empty());
 }
 
+/// A tab stays in the checkout that it opened in. The line above it says which one that is, with its
+/// folder, while the person goes to a task of another repository and back, and in a split each
+/// terminal says its own.
+#[gpui::test]
+fn every_terminal_names_its_own_checkout_while_tasks_change(cx: &mut TestAppContext) {
+    let mut other = task("b", "review");
+    other.row.get_mut("plan").unwrap()["repo"] = "grove".into();
+    let (f, cx) = Fixture::mount(cx, live(vec![task("a", "review"), other]));
+    cx.simulate_resize(gpui::size(px(1280.), px(900.)));
+    // These folders do not exist, so no login shell starts in them.
+    f.page.update(cx, |p, cx| {
+        p.terminal = Dock::new(Some(std::sync::Arc::new(|repo: Option<&str>| {
+            repo.map(|id| std::path::PathBuf::from(format!("/nonexistent-studio/{id}")))
+        })));
+        cx.notify();
+    });
+    let go = |cx: &mut VisualTestContext, task: &str| {
+        f.page
+            .update_in(cx, |p, w, cx| p.go(Some(task.into()), w, cx));
+        cx.run_until_parked();
+    };
+    go(cx, "a");
+    f.page
+        .update_in(cx, |p, w, cx| p.new_terminal(false, w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("orchard checkout on this "), "{tree}");
+    assert!(
+        tree.contains(", not the proposal · /nonexistent-studio/orchard"),
+        "{tree}"
+    );
+    assert!(!tree.contains("You are viewing"), "{tree}");
+
+    go(cx, "b");
+    let tree = accessible(cx);
+    assert!(tree.contains("orchard checkout on this "), "{tree}");
+    assert!(
+        tree.contains(" · You are viewing grove · /nonexistent-studio/orchard"),
+        "the tab stays where it opened: {tree}"
+    );
+
+    // A new terminal beside it belongs to the task in view.
+    f.page.update_in(cx, |p, w, cx| p.new_terminal(true, w, cx));
+    let tree = accessible(cx);
+    assert!(
+        tree.contains(" · You are viewing grove · /nonexistent-studio/orchard")
+            && tree.contains(", not the proposal · /nonexistent-studio/grove"),
+        "{tree}"
+    );
+
+    go(cx, "a");
+    let tree = accessible(cx);
+    assert!(
+        tree.contains(", not the proposal · /nonexistent-studio/orchard")
+            && tree.contains(" · You are viewing orchard · /nonexistent-studio/grove"),
+        "{tree}"
+    );
+}
+
 /// Bug intake places no terminal part at any width. The terminal that ⌃` opens still shows,
 /// docked below the layout, and ⌃` hides and shows it as in Studio's own layout.
 #[gpui::test]

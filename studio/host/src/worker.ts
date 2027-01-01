@@ -31,6 +31,10 @@
  * 4. singleProfile. Claude Code is a native install that is already signed in, either with its default
  *    profile in the home folder or with the one that `profile` names. The login check proves which. No managed policy adds hooks, an API key helper or another model.
  *
+ * Before anyone attests, `createClaudeMaxLoginCheck` runs the same login and catalog checks. It returns
+ * an object that can only inspect, so it cannot send a prompt and it approves nothing for the host. A
+ * managed policy of this computer stays outside what it can see, as in point 4.
+ *
  * Rules for the host
  * - Run on Bun itself. A compiled single-file app cannot run the effort helper.
  * - Never retry an error whose phase is "sent". The prompt may have left and spend is uncertain.
@@ -74,6 +78,11 @@ export interface TextWorker {
    */
   answer(prompt: string, signal: AbortSignal, admitted: () => Promise<void>): Promise<ServiceAnswer>
 }
+/**
+ * The `inspect` of a worker and nothing else, for a login that nobody has confirmed yet. It has no
+ * route, so the host cannot use it as a model, and no `answer`, so it cannot send a prompt.
+ */
+export type LoginCheck = Pick<TextWorker, "inspect">
 
 export const WORKER_LIMITS = {
   promptBytes: 2 * 1024 * 1024,
@@ -377,16 +386,28 @@ export interface ClaudeMaxOptions {
   readonly answerTimeoutMs?: number
 }
 
-interface Config {
+/** What the client proves by itself. It names no account or payer, so it needs no attestation. */
+export type ClaudeMaxLoginOptions =
+  & Pick<ClaudeMaxOptions, "program" | "stateDir" | "login" | "profile" | "inspectTimeoutMs">
+  & Pick<WorkerRoute, "model" | "effort">
+
+/** All that the login and catalog checks read. `ask` needs a whole Config, so a Target cannot reach it. */
+interface Target {
   readonly program: string
   readonly stateDir: string
   readonly login: string
   readonly profile: string | null
-  readonly route: WorkerRoute
+  readonly route: Pick<WorkerRoute, "model" | "effort">
   readonly inspectMs: number
+}
+
+/** Only `readConfig` makes one, and only with every attestation. */
+interface Config extends Target {
+  readonly route: WorkerRoute
   readonly answerMs: number
 }
 
+const INSPECT_MS = 60_000
 const MODEL_ID = /^claude-opus-(\d{1,3})-(\d{1,3})(?:-\d{8})?$/
 const EFFORT = /^[a-z]{1,16}$/
 const ADDRESS = /^[^\s@]+@[^\s@]+$/
@@ -425,15 +446,7 @@ export function createClaudeMaxWorker(options: ClaudeMaxOptions): TextWorker {
   const config = readConfig(options)
   return Object.freeze<TextWorker>({
     route: config.route,
-
-    async inspect(signal) {
-      try {
-        requireActive(signal)
-        await withSession(config, (session) => verifyRoute(config, session, signal))
-      } catch (error) {
-        throw sanitize(error)
-      }
-    },
+    inspect: inspectionOf(config),
 
     async answer(prompt, signal, admitted) {
       let phase: WorkerPhase = "preflight"
@@ -459,6 +472,49 @@ export function createClaudeMaxWorker(options: ClaudeMaxOptions): TextWorker {
   })
 }
 
+/**
+ * Checks a login before anybody confirms anything. It runs exactly what `inspect` of the worker runs, with
+ * the same limits on the program, the profile and the state folder.
+ */
+export function createClaudeMaxLoginCheck(options: ClaudeMaxLoginOptions): LoginCheck {
+  return Object.freeze<LoginCheck>({ inspect: inspectionOf(readTarget(options)) })
+}
+
+const inspectionOf = (target: Target): LoginCheck["inspect"] => async (signal) => {
+  try {
+    requireActive(signal)
+    await withSession(target, (session) => verifyRoute(target, session, signal))
+  } catch (error) {
+    throw sanitize(error)
+  }
+}
+
+function readTarget(options: ClaudeMaxLoginOptions): Target {
+  try {
+    const target: Target = {
+      program: options.program,
+      stateDir: options.stateDir,
+      login: options.login.trim().toLowerCase(),
+      profile: options.profile ?? null,
+      route: Object.freeze({ model: options.model, effort: options.effort }),
+      inspectMs: options.inspectTimeoutMs ?? INSPECT_MS
+    }
+    return isTarget(target) ? target : fail("invalid_config")
+  } catch {
+    throw new WorkerError("invalid_config")
+  }
+}
+
+function isTarget({ inspectMs, login, profile, program, route, stateDir }: Target): boolean {
+  return [route.model, route.effort].every(isPublicText) &&
+    MODEL_ID.test(route.model) &&
+    EFFORT.test(route.effort) &&
+    ADDRESS.test(login) &&
+    [program, stateDir, profile ?? "/"].every((path) => isAbsolute(path) && resolve(path) === path) &&
+    isTimeout(inspectMs) &&
+    /^\.?bun(?:$|-)/.test(basename(process.execPath))
+}
+
 function readConfig(options: ClaudeMaxOptions): Config {
   try {
     const { id, provider, family, account, payer, destination, model, effort } = options.route
@@ -470,7 +526,7 @@ function readConfig(options: ClaudeMaxOptions): Config {
       login: options.login.trim().toLowerCase(),
       profile: options.profile ?? null,
       route,
-      inspectMs: options.inspectTimeoutMs ?? 60_000,
+      inspectMs: options.inspectTimeoutMs ?? INSPECT_MS,
       answerMs: options.answerTimeoutMs ?? 30 * 60_000
     }
     const valid =
@@ -480,12 +536,8 @@ function readConfig(options: ClaudeMaxOptions): Config {
       family === CLAUDE_MAX_ROUTE.family &&
       payer === CLAUDE_MAX_ROUTE.payer &&
       destination === CLAUDE_MAX_ROUTE.destination &&
-      MODEL_ID.test(model) &&
-      EFFORT.test(effort) &&
-      ADDRESS.test(config.login) &&
-      [config.program, config.stateDir, config.profile ?? "/"].every((path) => isAbsolute(path) && resolve(path) === path) &&
-      [config.inspectMs, config.answerMs].every(isTimeout) &&
-      /^\.?bun(?:$|-)/.test(basename(process.execPath))
+      isTarget(config) &&
+      isTimeout(config.answerMs)
     return valid ? config : fail("invalid_config")
   } catch {
     throw new WorkerError("invalid_config")
@@ -503,7 +555,7 @@ function isTimeout(value: number): boolean {
 }
 
 /** Gives one attempt a private folder and removes it afterwards. */
-async function withSession<T>(config: Config, work: (session: Session) => Promise<T>): Promise<T> {
+async function withSession<T>(config: Target, work: (session: Session) => Promise<T>): Promise<T> {
   const program = await trustedProgram(config.program)
   await requirePrivateState(config.stateDir)
   if (config.profile !== null) await requireOwnFolder(config.profile)
@@ -575,12 +627,12 @@ function quote(path: string): string {
   return /['\p{Cc}]/u.test(path) ? fail("unsafe_state") : `'${path}'`
 }
 
-async function verifyRoute(config: Config, session: Session, signal: AbortSignal): Promise<void> {
+async function verifyRoute(config: Target,session: Session, signal: AbortSignal): Promise<void> {
   await verifyLogin(config, session, signal)
   await verifyCatalog(config, session, signal)
 }
 
-async function verifyLogin(config: Config, session: Session, signal: AbortSignal): Promise<void> {
+async function verifyLogin(config: Target,session: Session, signal: AbortSignal): Promise<void> {
   const lines: string[] = []
   const clean = await run(session, {
     args: ["auth", "status", "--json"],
@@ -602,7 +654,7 @@ async function verifyLogin(config: Config, session: Session, signal: AbortSignal
   if (email.trim().toLowerCase() !== config.login) fail("login_mismatch")
 }
 
-async function verifyCatalog(config: Config, session: Session, signal: AbortSignal): Promise<void> {
+async function verifyCatalog(config: Target,session: Session, signal: AbortSignal): Promise<void> {
   const answers: unknown[] = []
   const clean = await run(session, {
     args: [
@@ -633,7 +685,7 @@ interface CatalogModel {
 }
 
 /** The route must name the newest Opus, and every row for that model must offer the effort. */
-function requireNewest(rows: unknown, route: WorkerRoute): void {
+function requireNewest(rows: unknown, route: Target["route"]): void {
   if (!Array.isArray(rows) || rows.length > WORKER_LIMITS.catalogRows) return fail("catalog_unverified")
   const models: CatalogModel[] = []
   for (const row of rows as readonly unknown[]) {

@@ -662,7 +662,12 @@ impl<P: Port> WorkingPage<P> {
             .gap(px(6.))
             .child(label(&out.id).min_w_0().truncate())
             .children(status);
-        let log = note(format!("Log {}", out.digest)).min_w_0().truncate();
+        let kind = if out.is_attached() {
+            "Stored text"
+        } else {
+            "Log"
+        };
+        let log = note(format!("{kind} {}", out.digest)).min_w_0().truncate();
         let bar = if let Some(excerpt) = self.loaded_failure(model) {
             let issue = failure_addition(self.editor.text(cx), excerpt).err();
             let enabled = issue.is_none() && self.can_append_failure(cx);
@@ -688,6 +693,7 @@ impl<P: Port> WorkingPage<P> {
         let panel = column().flex_1().min_h_0().gap_0().child(bar);
         if let Some(error) = &out.error {
             let (id, digest) = (out.id.clone(), out.digest.clone());
+            let attached = out.is_attached();
             return panel.child(
                 row()
                     .px(px(14.))
@@ -695,10 +701,18 @@ impl<P: Port> WorkingPage<P> {
                     .child(note(error).text_color(rgb(RED)))
                     .child(button(
                         "retry-log",
-                        "Load log again",
+                        if attached {
+                            "Load again"
+                        } else {
+                            "Load log again"
+                        },
                         model.is_live(),
                         cx.listener(move |p, _, w, cx| {
-                            p.open_log(id.clone(), digest.clone(), w, cx);
+                            if attached {
+                                p.open_attached(digest.clone(), w, cx);
+                            } else {
+                                p.open_log(id.clone(), digest.clone(), w, cx);
+                            }
                         }),
                     )),
             );

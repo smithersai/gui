@@ -204,7 +204,7 @@ test("a message that is damaged, too long, out of date or on another route chang
   for (const [refusal, frame] of cases) {
     for (const client of [app.person, app.frame]) expect([frame, code(await client.submit(frame))]).toEqual([frame, refusal])
   }
-  // The repository moved, so the base of this task is no longer offered.
+  // The repository cannot be used right now, so the host offers no plan for it.
   offered = false
   expect(code(await app.person.submit(say("x", task, "More")))).toBe("plan_mismatch")
   offered = true
@@ -219,6 +219,35 @@ test("a message that is damaged, too long, out of date or on another route chang
   expect(only(app).text).toBe("Only the title")
   expect(code(await app.person.submit(say("next", only(app), "b")))).toBe("accepted")
   expect(only(app).text).toBe(`Only the title${TURN}b`)
+})
+
+test("only a person continues a task on the commit that it started from", async () => {
+  const asked: PlanRequest[] = []
+  // Like the real host after a person's own commit, this one offers the earlier commit to nothing but a continuation.
+  let moved = false
+  const app = await begin(ONE, await open(scratch(), {
+    resolve: (request) => {
+      asked.push(request)
+      return moved && request.continues !== true ? null : resolve(request)
+    }
+  }))
+  const request = { repo: "orchard", base: BASE, route: "opus" }
+  expect(asked.splice(0)).toEqual([request])
+  moved = true
+  const task = only(app)
+  const before = state(app)
+  const revise = (req: string, seen: TaskRow): SubmitFrame => submit(req, "revise", { text: ONE, route: "opus" }, seen)
+  for (const frame of [say("f1", task, "More"), revise("f2", task)]) expect(code(await app.frame.submit(frame))).toBe("plan_mismatch")
+  // A message that waits would run later, and nobody would be asked again then.
+  expect(code(await app.person.submit(submit("q1", "queue", { text: "More", route: "opus" }, task)))).toBe("plan_mismatch")
+  expect(asked.splice(0)).toEqual([request, request, request])
+  expect(state(app)).toEqual(before)
+
+  expect(code(await app.person.submit(say("p1", task, "More")))).toBe("accepted")
+  expect(code(await app.person.submit(revise("p2", only(app))))).toBe("accepted")
+  expect(asked).toEqual([{ ...request, continues: true }, { ...request, continues: true }])
+  expect(only(app)).toMatchObject({ revision: 3, plan: task.plan })
+  expect(attempts(app)).toMatchObject([{ revision: 1, base: BASE }, { revision: 2, base: BASE }, { revision: 3, base: BASE }])
 })
 
 test("a message never changes which source the model receives", async () => {

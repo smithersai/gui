@@ -11,6 +11,7 @@
 // A command is sent once. If its answer is lost the error is marked uncertain, because the host may
 // have acted. Only the projection can show what happened.
 import { applySubject, isTask, readCommand, taskRow, type Command, type TaskRow } from "../host/src/domain.ts";
+import { isTrayRow, type TrayRow } from "../host/src/tray.ts";
 import {
   canonical, decodeHost, encodeClient, HELLO_REQUEST, MAX_BLOB_BYTES,
   type Change, type ClientFrame, type HostFrame, type Json, type JsonObject, type Row, type Subject,
@@ -81,6 +82,11 @@ export type View = Readonly<{
   apps?: boolean;
   /** Absent unless a person is online and the host proves task.layout. No row means the built-in view. */
   layouts?: readonly LayoutRow[];
+  /**
+   * Context that a person attached beside the words of a task, by task. This page cannot attach any. Show it
+   * where a person reads or approves a request, because the models read it too. blob(digest) has the exact text.
+   */
+  trays?: readonly Readonly<TrayRow>[];
   /** Appending a turn is independent of the older, full replacement command. */
   followup?: boolean;
   /** An older queue host can still refuse task.replace_queued with unknown_tag. */
@@ -310,6 +316,8 @@ function readLayout(row: JsonObject, version: number): LayoutRow | null {
   return { id, rev, blocks, previous, suggestion };
 }
 
+const readTrays = (row: JsonObject, rev: number): TrayRow | null => (isTrayRow(row) && row.rev === rev ? row : null);
+
 /** Rebuilds the derived fields, so a row that contradicts the shared rules is refused. */
 function readTask(row: JsonObject, rev: number): TaskRow | null {
   const { phase, evidence, blocked, workersUpdated, ...stored } = row;
@@ -340,7 +348,7 @@ class Table<T extends object> {
     for (const { table, id, rev, row } of changes) {
       if (staged.has(id)) throw damaged();
       if (row === null) {
-        if (table === "layouts") throw damaged();
+        if (table === "layouts" || table === "trays") throw damaged();
         staged.set(id, null);
         continue;
       }
@@ -544,6 +552,7 @@ export class Session {
   readonly #listeners = new Set<(view: View) => void>();
   readonly #tables = {
     repo: new Table(readRepo), route: new Table(readRoute), task: new Table(readTask), layouts: new Table(readLayout),
+    trays: new Table(readTrays),
   };
   #view: View;
   #status: Status = "unpaired";
@@ -600,13 +609,14 @@ export class Session {
   }
 
   #compose(): View {
-    const { repo, route, task, layouts } = this.#tables;
+    const { repo, route, task, layouts, trays } = this.#tables;
     const notice = [this.#notice, this.#drafts.notice].filter((part) => part !== null).join(" ");
     return Object.freeze({
       status: this.#status, notice: notice === "" ? null : notice,
       repos: repo.rows, routes: route.rows, tasks: task.rows, voice: this.#deps.voice.view,
       apps: this.#status === "online" && this.#link?.door === "person" && this.#link.apps,
       ...(this.#status === "online" && this.#link?.layout ? { layouts: layouts.rows } : {}),
+      ...(trays.rows.length > 0 ? { trays: trays.rows } : {}),
       followup: this.#status === "online" && this.#link?.door === "person" && this.#link.followup,
       queue: this.#status === "online" && this.#link?.door === "person" && this.#link.queue,
     });

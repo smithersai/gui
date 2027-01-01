@@ -1,13 +1,14 @@
 //! Multi-select for the file-mention picker.
 //!
 //! The picker shows the rows of one filter at a time. The selection is a separate ordered list
-//! of paths, so it survives every filter change. Tab toggles the cursor row, ⇧↑ and ⇧↓ extend a
+//! of paths, so it survives every filter change. Space toggles the cursor row, ⇧↑ and ⇧↓ extend a
 //! range from an anchor, ⌘I inverts only the visible rows and ⌥↑ and ⌥↓ scroll the preview while
 //! the cursor stays put. ⌘↩ hands the selection to the Tray in the order it was made.
 //!
 //! This is pure state with no I/O, and nothing here sends. Rows come from the approved file
 //! listing. The page routes keys here only while the picker list or its search field has focus,
-//! so the composer, other inputs and terminals keep their own keys.
+//! so the composer, other inputs and terminals keep their own keys. Space types in the search
+//! field, so it toggles only on the list. Tab is no gesture at all. It always moves focus.
 
 use std::collections::BTreeSet;
 
@@ -45,7 +46,7 @@ pub const DEFAULT_KEYS: &[(&str, Command)] = &[
     ("down", Command::Down),
     ("cmd-up", Command::First),
     ("cmd-down", Command::Last),
-    ("tab", Command::Toggle),
+    ("space", Command::Toggle),
     ("shift-up", Command::ExtendUp),
     ("shift-down", Command::ExtendDown),
     ("cmd-i", Command::InvertVisible),
@@ -624,7 +625,10 @@ mod tests {
         let mut seen = BTreeSet::new();
         assert!(DEFAULT_KEYS.iter().all(|(key, _)| seen.insert(*key)));
         assert_eq!(command_for("cmd-enter"), Some(Command::Gather));
-        assert_eq!(command_for("tab"), Some(Command::Toggle));
+        assert_eq!(command_for("space"), Some(Command::Toggle));
+        for focus in ["tab", "shift-tab"] {
+            assert_eq!(command_for(focus), None, "{focus} only moves focus");
+        }
         assert_eq!(command_for("shift-down"), Some(Command::ExtendDown));
         assert_eq!(command_for("cmd-i"), Some(Command::InvertVisible));
         assert_eq!(command_for("alt-up"), Some(Command::PreviewUp));

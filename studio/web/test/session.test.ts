@@ -364,6 +364,55 @@ describe("My view", () => {
   });
 });
 
+describe("attached context", () => {
+  const summary = { digest: "d".repeat(64), bytes: 300, files: 1, blocks: 1, names: ["src/slug.ts", "Log"] };
+  const sent = { ...summary, revision: 1 };
+  const initial = { id: "t1", rev: 1, sent: [sent], queued: null };
+  const attached: Row = { table: "trays", id: "t1", rev: 1, row: initial };
+
+  test("a task lists what its models read beside the words, and a host without any adds nothing", async () => {
+    expect((await paired([row(deciding())])).view().trays).toBeUndefined();
+    const made = await paired([row(deciding()), attached]);
+    const tasks = made.view().tasks;
+    expect(made.view().trays).toEqual([initial]);
+    expect(Object.isFrozen(made.view().trays?.[0]?.sent[0])).toBe(true);
+    const next = { ...initial, rev: 2, queued: { ...summary, ticket: "q1" } };
+    made.socket().host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [{ ...attached, rev: 2, row: next }] });
+    expect(made.view().trays).toEqual([next]);
+    expect(made.view().tasks).toBe(tasks);
+    // Like the request itself, it stays readable while the host is away.
+    made.socket().onclose();
+    expect(made.view().trays).toEqual([next]);
+  });
+
+  test("one malformed row or tombstone rejects the whole update before acknowledgement", async () => {
+    const withSent = (edit: object) => ({ ...initial, sent: [{ ...sent, ...edit }] });
+    const bad: any[] = [
+      ...Object.keys(initial).map((key) => Object.fromEntries(Object.entries(initial).filter(([name]) => name !== key))),
+      { ...initial, id: "other" }, { ...initial, rev: 3 }, { ...initial, text: "extra" },
+      { ...initial, queued: summary }, { ...initial, sent: [sent, sent] },
+      withSent({ digest: "D".repeat(64) }), withSent({ bytes: 0 }), withSent({ bytes: 128 * 1024 + 1 }),
+      withSent({ files: 2 }), withSent({ names: ["src/slug.ts"] }), withSent({ names: ["src/slug.ts", "L\u202eog"] }),
+      withSent({ revision: 0 }), withSent({ text: "the attached text itself" }),
+    ];
+    for (const change of [...bad.map((row) => ({ ...attached, row })), { ...attached, row: null }]) {
+      const made = await paired([row(deciding())]);
+      const socket = made.socket();
+      socket.host({ t: "delta", epoch: "e1", from: "c1", to: "c2", changes: [REPO, change] });
+      expect([made.view().status, made.view().repos.length]).toEqual(["offline", 0]);
+      expect(made.view().trays).toBeUndefined();
+      expect(socket.last("ack").cursor).toBe("c1");
+    }
+  });
+
+  test("this page never sends any, and says so before anything leaves", async () => {
+    const made = await paired([ROUTE, REPO]);
+    const tray = { version: 1, entries: [{ kind: "other", label: "Log", text: "[Source src/slug.ts:1" }] };
+    expect((await failure(made.port.submit("task.start", { ...START, tray }))).uncertain).toBe(false);
+    expect(made.socket().last("submit")).toBeUndefined();
+  });
+});
+
 describe("commands", () => {
   test("only a person with proven follow-up support submits the new words to the original route", async () => {
     const subject = { task: "t1", revision: 1 };

@@ -12,10 +12,15 @@ use crate::working_set::port::{self as ws, Loaded, Snapshot};
 use crate::working_set::reach::Target;
 use crate::working_set::tray::Role;
 use crate::working_set::view::{Input, TRAY_NEEDS_FOLLOW_UP, Tab};
+// Only the tests that measure what is drawn set a window size, and they need a debug build.
+#[cfg(debug_assertions)]
 use gpui::size;
 use serde_json::json;
 use std::time::Duration;
 use studio_model::{Found, Lookup};
+
+#[path = "tray_send_tests.rs"]
+mod tray_send;
 
 /// A port with private Working Set storage. It never runs anything.
 struct Kept {
@@ -29,6 +34,8 @@ struct Kept {
     /// The command of each send that `accept` let through, in order: `start`, `follow-up` or
     /// `queue`.
     commands: Vec<&'static str>,
+    /// The payload of each send that carried the Tray beside its words.
+    payloads: Vec<serde_json::Value>,
     /// Send journeys set this. Each accepted send then records its exact text, and the ticket
     /// of the nth send is `500 + n`. Otherwise every send is refused.
     accept: bool,
@@ -50,6 +57,7 @@ impl Kept {
             reads: Vec::new(),
             sent: Vec::new(),
             commands: Vec::new(),
+            payloads: Vec::new(),
             accept: false,
             refuse: None,
             asked: 0,
@@ -66,6 +74,9 @@ impl Port for Kept {
         if !self.accept {
             self.sent.push("send".into());
             return Err("These tests never send.".into());
+        }
+        if matches!(command, Command::WithTray { .. }) {
+            return self.send_beside(command);
         }
         let (kind, text) = match command {
             Command::Start { text, .. } => ("start", text.to_owned()),
@@ -2156,6 +2167,32 @@ fn tab_moves_through_the_file_list_and_never_changes_the_selection(cx: &mut Test
 }
 
 #[gpui::test]
+fn esc_in_the_panel_gives_the_file_list_its_keys_back(cx: &mut TestAppContext) {
+    let (page, port, cx) = listing_files(cx, &["src/one.rs", "src/two.rs"]);
+    tab_to(cx, "tab", "Matching files");
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    assert_ne!(focused(cx).1, "Matching files", "the panel has focus");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(focused(cx).1, "Matching files");
+    assert!(page.update(cx, |p, _| p.working.panel.is_none() && p.files.is_some()));
+
+    // A list that closed while the panel was open has no keys to give back, so the page does.
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    page.update(cx, |p, cx| {
+        p.files = None;
+        cx.notify();
+    });
+    a11y(cx);
+    cx.simulate_keystrokes("escape");
+    a11y(cx);
+    let (closed, root) = page.update_in(cx, |p, w, _| {
+        (p.working.panel.is_none(), p.root.is_focused(w))
+    });
+    assert!(closed && root, "closed {closed}, page focus {root}");
+    assert!(port.borrow().sent.is_empty());
+}
+
+#[gpui::test]
 fn the_file_list_selects_several_files_across_filters_and_hands_them_to_the_tray(
     cx: &mut TestAppContext,
 ) {
@@ -3108,6 +3145,11 @@ fn checking_task(rev: u64, revision: u64, queued: bool) -> Row {
 /// These task rows on the one ready repository and model, with follow-ups and queueing
 /// proven, so Send, Send later and new work really send through the port.
 fn sendable(tasks: Vec<Row>) -> Model {
+    sendable_with(tasks, None)
+}
+
+/// [`sendable`] on a host that also proves `more`. Rows of other tables may follow the tasks.
+fn sendable_with(tasks: Vec<Row>, more: Option<&'static str>) -> Model {
     let base = tasks[0].row["plan"]["base"].clone();
     let repo = tasks[0].row["plan"]["repo"].as_str().unwrap().to_owned();
     let capabilities = [
@@ -3115,6 +3157,7 @@ fn sendable(tasks: Vec<Row>) -> Model {
         studio_model::QUEUE_CAPABILITY,
     ]
     .into_iter()
+    .chain(more)
     .map(|id| studio_wire::Capability {
         id: id.into(),
         state: studio_wire::CapabilityState::Proven,
@@ -3557,6 +3600,1180 @@ fn a_send_for_a_task_that_left_the_list_keeps_its_tray_and_notes(cx: &mut TestAp
         (1, 1),
         "the note stays open and gathered"
     );
+}
+
+/// The patch of a task's own change, with the header that the review reads.
+#[cfg(debug_assertions)]
+const REVIEWED: &str = "diff --git a/src/shared.rs b/src/shared.rs\n--- a/src/shared.rs\n+++ b/src/shared.rs\n@@ -3 +3 @@\n-old\n+new in a\n";
+
+/// A change to two files, so the review has a list of files with its lines.
+#[cfg(debug_assertions)]
+const TWO_FILES: &str = "diff --git a/src/one.rs b/src/one.rs\n--- a/src/one.rs\n+++ b/src/one.rs\n@@ -3 +3 @@\n-old\n+new in one\ndiff --git a/src/two.rs b/src/two.rs\n--- a/src/two.rs\n+++ b/src/two.rs\n@@ -7 +7 @@\n-before\n+after in two\n";
+
+/// Opens task `ta`, whose change is loaded and under review.
+#[cfg(debug_assertions)]
+fn reviewing(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<WorkingPage<Kept>>,
+    Rc<RefCell<Kept>>,
+    &mut VisualTestContext,
+) {
+    reviewing_patch(cx, REVIEWED)
+}
+
+/// [`reviewing`] with this patch as the change.
+#[cfg(debug_assertions)]
+fn reviewing_patch<'a>(
+    cx: &'a mut TestAppContext,
+    patch: &str,
+) -> (
+    Entity<WorkingPage<Kept>>,
+    Rc<RefCell<Kept>>,
+    &'a mut VisualTestContext,
+) {
+    let rows = vec![
+        with_diff(task("ta", "review"), &"a".repeat(64)),
+        task("tb", "failed"),
+    ];
+    let (page, port, cx) = open(cx, Kept::new(live(rows)));
+    page.update_in(cx, |p, w, cx| p.go(Some("ta".into()), w, cx));
+    let ticket = 7_000 + port.borrow().reads.len() as u64;
+    let result = Ok(patch.to_owned());
+    page.update_in(cx, |p, w, cx| {
+        p.observe(Event::Text { ticket, result }, w, cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        page.update(cx, |p, _| p.review_span().is_some()),
+        "the change is on screen"
+    );
+    (page, port, cx)
+}
+
+/// Draws at this size and answers where the conversation and the panel are, if they are drawn.
+#[cfg(debug_assertions)]
+fn seats(
+    cx: &mut VisualTestContext,
+    width: f32,
+    height: f32,
+) -> (
+    Option<gpui::Bounds<gpui::Pixels>>,
+    Option<gpui::Bounds<gpui::Pixels>>,
+) {
+    cx.simulate_resize(size(px(width), px(height)));
+    a11y(cx);
+    (
+        cx.debug_bounds("part-conversation"),
+        cx.debug_bounds("working-set"),
+    )
+}
+
+/// Presses a control at its middle, as a pointer does.
+#[cfg(debug_assertions)]
+fn press(cx: &mut VisualTestContext, selector: &'static str) {
+    a11y(cx);
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"))
+        .center();
+    cx.simulate_click(at, Default::default());
+    cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_open_panel_has_its_own_room_and_never_covers_the_change_or_the_request(
+    cx: &mut TestAppContext,
+) {
+    use crate::working_set::view::{PANEL, Placement};
+    let (page, port, cx) = reviewing(cx);
+    let (alone, closed) = seats(cx, 1_050., 800.);
+    let alone = alone.expect("the page is drawn");
+    assert_eq!(closed, None);
+    assert_eq!(
+        (f32::from(alone.left()), f32::from(alone.right())),
+        (236., 1_050.),
+        "a closed Working Set takes no room"
+    );
+
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    for (width, height, sidebar) in [
+        (1_050., 800., false),
+        (1_280., 900., true),
+        (1_920., 1_080., true),
+        (1_050., 800., false),
+    ] {
+        let at = format!("at {width}×{height}");
+        let (Some(work), Some(panel)) = seats(cx, width, height) else {
+            panic!("both are drawn {at}");
+        };
+        assert!(
+            work.right() <= panel.left(),
+            "side by side {at}: {work:?} {panel:?}"
+        );
+        assert!(
+            work.size.width >= px(679.),
+            "the change stays legible {at}: {work:?}"
+        );
+        assert!(
+            panel.right() <= px(width) && panel.bottom() <= px(height),
+            "inside {at}: {panel:?}"
+        );
+        let (change, request, shown) = page.update(cx, |p, _| {
+            (
+                p.here.surface.bounds(),
+                p.here.dock.bounds(),
+                !p.rail_hidden,
+            )
+        });
+        assert!(
+            change.right() <= panel.left() && request.right() <= panel.left(),
+            "neither the change nor the request is covered {at}: {change:?} {request:?}"
+        );
+        assert_eq!(
+            shown, sidebar,
+            "the sidebar steps aside only while that makes the room {at}"
+        );
+    }
+
+    // Closing gives back exactly the page from before, sidebar included.
+    page.update_in(cx, |p, w, cx| p.working_hide(w, cx));
+    assert_eq!(seats(cx, 1_050., 800.), (Some(alone), None));
+
+    // ⌘B has the last word: the sidebar comes back, stays, and is not asked again.
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    a11y(cx);
+    page.update_in(cx, |p, w, cx| p.toggle_rail(w, cx));
+    let (work, panel) = seats(cx, 1_050., 800.);
+    assert_eq!(work, None, "without room for both, the panel has the page");
+    assert_eq!(panel.map(|b| f32::from(b.left())), Some(236.));
+    page.update_in(cx, |p, w, cx| p.working_hide(w, cx));
+    assert_eq!(seats(cx, 1_050., 800.), (Some(alone), None));
+
+    // The person can still float it over the page, and Dock gives the page its room again.
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    let place = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext, to: Placement| {
+        page.update_in(cx, |p, w, cx| {
+            let frame = p.working_frame(w);
+            p.working_place(PANEL, frame.class, frame.body, to);
+            cx.notify();
+        });
+    };
+    place(&page, cx, Placement::Float);
+    let (work, panel) = seats(cx, 1_050., 800.);
+    assert_eq!(work, Some(alone), "the page is whole under a float");
+    inside(cx, "working-set", 1_050., 800.);
+    assert!(panel.is_some_and(|b| b.left() < alone.right()));
+    place(&page, cx, Placement::Reset);
+    let (Some(work), Some(panel)) = seats(cx, 1_050., 800.) else {
+        panic!("docked again");
+    };
+    assert!(work.right() <= panel.left());
+    assert!(port.borrow().sent.is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn without_room_the_panel_is_a_view_of_its_own_that_leads_straight_back(cx: &mut TestAppContext) {
+    let (page, port, cx) = reviewing(cx);
+    page.update_in(cx, |p, w, cx| {
+        p.inspect(crate::workspace::View::Thread, w, cx);
+        p.editor.focus(w, cx);
+    });
+    cx.simulate_input("half written");
+    cx.simulate_keystrokes("shift-left shift-left");
+    cx.run_until_parked();
+    let draft = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update_in(cx, |p, w, cx| {
+            p.changed(cx);
+            (
+                p.here.draft.text.clone(),
+                p.here.draft.selection.clone(),
+                p.editor.focused(w, cx),
+            )
+        })
+    };
+    let before = draft(&page, cx);
+    assert!(before.0.contains("half written") && before.2);
+
+    for (width, height) in [(390., 544.), (720., 900.)] {
+        let at = format!("at {width}×{height}");
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Tray, w, cx));
+        let (work, panel) = seats(cx, width, height);
+        let panel = panel.unwrap_or_else(|| panic!("the panel is drawn {at}"));
+        assert_eq!(work, None, "nothing is left half covered {at}");
+        assert_eq!(
+            (f32::from(panel.left()), f32::from(panel.right())),
+            (0., width),
+            "it has the whole page {at}"
+        );
+        assert!(
+            f32::from(panel.top()) >= 45. && (f32::from(panel.bottom()) - height).abs() < 0.5,
+            "below the title row, down to the bottom {at}: {panel:?}"
+        );
+        let tree = a11y(cx);
+        assert!(tree.contains("Back to task"), "{at}: {tree}");
+        // By key and by press, one step leads back to the same words, selection and focus.
+        if width < 400. {
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        } else {
+            press(cx, "ws-return");
+        }
+        let (work, panel) = seats(cx, width, height);
+        assert!(work.is_some() && panel.is_none(), "the page is back {at}");
+        assert_eq!(draft(&page, cx), before, "{at}");
+    }
+
+    // Going somewhere in the page shows the page, and the panel then opens where it was.
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+    a11y(cx);
+    page.update_in(cx, |p, w, cx| p.go(Some("tb".into()), w, cx));
+    let (work, panel) = seats(cx, 720., 900.);
+    assert!(
+        work.is_some() && panel.is_none(),
+        "another task is never opened out of sight"
+    );
+    page.update_in(cx, |p, w, cx| p.working_summon(None, w, cx));
+    assert_eq!(page.update(cx, |p, _| p.working.panel), Some(Tab::Lists));
+    a11y(cx);
+    page.update_in(cx, |p, w, cx| {
+        p.working_go(Stop::new("tb", items::ATTENTION, "failure"), false, w, cx)
+    });
+    let (work, panel) = seats(cx, 720., 900.);
+    assert!(
+        work.is_some() && panel.is_none(),
+        "Go reveals what it goes to"
+    );
+    assert!(port.borrow().sent.is_empty(), "nothing was sent");
+}
+
+/// How wide the lines of the open change were when they were last drawn.
+#[cfg(debug_assertions)]
+fn lines_width(page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext) -> f32 {
+    page.update(cx, |p, _| {
+        let drawn = p.here.diff.0.borrow().last_item_size;
+        f32::from(drawn.expect("the change was drawn").item.width)
+    })
+}
+
+/// The four widths that Studio is checked at, and whether the panel docks there beside the
+/// change.
+#[cfg(debug_assertions)]
+const WIDTHS: [(f32, f32, bool); 4] = [
+    (390., 544., false),
+    (720., 900., false),
+    (1_050., 800., true),
+    (1_280., 900., true),
+];
+
+/// Beside the panel the change takes the form for the room it really has. Its lines get the whole
+/// page instead of sharing it with the list of files, and the title row ends with the page. Where
+/// both do not fit, Esc brings back the very same change, and its keys work at once.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_change_stays_readable_with_the_panel_open_at_every_width(cx: &mut TestAppContext) {
+    let (page, port, cx) = reviewing_patch(cx, TWO_FILES);
+    page.update_in(cx, |p, w, cx| {
+        p.inspect(crate::workspace::View::Change, w, cx)
+    });
+    for (width, height, docks) in WIDTHS {
+        let at = format!("at {width}×{height}");
+        let (alone, closed) = seats(cx, width, height);
+        let alone = alone.unwrap_or_else(|| panic!("the change is drawn {at}"));
+        assert_eq!(closed, None, "{at}");
+        let before = lines_width(&page, cx);
+        let switcher = cx.debug_bounds("layouts").expect("the switcher is drawn");
+
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+        let (work, panel) = seats(cx, width, height);
+        let panel = panel.unwrap_or_else(|| panic!("the panel is drawn {at}"));
+        if docks {
+            let work = work.unwrap_or_else(|| panic!("the change stays beside it {at}"));
+            assert!(
+                work.right() <= panel.left(),
+                "nothing is covered {at}: {work:?} {panel:?}"
+            );
+            let (lines, room) = (lines_width(&page, cx), f32::from(work.size.width));
+            assert!(
+                room >= 679. && (lines - room).abs() <= 2.,
+                "the lines have the whole page {at}: {lines} of {room}"
+            );
+            let request = page.update(cx, |p, _| p.here.dock.bounds());
+            assert!(
+                request.right() <= panel.left(),
+                "so has the request {at}: {request:?} {panel:?}"
+            );
+            for control in ["layouts", "models"] {
+                let found = cx
+                    .debug_bounds(control)
+                    .unwrap_or_else(|| panic!("{control} is drawn {at}"));
+                assert!(
+                    found.left() >= work.left() && found.right() <= work.right(),
+                    "{control} stays in the title row of the page {at}: {found:?} {work:?}"
+                );
+            }
+            // The title row takes its form from the page too. At 1280 its switcher has a name
+            // only while the page has the whole window.
+            let compact = cx.debug_bounds("layouts").expect("the switcher is drawn");
+            assert!(
+                (f32::from(compact.size.width) - 30.).abs() <= 1.,
+                "{at}: {compact:?}"
+            );
+            if width >= 1_280. {
+                assert!(
+                    switcher.size.width > compact.size.width,
+                    "{at}: {switcher:?} {compact:?}"
+                );
+            }
+        } else {
+            assert_eq!(work, None, "nothing is left half covered {at}");
+            assert_eq!(
+                (f32::from(panel.left()), f32::from(panel.right())),
+                (0., width),
+                "{at}"
+            );
+        }
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            seats(cx, width, height),
+            (Some(alone), None),
+            "Esc brings back the same page {at}"
+        );
+        assert_eq!(lines_width(&page, cx), before, "{at}");
+        // The change had focus when the panel opened, so the arrow keys move in it again.
+        let mut moved = Vec::new();
+        for key in ["home", "end"] {
+            cx.simulate_keystrokes(key);
+            moved.push(page.update(cx, |p, _| p.here.diff_cursor));
+        }
+        assert!(
+            moved[0] < moved[1],
+            "the change has its keys {at}: {moved:?}"
+        );
+    }
+    assert!(port.borrow().sent.is_empty());
+}
+
+/// From 1280 points, the conversation beside a view of a fixed width. Narrower windows have the
+/// conversation alone. Two header entries wait under More when the title row has no room.
+#[cfg(debug_assertions)]
+fn columns(notes: u32) -> Rc<surface::ir::Bundle> {
+    let talk = json!({ "kind": "part", "part": "conversation" });
+    let side = json!({ "kind": "view", "view": "notes", "size": { "px": notes } });
+    let manifest = json!({
+        "surface": 1, "id": "columns", "version": "1.0.0", "title": "Columns",
+        "state": {
+            "schemaVersion": 1, "schema": { "type": "object" }, "initial": { "n": 3 }
+        },
+        "layouts": {
+            "compact": { "root": talk },
+            "wide": { "root": { "kind": "split", "axis": "row", "children": [talk, side] } }
+        },
+        "slots": [
+            { "slot": "header", "id": "first", "order": 850, "view": "tally" },
+            { "slot": "header", "id": "second", "order": 860, "view": "tally" }
+        ]
+    });
+    let tally = r#"{ "view": 1, "id": "tally", "title": "Tally", "root": { "type": "gauge", "value": { "$state": "/n" }, "max": 10, "label": "Tally three" } }"#;
+    bundle(
+        &manifest.to_string(),
+        &[("notes", NOTES_VIEW), ("tally", tally)],
+    )
+}
+
+/// A layout with columns of its own keeps them usable beside the panel. Otherwise the sidebar
+/// steps aside, and if even that is not enough, the panel stands in for the page.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_custom_layout_keeps_its_columns_beside_the_panel_or_gives_it_the_page(
+    cx: &mut TestAppContext,
+) {
+    use crate::surface::layout::Part;
+    let (page, port, cx) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    page.update_in(cx, |p, w, cx| p.go(Some("f".into()), w, cx));
+    cx.simulate_resize(size(px(1_280.), px(900.)));
+    let sidebar = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update(cx, |p, _| !p.rail_hidden)
+    };
+    for (notes, docks, keeps_sidebar) in [(360, true, true), (420, true, false), (600, false, true)]
+    {
+        let at = format!("with a column of {notes}");
+        preview(&page, cx, columns(notes));
+        let (alone, closed) = seats(cx, 1_280., 900.);
+        let alone = alone.unwrap_or_else(|| panic!("the page is drawn {at}"));
+        assert!(closed.is_none() && sidebar(&page, cx), "{at}");
+
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+        let (work, panel) = seats(cx, 1_280., 900.);
+        let panel = panel.unwrap_or_else(|| panic!("the panel is drawn {at}"));
+        assert_eq!(sidebar(&page, cx), keeps_sidebar, "{at}");
+        let side = cx.debug_bounds("view-notes");
+        if docks {
+            let (Some(work), Some(side)) = (work, side) else {
+                panic!("both columns stay {at}");
+            };
+            assert!(
+                work.right() <= side.left() && side.right() <= panel.left(),
+                "side by side {at}: {work:?} {side:?} {panel:?}"
+            );
+            assert!(
+                (f32::from(side.size.width) - notes as f32).abs() <= 1.
+                    && work.size.width >= px(300.),
+                "both columns stay usable {at}: {work:?} {side:?}"
+            );
+            // The conversation draws for the width it gets, with the panel taken off once.
+            let told = page.update(cx, |p, _| {
+                let live = p.port.borrow();
+                f32::from(p.working_width(live.model(), Part::Conversation, px(1_280.)))
+            });
+            assert!(
+                (told - f32::from(work.size.width)).abs() <= 1.,
+                "{at}: {told} {work:?}"
+            );
+
+            // The header entries have no room in this title row. More is in it and opens them
+            // inside the page.
+            press(cx, "header-more");
+            a11y(cx);
+            for selector in [
+                "header-more",
+                "layouts",
+                "models",
+                "header-tray",
+                "header-entry-first",
+                "header-entry-second",
+            ] {
+                let found = cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} is drawn {at}"));
+                assert!(
+                    found.left() >= work.left() && found.right() <= panel.left(),
+                    "{selector} stays in the page {at}: {found:?} {panel:?}"
+                );
+            }
+            press(cx, "header-more");
+
+            // The panel's own More stays in the panel.
+            press(cx, "ws-views");
+            a11y(cx);
+            for selector in ["ws-views", "ws-keep-recipes", "ws-keep-layout"] {
+                let found = cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} is drawn {at}"));
+                assert!(
+                    found.left() >= panel.left() && found.right() <= px(1_280.),
+                    "{selector} stays in the panel {at}: {found:?} {panel:?}"
+                );
+            }
+            press(cx, "ws-views");
+        } else {
+            assert!(
+                work.is_none() && side.is_none(),
+                "no column is cut off or covered {at}"
+            );
+            assert_eq!(
+                (f32::from(panel.left()), f32::from(panel.right())),
+                (236., 1_280.),
+                "the panel has the page {at}"
+            );
+        }
+
+        page.update_in(cx, |p, w, cx| p.working_hide(w, cx));
+        assert_eq!(seats(cx, 1_280., 900.), (Some(alone), None), "{at}");
+        assert!(sidebar(&page, cx), "the sidebar is back {at}");
+    }
+
+    // Reset with the panel open. Studio's own layout has room for both, with the sidebar.
+    for notes in [420, 600] {
+        let at = format!("after a column of {notes}");
+        page.update(cx, |p, cx| p.surface_leave_safe(cx));
+        preview(&page, cx, columns(notes));
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+        let (_, panel) = seats(cx, 1_280., 900.);
+        assert!(panel.is_some(), "{at}");
+        page.update(cx, |p, cx| p.surface_reset(cx));
+        let (Some(work), Some(panel)) = seats(cx, 1_280., 900.) else {
+            panic!("the panel docks again {at}");
+        };
+        assert!(
+            work.right() <= panel.left() && work.size.width >= px(679.),
+            "{at}: {work:?} {panel:?}"
+        );
+        assert!(
+            sidebar(&page, cx) && cx.debug_bounds("view-notes").is_none(),
+            "the sidebar comes back with Studio's layout {at}"
+        );
+        page.update_in(cx, |p, w, cx| p.working_hide(w, cx));
+        a11y(cx);
+    }
+    assert!(port.borrow().sent.is_empty());
+}
+
+/// Over a zoomed terminal the panel docks beside it or takes its exact place. The title row stays
+/// in reach either way, and every way back leads to the same zoomed terminal.
+#[cfg(all(unix, debug_assertions))]
+#[gpui::test]
+fn the_panel_never_covers_the_title_row_over_a_zoomed_terminal(cx: &mut TestAppContext) {
+    let (page, port, cx) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    // Fail directory resolution before a login shell can run.
+    page.update(cx, |p, cx| {
+        p.terminal = crate::terminal::Dock::new(Some(std::sync::Arc::new(|_| None)));
+        cx.notify();
+    });
+    page.update_in(cx, |p, w, cx| {
+        p.go(Some("f".into()), w, cx);
+        p.new_terminal(false, w, cx);
+        p.zoom_terminal(w, cx);
+    });
+    // Draws at this size and answers where the terminal and the panel are, if they are drawn.
+    let drawn = |cx: &mut VisualTestContext, width: f32, height: f32| {
+        let (_, panel) = seats(cx, width, height);
+        (cx.debug_bounds("terminal-panel"), panel)
+    };
+    // Whether the terminal fills the window and has focus.
+    let holds = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update_in(cx, |p, w, cx| {
+            p.terminal.expanded() && p.terminal_focused(w, cx)
+        })
+    };
+    for (width, height, docks) in WIDTHS {
+        let at = format!("at {width}×{height}");
+        let (alone, closed) = drawn(cx, width, height);
+        let alone = alone.unwrap_or_else(|| panic!("the terminal fills the window {at}"));
+        assert!(closed.is_none() && holds(&page, cx), "{at}");
+
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+        let (terminal, panel) = drawn(cx, width, height);
+        let panel = panel.unwrap_or_else(|| panic!("the panel is drawn {at}"));
+        if docks {
+            let terminal = terminal.unwrap_or_else(|| panic!("the terminal stays {at}"));
+            assert!(
+                terminal.right() <= panel.left() && terminal.size.width >= px(679.),
+                "side by side {at}: {terminal:?} {panel:?}"
+            );
+        } else {
+            assert_eq!(terminal, None, "no control is left behind the panel {at}");
+            for (edge, was, is) in [
+                ("left", alone.left(), panel.left()),
+                ("top", alone.top(), panel.top()),
+                ("right", alone.right(), panel.right()),
+                ("bottom", alone.bottom(), panel.bottom()),
+            ] {
+                assert!(
+                    (f32::from(was) - f32::from(is)).abs() <= 1.,
+                    "the panel has the terminal's place, {edge} {at}: {was:?} {is:?}"
+                );
+            }
+            assert!(a11y(cx).contains("Back to terminal"), "{at}");
+        }
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(drawn(cx, width, height), (Some(alone), None), "{at}");
+        assert!(holds(&page, cx), "Esc leads back to the terminal {at}");
+        if docks {
+            continue;
+        }
+
+        // A control that is gone once used leaves focus on the page. Esc still leads back.
+        page.update_in(cx, |p, w, cx| {
+            p.working_open(Tab::Lists, w, cx);
+            w.focus(&p.root, cx);
+        });
+        a11y(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(drawn(cx, width, height), (Some(alone), None), "{at}");
+        assert!(holds(&page, cx), "{at}");
+
+        // A terminal that takes focus is never typed into out of sight.
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Lists, w, cx));
+        a11y(cx);
+        page.update_in(cx, |p, w, cx| {
+            p.terminal_focus(w, cx);
+            cx.notify();
+        });
+        assert_eq!(drawn(cx, width, height), (Some(alone), None), "{at}");
+        assert!(holds(&page, cx), "{at}");
+    }
+    assert!(port.borrow().sent.is_empty());
+}
+
+/// The accessible labels of everything drawn.
+fn labels_drawn(cx: &mut VisualTestContext) -> Vec<String> {
+    let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+    tree["nodes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, node)| node["aria"]["label"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn only_lists_and_tray_are_in_the_row_until_the_person_keeps_another_view(cx: &mut TestAppContext) {
+    let (page, port, window) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    window.simulate_resize(size(px(1280.), px(900.)));
+    page.update_in(window, |p, w, cx| {
+        p.go(Some("f".into()), w, cx);
+        p.working_open(Tab::Lists, w, cx);
+    });
+    let tabs = |cx: &mut VisualTestContext| -> Vec<&'static str> {
+        let drawn = labels_drawn(cx);
+        Tab::ALL
+            .into_iter()
+            .map(Tab::title)
+            .filter(|title| drawn.iter().any(|label| label == title))
+            .collect()
+    };
+    assert_eq!(tabs(window), ["Lists", "Tray"]);
+
+    // More lists every other view, and Keep puts one in the row. Nothing is lost or renamed.
+    press(window, "ws-views");
+    let drawn = labels_drawn(window);
+    for view in ["Recipes", "Capture", "Compare", "Aside", "Layout"] {
+        assert!(
+            drawn.contains(&format!("Open {view}"))
+                && drawn.contains(&format!("Keep {view} beside Lists and Tray")),
+            "{view} is under More: {drawn:?}"
+        );
+    }
+    press(window, "ws-keep-recipes");
+    window.simulate_keystrokes("escape");
+    assert_eq!(
+        page.update(window, |p, _| (p.working.panel, p.working.views)),
+        (Some(Tab::Lists), false),
+        "the first Esc closes only More"
+    );
+    assert_eq!(tabs(window), ["Lists", "Tray", "Recipes"]);
+
+    // A view that is open shows in the row while it is open, kept or not.
+    page.update_in(window, |p, w, cx| p.working_open(Tab::Layout, w, cx));
+    assert_eq!(tabs(window), ["Lists", "Tray", "Recipes", "Layout"]);
+
+    // The choice is the person's, so a restart keeps it.
+    let state = port.borrow().saves.last().cloned().expect("saved");
+    let mut again = Kept::new(live(vec![task("f", "working")]));
+    again.snapshot.storage.state = Rc::new(state);
+    again.snapshot.storage.loaded = Loaded::Restored;
+    let (restored, _, second) = open(cx, again);
+    restored.update_in(second, |p, w, cx| p.working_open(Tab::Tray, w, cx));
+    assert_eq!(tabs(second), ["Lists", "Tray", "Recipes"]);
+}
+
+/// Answers the last listing asked with these paths, whole.
+fn answer_listing(
+    page: &Entity<WorkingPage<Kept>>,
+    port: &Rc<RefCell<Kept>>,
+    cx: &mut VisualTestContext,
+    paths: Vec<String>,
+) {
+    let (ticket, _, _) = last_listing(port);
+    page.update_in(cx, |p, w, cx| {
+        p.observe(
+            Event::Found {
+                ticket,
+                result: Ok(Found::Files { paths, more: false }),
+            },
+            w,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_tray_picker_moves_focus_with_tab_and_selects_with_space_as_the_file_list_does(
+    cx: &mut TestAppContext,
+) {
+    const LIST: &str = "Matching files for the Tray";
+    const FIELD: &str = "Files to add";
+    let (page, port, cx) = open(cx, Kept::new(readable(task("a", "review"))));
+    page.update_in(cx, |p, w, cx| {
+        p.go(Some("a".into()), w, cx);
+        p.working_open(Tab::Tray, w, cx);
+        p.working_focus_input(Input::Find, w, cx);
+    });
+    cx.simulate_input("src");
+    cx.run_until_parked();
+    let files = vec!["src/one.rs".to_owned(), "src/two.rs".to_owned()];
+    answer_listing(&page, &port, cx, files.clone());
+    let picked = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update(cx, |p, _| {
+            p.working
+                .picker
+                .as_ref()
+                .map(|k| k.selection().to_vec())
+                .unwrap_or_default()
+        })
+    };
+    let typed = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update(cx, |p, cx| {
+            p.working
+                .input(Input::Find)
+                .map(|f| f.read(cx).text().to_owned())
+        })
+    };
+
+    // In the field, Space types and Tab leaves. Neither selects.
+    assert_eq!(focused(cx).1, FIELD);
+    cx.simulate_keystrokes("space");
+    assert_eq!(typed(&page, cx).as_deref(), Some("src "));
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(picked(&page, cx).is_empty());
+    tab_to(cx, "tab", LIST);
+    assert!(picked(&page, cx).is_empty(), "Tab selects nothing");
+
+    // On the list, Space selects and moves down, and Tab still leaves it both ways.
+    cx.simulate_keystrokes("space space");
+    assert_eq!(picked(&page, cx), files);
+    cx.simulate_keystrokes("home space");
+    assert_eq!(picked(&page, cx), files[1..], "Space clears a file again");
+    cx.simulate_keystrokes("tab");
+    assert_ne!(focused(cx).1, LIST, "the list never holds on to Tab");
+    tab_to(cx, "shift-tab", LIST);
+    tab_to(cx, "shift-tab", FIELD);
+    assert_eq!(
+        picked(&page, cx),
+        files[1..],
+        "moving focus changes nothing"
+    );
+    assert_eq!(typed(&page, cx).as_deref(), Some("src"));
+
+    // ⇧↑ selects a range from the field, and Return on the list adds the selection in order.
+    cx.simulate_keystrokes("shift-up");
+    assert_eq!(
+        picked(&page, cx),
+        ["src/two.rs", "src/one.rs"],
+        "a range grows from the field and keeps what was chosen"
+    );
+    tab_to(cx, "tab", LIST);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        tray_paths(&page, cx, Some("a")),
+        ["src/two.rs", "src/one.rs"]
+    );
+    assert!(port.borrow().sent.is_empty(), "nothing was sent");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_long_listing_stays_short_follows_its_cursor_and_takes_a_press(cx: &mut TestAppContext) {
+    let (page, port, cx) = open(cx, Kept::new(readable(task("a", "review"))));
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    page.update_in(cx, |p, w, cx| {
+        p.go(Some("a".into()), w, cx);
+        p.working_open(Tab::Tray, w, cx);
+        p.working_load(Input::Find, "src", w, cx);
+    });
+    cx.run_until_parked();
+    let files: Vec<String> = (1..=45).map(|i| format!("src/f{i:02}.rs")).collect();
+    answer_listing(&page, &port, cx, files);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Rows 1–10 of 45") && !tree.contains("src/f11.rs"),
+        "{tree}"
+    );
+
+    // A press on the third row selects it and brings the cursor and the keyboard there.
+    let list = cx.debug_bounds("working-picks").expect("the list is drawn");
+    let third = gpui::point(list.left() + px(60.), list.top() + px(26. * 2.5));
+    cx.simulate_click(third, Default::default());
+    cx.run_until_parked();
+    let (chosen, current) = page.update(cx, |p, _| {
+        let picker = p.working.picker.as_ref().expect("the picker");
+        (
+            picker.selection().to_vec(),
+            picker.current().map(str::to_owned),
+        )
+    });
+    assert_eq!(chosen, ["src/f03.rs"]);
+    assert_eq!(current.as_deref(), Some("src/f03.rs"));
+    assert_eq!(focused(cx).1, "Matching files for the Tray");
+    cx.simulate_keystrokes("end");
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Rows 36–45 of 45") && tree.contains("src/f45.rs"),
+        "the last row is in view: {tree}"
+    );
+    assert!(
+        tree.contains("1 selected"),
+        "the choice out of view still counts: {tree}"
+    );
+}
+
+#[gpui::test]
+fn the_tray_shows_the_very_text_that_the_next_send_adds(cx: &mut TestAppContext) {
+    let (page, port, cx) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    page.update_in(cx, |p, w, cx| {
+        p.go(Some("f".into()), w, cx);
+        p.working_open(Tab::Tray, w, cx);
+    });
+    assert!(
+        !a11y(cx).contains("Next send adds"),
+        "an empty Tray says nothing about a send"
+    );
+    gather_file(&page, cx, Some("f"), "src/a.rs", Role::Reference);
+    page.update(cx, |p, cx| p.working_tray_changed(cx));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next send adds") && !tree.contains("// src/a.rs"),
+        "the text waits until it is asked for: {tree}"
+    );
+    page.update(cx, |p, cx| {
+        p.working.sending = true;
+        cx.notify();
+    });
+    let sent = page.update(cx, |p, _| {
+        p.working_compose("").map(|(text, _)| text).unwrap()
+    });
+    let drawn = labels_drawn(cx).join("\n");
+    let tree = a11y(cx);
+    for line in sent.lines().filter(|line| line.contains("src/a.rs")) {
+        assert!(
+            tree.contains(line),
+            "the Tray shows {line:?} as it is sent: {drawn}"
+        );
+    }
+    assert!(tree.contains("// src/a.rs"), "the file's own text too");
+    assert!(
+        page.update(cx, |p, _| p.working.desk.carries(&p.key)),
+        "reading it takes nothing out"
+    );
+    assert!(port.borrow().sent.is_empty(), "and sends nothing");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn built_in_recipes_insert_with_one_press_from_what_the_page_has(cx: &mut TestAppContext) {
+    let (page, port, cx) = reviewing(cx);
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    page.update_in(cx, |p, w, cx| p.editor.focus(w, cx));
+    let text = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update(cx, |p, cx| {
+            p.changed(cx);
+            p.here.draft.text.clone()
+        })
+    };
+    cx.simulate_input("Look at this beta");
+    let mut before = text(&page, cx);
+    let item = page
+        .update(cx, |p, cx| p.working_context(cx).active_item)
+        .expect("the finished work still needs the person");
+
+    // The change under review is the file and the lines. Each press adds to the draft and keeps
+    // every word that was there.
+    for (selector, added) in [
+        ("ws-use-review", "Review src/shared.rs for correctness."),
+        ("ws-use-explain", "how it can fail:\n\nsrc/shared.rs"),
+        ("ws-use-fix-item", item.as_str()),
+    ] {
+        page.update_in(cx, |p, w, cx| p.working_open(Tab::Recipes, w, cx));
+        press(cx, selector);
+        let after = text(&page, cx);
+        assert!(
+            after.starts_with(&before) && after[before.len()..].contains(added),
+            "{selector} adds {added:?} after {before:?}: {after:?}"
+        );
+        assert_eq!(
+            page.update_in(cx, |p, w, cx| (p.working.panel, p.editor.focused(w, cx))),
+            (None, true),
+            "and leads back to the request"
+        );
+        before = after;
+    }
+
+    // Words selected in the request come first.
+    page.update_in(cx, |p, w, cx| p.go(None, w, cx));
+    cx.simulate_input("keep alpha beta");
+    cx.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    cx.run_until_parked();
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Recipes, w, cx));
+    press(cx, "ws-use-explain");
+    let after = text(&page, cx);
+    assert!(
+        after.starts_with("keep alpha beta") && after.ends_with("how it can fail:\n\nbeta"),
+        "{after:?}"
+    );
+    assert!(port.borrow().sent.is_empty(), "a recipe never sends");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_recipe_with_nothing_to_read_asks_for_the_words_and_then_inserts(cx: &mut TestAppContext) {
+    let (page, port, cx) = open(cx, Kept::new(live(vec![])));
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.simulate_input("my draft");
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Recipes, w, cx));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Select words in the request") && tree.contains("Choose an item in Lists"),
+        "the tab says where each value comes from: {tree}"
+    );
+    press(cx, "ws-use-explain");
+    let state = |page: &Entity<WorkingPage<Kept>>, cx: &mut VisualTestContext| {
+        page.update(cx, |p, _| {
+            (
+                p.here.draft.text.clone(),
+                p.working
+                    .recipe
+                    .form
+                    .as_ref()
+                    .map(|form| form.blocked.clone()),
+            )
+        })
+    };
+    assert_eq!(
+        state(&page, cx),
+        (
+            "my draft".to_owned(),
+            Some(Some("Fill in selection.".to_owned()))
+        ),
+        "nothing is inserted yet"
+    );
+    assert_eq!(focused(cx).1, "Text", "the missing value is ready to type");
+    cx.simulate_input("what a slug is");
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+    assert_eq!(
+        state(&page, cx),
+        ("my draft".to_owned(), Some(None)),
+        "the recipe is ready"
+    );
+    page.update_in(cx, |p, w, cx| p.working_insert_recipe(w, cx));
+    let (after, _) = state(&page, cx);
+    assert!(
+        after.starts_with("my draft\n\nExplain") && after.ends_with("what a slug is"),
+        "{after:?}"
+    );
+
+    // Review needs nothing, and reads well without a file.
+    page.update_in(cx, |p, w, cx| p.working_open(Tab::Recipes, w, cx));
+    press(cx, "ws-use-review");
+    let (after, _) = state(&page, cx);
+    assert!(after.contains("\n\nReview for correctness."), "{after:?}");
+    assert!(port.borrow().sent.is_empty(), "nothing was sent");
+}
+
+#[gpui::test]
+fn a_note_half_written_waits_while_the_panel_is_hidden(cx: &mut TestAppContext) {
+    use crate::working_set::view::Editing;
+    let (page, _, cx) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    let key = page.update_in(cx, |p, w, cx| {
+        p.go(Some("f".into()), w, cx);
+        let note = NewNote {
+            task: "f".into(),
+            path: "src/a.rs".into(),
+            start: 3,
+            end: 3,
+            ..NewNote::default()
+        };
+        let key = p.working.desk.board.add_note(&note).expect("a note");
+        p.working_open(Tab::Lists, w, cx);
+        p.working_edit(Some(Editing::Note(key.clone())), Some(""), w, cx);
+        p.working_focus_input(Input::Text, w, cx);
+        key
+    });
+    cx.simulate_input("half a thought");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(page.update(cx, |p, _| p.working.panel), None);
+    page.update_in(cx, |p, w, cx| {
+        p.working_summon(None, w, cx);
+        p.working_focus_input(Input::Text, w, cx);
+    });
+    assert_eq!(
+        focused(cx).1,
+        "Text",
+        "the note is open again on the tab it was on"
+    );
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+    let body = page.update(cx, |p, _| {
+        let notes = p.working.desk.board.notes("f");
+        notes.iter().find(|n| n.key == key).map(|n| n.body.clone())
+    });
+    assert_eq!(body.as_deref(), Some("half a thought"));
+}
+
+/// Adds a note on one file of task `f`. The caller decides when it is saved.
+fn note_on(p: &mut WorkingPage<Kept>, path: &str) {
+    let note = NewNote {
+        task: "f".into(),
+        path: path.into(),
+        start: 1,
+        end: 1,
+        body: format!("About {path}"),
+        ..NewNote::default()
+    };
+    p.working.desk.board.add_note(&note).unwrap();
+    p.working.desk.touch();
+}
+
+const DISK_FULL: &str = "This disk is full, so the Working Set is not saved.";
+
+/// The writer's news: every save so far reached the disk, or the newest did not.
+fn disk(
+    page: &Entity<WorkingPage<Kept>>,
+    port: &Rc<RefCell<Kept>>,
+    cx: &mut VisualTestContext,
+    works: bool,
+) {
+    {
+        let mut port = port.borrow_mut();
+        let storage = &mut port.snapshot.storage;
+        storage.error = (!works).then(|| DISK_FULL.to_owned());
+        if works {
+            storage.saved = storage.sequence;
+        }
+    }
+    page.update_in(cx, |p, w, cx| p.observe(Event::Updated, w, cx));
+}
+
+#[gpui::test]
+fn the_latest_edits_survive_a_failing_disk_and_a_restart(cx: &mut TestAppContext) {
+    use crate::working_set::desk::{self, SaveStatus};
+    let (page, port, window) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    page.update(window, |p, _| {
+        note_on(p, "src/a.rs");
+        p.working_save();
+    });
+    disk(&page, &port, window, true);
+    assert_eq!(save_status(&page, window), None);
+
+    // The disk refuses the second note. The third is made just as the first try comes due.
+    page.update(window, |p, _| {
+        note_on(p, "src/b.rs");
+        p.working_save();
+    });
+    disk(&page, &port, window, false);
+    assert!(matches!(
+        save_status(&page, window),
+        Some(SaveStatus::Retrying(_))
+    ));
+    let before = port.borrow().saves.len();
+    page.update(window, |p, _| note_on(p, "src/c.rs"));
+    window
+        .executor()
+        .advance_clock(Duration::from_millis(desk::SAVE_RETRY_MS));
+    window.run_until_parked();
+    assert_eq!(
+        port.borrow().saves.len(),
+        before + 1,
+        "the edit and the try are one save"
+    );
+    assert!(
+        save_status(&page, window).is_some(),
+        "and it is not on the disk yet"
+    );
+
+    disk(&page, &port, window, true);
+    assert_eq!(save_status(&page, window), None);
+    window.executor().advance_clock(Duration::from_secs(600));
+    window.run_until_parked();
+    assert_eq!(
+        port.borrow().saves.len(),
+        before + 1,
+        "a saved state is not written again"
+    );
+
+    // What the disk holds is what a restart finds.
+    let state = port.borrow().saves.last().cloned().expect("saved");
+    let mut again = Kept::new(live(vec![task("f", "working")]));
+    again.snapshot.storage.state = Rc::new(state);
+    again.snapshot.storage.loaded = Loaded::Restored;
+    let (restored, _, second) = open(cx, again);
+    let mut bodies = restored.update(second, |p, _| {
+        let notes = p.working.desk.board.notes("f");
+        notes.iter().map(|n| n.body.clone()).collect::<Vec<_>>()
+    });
+    bodies.sort();
+    assert_eq!(
+        bodies,
+        ["About src/a.rs", "About src/b.rs", "About src/c.rs"]
+    );
+}
+
+#[gpui::test]
+fn a_long_wait_of_an_earlier_failure_never_delays_a_new_one(cx: &mut TestAppContext) {
+    use crate::working_set::desk;
+    let (page, port, cx) = open(cx, Kept::new(live(vec![task("f", "working")])));
+    page.update(cx, |p, _| {
+        note_on(p, "src/a.rs");
+        p.working_save();
+    });
+    disk(&page, &port, cx, false);
+    // Two tries fail, so the next one waits four times as long as the first.
+    for wait in [desk::SAVE_RETRY_MS, 2 * desk::SAVE_RETRY_MS] {
+        cx.executor().advance_clock(Duration::from_millis(wait));
+        cx.run_until_parked();
+    }
+
+    // The newest save lands, then another edit is lost, all before the page hears of either.
+    {
+        let mut port = port.borrow_mut();
+        port.snapshot.storage.saved = port.snapshot.storage.sequence;
+    }
+    page.update(cx, |p, _| {
+        note_on(p, "src/b.rs");
+        p.working_save();
+    });
+    disk(&page, &port, cx, false);
+    let before = port.borrow().saves.len();
+    cx.executor()
+        .advance_clock(Duration::from_millis(desk::SAVE_RETRY_MS - 1));
+    cx.run_until_parked();
+    assert_eq!(port.borrow().saves.len(), before);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(
+        port.borrow().saves.len(),
+        before + 1,
+        "the new failure is tried after the first short wait"
+    );
+    disk(&page, &port, cx, true);
+    cx.executor().advance_clock(Duration::from_secs(600));
+    cx.run_until_parked();
+    assert_eq!(
+        port.borrow().saves.len(),
+        before + 1,
+        "and no wait of the earlier failure is left"
+    );
+}
+
+#[gpui::test]
+fn a_change_made_while_storage_was_closed_is_saved_once_it_opens(cx: &mut TestAppContext) {
+    use crate::working_set::desk::{self, SaveStatus};
+    let mut kept = Kept::new(live(vec![task("f", "working")]));
+    kept.snapshot.storage.read_only = true;
+    kept.snapshot.storage.error = Some("Saving is off for now.".into());
+    let (page, port, cx) = open(cx, kept);
+    page.update(cx, |p, _| {
+        note_on(p, "src/a.rs");
+        p.working_save();
+    });
+    assert_eq!(port.borrow().asked, 0);
+    assert!(matches!(save_status(&page, cx), Some(SaveStatus::Off(_))));
+
+    port.borrow_mut().snapshot.storage.read_only = false;
+    disk(&page, &port, cx, true);
+    assert_eq!(
+        port.borrow().asked,
+        1,
+        "the first look at open storage hands the change over"
+    );
+    let last = port.borrow().saves.last().cloned().expect("saved");
+    assert_eq!(desk::Desk::restore(&last).board.notes("f").len(), 1);
+    disk(&page, &port, cx, true);
+    assert_eq!(save_status(&page, cx), None);
+    assert_eq!(port.borrow().asked, 1, "once");
 }
 
 /// The open palette's entries as `(title, key)`.

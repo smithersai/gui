@@ -6,7 +6,7 @@
 //! surfaces/lock.json                 id → hash, approved grants and origin
 //! surfaces/defaults.json             per task, path glob, new work and everywhere
 //! surfaces/installed/<hash>/...      the exact files that a person reviewed
-//! surfaces/state/<digest>.json       committed state of one instance
+//! surfaces/state/<id>/<digest>.json  committed state of one instance of one layout
 //! surfaces/engine/                   the runner's execution store
 //! ```
 //!
@@ -16,7 +16,13 @@
 //! never carries them, so the paired browser is unchanged.
 //!
 //! The state that counted a flow's sequence is on disk before its call reaches the runner, so an
-//! execution id is never used for two calls, even after a crash or a failed save.
+//! execution id is never used for two calls, even after a crash or a failed save. Each call also
+//! names the session of this app, so an id that comes back after its state was deleted is refused
+//! instead of answered with the end of an older flow.
+//!
+//! A click never waits for the disk. It queues its state and then its call for the one thread that
+//! writes states. That thread answers with a message once the state survives a power cut, and only
+//! then does the window hand the call to the runner. A save that fails ends the flow instead.
 //!
 //! A new version of a layout whose flows are running waits. The lock keeps naming the version in
 //! use until its last flow ends and the page has run what waited for it, then the new version's
@@ -24,37 +30,48 @@
 //! The newest states of the layout are written first, and a state that cannot be written keeps
 //! the version in use. A version that the person chose waits as chosen, whatever the watched
 //! draft saves in the meantime.
+//!
+//! `protocol/SURFACE-RECOVERY.md` says what each failure leaves behind and which test proves it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+mod disk;
+mod flows;
+mod lists;
+mod process;
+mod states;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::Sender;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use studio_ui::Event;
-use studio_ui::surface::runtime::Engine;
+use studio_ui::surface::ir::Manifest;
+use studio_ui::surface::runtime::{Engine, UNAPPLIED};
 use studio_ui::surface::{
-    self, Answer, Bundle, Call, Catalog, DraftCard, Files, Listing, Origin, Problem, Reply,
-    Request, Source, Stored, canonical_hash, reduce,
+    self, Bundle, Call, Catalog, DraftCard, Files, Listing, Origin, Problem, Reply, Request,
+    Source, Stored, canonical_hash,
 };
 
 use crate::host::Host;
 use crate::live::Message;
 
-const MAX_STATE_FILE: u64 = 512 * 1024;
-const MAX_LINE: u64 = 2 * 1024 * 1024;
-/// The longest line that the runner reads. A longer call is refused here instead of lost there.
-const RUNNER_LINE: usize = 1024 * 1024;
+use disk::{Disk, Read, private_dir, read_private};
+use flows::{Ask, Flows};
+use lists::{Lists, LockFile, Locked};
+use process::{Launch, Runner};
+use states::{Blocked, Key, States, encode, owner};
+
 const RESTARTS: usize = 3;
+const MAX_SETTINGS: u64 = 64 * 1024;
+
+type Events = Vec<Event<studio_link::Ticket>>;
 
 /// Surface news from another thread. Every part can cross threads.
 pub enum Inbound {
@@ -81,6 +98,13 @@ pub enum Inbound {
         rev: u64,
         result: Result<(), String>,
     },
+    /// The disk answered for a call that waited. It holds the sequence, and this is the checkout of the
+    /// call's repository, or it does not, and the call must never start.
+    Reserved {
+        reservation: u64,
+        execution: String,
+        result: Result<Option<PathBuf>, String>,
+    },
     Line {
         generation: u64,
         line: String,
@@ -88,19 +112,15 @@ pub enum Inbound {
     Ended {
         generation: u64,
     },
+    /// The runner never said that it is ready.
+    Silent {
+        generation: u64,
+    },
     /// The last flow of this layout ended, and the page has seen it. A version that waits for it
     /// installs now unless a binding that waited started another flow.
     Drained {
         id: String,
     },
-}
-
-/// One call that the runner has not answered yet.
-struct Open {
-    surface: String,
-    hash: String,
-    /// The call in the form the runner reads. It is resent after a restart.
-    line: String,
 }
 
 /// A reviewed version that waits for the flows of the version in use.
@@ -126,157 +146,88 @@ impl Staged {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Locked {
-    id: String,
-    hash: String,
-    grants: BTreeSet<String>,
-    develop: bool,
-    /// The draft folder that the person develops from, if any.
-    #[serde(default)]
-    repo: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct LockFile {
-    version: u8,
-    surfaces: Vec<Locked>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct DefaultsFile {
-    version: u8,
-    tasks: BTreeMap<String, String>,
-    paths: Vec<(String, String)>,
-    home: Option<String>,
-    user: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateFile {
-    version: u8,
-    instance: String,
-    surface: String,
-    #[serde(rename = "schemaVersion")]
-    schema_version: u32,
-    rev: u64,
-    seq: u64,
-    value: Value,
-}
-
-/// The same fields as [`StateFile`], borrowed, so a save never copies the state to encode it.
-#[derive(Serialize)]
-struct StateOut<'a> {
-    version: u8,
-    instance: &'a str,
-    surface: &'a str,
-    #[serde(rename = "schemaVersion")]
-    schema_version: u32,
-    rev: u64,
-    seq: u64,
-    value: &'a Value,
-}
-
-impl StateFile {
-    fn stored(self) -> Stored {
-        Stored {
-            surface: self.surface,
-            schema_version: self.schema_version,
-            rev: self.rev,
-            seq: self.seq,
-            value: self.value,
-        }
-    }
-}
-
-/// One state file to write, already encoded and within the size that Studio reads back.
+/// One state to write, already encoded and within the size that Studio reads back.
 struct Save {
     instance: String,
-    key: (u64, u64),
+    key: Key,
     bytes: Vec<u8>,
 }
 
-/// The revision and sequence of each state on disk. Writers hold it while they write, so the
-/// saver and a call's reservation never interleave and never put an older state over a newer one.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<HashMap<String, (u64, u64)>>>);
-
-fn state_path(folder: &Path, instance: &str) -> PathBuf {
-    folder.join(format!("{}.json", digest(instance)))
+/// A call that waits until the disk holds the state that counted its sequence.
+struct Reserve {
+    reservation: u64,
+    execution: String,
+    instance: String,
+    stored: Arc<Stored>,
+    repo: Option<String>,
 }
 
-fn encode(instance: &str, stored: &Stored) -> Result<Vec<u8>, String> {
-    let file = StateOut {
-        version: 1,
-        instance,
-        surface: &stored.surface,
-        schema_version: stored.schema_version,
-        rev: stored.rev,
-        seq: stored.seq,
-        value: &stored.value,
-    };
-    // A deeper value would be written but never read back, and its sequence would be lost with it.
-    if reduce::deeper_than(&stored.value, reduce::MAX_NESTING) {
-        return Err(
-            "The layout's state nests deeper than Studio reads back, so it was not saved.".into(),
-        );
-    }
-    let bytes =
-        serde_json::to_vec(&file).map_err(|_| "The state could not be encoded.".to_owned())?;
-    if bytes.len() as u64 > MAX_STATE_FILE {
-        return Err("The layout's state is larger than Studio keeps, so it was not saved.".into());
-    }
-    Ok(bytes)
+/// Work for the thread that writes states, in the order in which the page asked for it.
+enum Job {
+    Save(Save),
+    Reserve(Reserve),
 }
 
-fn write_state(
-    folder: &Path,
-    written: &Written,
-    instance: &str,
-    key: (u64, u64),
-    bytes: &[u8],
-) -> Result<(), String> {
-    let mut done = written.0.lock().unwrap_or_else(PoisonError::into_inner);
-    if done.get(instance).is_some_and(|on_disk| *on_disk >= key) {
-        return Ok(());
-    }
-    store(&state_path(folder, instance), bytes)
-        .map_err(|_| "The state could not be saved on this Mac.".to_owned())?;
-    done.insert(instance.to_owned(), key);
-    Ok(())
+/// Writes committed states behind the page, and answers each call that waits for one.
+struct Saver {
+    jobs: mpsc::Receiver<Job>,
+    saved: States,
+    host: Host,
+    inbox: Sender<Message>,
 }
 
-struct Runner {
-    child: Child,
-    writer: mpsc::Sender<String>,
-}
-
-impl Runner {
-    /// Closes the runner's input after the lines already queued and gives it a second to end on
-    /// its own. It stores nothing for a question that is still open, so the same call resumes
-    /// after the next start. Whatever is left is killed when the runner drops.
-    fn finish(mut self) {
-        self.writer = mpsc::channel::<String>().0;
-        let until = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < until {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+impl Saver {
+    fn run(self) {
+        while let Ok(first) = self.jobs.recv() {
+            self.write(first);
         }
     }
-}
 
-impl Drop for Runner {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Does this job and every one that waits behind it. Only the newest state of each instance is
+    /// written, and those that a call waits for come first.
+    fn write(&self, first: Job) {
+        let (mut saves, mut calls) = (BTreeMap::new(), Vec::new());
+        let mut next = Some(first);
+        while let Some(job) = next {
+            match job {
+                Job::Save(save) => {
+                    saves.insert(save.instance.clone(), save);
+                }
+                Job::Reserve(call) => calls.push(call),
+            }
+            next = self.jobs.try_recv().ok();
+        }
+        for call in calls {
+            // A call shares the outcome of the save that it came with. Without one, the disk holds the
+            // state already, or the save before it failed and gets one more try.
+            let result = match saves.remove(&call.instance).map(|save| self.save(save)) {
+                Some(Err(why)) => Err(why),
+                _ => self.saved.persist(&call.instance, &call.stored),
+            };
+            let result = result.map(|()| {
+                let repo = call.repo.as_deref();
+                repo.and_then(|repo| self.host.checkout(Some(repo)))
+            });
+            let _ = self.inbox.try_send(Message::Surface(Inbound::Reserved {
+                reservation: call.reservation,
+                execution: call.execution,
+                result,
+            }));
+        }
+        for save in saves.into_values() {
+            let _ = self.save(save);
+        }
+    }
+
+    /// Writes one state and tells the page how it went.
+    fn save(&self, save: Save) -> Result<(), String> {
+        let result = self.saved.write(&save.instance, save.key, &save.bytes);
+        let _ = self.inbox.try_send(Message::Surface(Inbound::Saved {
+            instance: save.instance,
+            rev: save.key.0,
+            result: result.clone(),
+        }));
+        result
     }
 }
 
@@ -290,20 +241,24 @@ pub struct Surfaces {
     folder: PathBuf,
     host: Host,
     inbox: Sender<Message>,
+    disk: Disk,
+    lists: Lists,
     catalog: Catalog,
-    states: HashMap<String, Stored>,
-    written: Written,
-    saver: Option<mpsc::Sender<Save>>,
+    /// The newest state of each instance that this window saved, on disk or not. A call that waits for
+    /// one of them shares it with the saver, so a click copies none.
+    states: BTreeMap<String, Arc<Stored>>,
+    saved: States,
+    saver: Option<mpsc::Sender<Job>>,
     saver_thread: Option<thread::JoinHandle<()>>,
+    launch: Launch,
     runner: Option<Runner>,
     generation: u64,
-    /// Open calls by execution id. They are resent after a restart.
-    calls: BTreeMap<String, Open>,
+    /// Names this run of the app in every call, so no flow of another run ever answers one.
+    session: String,
+    /// Open calls, their questions and their answers. They are sent again after a restart.
+    flows: Flows,
     /// Reviewed versions by layout id, each waiting for the flows of the version in use.
     staged: BTreeMap<String, Staged>,
-    /// The person's answers by execution and step, kept until the flow ends. A runner that
-    /// restarted before it read one asks again, and the same answer goes back without a new sheet.
-    answers: BTreeMap<(String, String), String>,
     restarts: Vec<Instant>,
     develop: Option<Develop>,
     sessions: u64,
@@ -312,39 +267,7 @@ pub struct Surfaces {
 
 /// `file.part`, synced, renamed over `file`, then the folder is synced. A crash leaves either file.
 pub(crate) fn store(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension("part");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&partial, path)?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)
-}
-
-/// A regular file of this user, not linked, of bounded size.
-fn read_private(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let info = fs::symlink_metadata(path).ok()?;
-    if !info.is_file() || info.len() > max {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(max)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
+    Disk::default().store(path, bytes)
 }
 
 /// Reads one folder of a bundle. Only the top level may hold the `views` and `flows` folders.
@@ -418,6 +341,13 @@ fn digest(text: &str) -> String {
         .collect()
 }
 
+/// 32 hexadecimal digits that no other run of the app has.
+fn random() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The drafts of a configured repository, from the person's own settings only. An agent could
 /// point `.smithers` or its `surfaces` folder elsewhere with a link, so only real folders count.
 fn drafts_folder(host: &Host, repo: &str) -> Option<PathBuf> {
@@ -456,7 +386,7 @@ fn read_draft(host: &Host, repo: &str, name: &str) -> Result<Files, String> {
     Ok(files)
 }
 
-/// A folder name under `installed`, which is always a lowercase sha256.
+/// A lowercase sha256, as folders under `installed` and the files of states are named.
 fn is_hash(name: &str) -> bool {
     name.len() == 64
         && name
@@ -501,50 +431,71 @@ fn notice(text: impl Into<String>) -> Event<studio_link::Ticket> {
     Event::Surface(Reply::Notice(text.into()))
 }
 
+/// Why a version is not installed over saved states that cannot be checked.
+fn blocked(manifest: &Manifest, why: Blocked) -> String {
+    let (title, version) = (&manifest.title, &manifest.version);
+    let why = match why {
+        Blocked::Damaged => {
+            "because a saved state of this layout on this Mac is damaged and cannot be read. The version in use stays. To start without that state, remove the layout and install it again. Studio keeps the damaged file."
+        }
+        Blocked::Newer => {
+            "because a newer version of Studio saved a state of this layout. The version in use stays."
+        }
+        Blocked::Unreadable => {
+            "because the saved states of this layout on this Mac cannot be read right now. The version in use stays."
+        }
+    };
+    format!("{title} {version} was not installed, {why}")
+}
+
 impl Surfaces {
     pub fn open(folder: PathBuf, host: Host, inbox: Sender<Message>) -> io::Result<Self> {
+        let launch: Launch = Box::new(process::start);
+        let (mut surfaces, saver) = Self::parts(folder, host, inbox, Disk::default(), launch)?;
+        surfaces.saver_thread = Some(
+            thread::Builder::new()
+                .name("studio-surface-state".into())
+                .spawn(move || saver.run())?,
+        );
+        Ok(surfaces)
+    }
+
+    /// Everything but the thread of the saver, so a test can take each of its steps itself.
+    fn parts(
+        folder: PathBuf,
+        host: Host,
+        inbox: Sender<Message>,
+        disk: Disk,
+        launch: Launch,
+    ) -> io::Result<(Self, Saver)> {
         for sub in ["", "installed", "state", "engine"] {
             private_dir(&folder.join(sub))?;
         }
-        let written = Written::default();
-        let (saver, saves) = mpsc::channel::<Save>();
-        let (state_folder, done, on_disk) = (folder.join("state"), inbox.clone(), written.clone());
-        let saver_thread = thread::Builder::new()
-            .name("studio-surface-state".into())
-            .spawn(move || {
-                while let Ok(first) = saves.recv() {
-                    // Coalesce: only the newest state of each instance is written.
-                    let mut batch: BTreeMap<String, Save> =
-                        BTreeMap::from([(first.instance.clone(), first)]);
-                    while let Ok(next) = saves.try_recv() {
-                        batch.insert(next.instance.clone(), next);
-                    }
-                    for (instance, save) in batch {
-                        let result =
-                            write_state(&state_folder, &on_disk, &instance, save.key, &save.bytes);
-                        let rev = save.key.0;
-                        let _ = done.try_send(Message::Surface(Inbound::Saved {
-                            instance,
-                            rev,
-                            result,
-                        }));
-                    }
-                }
-            })?;
+        let saved = States::new(folder.join("state"), disk.clone());
+        let (queue, jobs) = mpsc::channel::<Job>();
+        let saver = Saver {
+            jobs,
+            saved: saved.clone(),
+            host: host.clone(),
+            inbox: inbox.clone(),
+        };
         let mut surfaces = Self {
+            lists: Lists::new(folder.clone(), disk.clone()),
             folder,
             host,
             inbox,
+            disk,
             catalog: Catalog::default(),
-            states: HashMap::new(),
-            written,
-            saver: Some(saver),
-            saver_thread: Some(saver_thread),
+            states: BTreeMap::new(),
+            saved,
+            saver: Some(queue),
+            saver_thread: None,
+            launch,
             runner: None,
             generation: 0,
-            calls: BTreeMap::new(),
+            session: random()?,
+            flows: Flows::default(),
             staged: BTreeMap::new(),
-            answers: BTreeMap::new(),
             restarts: Vec::new(),
             develop: None,
             sessions: 0,
@@ -554,65 +505,21 @@ impl Surfaces {
         // chooses Develop from folder again to resume.
         surfaces.clear_develop_flags();
         surfaces.reload();
-        Ok(surfaces)
+        Ok((surfaces, saver))
     }
 
     pub fn catalog(&self) -> Catalog {
         self.catalog.clone()
     }
 
-    fn lock(&self) -> LockFile {
-        read_private(&self.folder.join("lock.json"), 256 * 1024)
-            .and_then(|bytes| serde_json::from_slice::<LockFile>(&bytes).ok())
-            .filter(|l| l.version == 1)
-            .unwrap_or(LockFile {
-                version: 1,
-                surfaces: Vec::new(),
-            })
-    }
-
-    fn write_lock(&self, lock: &LockFile) -> Result<(), String> {
-        let bytes =
-            serde_json::to_vec_pretty(lock).map_err(|_| "The layout list could not be encoded.")?;
-        store(&self.folder.join("lock.json"), &bytes)
-            .map_err(|_| "The layout list could not be saved.".into())
-    }
-
-    fn defaults(&self) -> surface::Defaults {
-        let file = read_private(&self.folder.join("defaults.json"), 256 * 1024)
-            .and_then(|bytes| serde_json::from_slice::<DefaultsFile>(&bytes).ok())
-            .filter(|d| d.version == 1)
-            .unwrap_or_default();
-        surface::Defaults {
-            tasks: file.tasks,
-            paths: file.paths,
-            home: file.home,
-            user: file.user,
-        }
-    }
-
-    fn write_defaults(&self, defaults: &surface::Defaults) -> Result<(), String> {
-        let file = DefaultsFile {
-            version: 1,
-            tasks: defaults.tasks.clone(),
-            paths: defaults.paths.clone(),
-            home: defaults.home.clone(),
-            user: defaults.user.clone(),
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&file).map_err(|_| "Defaults could not be encoded.")?;
-        store(&self.folder.join("defaults.json"), &bytes)
-            .map_err(|_| "Defaults could not be saved.".into())
-    }
-
     /// Reads every installed bundle again and checks its hash. A damaged one is listed as a
     /// problem and never drawn.
     fn reload(&mut self) {
         let mut catalog = Catalog {
-            defaults: self.defaults(),
+            defaults: self.lists.defaults(),
             ..Catalog::default()
         };
-        for locked in self.lock().surfaces {
+        for locked in self.lists.lock().surfaces {
             let folder = self.folder.join("installed").join(&locked.hash);
             let loaded = read_bundle(&folder).and_then(|files| {
                 let hash = canonical_hash(&files);
@@ -643,61 +550,86 @@ impl Surfaces {
                     .push((locked.id.clone(), vec![problem(&why)])),
             }
         }
+        for (name, why) in self.lists.problems() {
+            catalog.problems.push((name, vec![problem(&why)]));
+        }
         catalog.developing = self.develop.as_ref().map(|d| d.source.clone());
         self.catalog = catalog;
     }
 
-    fn read_state(&self, path: &Path) -> Option<StateFile> {
-        let file: StateFile = serde_json::from_slice(&read_private(path, MAX_STATE_FILE)?).ok()?;
-        (file.version == 1).then_some(file)
-    }
-
     /// The newest state: what this window saved, else what the disk holds. A partial write is
     /// never read, because only a complete file is renamed into place.
+    ///
+    /// Where the state was damaged the layout starts again, and its sequence starts at the time in
+    /// milliseconds, past every sequence that the lost state can have counted.
     pub fn state(&self, instance: &str) -> Option<Stored> {
         if let Some(found) = self.states.get(instance) {
-            return Some(found.clone());
+            return Some(Stored::clone(found));
         }
-        let file = self.read_state(&state_path(&self.folder.join("state"), instance))?;
-        (file.instance == instance).then(|| file.stored())
+        match self.saved.read(instance) {
+            Read::Good(file) => Some(file.stored()),
+            Read::Damaged => self.fresh(instance),
+            Read::Missing if self.saved.was_kept_aside(instance) => self.fresh(instance),
+            Read::Missing | Read::Newer | Read::Unreadable => None,
+        }
+    }
+
+    fn fresh(&self, instance: &str) -> Option<Stored> {
+        let listing = self.catalog.get(owner(instance)?)?;
+        let manifest = &listing.bundle.manifest;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(Stored {
+            surface: manifest.id.clone(),
+            schema_version: manifest.schema_version,
+            rev: 0,
+            seq: u64::try_from(now.as_millis()).ok()?,
+            value: manifest.initial.clone(),
+        })
+    }
+
+    /// The instances that this layout can have here, as far as the person's settings tell. An instance
+    /// of a task is known only while the person chose a layout for that task.
+    fn known(&self, id: &str) -> BTreeSet<String> {
+        let settings: Value = read_private(&self.host.home.join("settings.json"), MAX_SETTINGS)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let repositories = settings["repositories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|repository| repository["id"].as_str())
+            .map(|repo| format!("{id}@repo:{repo}"));
+        let tasks = self.catalog.defaults.tasks.keys();
+        [format!("{id}@global"), format!("{id}@home")]
+            .into_iter()
+            .chain(repositories)
+            .chain(tasks.map(|task| format!("{id}@task:{task}")))
+            .collect()
     }
 
     /// Every saved state of this layout must open in the new version, migrated where its schema
     /// is older. Otherwise the new version is not installed and the version in use stays.
     ///
-    /// A state file that cannot be read could belong to this layout, so it refuses the new
-    /// version too, as does a folder that cannot be listed. Nothing is skipped in silence.
-    fn opens_saved_states(&self, bundle: &Rc<Bundle>) -> Result<(), String> {
-        let manifest = &bundle.manifest;
-        let unreadable = || {
-            format!(
-                "{} {} was not installed, because a saved layout state on this Mac cannot be read. The version in use stays.",
-                manifest.title, manifest.version
-            )
-        };
-        let mut found: BTreeMap<String, Stored> = BTreeMap::new();
-        let entries = match fs::read_dir(self.folder.join("state")) {
-            Ok(entries) => Some(entries),
-            // Nothing was ever saved here, so no saved state can refuse the new version.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(unreadable()),
-        };
-        for entry in entries.into_iter().flatten() {
-            let path = entry.map_err(|_| unreadable())?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let file = self.read_state(&path).ok_or_else(unreadable)?;
-            if file.surface == bundle.id() {
-                found.insert(file.instance.clone(), file.stored());
-            }
+    /// A state of this layout that cannot be read refuses the new version too, as does a folder that
+    /// cannot be listed. What belongs to another layout never does. Returns how many files of an
+    /// earlier version are left that do not parse and belong to no layout that Studio can name.
+    fn opens_saved_states(&self, bundle: &Rc<Bundle>) -> Result<usize, String> {
+        let (id, manifest) = (bundle.id(), &bundle.manifest);
+        let here: Vec<(&String, &Stored)> = self
+            .states
+            .iter()
+            .map(|(name, stored)| (name, &**stored))
+            .filter(|(_, stored)| stored.surface == id)
+            .collect();
+        let held: BTreeSet<String> = here.iter().map(|(name, _)| (*name).clone()).collect();
+        let mut saved = self
+            .saved
+            .of(id, &self.known(id), &held)
+            .map_err(|why| blocked(manifest, why))?;
+        for (instance, stored) in here {
+            saved.states.insert(instance.clone(), stored.clone());
         }
-        for (instance, stored) in &self.states {
-            if stored.surface == bundle.id() {
-                found.insert(instance.clone(), stored.clone());
-            }
-        }
-        for (instance, stored) in found {
+        for (instance, stored) in saved.states {
             Engine::default()
                 .open(&instance, bundle.clone(), Some(stored))
                 .map_err(|why| {
@@ -707,7 +639,7 @@ impl Surfaces {
                     )
                 })?;
         }
-        Ok(())
+        Ok(saved.unknown)
     }
 
     /// Writes the newest state of every instance of this layout that the disk does not hold yet.
@@ -716,39 +648,29 @@ impl Surfaces {
     /// disk might not open in the new version, while the files of the version it fits are gone.
     fn persist_states(&self, bundle: &Bundle) -> Result<(), String> {
         let manifest = &bundle.manifest;
-        let unsaved = || {
-            format!(
-                "{} {} was not installed, because Studio could not save this layout's newest state on this Mac. The version in use stays.",
-                manifest.title, manifest.version
-            )
-        };
-        let folder = self.folder.join("state");
         for (instance, stored) in self.states.iter().filter(|(_, s)| s.surface == bundle.id()) {
-            let bytes = encode(instance, stored).map_err(|_| unsaved())?;
-            write_state(
-                &folder,
-                &self.written,
-                instance,
-                (stored.rev, stored.seq),
-                &bytes,
-            )
-            .map_err(|_| unsaved())?;
+            self.saved.persist(instance, stored).map_err(|_| {
+                format!(
+                    "{} {} was not installed, because Studio could not save this layout's newest state on this Mac. The version in use stays.",
+                    manifest.title, manifest.version
+                )
+            })?;
         }
         Ok(())
     }
 
-    /// Whether a flow of another version of this layout is still open. Its version must stay
-    /// installed until it ends, because the runner admits only the version that the lock names.
-    fn busy(&self, id: &str, hash: &str) -> bool {
-        self.calls
-            .values()
-            .any(|open| open.surface == id && open.hash != hash)
+    /// Queues a job for the thread that writes states. It never waits for the disk.
+    fn queue(&self, job: Job) -> Result<(), String> {
+        self.saver
+            .as_ref()
+            .and_then(|saver| saver.send(job).ok())
+            .ok_or_else(|| "Layout state cannot be saved now.".into())
     }
 
     /// After a flow of `id` ended: once the page has seen that end and run what waited for it, a
     /// version that waits tries to install. The message is queued behind the events of this turn.
     fn drain_later(&self, id: &str) {
-        if self.staged.contains_key(id) && !self.calls.values().any(|open| open.surface == id) {
+        if self.staged.contains_key(id) && !self.flows.running(id) {
             let _ = self
                 .inbox
                 .try_send(Message::Surface(Inbound::Drained { id: id.to_owned() }));
@@ -757,9 +679,9 @@ impl Surfaces {
 
     /// Installs a version that waited, unless a flow of the version in use started again. Its
     /// saved states are checked again first, because the flows that ended may have changed them.
-    fn drained(&mut self, id: &str) -> Vec<Event<studio_link::Ticket>> {
+    fn drained(&mut self, id: &str) -> Events {
         match self.staged.get(id) {
-            Some(staged) if !self.busy(id, staged.hash()) => {}
+            Some(staged) if !self.flows.busy(id, staged.hash()) => {}
             _ => return Vec::new(),
         }
         match self.staged.remove(id) {
@@ -780,54 +702,50 @@ impl Surfaces {
         }
     }
 
-    fn reply(&self, reply: Reply) -> Vec<Event<studio_link::Ticket>> {
+    fn reply(&self, reply: Reply) -> Events {
         vec![Event::Surface(reply)]
     }
 
     /// One request from the page. Results arrive later as events.
-    pub fn request(&mut self, request: Request) -> Result<Vec<Event<studio_link::Ticket>>, String> {
+    pub fn request(&mut self, request: Request) -> Result<Events, String> {
+        if self.closed {
+            return Err("Studio is closing.".into());
+        }
         match request {
             Request::Save { instance, stored } => {
+                if owner(&instance) != Some(stored.surface.as_str()) {
+                    return Err("This state names no layout that Studio can keep.".into());
+                }
                 // What this window saved or, after a restart, what the disk holds is the newest.
-                let newest = self.state(&instance).map_or((0, 0), |s| (s.rev, s.seq));
-                if (stored.rev, stored.seq) < newest {
+                let key = (stored.rev, stored.seq);
+                let newest = match self.states.get(&instance) {
+                    Some(here) => Some((here.rev, here.seq)),
+                    None => self.saved.newest(&instance),
+                };
+                if newest.is_some_and(|newest| key < newest) {
                     return Err("An older state cannot replace a newer one.".into());
                 }
                 let bytes = encode(&instance, &stored)?;
-                let saver = self
-                    .saver
-                    .as_ref()
-                    .ok_or("Layout state cannot be saved now.")?;
                 let save = Save {
                     instance: instance.clone(),
-                    key: (stored.rev, stored.seq),
+                    key,
                     bytes,
                 };
-                saver
-                    .send(save)
-                    .map_err(|_| "Layout state cannot be saved now.".to_owned())?;
-                self.states.insert(instance, stored);
+                self.queue(Job::Save(save))?;
+                self.states.insert(instance, Arc::new(stored));
                 Ok(Vec::new())
             }
-            Request::Call(call) => self.call(call),
+            Request::Call(call) => self.call(&call),
             Request::Answer {
                 execution,
                 step,
                 answer,
             } => {
-                // The flow already ended, or never started here. Nothing runs for a late answer.
-                if !self.calls.contains_key(&execution) {
-                    return Ok(Vec::new());
-                }
-                let line = match answer {
-                    Answer::Ran { exit, log } => json!({ "t": "answer", "execution": execution, "step": step, "approved": true, "exit": exit, "log": log }),
-                    Answer::Denied(reason) => json!({ "t": "answer", "execution": execution, "step": step, "approved": false, "reason": reason }),
-                }
-                .to_string();
-                self.answers.insert((execution, step), line.clone());
-                // A runner that stopped before it read this asks again after its restart, and the
-                // kept answer replies then.
-                if self.runner.is_some() {
+                // A flow that ended, a question that nobody asked and one that was answered already need
+                // no answer. Nothing runs for a late one.
+                if let Some(line) = self.flows.answer(&execution, &step, &answer) {
+                    // A runner that stopped before it read this asks again after its restart, and the
+                    // kept answer replies then.
                     let _ = self.write(line);
                 }
                 Ok(Vec::new())
@@ -856,36 +774,7 @@ impl Surfaces {
                 hash,
                 develop,
             } => self.install_request(source, hash, develop),
-            Request::Remove { id } => {
-                // A version that waited for this layout's flows never installs after its removal.
-                self.staged.remove(&id);
-                let mut lock = self.lock();
-                let removed: Vec<Locked> = lock
-                    .surfaces
-                    .iter()
-                    .filter(|l| l.id == id)
-                    .cloned()
-                    .collect();
-                lock.surfaces.retain(|l| l.id != id);
-                self.write_lock(&lock)?;
-                let mut defaults = self.defaults();
-                defaults.drop_surface(&id);
-                self.write_defaults(&defaults)?;
-                // The watched draft is the folder that the removed layout came from, whatever its id.
-                let watched = self.develop.as_ref().is_some_and(|d| match &d.source {
-                    Source::Draft { repo, name } => removed.iter().any(|l| {
-                        l.repo.as_deref() == Some(repo.as_str())
-                            && l.name.as_deref() == Some(name.as_str())
-                    }),
-                    Source::Example(_) => false,
-                });
-                if watched {
-                    self.stop_developing();
-                }
-                self.sweep(&lock);
-                self.reload();
-                Ok(self.reply(Reply::Catalog))
-            }
+            Request::Remove { id } => self.remove(&id),
             Request::StopDeveloping => {
                 // A developed version that waited for a flow never starts watching afterwards.
                 self.staged.retain(|_, s| {
@@ -899,13 +788,51 @@ impl Surfaces {
                 Ok(self.reply(Reply::Catalog))
             }
             Request::Default { scope, surface } => {
-                let mut defaults = self.defaults();
-                defaults.set(scope, surface);
-                self.write_defaults(&defaults)?;
-                self.catalog.defaults = defaults;
+                self.catalog.defaults = self
+                    .lists
+                    .change_defaults(|defaults| defaults.set(scope, surface))?;
                 Ok(self.reply(Reply::Catalog))
             }
         }
+    }
+
+    /// Removes a layout. Once the list without it is in use the layout is gone, so whatever fails
+    /// after that is said and never brings half of it back.
+    fn remove(&mut self, id: &str) -> Result<Events, String> {
+        let mut lock = self.lists.lock_to_change()?;
+        let (removed, kept): (Vec<Locked>, Vec<Locked>) =
+            lock.surfaces.into_iter().partition(|l| l.id == id);
+        lock.surfaces = kept;
+        let settled = self.lists.write_lock(&lock)?;
+        // A version that waited for this layout's flows never installs after its removal.
+        self.staged.remove(id);
+        let choices = self
+            .lists
+            .change_defaults(|defaults| defaults.drop_surface(id));
+        // The watched draft is the folder that the removed layout came from, whatever its id.
+        let watched = self.develop.as_ref().is_some_and(|d| match &d.source {
+            Source::Draft { repo, name } => removed.iter().any(|l| {
+                l.repo.as_deref() == Some(repo.as_str()) && l.name.as_deref() == Some(name.as_str())
+            }),
+            Source::Example(_) => false,
+        });
+        if watched {
+            self.stop_developing();
+        }
+        // The person chose to start without this layout. Its damaged states stay beside their places,
+        // and the others stay in use for the day it is installed again.
+        self.saved.set_aside(id, &self.known(id));
+        if settled {
+            self.sweep(&lock);
+        }
+        self.reload();
+        let mut events = self.reply(Reply::Catalog);
+        if let Err(why) = choices {
+            events.push(notice(format!(
+                "The layout was removed, but where it was chosen is still saved. {why}"
+            )));
+        }
+        Ok(events)
     }
 
     fn install_request(
@@ -913,7 +840,7 @@ impl Surfaces {
         source: Source,
         hash: String,
         develop: bool,
-    ) -> Result<Vec<Event<studio_link::Ticket>>, String> {
+    ) -> Result<Events, String> {
         if develop && !matches!(source, Source::Draft { .. }) {
             return Err("Only a draft folder in a repository can be developed.".into());
         }
@@ -931,14 +858,14 @@ impl Surfaces {
         files: Files,
         hash: String,
         develop: bool,
-    ) -> Result<Vec<Event<studio_link::Ticket>>, String> {
+    ) -> Result<Events, String> {
         let bundle = Rc::new(
             surface::ir::parse(&files, &hash)
                 .map_err(|p| format!("The layout has {} problems.", p.len()))?,
         );
-        self.opens_saved_states(&bundle)?;
+        let unknown = self.opens_saved_states(&bundle)?;
         let id = bundle.id().to_owned();
-        if self.busy(&id, &hash) {
+        if self.flows.busy(&id, &hash) {
             let manifest = &bundle.manifest;
             let waits = format!(
                 "{} {} installs when the flow that is running now ends. Until then the version in use stays.",
@@ -960,7 +887,7 @@ impl Surfaces {
         self.persist_states(&bundle)?;
         // One folder is watched at a time. A watcher that this install replaces stops before the new
         // entry is written, so the approval that follows is never cleared by the old one.
-        let replaced = self.lock().surfaces.into_iter().find(|l| l.id == id);
+        let replaced = self.lists.lock().surfaces.into_iter().find(|l| l.id == id);
         let stop = develop
             || self.develop.as_ref().is_some_and(|d| d.source == source)
             || replaced.is_some_and(|l| l.develop);
@@ -981,16 +908,27 @@ impl Surfaces {
         }
         self.reload();
         let mut events = self.reply(Reply::Catalog);
-        events.push(notice(format!(
+        let mut said = format!(
             "Installed {} {}. Choose where to use it in Layout.",
             bundle.manifest.title, bundle.manifest.version
-        )));
+        );
+        if unknown > 0 {
+            said.push_str(&format!(
+                " Studio cannot tell which layout {unknown} damaged state {} of an earlier version belonged to, so nothing was done with {}.",
+                if unknown == 1 { "file" } else { "files" },
+                if unknown == 1 { "it" } else { "them" }
+            ));
+        }
+        events.push(notice(said));
         Ok(events)
     }
 
     /// Writes the files under their hash and the approval in the lock. `unwatched` clears every
     /// other entry's developed mark in the same write, because the watcher stopped. A developed
     /// entry is then the only one marked, because one folder is watched at a time.
+    ///
+    /// The lock is the one step that decides. Before it the version in use is whole, after it the new
+    /// one is, and a crash in between leaves only files that the next install removes.
     fn install(
         &self,
         bundle: &Bundle,
@@ -999,30 +937,19 @@ impl Surfaces {
         develop: bool,
         unwatched: bool,
     ) -> Result<(), String> {
+        let mut lock = self.lists.lock_to_change()?;
         let installed = self.folder.join("installed");
         let target = installed.join(&bundle.hash);
         // A folder of this name is reused only while its files still match the name.
         let intact = read_bundle(&target).is_ok_and(|found| canonical_hash(&found) == bundle.hash);
-        if !intact {
-            let partial = installed.join(format!(".{}.part", bundle.hash));
-            let _ = fs::remove_dir_all(&partial);
-            let failed = |_| "The layout could not be saved on this Mac.".to_owned();
-            private_dir(&partial).map_err(failed)?;
-            for (name, bytes) in files {
-                let path = partial.join(name);
-                if let Some(parent) = path.parent() {
-                    private_dir(parent).map_err(failed)?;
-                }
-                store(&path, bytes).map_err(failed)?;
-            }
-            match fs::symlink_metadata(&target) {
-                Ok(info) if info.is_dir() => fs::remove_dir_all(&target).map_err(failed)?,
-                Ok(_) => fs::remove_file(&target).map_err(failed)?,
-                Err(_) => {}
-            }
-            fs::rename(&partial, &target).map_err(failed)?;
-        }
-        let mut lock = self.lock();
+        let placed = if intact {
+            Ok(())
+        } else {
+            self.place(&installed, &target, &bundle.hash, files)
+        };
+        placed
+            .and_then(|()| self.disk.settle(&installed))
+            .map_err(|_| "The layout could not be saved on this Mac.")?;
         lock.surfaces.retain(|l| l.id != bundle.id());
         if develop || unwatched {
             for l in &mut lock.surfaces {
@@ -1041,16 +968,39 @@ impl Surfaces {
             repo,
             name,
         });
-        self.write_lock(&lock)?;
-        self.sweep(&lock);
+        // While a power cut could bring the old list back, the files that it names stay.
+        if self.lists.write_lock(&lock)? {
+            self.sweep(&lock);
+        }
         Ok(())
     }
 
+    /// Writes a bundle beside its place and moves it there as a whole.
+    fn place(&self, installed: &Path, target: &Path, hash: &str, files: &Files) -> io::Result<()> {
+        let partial = installed.join(format!(".{hash}.part"));
+        self.disk.remove(&partial)?;
+        self.disk.make(&partial)?;
+        for (name, bytes) in files {
+            let path = partial.join(name);
+            if let Some(parent) = path.parent()
+                && !parent.is_dir()
+            {
+                self.disk.make(parent)?;
+            }
+            self.disk.store(&path, bytes)?;
+        }
+        self.disk.settle(&partial)?;
+        self.disk.remove(target)?;
+        self.disk.rename(&partial, target)
+    }
+
     /// Removes installed folders that the lock no longer names, such as each version that a
-    /// developed draft replaced. A new version is installed only when no flow of the one it
-    /// replaces is open, so a flow never loses the folder of the version that started it.
+    /// developed draft replaced, and what an interrupted install left. A new version is installed only
+    /// when no flow of the one it replaces is open, so a flow never loses the folder of the version
+    /// that started it. Folders that a damaged list named stay with the copy of that list.
     fn sweep(&self, lock: &LockFile) {
         let keep: BTreeSet<&str> = lock.surfaces.iter().map(|l| l.hash.as_str()).collect();
+        let in_backup = self.lists.backup_names();
         let Ok(entries) = fs::read_dir(self.folder.join("installed")) else {
             return;
         };
@@ -1058,8 +1008,13 @@ impl Surfaces {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if is_hash(&name) && !keep.contains(name.as_str()) {
-                let _ = fs::remove_dir_all(entry.path());
+            let partial = name
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".part"))
+                .is_some_and(is_hash);
+            let unused = is_hash(&name) && !keep.contains(name.as_str()) && !in_backup(&name);
+            if partial || unused {
+                let _ = self.disk.remove(&entry.path());
             }
         }
     }
@@ -1140,12 +1095,12 @@ impl Surfaces {
     }
 
     fn clear_develop_flags(&self) {
-        let mut lock = self.lock();
+        let mut lock = self.lists.lock();
         if lock.surfaces.iter().any(|l| l.develop) {
             for l in &mut lock.surfaces {
                 l.develop = false;
             }
-            let _ = self.write_lock(&lock);
+            let _ = self.lists.write_lock(&lock);
         }
     }
 
@@ -1157,7 +1112,7 @@ impl Surfaces {
     }
 
     /// Applies news from another thread on the UI thread.
-    pub fn handle(&mut self, inbound: Inbound) -> Vec<Event<studio_link::Ticket>> {
+    pub fn handle(&mut self, inbound: Inbound) -> Events {
         match inbound {
             Inbound::Drafts { repo, drafts } => self.reply(Reply::Drafts { repo, drafts }),
             Inbound::Preview { source, read } => {
@@ -1189,25 +1144,37 @@ impl Surfaces {
                 rev,
                 result,
             }),
+            Inbound::Reserved {
+                reservation,
+                execution,
+                result,
+            } if !self.closed => self.reserved(reservation, execution, result),
             Inbound::Line { generation, line } if generation == self.generation && !self.closed => {
                 self.line(&line)
             }
             Inbound::Ended { generation } if generation == self.generation && !self.closed => {
                 self.ended()
             }
+            Inbound::Silent { generation } if generation == self.generation && !self.closed => {
+                // The runner can become ready while this message is on its way.
+                if self.runner.as_ref().is_some_and(|r| r.waits.is_some()) {
+                    self.give_up("The layout runner did not start in time.")
+                } else {
+                    Vec::new()
+                }
+            }
             Inbound::Drained { id } if !self.closed => self.drained(&id),
-            Inbound::Line { .. } | Inbound::Ended { .. } | Inbound::Drained { .. } => Vec::new(),
+            Inbound::Reserved { .. }
+            | Inbound::Line { .. }
+            | Inbound::Ended { .. }
+            | Inbound::Silent { .. }
+            | Inbound::Drained { .. } => Vec::new(),
         }
     }
 
     /// A saved draft: hot apply when its grants are unchanged and its saved states open in it,
     /// else ask the person again or keep the last good version.
-    fn developed(
-        &mut self,
-        files: Files,
-        hash: String,
-        session: u64,
-    ) -> Vec<Event<studio_link::Ticket>> {
+    fn developed(&mut self, files: Files, hash: String, session: u64) -> Events {
         let Some(develop) = self.develop.as_ref().filter(|d| d.session == session) else {
             return Vec::new();
         };
@@ -1236,6 +1203,7 @@ impl Surfaces {
             )];
         }
         let approved = self
+            .lists
             .lock()
             .surfaces
             .into_iter()
@@ -1248,7 +1216,7 @@ impl Surfaces {
                 }
                 // A flow of the version in use finishes on it. The newest save applies after it.
                 let id = bundle.id().to_owned();
-                if self.busy(&id, &hash) {
+                if self.flows.busy(&id, &hash) {
                     self.staged.insert(
                         id,
                         Staged::Develop {
@@ -1280,173 +1248,94 @@ impl Surfaces {
         }
     }
 
-    fn call(&mut self, call: Call) -> Result<Vec<Event<studio_link::Ticket>>, String> {
-        // The save that counted this call's sequence reaches the disk before the runner sees the id.
-        // If it cannot, nothing is sent, so a later click after a crash never reuses this id.
+    /// Opens a call and returns at once. Its line waits for [`Self::reserved`].
+    fn call(&mut self, call: &Call) -> Result<Events, String> {
         let stored = self
             .states
             .get(&call.instance)
             .filter(|s| s.surface == call.surface && s.seq >= call.seq)
-            .cloned()
-            .ok_or("Studio has not saved this layout's state, so the flow did not start.")?;
-        let bytes = encode(&call.instance, &stored)?;
-        write_state(
-            &self.folder.join("state"),
-            &self.written,
-            &call.instance,
-            (stored.rev, stored.seq),
-            &bytes,
-        )?;
-        let workspace = call
-            .repo
-            .as_deref()
-            .and_then(|repo| self.host.checkout(Some(repo)));
-        let line = json!({
-            "t": "call",
-            "execution": call.execution,
-            "instance": call.instance,
-            "surface": call.surface,
-            "hash": call.hash,
-            "flow": call.flow,
-            "base": call.base,
-            "seq": call.seq,
-            "input": call.input,
-            "task": call.task,
-            "workspace": workspace,
-        })
-        .to_string();
-        if line.len() > RUNNER_LINE {
-            return Err("The flow's input is larger than 1 MiB, so it did not start.".into());
-        }
-        let open = Open {
-            surface: call.surface.clone(),
-            hash: call.hash.clone(),
-            line: line.clone(),
+            .ok_or("Studio has not saved this layout's state, so the flow did not start.")?
+            .clone();
+        // This very call is open already, and its runner has it or gets it when it starts again.
+        let Some(reservation) = self.flows.start(call, &self.session)? else {
+            return Ok(Vec::new());
         };
-        self.calls.insert(call.execution.clone(), open);
-        let sent = self.send(line);
-        if sent.is_err() {
-            self.calls.remove(&call.execution);
+        let reserve = Reserve {
+            reservation,
+            execution: call.execution.clone(),
+            instance: call.instance.clone(),
+            stored,
+            repo: call.repo.clone(),
+        };
+        if let Err(why) = self.queue(Job::Reserve(reserve)) {
+            self.flows.end(&call.execution);
             self.drain_later(&call.surface);
+            return Err(why);
         }
-        sent
-    }
-
-    fn send(&mut self, line: String) -> Result<Vec<Event<studio_link::Ticket>>, String> {
-        if self.runner.is_none() {
-            self.start()?;
-            // A fresh runner receives every open call first, then this line if it is new.
-            let open: Vec<String> = self.calls.values().map(|o| o.line.clone()).collect();
-            for call in open {
-                self.write(call)?;
-            }
-            if self.calls.values().any(|c| c.line == line) {
-                return Ok(Vec::new());
-            }
-        }
-        self.write(line)?;
         Ok(Vec::new())
     }
 
-    fn write(&mut self, line: String) -> Result<(), String> {
-        let runner = self
-            .runner
+    /// The disk answered for a call. The save that counted its sequence is there before the runner sees
+    /// the id. If it is not, nothing is sent, so a click after a crash never reuses an id.
+    fn reserved(
+        &mut self,
+        reservation: u64,
+        execution: String,
+        result: Result<Option<PathBuf>, String>,
+    ) -> Events {
+        // A flow that ended meanwhile, as when the runner was given up, was settled then.
+        if !self.flows.waits(&execution, reservation) {
+            return Vec::new();
+        }
+        let sent = result.and_then(|workspace| {
+            self.flows.release(&execution, workspace);
+            self.deliver(&execution)
+        });
+        let Err(why) = sent else {
+            return Vec::new();
+        };
+        // If the runner got the line after all, its question names a flow that is not open, so it is
+        // declined.
+        if let Some(surface) = self.flows.end(&execution) {
+            self.drain_later(&surface);
+        }
+        self.reply(Reply::Settled {
+            execution,
+            ok: false,
+            patch: Vec::new(),
+            reason: Some(why),
+        })
+    }
+
+    /// Sends a call that the disk answered. A fresh runner receives every such call, and this one with
+    /// them.
+    fn deliver(&mut self, execution: &str) -> Result<(), String> {
+        let lines: Vec<String> = if self.runner.is_some() {
+            self.flows.line(execution).into_iter().collect()
+        } else {
+            self.start()?;
+            self.flows.lines()
+        };
+        lines.into_iter().try_for_each(|line| self.write(line))
+    }
+
+    fn write(&self, line: String) -> Result<(), String> {
+        self.runner
             .as_ref()
-            .ok_or("The layout runner is not running.")?;
-        runner
-            .writer
-            .send(line)
-            .map_err(|_| "The layout runner stopped.".into())
+            .ok_or("The layout runner is not running.")?
+            .write(line)
     }
 
     fn start(&mut self) -> Result<(), String> {
         if self.closed {
             return Err("Studio is closing.".into());
         }
-        let Some(program) = self.host.program.clone() else {
-            return Err("Flows need the Studio host program, which this app cannot find.".into());
-        };
         self.generation += 1;
-        let generation = self.generation;
-        let logs = self.host.home.join("logs");
-        private_dir(&logs).map_err(|_| "The layout runner cannot start.")?;
-        // The first runner of this window starts a new log, and a restart adds to it, so the reason of
-        // the crash before it stays readable.
-        let mut options = OpenOptions::new();
-        options.create(true).mode(0o600);
-        if generation == 1 {
-            options.write(true).truncate(true);
-        } else {
-            options.append(true);
-        }
-        let errors = options
-            .open(logs.join("surfaces-error.log"))
-            .map_err(|_| "The layout runner cannot start.")?;
-        let mut command = Command::new(&program.bun);
-        // The private folder is the working folder, and no `.env` file there or anywhere is read.
-        command
-            .arg("--no-install")
-            .arg("--no-env-file")
-            .arg(&program.entry)
-            .args(["surfaces", "--home"])
-            .arg(&self.host.home)
-            .current_dir(&self.host.home)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(errors);
-        // Only what a program needs to start. No token, key or account variable reaches it.
-        for name in ["PATH", "HOME", "TMPDIR", "LANG"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|_| "The layout runner could not start.")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("The layout runner could not start.")?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or("The layout runner could not start.")?;
-        let inbox = self.inbox.clone();
-        thread::Builder::new()
-            .name("studio-surface-runner".into())
-            .spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let mut line = String::new();
-                    match reader.by_ref().take(MAX_LINE).read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let message = Message::Surface(Inbound::Line { generation, line });
-                            if inbox.try_send(message).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                let _ = inbox.try_send(Message::Surface(Inbound::Ended { generation }));
-            })
-            .map_err(|_| "The layout runner could not start.")?;
-        let (writer, lines) = mpsc::channel::<String>();
-        thread::Builder::new()
-            .name("studio-surface-writer".into())
-            .spawn(move || write_lines(stdin, &lines))
-            .map_err(|_| "The layout runner could not start.")?;
-        self.runner = Some(Runner { child, writer });
+        self.runner = Some((self.launch)(&self.host, self.generation, &self.inbox)?);
         Ok(())
     }
 
-    /// Forgets the kept answers of a flow that ended.
-    fn ended_flow(&mut self, execution: &str) {
-        self.answers.retain(|(e, _), _| e != execution);
-    }
-
-    fn line(&mut self, line: &str) -> Vec<Event<studio_link::Ticket>> {
+    fn line(&mut self, line: &str) -> Events {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
@@ -1459,18 +1348,14 @@ impl Surfaces {
         };
         let execution = text("execution");
         match message.get("t").and_then(Value::as_str) {
+            Some("ready") => {
+                if let Some(runner) = &mut self.runner {
+                    runner.waits = None;
+                }
+                Vec::new()
+            }
             Some("ask") => {
                 let step = text("step");
-                // The person answered before the runner restarted. The same answer goes again, and
-                // nobody is asked twice for one step.
-                if let Some(kept) = self
-                    .answers
-                    .get(&(execution.clone(), step.clone()))
-                    .cloned()
-                {
-                    let _ = self.write(kept);
-                    return Vec::new();
-                }
                 let command: Option<Vec<String>> = message
                     .get("command")
                     .and_then(Value::as_array)
@@ -1480,61 +1365,55 @@ impl Surfaces {
                             .map(|w| w.as_str().map(str::to_owned))
                             .collect()
                     });
-                match command {
-                    Some(command)
-                        if self.calls.contains_key(&execution)
-                            && surface::ir::valid_command(&command) =>
-                    {
-                        self.reply(Reply::Ask {
-                            execution,
-                            step,
-                            title: text("title"),
-                            command,
-                        })
-                    }
-                    // Nobody can be shown this question, so the flow ends as declined instead of waiting.
-                    _ => {
-                        let reason = "Studio cannot show this command, so it did not run.";
-                        let line = json!({ "t": "answer", "execution": execution, "step": step, "approved": false, "reason": reason });
-                        let _ = self.write(line.to_string());
+                match self.flows.ask(&execution, &step, command.clone()) {
+                    Ask::Show => self.reply(Reply::Ask {
+                        execution,
+                        step,
+                        title: text("title"),
+                        command: command.unwrap_or_default(),
+                    }),
+                    Ask::Answered(line) | Ask::Decline(line) => {
+                        let _ = self.write(line);
                         Vec::new()
                     }
                 }
             }
             Some(kind @ ("done" | "refused")) => {
-                let Some(open) = self.calls.remove(&execution) else {
+                // No runner has a call that waits for the disk, so no line ends one.
+                if !self.flows.sent(&execution) {
+                    return Vec::new();
+                }
+                let Some(surface) = self.flows.end(&execution) else {
                     return Vec::new();
                 };
-                self.ended_flow(&execution);
                 // The page settles this flow in the same turn, before the queued message is read.
-                self.drain_later(&open.surface);
-                let settled = if kind == "done" {
-                    let patch = message
-                        .get("patch")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let ok = message.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    let reason = message
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    Reply::Settled {
+                self.drain_later(&surface);
+                let patch = message.get("patch").and_then(Value::as_array);
+                let settled = match (kind, patch) {
+                    ("done", Some(patch)) => Reply::Settled {
                         execution,
-                        ok,
-                        patch,
-                        reason,
-                    }
-                } else {
-                    let reason = Some(text("detail"))
-                        .filter(|d| !d.is_empty())
-                        .or_else(|| Some(text("code")));
-                    Reply::Settled {
+                        ok: message.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                        patch: patch.clone(),
+                        reason: message
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    },
+                    // Without its patch a success would keep only the optimistic steps.
+                    ("done", None) => Reply::Settled {
                         execution,
                         ok: false,
                         patch: Vec::new(),
-                        reason,
-                    }
+                        reason: Some(format!("The flow's result was damaged. {UNAPPLIED}")),
+                    },
+                    _ => Reply::Settled {
+                        execution,
+                        ok: false,
+                        patch: Vec::new(),
+                        reason: Some(text("detail"))
+                            .filter(|d| !d.is_empty())
+                            .or_else(|| Some(text("code"))),
+                    },
                 };
                 self.reply(settled)
             }
@@ -1542,10 +1421,11 @@ impl Surfaces {
         }
     }
 
-    /// The runner ended. Open calls go to a new runner with the same execution ids.
-    fn ended(&mut self) -> Vec<Event<studio_link::Ticket>> {
+    /// The runner ended. Open calls go to a new runner with the same execution ids. A call that waits
+    /// for the disk was never with this one, and it starts a runner itself when its time comes.
+    fn ended(&mut self) -> Events {
         self.runner = None;
-        if self.calls.is_empty() {
+        if !self.flows.any_sent() {
             return Vec::new();
         }
         let now = Instant::now();
@@ -1554,26 +1434,37 @@ impl Surfaces {
         let mut events = self.reply(Reply::Lost);
         if self.restarts.len() < RESTARTS {
             self.restarts.push(now);
-            if self.start().is_ok() {
-                let open: Vec<String> = self.calls.values().map(|o| o.line.clone()).collect();
-                if open.into_iter().all(|call| self.write(call).is_ok()) {
-                    events.push(Event::Surface(Reply::Resent));
-                    return events;
-                }
+            let resent = self.start().is_ok()
+                && self
+                    .flows
+                    .lines()
+                    .into_iter()
+                    .all(|call| self.write(call).is_ok());
+            if resent {
+                events.push(Event::Surface(Reply::Resent));
+                return events;
             }
         }
-        self.answers.clear();
-        let mut ended = BTreeSet::new();
-        for (execution, open) in std::mem::take(&mut self.calls) {
-            ended.insert(open.surface);
+        events.extend(self.give_up("The layout runner stopped."));
+        events
+    }
+
+    /// Ends every open flow as failed, and the runner with them. A click starts another one. A command
+    /// of these flows may have run or still run in its tab, so each reason says so after `why`.
+    fn give_up(&mut self, why: &str) -> Events {
+        self.runner = None;
+        let mut events = Vec::new();
+        let mut layouts = BTreeSet::new();
+        for (execution, surface) in self.flows.end_all() {
+            layouts.insert(surface);
             events.push(Event::Surface(Reply::Settled {
                 execution,
                 ok: false,
                 patch: Vec::new(),
-                reason: Some("The layout runner stopped. Nothing was applied.".into()),
+                reason: Some(format!("{why} {UNAPPLIED}")),
             }));
         }
-        for id in ended {
+        for id in layouts {
             self.drain_later(&id);
         }
         events.push(Event::Surface(Reply::Resent));
@@ -1588,16 +1479,21 @@ impl Surfaces {
         }
         self.closed = true;
         self.stop_developing();
-        // Lines and the end of this runner say nothing now, and nothing restarts it.
+        // Lines and the end of this runner say nothing now, and nothing restarts it. Open flows,
+        // questions and answers end here, and the next start of the app knows none of them. A call that
+        // waits for the disk never starts. Its sequence is still written below, and is not used again.
         self.generation += 1;
-        self.calls.clear();
-        self.answers.clear();
+        self.flows.end_all();
         if let Some(runner) = self.runner.take() {
             runner.finish();
         }
         self.saver = None;
         if let Some(saver) = self.saver_thread.take() {
             let _ = saver.join();
+        }
+        // A state whose save failed before, such as on a full disk, gets one more try.
+        for (instance, stored) in &self.states {
+            let _ = self.saved.persist(instance, stored);
         }
         // Every flow ends with the app, so a reviewed version that waited for one installs now, once
         // the queued states are written, after the same check of its saved states and only if its
@@ -1619,17 +1515,6 @@ impl Surfaces {
 impl Drop for Surfaces {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-fn write_lines(mut stdin: ChildStdin, lines: &mpsc::Receiver<String>) {
-    while let Ok(line) = lines.recv() {
-        if stdin.write_all(line.as_bytes()).is_err()
-            || stdin.write_all(b"\n").is_err()
-            || stdin.flush().is_err()
-        {
-            return;
-        }
     }
 }
 
@@ -1667,3 +1552,6 @@ fn problem(message: &str) -> Problem {
 #[cfg(test)]
 #[path = "surfaces_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod schedule;

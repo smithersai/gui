@@ -6,8 +6,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  CODEX_PROVIDER, CodexFailure, createCodexWorker,
-  type CodexAttestation, type CodexFailureCode, type CodexLimits, type CodexWorkerConfig,
+  CODEX_PROVIDER, CodexFailure, createCodexLoginCheck, createCodexWorker,
+  type CodexAttestation, type CodexFailureCode, type CodexLimits, type CodexLoginOptions,
+  type CodexWorkerConfig,
 } from "../src/codex.ts";
 import type { TextWorker, WorkerRoute } from "../src/worker.ts";
 import { writeProgram } from "./support/program.ts";
@@ -394,6 +395,48 @@ describe("inspection", () => {
   });
 });
 
+describe("a login check before any confirmation", () => {
+  test("starts what inspection starts and has no way to send a prompt", async () => {
+    const { worker, executable, profile, calls } = await rig();
+    await worker.inspect(quiet());
+    const inspected = calls();
+    const check = createCodexLoginCheck({ executable, profile, model: MODEL, effort: "xhigh" });
+    expect(Object.keys(check)).toEqual(["inspect"]);
+    expect(Object.isFrozen(check)).toBe(true);
+    await check.inspect(quiet());
+    const checked = calls().slice(inspected.length);
+    const shape = ({ args, input, step }: Call) => ({ args, input, step });
+    expect(checked.map(shape)).toEqual(inspected.map(shape));
+    expect(checked.map(shape)).toEqual([
+      { step: "version", args: ["--version"], input: "" },
+      { step: "login", args: ["login", "status"], input: "" },
+      { step: "models", args: ["debug", "models"], input: "" },
+    ]);
+    expect(await readdir(profile)).toEqual(["models_cache.json"]);
+  });
+
+  test("keeps every limit on the settings, the client and the profile", async () => {
+    const { root, executable, profile, steps } = await rig();
+    const valid: CodexLoginOptions = { executable, profile, model: MODEL, effort: "xhigh" };
+    const inspect = async (change: Partial<CodexLoginOptions>) =>
+      (await refusal((async () => createCodexLoginCheck({ ...valid, ...change }).inspect(quiet()))())).code;
+
+    for (const change of [
+      { executable: "codex" }, { profile: "profile" }, { profile: "/" }, { model: "astra" },
+      { model: "gpt-6.3-astra-fast" }, { effort: 'high" x="' }, { limits: { metadataMs: 0 } },
+    ]) expect(await inspect(change)).toBe("config_invalid");
+
+    const link = join(root, "link");
+    await symlink(executable, link);
+    expect(await inspect({ executable: link })).toBe("client_unsafe");
+    expect(await inspect({ executable: join(root, "absent") })).toBe("client_unavailable");
+    expect(await inspect({ profile: join(root, "absent") })).toBe("profile_unsafe");
+    await writeFile(join(profile, "config.toml"), "");
+    expect(await inspect({})).toBe("profile_unsafe");
+    expect(steps()).toEqual([]);
+  });
+});
+
 describe("refusals before admission", () => {
   const cases: readonly (readonly [string, CodexFailureCode, Partial<Plan>])[] = [
     ["another client version", "client_unsupported", {
@@ -457,6 +500,16 @@ describe("refusals before admission", () => {
       expect(error.code).toBe(code);
       expect(error.uncertain).toBe(false);
       expect(admissions).toBe(0);
+      expect(steps()).not.toContain("exec");
+    });
+
+    test(`a login check stops on ${name} as well`, async () => {
+      const { executable, profile, steps } = await rig(plan);
+      const check = createCodexLoginCheck({
+        executable, profile, model: MODEL, effort: "xhigh", limits: { catalogWindowMs: 1 },
+      });
+      const error = await refusal(check.inspect(quiet()));
+      expect([error.code, error.uncertain]).toEqual([code, false]);
       expect(steps()).not.toContain("exec");
     });
   }

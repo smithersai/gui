@@ -104,8 +104,14 @@ test("only explicit gestures read a local status, interrupted by dictation, navi
     await tab.click("Read status");
     await tab.click("Turn on microphone");
     expect(await stopped()).toBe(3);
+    const asked = await tab.read<string>(`document.querySelector("dialog[open]").innerText`);
+    expect(asked).toContain("Dictation is experimental. It never starts work.");
+    expect(asked).toContain("relies on it to keep audio here. Allowing the microphone does not start a recording.");
+    expect(await tab.read<number>("speechSynthesis.micRequests")).toBe(0);
     await tab.click("Allow microphone");
     await tab.shows("Hold to talk");
+    // Only the permission was asked for. A recording would count as a second request.
+    expect(await tab.read<number>("speechSynthesis.micRequests")).toBe(1);
     await tab.click("Read status");
     await tab.click("Dictate");
     await tab.shows("Listening locally");

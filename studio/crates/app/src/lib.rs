@@ -13,6 +13,7 @@ mod chatgpt;
 mod drafts;
 mod host;
 mod live;
+mod proposal;
 mod read_aloud;
 pub mod setup;
 mod surfaces;

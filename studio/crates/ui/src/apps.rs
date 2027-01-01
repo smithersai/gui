@@ -408,6 +408,7 @@ impl<P: Port> WorkingPage<P> {
     pub(super) fn request_block(&self, section: Div, task: &Task) -> Div {
         section
             .child(words(&task.text))
+            .children(self.attached_line(task, self.port.borrow().model()))
             .when(self.here.edited(), |s| {
                 s.child(note("Unsent edits stay in your draft."))
             })

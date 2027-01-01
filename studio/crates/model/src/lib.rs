@@ -42,6 +42,7 @@ mod lookup;
 mod problems;
 mod rows;
 pub mod spoken;
+mod tray;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -67,6 +68,10 @@ pub use rows::{
     Applied, Candidate, Decision, Evidence, Flow, Label, Layout, LayoutBlock, Phase, Plan,
     PlanRoute, Proof, ProofKind, Queued, Repo, Requirement, Role, Route, Run, RunStatus, Task,
     Verdict,
+};
+pub use tray::{
+    MAX_TRAY_BYTES, MAX_TRAY_ENTRIES, MAX_TRAYS, MAX_TRAYS_BYTES, SentTray, TRAY_CAPABILITY,
+    TrayContents, TrayEntry, TrayFacts, TrayRole, TrayRow, WaitingTray,
 };
 
 /// The branch named when a task starts. The host replaces it once the task has an identity.
@@ -169,6 +174,14 @@ pub enum Rejection {
     AppsUnavailable,
     LayoutUnavailable,
     InvalidLayout,
+    /// The host does not list [`TRAY_CAPABILITY`] as proven.
+    TrayUnavailable,
+    /// The attachment is empty or damaged, or its command does not take one.
+    TrayInvalid,
+    /// The attachment exceeds [`MAX_TRAY_BYTES`].
+    TrayTooLarge,
+    /// The task holds [`MAX_TRAYS`] attachments or [`MAX_TRAYS_BYTES`] of them.
+    TrayFull,
 }
 
 impl fmt::Display for Rejection {
@@ -197,6 +210,12 @@ impl fmt::Display for Rejection {
             Self::AppsUnavailable => "This host has no installed views.",
             Self::LayoutUnavailable => "This host does not support personal task views.",
             Self::InvalidLayout => "Choose each section at most once.",
+            Self::TrayUnavailable => "This host does not take the Tray beside your words.",
+            Self::TrayInvalid => "The Tray cannot go with this request.",
+            Self::TrayTooLarge => "The Tray is over 128 KiB. Use Fit or exclude files.",
+            Self::TrayFull => {
+                "This task already carries as much attached context as it can. Send without the Tray, or start new work."
+            }
         })
     }
 }
@@ -277,6 +296,13 @@ pub enum Command<'a> {
         expect: Subject,
         decision: &'a str,
         subject: &'a str,
+    },
+    /// Sends context beside the words of a [`Start`](Self::Start), a
+    /// [`FollowUp`](Self::FollowUp) or a [`Queue`](Self::Queue). Every rule of that command still
+    /// applies to its words alone.
+    WithTray {
+        tray: &'a TrayContents,
+        command: Box<Self>,
     },
 }
 
@@ -435,6 +461,18 @@ impl Model {
 
     pub fn layout(&self, task: &str) -> Option<&Layout> {
         self.view.layouts.get(task)
+    }
+
+    /// Whether the host takes context beside the words. Without this a client puts it into them.
+    pub fn supports_tray(&self) -> bool {
+        self.door() == Some(Door::Person)
+            && self.capability(TRAY_CAPABILITY) == CapabilityState::Proven
+    }
+
+    /// The context that the models of this task read beside its request. `None` means that there
+    /// is none, or that an older host put it into the request itself.
+    pub fn trays(&self, task: &str) -> Option<&TrayRow> {
+        self.view.trays.get(task)
     }
 
     pub fn repos(&self) -> &[Repo] {
@@ -693,6 +731,9 @@ impl Model {
                     subject: subject.into(),
                 });
             }
+            Command::WithTray { tray, command } => {
+                return self.with_tray(req.into(), tray, *command);
+            }
         };
         Ok(ClientFrame::Submit {
             req: req.into(),
@@ -700,6 +741,42 @@ impl Model {
             payload,
             expect,
         })
+    }
+
+    /// The frame of the inner command with the attachment in a field of its own. The words are
+    /// checked exactly as without one.
+    fn with_tray(
+        &self,
+        req: String,
+        tray: &TrayContents,
+        command: Command<'_>,
+    ) -> Result<ClientFrame, Rejection> {
+        let task = match &command {
+            Command::Start { .. } => None,
+            Command::FollowUp { expect, .. } | Command::Queue { expect, .. } => {
+                Some(expect.task.clone())
+            }
+            _ => return Err(Rejection::TrayInvalid),
+        };
+        let mut frame = self.command(req, command)?;
+        if self.door() != Some(Door::Person) {
+            return Err(Rejection::PersonOnly);
+        }
+        if !self.supports_tray() {
+            return Err(Rejection::TrayUnavailable);
+        }
+        let bytes = tray.check()?;
+        let held = task.and_then(|id| self.trays(&id));
+        if held.is_some_and(|row| !row.has_room(bytes)) {
+            return Err(Rejection::TrayFull);
+        }
+        if let ClientFrame::Submit { payload, .. } = &mut frame
+            && let Some(fields) = payload.as_object_mut()
+        {
+            fields.insert("tray".into(), tray.json());
+            return Ok(frame);
+        }
+        Err(Rejection::TrayInvalid)
     }
 
     /// Builds the frame for a lookup, or says why the current rows rule it out.
@@ -896,6 +973,7 @@ impl Model {
         self.view = View {
             tasks: self.view.tasks.replaced(batch.tasks)?,
             layouts: self.view.layouts.replaced(batch.layouts)?,
+            trays: self.view.trays.replaced(batch.trays)?,
             repos: self.view.repos.replaced(batch.repos)?,
             routes: self.view.routes.replaced(batch.routes)?,
         };
@@ -915,11 +993,13 @@ impl Model {
         }
         self.view.tasks.check_room(&batch.tasks)?;
         self.view.layouts.check_room(&batch.layouts)?;
+        self.view.trays.check_room(&batch.trays)?;
         self.view.repos.check_room(&batch.repos)?;
         self.view.routes.check_room(&batch.routes)?;
         // Nothing below can fail, so the tables and the cursor move together.
         self.view.tasks.edit(batch.tasks);
         self.view.layouts.edit(batch.layouts);
+        self.view.trays.edit(batch.trays);
         self.view.repos.edit(batch.repos);
         self.view.routes.edit(batch.routes);
         self.held = Some(Resume {
@@ -934,6 +1014,7 @@ impl Model {
 struct View {
     tasks: Table<Task>,
     layouts: Table<Layout>,
+    trays: Table<TrayRow>,
     repos: Table<Repo>,
     routes: Table<Route>,
 }
@@ -949,6 +1030,7 @@ struct Edit<T> {
 struct Batch {
     tasks: Vec<Edit<Task>>,
     layouts: Vec<Edit<Layout>>,
+    trays: Vec<Edit<TrayRow>>,
     repos: Vec<Edit<Repo>>,
     routes: Vec<Edit<Route>>,
 }
@@ -965,6 +1047,9 @@ impl Batch {
             Task::TABLE => read_into(&mut self.tasks, id, rev, row),
             Layout::TABLE if row.is_none() => Err(Fault::Row(Layout::TABLE)),
             Layout::TABLE => read_into(&mut self.layouts, id, rev, row),
+            // What a model reads must never leave the view silently.
+            TrayRow::TABLE if row.is_none() => Err(Fault::Row(TrayRow::TABLE)),
+            TrayRow::TABLE => read_into(&mut self.trays, id, rev, row),
             Repo::TABLE => read_into(&mut self.repos, id, rev, row),
             Route::TABLE => read_into(&mut self.routes, id, rev, row),
             // The protocol lets a host publish tables that this client does not know.

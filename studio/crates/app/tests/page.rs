@@ -97,6 +97,40 @@ impl Place {
         }
     }
 
+    /// The scripted host, and the real program for everything else that the app starts.
+    #[cfg(target_os = "macos")]
+    fn with_proposal_tests(&self) -> Host {
+        let host = self.host(0);
+        let main = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/src/main.ts");
+        let main = main.canonicalize().unwrap();
+        let entry = self.root.join("entry.ts");
+        let serve = fs::read_to_string(&entry).unwrap();
+        // The real program ends the process itself, so only one of the two lines ever counts.
+        let words =
+            format!("if (process.argv[2] === \"test-proposal\") await import({main:?})\n{serve}");
+        fs::write(&entry, words).unwrap();
+        self.play("settings");
+        host
+    }
+
+    /// Runs one command of `host/test/support/proposal-process.ts` and returns what it printed.
+    #[cfg(target_os = "macos")]
+    fn play(&self, command: &str) -> String {
+        let script = "../../host/test/support/proposal-process.ts";
+        let output = Command::new(bun())
+            .arg("--no-install")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(script))
+            .arg(command)
+            .args([&self.home, &self.project])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
     /// Everything that must stay as the person left it.
     fn untouched(&self) -> Vec<String> {
         let read = |name: &str| fs::read_to_string(self.project.join(name)).unwrap();
@@ -219,6 +253,23 @@ impl App {
         self.choose("Work");
     }
 
+    /// Confirms one test of the shown change, as a person who reads the sheet first, and waits for
+    /// this result.
+    #[cfg(target_os = "macos")]
+    fn test_proposal(&mut self, result: &str) {
+        self.choose("Test proposal");
+        // Only the sheet has this button, so the next one is the button of the sheet too.
+        self.reach("Cancel");
+        self.wait_to_decide();
+        self.choose("Test proposal");
+        // The helper may take 90 seconds, and the app waits a little longer for its answer.
+        let end = Instant::now() + Duration::from_secs(120);
+        while !self.page().contains(result) {
+            assert!(Instant::now() < end, "no {result:?} in:\n{}", self.page());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The scope revision of every run that has not ended, and whether it was withdrawn.
     fn runs(&self) -> Vec<(u64, bool)> {
         let task = self.task().unwrap();
@@ -294,6 +345,106 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
     assert_eq!(file, "export const slug = 1\nexport const limit = 40");
     assert_eq!(
         git(&place.project, &["rev-parse", &format!("{branch}^")]),
+        place.base
+    );
+    assert_eq!(place.untouched(), before);
+}
+
+/// The app runs the real helper in the real sandbox and saves what came of it, and the host reads
+/// that record. The browser is a process of its own, so nothing in this app can be what refuses it.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_proposal_that_failed_here_gets_no_branch_from_a_paired_browser_until_its_fix_passes(
+    cx: &mut TestAppContext,
+) {
+    // Its one test fails until a later turn adds the name that it looks for.
+    let broken = "append src/slug.test.ts import { expect, test } from \"bun:test\"
+append src/slug.test.ts import * as slug from \"./slug.ts\"
+append src/slug.test.ts test(\"limit\", () => expect(Object.keys(slug)).toContain(\"limit\"))";
+    let place = Place::new("proposal");
+    let before = place.untouched();
+    let mut app = App::open(place.with_proposal_tests(), cx);
+    app.ready();
+    app.start(broken);
+    app.arrive(Phase::Review);
+    app.test_proposal("Proposal tests failed");
+    assert!(app.page().contains("0 passed, 1 failed."));
+    assert!(
+        app.controls()
+            .iter()
+            .any(|c| c.label.starts_with("Create branch") && c.description == "Unavailable")
+    );
+    assert_eq!(place.play("branch"), "proposal_unresolved");
+    assert_eq!(app.task().unwrap().phase, Phase::Review);
+    assert_eq!(place.branches(), "main");
+
+    app.rewrite(REQUEST);
+    app.choose("Send follow-up");
+    app.until("the fix is sealed", |live| {
+        let task = &live.model().tasks()[0];
+        task.revision == 2 && task.phase == Phase::Review
+    });
+    assert!(app.page().contains("Proposal tests not run"));
+    app.test_proposal("Proposal tests passed");
+    assert_eq!(place.play("branch"), "accepted");
+    let applied = app.arrive(Phase::Applied).applied.unwrap();
+    assert_eq!(place.branches(), format!("main\n{}", applied.branch));
+    assert_eq!(place.untouched(), before);
+}
+
+#[gpui::test]
+fn a_person_reads_that_the_repository_moved_before_each_of_two_approvals(cx: &mut TestAppContext) {
+    let place = Place::new("moved");
+    let mut app = App::open(place.host(0), cx);
+    app.ready();
+    app.start(REQUEST);
+    app.arrive(Phase::Review);
+    git(
+        &place.project,
+        &["commit", "-q", "--allow-empty", "-m", "Mine"],
+    );
+    let head = git(&place.project, &["rev-parse", "HEAD"]);
+    app.until("the host reads the commit", |live| {
+        live.model().repos()[0].base == head
+    });
+    let before = place.untouched();
+    let moved = "Your repository has moved to another commit";
+    let source = format!(
+        "The branch still starts from commit {}. Studio last saw your repository at commit {}",
+        &place.base[..12],
+        &head[..12]
+    );
+    let told = "The last approval created no branch";
+
+    app.choose("Create branch");
+    app.arrive(Phase::Deciding);
+    app.choose("Review decision");
+    let page = app.page();
+    for words in [moved, &source, "Creating it needs two approvals."] {
+        assert!(page.contains(words), "no {words:?} in:\n{page}");
+    }
+    assert!(!page.contains(told), "{page}");
+    app.wait_to_decide();
+    app.choose("Create local branch");
+    let refused = app.arrive(Phase::Review);
+    assert_eq!(refused.problem.as_deref(), Some("base_unconfirmed"));
+    assert_eq!(place.branches(), "main");
+
+    app.choose("Create branch");
+    app.arrive(Phase::Deciding);
+    app.choose("Review decision");
+    let page = app.page();
+    for words in [moved, &source, told, "This approval can create it."] {
+        assert!(page.contains(words), "no {words:?} in:\n{page}");
+    }
+    app.wait_to_decide();
+    app.choose("Create local branch");
+    let applied = app.arrive(Phase::Applied).applied.unwrap();
+    assert_eq!(
+        git(
+            &place.project,
+            &["rev-parse", &format!("{}^", applied.branch)]
+        ),
         place.base
     );
     assert_eq!(place.untouched(), before);

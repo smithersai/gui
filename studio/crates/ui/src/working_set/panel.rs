@@ -1,11 +1,11 @@
-//! Drawing the Working Set: one floating panel with its tabs, the Tray and Rules chips inside
-//! the composer, the label overlay, the sequence hint and the personal arrangement of composer
-//! controls. Nothing here changes state while drawing. An empty Working Set draws nothing, so
-//! Studio's layout keeps its exact rectangles.
+//! Drawing the Working Set: one panel with its tabs beside the page, over it or in its place, the
+//! Tray and Rules chips inside the composer, the label overlay, the sequence hint and the personal
+//! arrangement of composer controls. Nothing here changes state while drawing. A closed and empty
+//! Working Set draws nothing, so Studio's layout keeps its exact rectangles.
 
 use gpui::{
-    AnyElement, Div, ElementId, FontWeight, Role as Aria, SharedString, Stateful, div, prelude::*,
-    px, rgb,
+    AnyElement, Div, ElementId, FontWeight, Pixels, Role as Aria, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb,
 };
 use studio_model::Model;
 
@@ -14,10 +14,11 @@ use super::items::{self, Dismiss, Scope, Severity, Stop};
 use super::overlay::{self, Overlay};
 use super::recipes::{Kind as ParamKind, Node as PlanNode, Op, ParamValue};
 use super::tray::{self, BlockKind, FileState, Role};
+use super::view::place::Home;
 use super::view::{Editing, Input, PANEL, Placement, TRAY_NEEDS_FOLLOW_UP, Tab, leaf_key};
 use super::{Verb, desk::ListSettings};
 use crate::controls::*;
-use crate::surface::layout::{Node, Rect};
+use crate::surface::layout::{Class, Node, Part, Rect, Tree};
 use crate::surface::render::{Frame, SlotItem};
 use crate::surface::slots::{self, Content, Entry, SlotName};
 use crate::{Cx, Port, WorkingPage};
@@ -25,8 +26,11 @@ use crate::{Cx, Port, WorkingPage};
 /// How far each float that opens without a place of its own sits from the one below it.
 const CASCADE: f32 = 28.;
 
-/// Picker rows drawn at once, in a window that follows the cursor.
-pub(crate) const PICKER_ROWS: usize = 40;
+/// Picker rows drawn at once, in a window that follows the cursor. Few enough that what the Tray
+/// already holds stays in view below them.
+pub(crate) const PICKER_ROWS: usize = 10;
+/// Lines of the next send that its preview shows.
+const SENDING_LINES: usize = 200;
 
 /// The slots a person can arrange, with the name Layout shows. The title row and the palette
 /// belong to Studio.
@@ -96,29 +100,38 @@ impl<P: Port> WorkingPage<P> {
         if self.working.panel.is_some() && !open.iter().any(|id| id == PANEL) {
             open.insert(0, PANEL.to_owned());
         }
+        // Other floats stay off a docked panel, as they stay inside the body.
+        let home = self.working.panel.map(|_| self.working_home(frame));
+        let floor = home.map_or(frame.body, |home| home.floor(frame.body));
         let mut stacked = 0.;
         for id in &open {
+            if id == PANEL {
+                if let Some(home) = home {
+                    match self.working_seated(home, frame, model, cx) {
+                        Some(panel) => out.push(panel),
+                        // The page draws the panel in the place of its body or of the zoomed
+                        // terminal. Floats below it are covered.
+                        None => out.clear(),
+                    }
+                }
+                continue;
+            }
             let placed = geometry
                 .floats
                 .get(id)
                 .and_then(|f| *f.get(frame.class))
                 .is_some();
-            let mut rect = geometry.float_rect(id, frame.class, frame.body);
+            let mut rect = geometry.float_rect(id, frame.class, floor);
             if !placed {
                 // Floats without a place of their own cascade, so none hides another entirely.
                 rect.x -= stacked;
                 rect.y -= stacked;
-                rect = overlay::clamp(rect, frame.body);
+                rect = overlay::clamp(rect, floor);
             }
-            let layer = if id == PANEL {
-                self.working.panel.is_some().then(|| {
-                    self.working_panel(rect, frame, model, cx)
-                        .into_any_element()
-                })
-            } else if self.surfaces.safe {
+            let layer = if self.surfaces.safe {
                 None
             } else {
-                self.working_leaf_float(id, rect, frame, model, cx)
+                self.working_leaf_float(id, rect, floor, frame, model, cx)
             };
             // Only a float that is drawn moves the next one along, so a float waiting for a
             // layout with a place for it leaves no gap.
@@ -230,15 +243,16 @@ impl<P: Port> WorkingPage<P> {
         out
     }
 
-    /// Move and Size for a float. Both are kept per width class and stay inside the body.
+    /// Move and Size for a float. Both are kept per width class and stay inside `body`. The
+    /// Working Set itself opens docked, so it has Float until the person floats it, then Dock.
     fn working_float_tools(
         &self,
         id: &str,
         title: &str,
-        frame: &Frame,
+        class: Class,
+        body: Rect,
         cx: &Cx<P>,
     ) -> Vec<Stateful<Div>> {
-        let (class, body) = (frame.class, frame.body);
         let placed = !self.surfaces.safe
             && self
                 .working
@@ -251,7 +265,11 @@ impl<P: Port> WorkingPage<P> {
             (Placement::Corner, "Move", "to the next corner"),
             (Placement::Size, "Size", "larger or back"),
         ];
-        if placed {
+        if id == PANEL && !placed {
+            tools = vec![(Placement::Float, "Float", "over the page")];
+        } else if id == PANEL {
+            tools.push((Placement::Reset, "Dock", "where it covers nothing"));
+        } else if placed {
             tools.push((Placement::Reset, "Reset", "to where it opens"));
         }
         tools
@@ -277,27 +295,179 @@ impl<P: Port> WorkingPage<P> {
             .collect()
     }
 
-    fn working_panel(&self, rect: Rect, frame: &Frame, model: &Model, cx: &Cx<P>) -> Stateful<Div> {
-        let tab = self.working.panel.unwrap_or(Tab::Lists);
-        let tabs = row()
-            .flex_none()
-            .flex_wrap()
-            .gap(px(2.))
-            .children(Tab::ALL.iter().enumerate().map(|(i, t)| {
-                let t = *t;
+    /// The open panel beside the page, which gets narrower for it, or over the page where the
+    /// person floated it. `None` when it stands in for what is below the title row, because the
+    /// page draws it there.
+    fn working_seated(
+        &self,
+        home: Home,
+        frame: &Frame,
+        model: &Model,
+        cx: &Cx<P>,
+    ) -> Option<AnyElement> {
+        let panel = || self.working_panel(home, frame, model, cx);
+        match home {
+            Home::Docked(width) => Some(
+                panel()
+                    .flex_none()
+                    .h_full()
+                    .w(px(width))
+                    .border_l_1()
+                    .border_color(rgb(RULE))
+                    .into_any_element(),
+            ),
+            Home::Floating(rect) => Some(
+                panel()
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y))
+                    .w(px(rect.w))
+                    .h(px(rect.h))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .shadow_lg()
+                    .into_any_element(),
+            ),
+            Home::Whole => None,
+        }
+    }
+
+    /// The panel in the place of a zoomed terminal that leaves it no room beside. It starts below
+    /// the title row however many lines that has, so the terminal's own button, the task's state
+    /// and Stop stay in reach, and nothing of the terminal takes focus behind it.
+    #[cfg(unix)]
+    pub(crate) fn working_instead(
+        &self,
+        frame: &Frame,
+        model: &Model,
+        cx: &Cx<P>,
+    ) -> Option<Stateful<Div>> {
+        self.working_stands(frame).then(|| {
+            self.working_panel(Home::Whole, frame, model, cx)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+        })
+    }
+
+    /// The width that a native part has while the panel is docked. `width` is its width in the
+    /// layout solved without the panel. A floated part already has the float's own width, and a
+    /// part that a view embeds has no more than the page.
+    pub(crate) fn working_width(&self, model: &Model, part: Part, width: Pixels) -> Pixels {
+        if self.working.panel.is_none() {
+            return width;
+        }
+        let frame = self.working_solved(model);
+        let dock = self.working_dock(&frame);
+        if dock <= 0. {
+            return width;
+        }
+        let page = self.working_solve(&frame, frame.sidebar, dock);
+        let leaf = page
+            .leaves
+            .iter()
+            .find(|leaf| matches!(leaf.node.tree, Tree::Part { part: p, .. } if p == part));
+        match leaf {
+            Some(leaf) if !self.working_lifted(&frame, leaf.node) => px(leaf.rect.w),
+            _ => width.min(px(page.body.w)),
+        }
+    }
+
+    /// Opens a view from its tab or from More. Aside needs the task's words to quote, so it
+    /// starts one unless one is being written.
+    fn working_view(&mut self, tab: Tab, w: &mut Window, cx: &mut Cx<P>) {
+        if tab == Tab::Aside && self.working.aside.is_none() && self.key.is_some() {
+            self.working_verb(Verb::Aside, None, w, cx);
+        } else {
+            self.working_open(tab, w, cx);
+        }
+    }
+
+    /// Whether a view can do anything here. Capture reads a local terminal.
+    fn working_view_available(&self, tab: Tab) -> bool {
+        tab != Tab::Capture || self.working_verb_available(Verb::Capture)
+    }
+
+    /// One row: the way back when the panel stands in for the page, Lists, Tray, the views the
+    /// person keeps and the one that is open, then More and Close.
+    fn working_head(&self, tab: Tab, home: Home, cx: &Cx<P>) -> Div {
+        let whole = home == Home::Whole;
+        let mut head = row().flex_none().flex_wrap().gap(px(2.));
+        if whole {
+            #[cfg(unix)]
+            let zoomed = self.terminal.expanded();
+            #[cfg(not(unix))]
+            let zoomed = false;
+            let back = if zoomed {
+                "Back to terminal"
+            } else if self.key.is_some() {
+                "Back to task"
+            } else {
+                "Back to new work"
+            };
+            head = head.child(
+                button(
+                    "ws-close",
+                    format!("‹  {back}"),
+                    true,
+                    cx.listener(|p, _, w, cx| p.working_hide(w, cx)),
+                )
+                .h(px(28.))
+                .mr(px(6.))
+                .debug_selector(|| "ws-return".into())
+                .aria_label(back)
+                .aria_keyshortcuts("Escape")
+                .tooltip(tip("Show the page again  Esc. What you typed stays.")),
+            );
+        }
+        for (i, t) in Tab::ALL.into_iter().enumerate() {
+            let kept = t
+                .stored()
+                .is_none_or(|name| self.working.desk.keeps_view(name));
+            if !kept && t != tab {
+                continue;
+            }
+            head = head.child(
                 button(
                     ("ws-tab", i),
                     t.title(),
-                    true,
-                    cx.listener(move |p, _, w, cx| p.working_open(t, w, cx)),
+                    t == tab || self.working_view_available(t),
+                    cx.listener(move |p, _, w, cx| p.working_view(t, w, cx)),
                 )
                 .h(px(28.))
                 .aria_selected(t == tab)
-                .when(t == tab, |s| s.bg(rgb(SELECTED)))
-            }))
-            .child(div().flex_1())
-            .children(self.working_float_tools(PANEL, "Working Set", frame, cx))
-            .child(
+                .when(t == tab, |s| s.bg(rgb(SELECTED))),
+            );
+        }
+        let open = self.working.views;
+        head = head.child(
+            button(
+                "ws-views",
+                if open { "Less" } else { "More" },
+                true,
+                cx.listener(|p, _, _, cx| {
+                    p.working.views = !p.working.views;
+                    cx.notify();
+                }),
+            )
+            .h(px(28.))
+            .debug_selector(|| "ws-views".into())
+            .aria_label("More Working Set views")
+            .aria_expanded(open)
+            .tooltip(tip(
+                "Recipes, Capture, Compare, Aside and Layout. Keep the ones you use in this row.",
+            )),
+        );
+        // A docked panel reaches the top of the window, so its free room moves the window as the
+        // title row beside it does.
+        head = head.child(if matches!(home, Home::Docked(_)) {
+            drag_area().h(px(28.)).min_w(px(8.)).flex_1()
+        } else {
+            div().flex_1()
+        });
+        if !whole {
+            head = head.child(
                 button(
                     "ws-close",
                     "Close",
@@ -307,6 +477,97 @@ impl<P: Port> WorkingPage<P> {
                 .h(px(28.))
                 .tooltip(tip("Hide the Working Set  Esc. What you typed stays.")),
             );
+        }
+        head
+    }
+
+    /// More: every secondary view with what it is for and whether its tab stays in the row, and
+    /// where the panel goes.
+    fn working_views(&self, tab: Tab, frame: &Frame, cx: &Cx<P>) -> Stateful<Div> {
+        let mut menu = column()
+            .id("ws-views-list")
+            .role(Aria::Group)
+            .aria_label("Working Set views")
+            .flex_none()
+            .gap(px(2.))
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(WASH));
+        for (i, t) in Tab::ALL.into_iter().enumerate() {
+            let Some(stored) = t.stored() else { continue };
+            let kept = self.working.desk.keeps_view(stored);
+            let title = t.title();
+            let available = self.working_view_available(t);
+            let purpose = if available {
+                t.purpose()
+            } else {
+                "Needs a local terminal"
+            };
+            menu = menu.child(
+                row()
+                    .gap(px(4.))
+                    .child(
+                        hit(
+                            ("ws-view", i),
+                            format!("Open {title}"),
+                            available,
+                            cx.listener(move |p, _, w, cx| p.working_view(t, w, cx)),
+                        )
+                        .h(px(28.))
+                        .flex_1()
+                        .min_w_0()
+                        .justify_start()
+                        .aria_selected(t == tab)
+                        .when(available, |s| s.hover(|s| s.bg(rgb(RULE))))
+                        .child(div().flex_none().child(title))
+                        .child(small().min_w_0().truncate().child(purpose)),
+                    )
+                    .child(
+                        button(
+                            ("ws-keep", i),
+                            if kept { "✓ Kept" } else { "Keep" },
+                            true,
+                            cx.listener(move |p, _, _, cx| {
+                                p.working.desk.keep_view(stored, !kept);
+                                p.working_save();
+                                cx.notify();
+                            }),
+                        )
+                        .h(px(28.))
+                        .debug_selector(move || format!("ws-keep-{stored}"))
+                        .aria_label(format!(
+                            "{} {title} beside Lists and Tray",
+                            if kept { "Stop keeping" } else { "Keep" }
+                        ))
+                        .aria_selected(kept),
+                    ),
+            );
+        }
+        if !self.surfaces.safe {
+            menu = menu.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(2.))
+                    .px(px(9.))
+                    .child(small().child("This panel"))
+                    .children(self.working_float_tools(
+                        PANEL,
+                        "Working Set",
+                        frame.class,
+                        frame.body,
+                        cx,
+                    )),
+            );
+        }
+        menu
+    }
+
+    /// The counter, the last message and what is not saved, or nothing at all.
+    fn working_status(&self, cx: &Cx<P>) -> Option<Div> {
+        let save = self.working_save_status();
+        if self.working.step.is_none() && self.working.message.is_none() && save.is_none() {
+            return None;
+        }
         let mut status = row().flex_none().flex_wrap().gap(px(6.));
         if let Some(step) = &self.working.step {
             status = status.child(chip(step.clone()).text_color(rgb(GOLD)));
@@ -314,9 +575,15 @@ impl<P: Port> WorkingPage<P> {
         if let Some(message) = &self.working.message {
             status = status.child(note(message.clone()).min_w_0().flex_1());
         }
-        if let Some(save) = self.working_save_status() {
+        if let Some(save) = save {
             status = status.child(self.working_unsaved(&save, cx));
         }
+        Some(status)
+    }
+
+    /// The panel without a place. Whoever draws it gives it one.
+    fn working_panel(&self, home: Home, frame: &Frame, model: &Model, cx: &Cx<P>) -> Stateful<Div> {
+        let tab = self.working.panel.unwrap_or(Tab::Lists);
         let body = match tab {
             Tab::Lists => self.working_lists_tab(model, cx),
             Tab::Tray => self.working_tray_tab(cx),
@@ -332,18 +599,9 @@ impl<P: Port> WorkingPage<P> {
             .role(Aria::Group)
             .aria_label(format!("Working Set · {}", tab.title()))
             .track_focus(&self.working.focus)
-            .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .h(px(rect.h))
             .p(px(10.))
             .gap(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(EDGE))
             .bg(rgb(SHEET))
-            .shadow_lg()
             .overflow_hidden()
             // A press anywhere on the panel brings it above the parts floating over it, as a
             // press on a floated part does for that part.
@@ -357,16 +615,28 @@ impl<P: Port> WorkingPage<P> {
                     }
                 }),
             )
-            .child(tabs)
-            .child(status)
+            .child(self.working_head(tab, home, cx))
+            .when(self.working.views, |s| {
+                s.child(self.working_views(tab, frame, cx))
+            })
+            .children(self.working_status(cx))
             .child(
-                div()
-                    .id("ws-body")
+                scrolling(div().id("ws-body"), &self.working.scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .child(body),
             )
+    }
+
+    /// The layout at the size being drawn, for what draws without the frame at hand.
+    fn working_solved(&self, model: &Model) -> Frame {
+        let (width, height) = self.surfaces.viewport;
+        self.surface_frame(
+            model,
+            px(width),
+            px(height),
+            crate::surface::layout::TITLE + 1.,
+        )
     }
 
     /// Why the Working Set's changes are not on the disk, with Retry when asking again can help.
@@ -403,10 +673,12 @@ impl<P: Port> WorkingPage<P> {
 
     /// A summonable leaf floating above the page: a frame with its title, Move, Size and Dock,
     /// around the very part the layout would draw. `None` while this layout has no such leaf.
+    /// It moves and grows only inside `floor`.
     fn working_leaf_float(
         &self,
         id: &str,
         rect: Rect,
+        floor: Rect,
         frame: &Frame,
         model: &Model,
         cx: &Cx<P>,
@@ -462,7 +734,7 @@ impl<P: Port> WorkingPage<P> {
                     .text_color(rgb(INK))
                     .child(title.clone()),
             )
-            .children(self.working_float_tools(id, &title, frame, cx))
+            .children(self.working_float_tools(id, &title, frame.class, floor, cx))
             .child(
                 button(
                     name(&["dock", id]),
@@ -483,7 +755,22 @@ impl<P: Port> WorkingPage<P> {
     }
 
     /// What a floated leaf's place in the layout shows: where it went and how to bring it back.
+    /// While the panel stands in for the page, one leaf answers for the whole layout and this is
+    /// the panel itself, so it starts right below the title row and any banner.
     pub(crate) fn working_placeholder(&self, node: &Node, cx: &Cx<P>) -> Div {
+        {
+            let live = self.port.borrow();
+            let model = live.model();
+            let frame = self.working_solved(model);
+            if self.working_whole(&frame) {
+                return column().min_h_0().gap_0().overflow_hidden().child(
+                    self.working_panel(Home::Whole, &frame, model, cx)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                );
+            }
+        }
         let dock = leaf_key(node).unwrap_or_default();
         let title = node.label();
         let selector = format!("floated-{dock}");
@@ -604,33 +891,6 @@ impl<P: Port> WorkingPage<P> {
                     )
                     .tooltip(tip("Previous item  ⇧F2")),
                 )
-                .child(
-                    button(
-                        "ws-unread",
-                        "Unread",
-                        true,
-                        cx.listener(|p, _, w, cx| p.working_verb(Verb::Unread, None, w, cx)),
-                    )
-                    .tooltip(tip("Most urgent unread item  ⇧⌘U")),
-                )
-                .child(
-                    button(
-                        "ws-back",
-                        "Back",
-                        true,
-                        cx.listener(|p, _, w, cx| p.working_verb(Verb::Back, None, w, cx)),
-                    )
-                    .tooltip(tip("Jump back  ⌃−")),
-                )
-                .child(
-                    button(
-                        "ws-forward",
-                        "Forward",
-                        true,
-                        cx.listener(|p, _, w, cx| p.working_verb(Verb::Forward, None, w, cx)),
-                    )
-                    .tooltip(tip("Jump forward  ⌃⇧−")),
-                )
                 .child(button(
                     "ws-scope",
                     scope_label,
@@ -641,8 +901,56 @@ impl<P: Port> WorkingPage<P> {
                         p.working_save();
                         cx.notify();
                     }),
-                )),
+                ))
+                .child(
+                    button(
+                        "ws-options",
+                        "Options",
+                        true,
+                        cx.listener(|p, _, _, cx| {
+                            p.working.options = !p.working.options;
+                            cx.notify();
+                        }),
+                    )
+                    .aria_expanded(self.working.options)
+                    .when(self.working.options, |s| s.bg(rgb(SELECTED)))
+                    .tooltip(tip("More ways to move, and when this list counts as read")),
+                ),
         );
+        if self.working.options {
+            out = out.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        button(
+                            "ws-unread",
+                            "Unread",
+                            true,
+                            cx.listener(|p, _, w, cx| p.working_verb(Verb::Unread, None, w, cx)),
+                        )
+                        .tooltip(tip("Most urgent unread item  ⇧⌘U")),
+                    )
+                    .child(
+                        button(
+                            "ws-back",
+                            "Back",
+                            true,
+                            cx.listener(|p, _, w, cx| p.working_verb(Verb::Back, None, w, cx)),
+                        )
+                        .tooltip(tip("Jump back  ⌃−")),
+                    )
+                    .child(
+                        button(
+                            "ws-forward",
+                            "Forward",
+                            true,
+                            cx.listener(|p, _, w, cx| p.working_verb(Verb::Forward, None, w, cx)),
+                        )
+                        .tooltip(tip("Jump forward  ⌃⇧−")),
+                    ),
+            );
+        }
         // Every task's badge, most urgent first, for the cross-task jump.
         let mut badges: Vec<(String, items::Badge)> = model
             .tasks()
@@ -718,14 +1026,18 @@ impl<P: Port> WorkingPage<P> {
                 .when(selected, |s| s.bg(rgb(SELECTED))),
             );
         }
-        out = out.child(lists).child(note(
-            "⌥⌘[ and ⌥⌘] walk this task's recent lists. j and k move, Return goes, g gathers.",
-        ));
+        out = out.child(lists);
         let Some(list_id) = shown else { return out };
         let Some(list) = desk.lists.get(&list_id) else {
             return out;
         };
-        out = out.child(self.working_list_settings(&list_id, cx));
+        if self.working.options {
+            out = out
+                .child(self.working_list_settings(&list_id, cx))
+                .child(note(
+                    "⌥⌘[ and ⌥⌘] walk this task's recent lists. j and k move, Return goes, g gathers.",
+                ));
+        }
         let rows = list.rows();
         if rows.is_empty() {
             out = out.child(note("This list is clear."));
@@ -918,7 +1230,15 @@ impl<P: Port> WorkingPage<P> {
             }
             out = out.child(entry);
         }
-        if let Some(Editing::Note(_)) = &self.working.editing
+        // A note being written waits for its own task, so another task never shows its words.
+        if let Some(Editing::Note(key)) = &self.working.editing
+            && self
+                .working
+                .desk
+                .board
+                .notes(&task)
+                .iter()
+                .any(|n| n.key == *key)
             && let Some(field) = self.working.input(Input::Text)
         {
             out = out.child(
@@ -928,6 +1248,10 @@ impl<P: Port> WorkingPage<P> {
                     .child(div().border_1().border_color(rgb(EDGE)).rounded(px(5.)).child(field.clone()))
                     .child(note("⌘↩ saves the note. Gather notes with ⌥⌘↩. A note counts as sent only after a real send.")),
             );
+        }
+        // Follow has nothing to show for an empty list, unless a held preview is still up.
+        if rows.is_empty() && !self.working.follow.frozen() {
+            return out;
         }
         out.child(self.working_follow_pane(cx))
     }
@@ -1070,6 +1394,10 @@ impl<P: Port> WorkingPage<P> {
         let key = self.key.clone();
         let tray = self.working.desk.tray(&key);
         let mut out = column().gap(px(10.));
+        // What the next send adds comes first, so it is never below the files that could join it.
+        if let Some(tray) = tray.filter(|t| !t.is_empty()) {
+            out = out.child(self.working_sending(tray, cx));
+        }
         // Add files: the picker over the approved listing. Rows listed at another repository or
         // revision are never drawn, even while the Tray stays open across a task switch.
         let mut add = column().gap(px(4.)).child(section("Add files"));
@@ -1085,56 +1413,62 @@ impl<P: Port> WorkingPage<P> {
         if let Some(picker) = self.working_shown_picker() {
             let rows = picker.rows();
             let window = super::view::picker_window(picker.cursor(), rows.len(), PICKER_ROWS);
-            for (i, path) in rows
-                .iter()
-                .enumerate()
-                .skip(window.start)
-                .take(window.len())
-            {
-                let at = i == picker.cursor();
-                let on = picker.is_selected(path);
-                let toggled = path.clone();
-                add = add.child(
-                    hit(
-                        ("ws-pick", i),
-                        path.clone(),
-                        true,
-                        cx.listener(move |p, _, _, cx| {
-                            if let Some(picker) = &mut p.working.picker {
-                                picker.toggle_path(&toggled);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .justify_start()
-                    .h(px(26.))
-                    .aria_selected(on)
-                    .when(at, |s| s.bg(rgb(SELECTED)))
-                    .child(small().flex_none().child(if on { "✓" } else { " " }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family("Geist Mono")
-                            .text_size(px(12.))
-                            .child(path.clone()),
-                    ),
-                );
+            if !rows.is_empty() {
+                add = add.child(self.working_picker_list(picker, &window, cx));
             }
             if rows.len() > window.len() {
-                add = add.child(note(format!(
-                    "Rows {}–{} of {} · ↑↓ moves",
-                    window.start + 1,
-                    window.end,
-                    rows.len()
-                )));
+                let (first, last) = (window.start == 0, window.end == rows.len());
+                add = add.child(
+                    row()
+                        .gap(px(4.))
+                        .child(
+                            note(format!(
+                                "Rows {}–{} of {}",
+                                window.start + 1,
+                                window.end,
+                                rows.len()
+                            ))
+                            .min_w_0()
+                            .flex_1(),
+                        )
+                        .child(
+                            button(
+                                "ws-pick-earlier",
+                                "Earlier",
+                                !first,
+                                cx.listener(|p, _, _, cx| {
+                                    p.working_picker_page(false, PICKER_ROWS, cx)
+                                }),
+                            )
+                            .h(px(24.))
+                            .aria_label("Earlier files"),
+                        )
+                        .child(
+                            button(
+                                "ws-pick-later",
+                                "Later",
+                                !last,
+                                cx.listener(|p, _, _, cx| {
+                                    p.working_picker_page(true, PICKER_ROWS, cx)
+                                }),
+                            )
+                            .h(px(24.))
+                            .aria_label("Later files"),
+                        ),
+                );
             }
-            const CUE: &str = "Tab selects · ⇧↑↓ ranges · ⌘I inverts visible · ⌘↩ adds";
-            add = add.child(note(
-                picker
-                    .summary()
-                    .map_or_else(|| CUE.to_owned(), |s| format!("{s} · {CUE}")),
-            ));
+            if !rows.is_empty() || !picker.selection().is_empty() {
+                const CUE: &str =
+                    "Space on the list selects · ⇧↑ ⇧↓ a range · ⌘I inverts · ⌘↩ adds to the Tray";
+                let hint = picker.summary().unwrap_or_else(|| CUE.to_owned());
+                add = add.child(
+                    row()
+                        .id("ws-pick-summary")
+                        .role(Aria::Status)
+                        .aria_label(hint.clone())
+                        .child(note(hint).min_w_0().flex_1()),
+                );
+            }
             let count = picker.selection().len();
             if count > 0 {
                 let label = if count == 1 {
@@ -1410,6 +1744,178 @@ impl<P: Port> WorkingPage<P> {
         out.child(self.working_presets(!tray.files().is_empty(), cx))
     }
 
+    /// The matching files as one list with one tab stop, as the file list has. The keys act on
+    /// its cursor row, and a press selects a row and brings the cursor and the keyboard there.
+    fn working_picker_list(
+        &self,
+        picker: &super::picker::Picker,
+        window: &std::ops::Range<usize>,
+        cx: &Cx<P>,
+    ) -> Stateful<Div> {
+        let rows = picker.rows();
+        let current = picker.current().map_or_else(String::new, |path| {
+            format!(
+                "{path}{}, {} of {}. ",
+                if picker.is_selected(path) {
+                    ", selected"
+                } else {
+                    ""
+                },
+                picker.cursor() + 1,
+                rows.len()
+            )
+        });
+        let mut list = column()
+            .id("ws-picks")
+            .debug_selector(|| "working-picks".into())
+            .track_focus(&self.working.picker_focus)
+            .role(Aria::List)
+            .aria_label("Matching files for the Tray")
+            .aria_description(format!(
+                "{current}Space selects or clears a file. Return adds the selection."
+            ))
+            .gap_0()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(RULE))
+            .focus_visible(|s| s.border_color(rgb(INK)));
+        for (i, path) in rows
+            .iter()
+            .enumerate()
+            .skip(window.start)
+            .take(window.len())
+        {
+            let at = i == picker.cursor();
+            let on = picker.is_selected(path);
+            let pressed = path.clone();
+            list = list.child(
+                row()
+                    .id(("ws-pick", i))
+                    .role(Aria::ListItem)
+                    .aria_label(if on {
+                        format!("{path} · selected")
+                    } else {
+                        path.clone()
+                    })
+                    .aria_selected(at)
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(rows.len())
+                    .h(px(26.))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(at, |s| s.bg(rgb(SELECTED)))
+                    .when(!at, |s| s.hover(|s| s.bg(rgb(WASH))))
+                    .on_click(cx.listener(move |p, _, w, cx| p.working_pick(i, &pressed, w, cx)))
+                    .child(
+                        icon(if on { Glyph::Check } else { Glyph::File })
+                            .size(px(14.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("Geist Mono")
+                            .text_size(px(12.))
+                            .child(path.clone()),
+                    ),
+            );
+        }
+        list
+    }
+
+    /// What the next send adds, in one line, and on request its text, composed just as Send
+    /// composes it. Each line is shown plain, so hidden characters are visible here.
+    fn working_sending(&self, tray: &tray::Tray, cx: &Cx<P>) -> Div {
+        let estimate = tray.estimate();
+        let count = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let parts: Vec<String> = [
+            count(estimate.files, "file", "files"),
+            count(estimate.blocks, "text block", "text blocks"),
+            count(estimate.excluded, "file excluded", "files excluded"),
+            Some(estimate.label()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let open = self.working.sending;
+        let mut out = column().gap(px(4.)).child(
+            row()
+                .gap(px(6.))
+                .child(section("Next send adds"))
+                .child(div().flex_1())
+                .child(
+                    button(
+                        "ws-sending",
+                        if open { "Hide text" } else { "Show text" },
+                        true,
+                        cx.listener(|p, _, _, cx| {
+                            p.working.sending = !p.working.sending;
+                            cx.notify();
+                        }),
+                    )
+                    .h(px(24.))
+                    .aria_expanded(open)
+                    .tooltip(tip("Read what goes after your words. Nothing is sent.")),
+                ),
+        );
+        out = out.child(note(parts.join(" · ")));
+        if !open {
+            return out;
+        }
+        let desk = &self.working.desk;
+        let sending = if self.port.borrow().model().supports_tray() {
+            out = out.child(note(
+                "Goes beside your words, which keep their own 16 KiB. The models of this task read it from then on.",
+            ));
+            desk.manifest(&self.key)
+        } else {
+            desk.compose(&self.key, "").map(|(_, manifest)| manifest)
+        };
+        let text = match sending {
+            Ok(Some(manifest)) => manifest.text,
+            Ok(None) => return out.child(note("Nothing. Your words go exactly as typed.")),
+            Err(why) => return out.child(note(why).text_color(rgb(RED))),
+        };
+        let mut pane = column()
+            .id("ws-sending-text")
+            .role(Aria::Group)
+            .aria_label("Text the next send adds")
+            .gap_0()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .rounded(px(5.))
+            .bg(rgb(WASH));
+        for (i, line) in text.lines().take(SENDING_LINES).enumerate() {
+            let line = items::plain(line, 400);
+            pane = pane.child(
+                div()
+                    .id(("ws-sending-line", i))
+                    .flex_none()
+                    .min_h(px(17.))
+                    .font_family("Geist Mono")
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .when(!line.is_empty(), |s| s.child(words(line))),
+            );
+        }
+        out = out.child(pane);
+        let more = text.lines().count().saturating_sub(SENDING_LINES);
+        if more > 0 {
+            out = out.child(note(format!(
+                "{} more lines go too.",
+                tray::thousands(more)
+            )));
+        }
+        out
+    }
+
     fn working_rules_section(&self, cx: &Cx<P>) -> Div {
         let resolution = &self.working.resolution;
         let mut out = column().gap(px(3.)).child(section(
@@ -1520,9 +2026,9 @@ impl<P: Port> WorkingPage<P> {
                 if editing {
                     p.working.editing = None;
                 } else {
-                    p.working.editing = Some(Editing::Rule);
+                    // A note or a recipe value being written keeps its own words.
                     let selected = p.here.draft.text.clone();
-                    p.working_load(Input::Text, selected.trim(), w, cx);
+                    p.working_edit(Some(Editing::Rule), Some(selected.trim()), w, cx);
                     p.working_focus_input(Input::Name, w, cx);
                 }
                 cx.notify();
@@ -1749,10 +2255,14 @@ impl<P: Port> WorkingPage<P> {
         }
         if let Some(form) = &self.working.recipe.form {
             out = out.child(self.working_form(form, cx));
+        } else {
+            out = out.child(self.working_recipe_context(cx));
         }
         let mut list = column().gap(px(2.)).child(section("Recipes"));
         for (i, entry) in self.working.catalog.list(location).iter().enumerate() {
             let line = format!("/{}", entry.name);
+            let used = line.clone();
+            let selector = format!("ws-use-{}", entry.name);
             let title = if entry.title.is_empty() {
                 entry.name.clone()
             } else {
@@ -1771,25 +2281,92 @@ impl<P: Port> WorkingPage<P> {
                         .join(", ")
                 )
             };
+            let mut open = hit(
+                ("ws-recipe", i),
+                title.clone(),
+                true,
+                cx.listener(move |p, _, _, cx| p.working_recipe(&line, cx)),
+            )
+            .justify_start()
+            .min_w_0()
+            .flex_1()
+            .hover(|s| s.bg(rgb(WASH)))
+            .child(chip(entry.badge.to_owned()))
+            .child(div().min_w_0().flex_1().truncate().child(title))
+            .child(small().flex_none().child(shadowed));
+            if !entry.description.is_empty() {
+                open = open.tooltip(tip(entry.description.clone()));
+            }
             list = list.child(
-                hit(
-                    ("ws-recipe", i),
-                    title.clone(),
-                    true,
-                    cx.listener(move |p, _, _, cx| p.working_recipe(&line, cx)),
-                )
-                .justify_start()
-                .hover(|s| s.bg(rgb(WASH)))
-                .child(chip(entry.badge.to_owned()))
-                .child(div().min_w_0().flex_1().truncate().child(title))
-                .child(small().flex_none().child(shadowed)),
+                row().gap(px(4.)).child(open).child(
+                    button(
+                        ("ws-recipe-use", i),
+                        "Insert",
+                        true,
+                        cx.listener(move |p, _, w, cx| p.working_use_recipe(&used, w, cx)),
+                    )
+                    .h(px(28.))
+                    .flex_none()
+                    .debug_selector(move || selector)
+                    .aria_label(format!("Insert {}", entry.name))
+                    .tooltip(tip(
+                        "Fill the draft now, or ask for what is missing. Nothing is sent.",
+                    )),
+                ),
             );
         }
         for problem in &self.working.catalog.problems {
             list = list
                 .child(note(format!("{} {}", problem.path, problem.message)).text_color(rgb(RED)));
         }
-        out.child(list).child(note("Type /name and arguments in the request, then press Tab. A recipe only fills the draft."))
+        out.child(list).child(note("Insert adds to your draft and keeps what you typed. Or type /name and arguments in the request, then press Tab."))
+    }
+
+    /// What recipes read from the page now, before one is chosen. Each line is the value itself,
+    /// or where to find one.
+    fn working_recipe_context(&self, cx: &Cx<P>) -> Stateful<Div> {
+        let context = self.working_context(cx);
+        let mut out = column()
+            .id("ws-recipe-context")
+            .role(Aria::Group)
+            .aria_label("What recipes use now")
+            .gap(px(2.))
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(WASH));
+        for (i, (label, value, missing)) in [
+            (
+                "Selection",
+                context.selection,
+                "Select words in the request, or lines under review",
+            ),
+            (
+                "File",
+                context.active_file,
+                "Open a file, or a change to review",
+            ),
+            ("Item", context.active_item, "Choose an item in Lists"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let found = value.is_some();
+            let text = value.map_or_else(|| missing.to_owned(), |v| items::plain(&v, 160));
+            out = out.child(
+                row()
+                    .id(("ws-recipe-reads", i))
+                    .gap(px(6.))
+                    .child(small().flex_none().w(px(62.)).child(label))
+                    .child(
+                        note(text)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .when(found, |s| s.text_color(rgb(INK))),
+                    ),
+            );
+        }
+        out
     }
 
     fn working_form(&self, form: &super::recipes::Form, cx: &Cx<P>) -> Div {
@@ -1869,24 +2446,22 @@ impl<P: Port> WorkingPage<P> {
                         .aria_selected(on),
                     );
                 }
-                ParamKind::Binding { .. } => {
-                    line = line.child(div().min_w_0().flex_1().truncate().child(
-                        if shown.is_empty() {
-                            "Nothing here now".to_owned()
-                        } else {
-                            shown
-                        },
-                    ));
-                }
-                ParamKind::Text { .. } | ParamKind::File { .. } => {
+                // A binding starts with what the page has. The person can write it instead, so a
+                // recipe never waits for something to be selected first.
+                ParamKind::Binding { .. } | ParamKind::Text { .. } | ParamKind::File { .. } => {
                     let name_ = param.name.clone();
                     let current = shown.clone();
+                    let empty = if matches!(param.kind, ParamKind::Binding { .. }) {
+                        "Nothing on the page now"
+                    } else {
+                        "Empty"
+                    };
                     line =
                         line.child(div().min_w_0().flex_1().truncate().child(
                             if shown.is_empty() {
-                                "Empty".to_owned()
+                                empty.to_owned()
                             } else {
-                                shown
+                                items::plain(&shown, 240)
                             },
                         ))
                         .child(
@@ -1895,22 +2470,35 @@ impl<P: Port> WorkingPage<P> {
                                 "Edit",
                                 true,
                                 cx.listener(move |p, _, w, cx| {
-                                    p.working.editing = Some(Editing::Param(name_.clone()));
-                                    p.working_load(Input::Text, &current, w, cx);
+                                    // A note or a rule being written keeps its own words.
+                                    p.working_edit(
+                                        Some(Editing::Param(name_.clone())),
+                                        Some(current.as_str()),
+                                        w,
+                                        cx,
+                                    );
                                     p.working_focus_input(Input::Text, w, cx);
                                     cx.notify();
                                 }),
                             )
+                            .aria_label(format!("Edit {label}"))
                             .h(px(24.)),
                         );
                 }
             }
             out = out.child(line);
         }
-        if matches!(self.working.editing, Some(Editing::Param(_)))
+        if let Some(Editing::Param(name_)) = &self.working.editing
             && let Some(field) = self.working.input(Input::Text)
         {
+            let label = form
+                .plan
+                .params
+                .iter()
+                .find(|p| p.name == *name_ && !p.label.is_empty())
+                .map_or(name_.as_str(), |p| p.label.as_str());
             out = out
+                .child(section(label))
                 .child(
                     div()
                         .border_1()
@@ -1988,7 +2576,7 @@ impl<P: Port> WorkingPage<P> {
                     true,
                     cx.listener(|p, _, _, cx| {
                         p.working.recipe = super::view::RecipeView::default();
-                        p.working.editing = None;
+                        p.working_forget_params();
                         cx.notify();
                     }),
                 ))
@@ -2641,16 +3229,7 @@ impl<P: Port> WorkingPage<P> {
     /// Floats: each summonable part of this layout with Float or Dock, and floats that wait
     /// for a layout with a place for them.
     fn working_floats_section(&self, cx: &Cx<P>) -> Div {
-        let viewport = gpui::size(px(self.surfaces.viewport.0), px(self.surfaces.viewport.1));
-        let frame = {
-            let live = self.port.borrow();
-            self.surface_frame(
-                live.model(),
-                viewport.width,
-                viewport.height,
-                crate::surface::layout::TITLE + 1.,
-            )
-        };
+        let frame = self.working_solved(self.port.borrow().model());
         let floatable = self.working_floatable(&frame);
         let mut out = column().gap(px(2.)).child(section("Floating parts"));
         if self.surfaces.safe {

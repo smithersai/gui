@@ -10,9 +10,9 @@
 //! state is paths, roles and budgets, in [`Preset`] and [`SentBoundary`]. File text, signatures,
 //! blocks and Fit plans are ephemeral and are never persisted.
 //!
-//! Nothing here sends. The existing composer Send appends the manifest to the person's plain
-//! message with [`Manifest::compose`], and Send stays disabled while [`Tray::check`] reports a
-//! [`Blocked`] reason.
+//! Nothing here sends. The existing composer Send puts [`Manifest::entries`] beside the person's
+//! plain message. For a host that cannot take them it appends the manifest to the message with
+//! [`Manifest::compose`]. Send stays disabled while [`Tray::check`] reports a [`Blocked`] reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,6 +20,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use studio_model::{TrayContents, TrayEntry, TrayRole};
 
 /// Files in one Tray, including excluded ones.
 pub const MAX_FILES: usize = 256;
@@ -524,6 +525,25 @@ impl Frame<'_> {
     }
 }
 
+/// An attachment as a person reads it back, each entry between fences that its text cannot
+/// close. The host frames the same entries in the same order for a model.
+pub fn framed(contents: &TrayContents) -> String {
+    let mut out = String::new();
+    for entry in contents.entries() {
+        Frame {
+            title: entry.title(),
+            name: entry.name(),
+            info: "",
+            body: entry.text(),
+            fence: fence_len(entry.text()),
+        }
+        .render(&mut out);
+    }
+    out.truncate(out.trim_end_matches('\n').len());
+    out.push('\n');
+    out
+}
+
 /// Approved text for one file. Ephemeral.
 #[derive(Clone, Debug)]
 struct Loaded {
@@ -675,6 +695,16 @@ impl Block {
             info: "",
             body: &self.text,
             fence: self.fence,
+        }
+    }
+
+    fn entry(&self) -> TrayEntry {
+        let (label, text) = (self.label.clone(), self.text.clone());
+        match self.kind {
+            BlockKind::Rule => TrayEntry::Rule { label, text },
+            BlockKind::Note => TrayEntry::Note { label, text },
+            BlockKind::Item => TrayEntry::Item { label, text },
+            BlockKind::Other => TrayEntry::Other { label, text },
         }
     }
 }
@@ -926,6 +956,8 @@ pub struct Manifest {
     /// Rules, then Editable, Reference and Signatures files in Tray order, then other blocks.
     pub text: String,
     pub attachments: Vec<Attachment>,
+    /// The same content for a host that takes it beside the message, in the same order.
+    pub entries: Vec<TrayEntry>,
     /// The sum of the attachments' approximate tokens, never below ⌈text bytes/4⌉.
     pub tokens: usize,
     /// sha256 of `text`, in hex.
@@ -965,14 +997,23 @@ impl Manifest {
 struct Writer {
     text: String,
     attachments: Vec<Attachment>,
+    entries: Vec<TrayEntry>,
     tokens: usize,
 }
 
 impl Writer {
-    fn push(&mut self, frame: &Frame<'_>, label: &str, role: Role, kind: AttachmentKind) {
+    fn push(
+        &mut self,
+        frame: &Frame<'_>,
+        label: &str,
+        role: Role,
+        kind: AttachmentKind,
+        entry: TrayEntry,
+    ) {
         let tokens = frame.tokens();
         frame.render(&mut self.text);
         self.tokens += tokens;
+        self.entries.push(entry);
         self.attachments.push(Attachment {
             label: label.to_owned(),
             role,
@@ -986,7 +1027,13 @@ impl Writer {
             kind: block.kind,
             id: block.id.clone(),
         };
-        self.push(&block.frame(), &block.label, Role::Reference, kind);
+        self.push(
+            &block.frame(),
+            &block.label,
+            Role::Reference,
+            kind,
+            block.entry(),
+        );
     }
 }
 
@@ -1797,7 +1844,11 @@ impl Tray {
         {
             out.block(block);
         }
-        for role in [Role::Editable, Role::Reference, Role::Signatures] {
+        for (role, sent) in [
+            (Role::Editable, TrayRole::Editable),
+            (Role::Reference, TrayRole::Reference),
+            (Role::Signatures, TrayRole::Signatures),
+        ] {
             for (file, label) in self
                 .files
                 .iter()
@@ -1811,7 +1862,12 @@ impl Tray {
                     path: file.path.clone(),
                     digest: loaded.digest.clone(),
                 };
-                out.push(&frame, label, role, kind);
+                let entry = TrayEntry::File {
+                    role: sent,
+                    path: file.path.clone(),
+                    text: frame.body.to_owned(),
+                };
+                out.push(&frame, label, role, kind, entry);
             }
         }
         for block in self
@@ -1825,6 +1881,7 @@ impl Tray {
         Ok(Manifest {
             text: out.text,
             attachments: out.attachments,
+            entries: out.entries,
             tokens: out.tokens,
             digest,
         })
@@ -2645,6 +2702,71 @@ mod tests {
         let attachment = serde_json::to_value(&manifest.attachments[0]).unwrap();
         assert_eq!(attachment["kind"]["type"], "file");
         assert_eq!(attachment["role"], "editable");
+    }
+
+    #[test]
+    fn the_entries_beside_the_words_are_the_manifest_in_the_same_order() {
+        let mut tray = tray_with(&[
+            (
+                "docs/a.md",
+                Role::Reference,
+                "See [Source a.rs:1 · repo@abc]\n````\n".into(),
+            ),
+            (EDIT, Role::Editable, "pub fn edit() {}\n".into()),
+            (
+                BIG,
+                Role::Signatures,
+                "pub fn big() {\n    hidden();\n}\n".into(),
+            ),
+            ("README.md", Role::Excluded, "# left out\n".into()),
+        ]);
+        for (kind, id, label, text) in [
+            (BlockKind::Other, "log", "Log", "no newline"),
+            (BlockKind::Rule, "brief", "Brief", "Be brief."),
+            (BlockKind::Note, "notes", "Review notes", "Rename this"),
+        ] {
+            tray.gather(kind, id, label, text).unwrap();
+        }
+        let manifest = tray.manifest().unwrap();
+        let named: Vec<_> = manifest
+            .entries
+            .iter()
+            .map(|entry| (entry.title(), entry.name()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Rule", "Brief"),
+                ("Editable", EDIT),
+                ("Reference", "docs/a.md"),
+                ("Signatures", BIG),
+                ("Context", "Log"),
+                ("Note", "Review notes"),
+            ]
+        );
+        assert_eq!(manifest.entries.len(), manifest.attachments.len());
+        assert_eq!(
+            manifest.entries[2].text(),
+            "See [Source a.rs:1 · repo@abc]\n````\n",
+            "a quotation stays as it is"
+        );
+        assert!(
+            !manifest.entries[3].text().contains("hidden"),
+            "signatures alone travel"
+        );
+
+        // What a person previews and what the reader shows later have the same entries.
+        let shown = framed(&TrayContents::new(manifest.entries.clone()));
+        for text in [&manifest.text, &shown] {
+            let mut rest = text.as_str();
+            for entry in &manifest.entries {
+                let head = format!("{}: {}\n", entry.title(), entry.name());
+                let at = rest.find(&head).expect("the entry is named in order");
+                rest = &rest[at + head.len()..];
+                assert!(rest.contains(entry.text()), "{head}");
+            }
+            assert!(!text.contains("left out"));
+        }
     }
 
     #[test]

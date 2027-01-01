@@ -8,16 +8,19 @@
  *
  * What lives in `home`, which only this user can open
  * - `settings.json`   written by the person and only read here
+ * - `reader.json`     the oldest host that may open this folder, checked before anything else. See state-reader.ts
  * - `lease.db`        locked while a host runs, so a second host refuses to start
  * - `run/`            sockets, the pairing tokens and `session.json` for the native app and the CLI
  * - `workspaces/<id>` journal, evidence and checkouts of one exact permission
  * - `logs/`           see monitor.ts
  * - `apps/`           optional views that the person installed, only read here. See apps.ts
+ * - `app/`            written by the Mac app. Its test results of proposals are only read here. See proposal-hold.ts
  *
  * Permission and state
  * - A workspace belongs to one set of repositories, scopes, models, checks and author. Changing any of
  *   them opens another workspace. The earlier folder stays as it is and opens again with the earlier
- *   settings. A person's own commit is no such change.
+ *   settings. A person's own commit is no such change. Work that already started goes on from the commit it
+ *   started from, and only new work needs the current one. See protocol/BASE.md.
  * - The journal keeps the last requests of each task for the person alone. See history.ts.
  * - It also keeps how the person wants to see a task, beside the task and never in it. See layout.ts.
  * - It proves which ticket a queued message got and how the last one left. Only ChatGPT voice is told. See
@@ -29,6 +32,8 @@
  * - `kill -9` at any point loses no accepted command. The next host reports work that was cut off as
  *   unknown and then looks for evidence. An Apply is settled by its branch. An attempt or a review is
  *   settled once no process of its workspace is left. Nothing is ever sent twice.
+ * - A process listing that fails or hangs proves nothing. The work then stays unknown and the host looks again, so
+ *   no time limit applies to how long an outcome can be unknown. The log says why each look settled nothing.
  * - A follow-up that waits for the current work survives a restart. It goes out by itself only when that work
  *   completes cleanly. Work that was cut off holds it until a person removes it. See protocol/FOLLOWUP.md.
  * - A check that runs on Cloudflare can outlive every process here. When its end is not confirmed it stays
@@ -58,11 +63,14 @@ import { GitError, GitWorkspaces } from "./git.ts"
 import { findGit } from "./git-program.ts"
 import { openHistory } from "./history.ts"
 import { LAYOUT_CAPABILITY } from "./layout.ts"
+import { TRAY_CAPABILITY } from "./tray.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
+import { type Hold, holdOf } from "./proposal-hold.ts"
 import { openQueueReceipts } from "./queue-receipts.ts"
 import { StudioServer, type Transport } from "./server.ts"
 import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
 import { openSource } from "./source.ts"
+import { checkMarker, keepMarker, type MarkerProblem } from "./state-reader.ts"
 import { StateStore } from "./store.ts"
 import { openVoice, VOICE_ACTOR, VOICE_CONTROL, VOICE_SOCKET } from "./voice-session.ts"
 import type { Row } from "./wire.ts"
@@ -81,6 +89,15 @@ const SETTLE_MS = 120
 const INSPECT_MS = 2_000
 const INSPECT_LIMIT = 150
 
+/** How every process of this computer is listed. */
+export interface ProcessList {
+  /** Takes the arguments of `ps`. */
+  readonly program: string
+  readonly limitMs: number
+}
+/** A listing takes seconds on a very busy computer, so only one that hangs reaches this limit. */
+const PROCESS_LIST: ProcessList = { program: "/bin/ps", limitMs: 60_000 }
+
 export interface StudioOptions {
   /** Canonical absolute path. Created with mode 0700 when its parent exists. */
   readonly home: string
@@ -88,6 +105,8 @@ export interface StudioOptions {
   readonly assets: ReadonlyMap<string, string | Uint8Array>
   /** Replaces the clients from settings. Tests use this and the product never does. */
   readonly connect?: (model: ModelSettings, stateDir: string) => TextWorker
+  /** Replaces the system's own listing. Tests use this and the product never does. */
+  readonly processes?: ProcessList
   readonly now?: () => number
   readonly concurrency?: number
 }
@@ -108,8 +127,12 @@ export interface Studio {
   readonly close: () => Promise<boolean>
 }
 
-export type AppErrorCode = "already_running" | "disk_full" | "git_missing" | "port_in_use" | "system_too_old" | "unsafe_home"
+export type AppErrorCode =
+  | MarkerProblem | "already_running" | "disk_full" | "git_missing" | "port_in_use" | "system_too_old" | "unsafe_home"
+// The Mac app shows the first line of a refused start, and only if it has at most 400 bytes.
 const APP_ERRORS: Record<AppErrorCode, string> = {
+  state_too_new: "A newer version of Studio has used this folder, and this version cannot read its work safely. This start changed none of it. Open the newer version again, or restore the whole Studio folder from the backup made before the update.",
+  marker_unreadable: "Studio cannot tell which versions may open this folder, because reader.json in it is damaged. This start changed none of your work. Keep that file, and restore the whole Studio folder from a backup.",
   already_running: "Studio is already running for this folder.",
   unsafe_home: "The Studio folder must be a private directory that belongs to you.",
   port_in_use: "The browser port is in use by another program. Set another port in settings.json.",
@@ -217,6 +240,28 @@ const MODEL_REASONS: Readonly<Record<string, string>> = {
   effort_unsupported: "The model does not offer this effort.",
   timeout: "The client did not answer in time."
 }
+const COPY = "Make an ordinary clone with git clone --no-local and use that one here."
+/**
+ * What the person can do about a repository that Git names in this way. The words on the left are the details of
+ * git.ts. Studio never follows a link, enters a submodule or downloads what a clone lacks, so the way around each of
+ * these is for the person to take.
+ */
+const REPOSITORY_DETAILS: Readonly<Record<string, string>> = {
+  submodules: "This commit uses submodules, which Studio never enters. Clone the project that you want to change on its own and use that clone here.",
+  "tracked symbolic links": "This commit has symbolic links, which Studio never follows. Replace them with ordinary files in a commit of your own, or use another repository.",
+  "content filters": "This repository uses content filters such as Git LFS, so a review could not show what a branch really stores. Use a repository without them.",
+  "partial clone": "This is a partial clone, and Studio never downloads what it lacks. Make a full clone without --filter and use that one here.",
+  "sparse checkout": `This is a sparse checkout, and Studio needs every file of the commit. ${COPY}`,
+  "redirected worktree": `The files of this repository are in another folder. ${COPY}`,
+  "per-worktree config": `This repository has separate settings for each worktree. ${COPY}`,
+  "bare repository": `This repository is set up without files of its own. ${COPY}`,
+  "linked worktree": "This folder is a linked worktree or a submodule. Use the main folder of the repository here.",
+  "symbolic link in the repository directory": `Part of the .git folder is a symbolic link, which Studio never follows. ${COPY}`,
+  "repository without commits": "This repository has no commit yet. Make the first one, and Studio continues by itself.",
+  "no repository at this path": "There is no repository in this folder. Correct its path in the settings, or run git init there and make a commit.",
+  "names that are not UTF-8": "This commit has a file name that is not UTF-8. Rename that file in a commit of your own, or use another repository.",
+  project: "This folder is missing, is reached through a link or belongs to someone else. Correct its path in the settings."
+}
 const REPOSITORY_REASONS: Readonly<Record<string, string>> = {
   unsupported: "This repository uses a Git feature that Studio cannot handle safely yet.",
   unsafe_path: "This folder is not the main checkout of a repository.",
@@ -230,7 +275,10 @@ const CHECKING = "Checking this account."
 const codeOf = (error: unknown): string =>
   typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "unexpected"
 
-function grantOf({ author, checks, models, repositories, reviewer }: Settings): Grant {
+/** Names the workspace of one exact permission. */
+export const workspaceIdOf = (grant: Grant): string => `studio-${envelopeOf(grant).slice(0, 32)}`
+
+export function grantOf({ author, checks, models, repositories, reviewer }: Settings): Grant {
   const requirements: RequirementGrant[] = checks.map((id) => ({ kind: "check", id, spec: MERGE_MARKERS.spec }))
   for (const { checks: own, id: repo } of repositories) {
     for (const { command, id } of own) requirements.push({ kind: "command", id, repo, command, spec: commandSpec(command) })
@@ -246,22 +294,45 @@ function grantOf({ author, checks, models, repositories, reviewer }: Settings): 
   }
 }
 
+type ListProblem = "process_list_failed" | "process_list_timed_out" | "cancelled"
+
+/** Returns only a complete listing. Anything else rejects with a fixed code. */
+async function listProcesses({ limitMs, program }: ProcessList, signal: AbortSignal): Promise<string> {
+  const { promise, reject, resolve } = Promise.withResolvers<string>()
+  const fail = (code: ListProblem): void => reject(Object.assign(new Error(code), { code }))
+  // A client can hide the folder from its arguments but not from its environment, which each system lists its own way.
+  const every = process.platform === "linux" ? "axwwe" : "-axwwE"
+  const child = spawn(program, [every, "-o", "pid=,ppid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
+  const chunks: Buffer[] = []
+  const stop = (code: ListProblem): void => {
+    // A listing that waits for the system can outlive its signal, so nothing here waits for its end.
+    fail(code)
+    child.kill("SIGKILL")
+    child.stdout.destroy()
+  }
+  const cancel = (): void => stop("cancelled")
+  const timer = setTimeout(() => stop("process_list_timed_out"), limitMs)
+  signal.addEventListener("abort", cancel, { once: true })
+  child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk))
+  child.on("error", () => fail("process_list_failed"))
+  child.on("close", (code) => (code === 0 ? resolve(Buffer.concat(chunks).toString()) : fail("process_list_failed")))
+  try {
+    return await promise
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener("abort", cancel)
+  }
+}
+
 /**
  * True while a process of an earlier host still works in the folder. Children of this host do not count,
  * because their launches are still tracked here and every client waits for its own process to end.
+ * It rejects without a complete listing, and that is no evidence either way.
  */
-export async function isHeldByOrphan(folder: string): Promise<boolean> {
-  const { promise, reject, resolve } = Promise.withResolvers<string>()
-  // A client can hide the folder from its arguments but not from its environment, which each system lists its own way.
-  const every = process.platform === "linux" ? "axwwe" : "-axwwE"
-  const child = spawn("/bin/ps", [every, "-o", "pid=,ppid=,command="], { stdio: ["ignore", "pipe", "ignore"] })
-  const chunks: Buffer[] = []
-  child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk))
-  child.on("error", reject)
-  child.on("close", (code) => (code === 0 ? resolve(Buffer.concat(chunks).toString()) : reject(new Error("ps failed"))))
+export async function isHeldByOrphan(folder: string, list: ProcessList, signal: AbortSignal): Promise<boolean> {
   const parents = new Map<number, number>()
   const found: number[] = []
-  for (const line of (await promise).split("\n")) {
+  for (const line of (await listProcesses(list, signal)).split("\n")) {
     const [, pid, parent, command = ""] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line) ?? []
     if (pid === undefined) continue
     parents.set(Number(pid), Number(parent))
@@ -278,9 +349,16 @@ export async function openStudio(options: StudioOptions): Promise<Studio> {
   const { settings } = options
   if (!isAbsolute(options.home)) throw new AppError("unsafe_home")
   const home = realpathSync(privateFolder(options.home))
+  const admit = (problem: MarkerProblem | null): void => {
+    if (problem !== null) throw new AppError(problem)
+  }
+  // Before the lease, so a refused start does not even touch `lease.db`.
+  admit(checkMarker(home))
   const lease = takeLease(home)
   const undo: Array<() => unknown> = [() => lease.close()]
   try {
+    // Again, because a newer host may have run since the first look. From here on nobody else can mark the folder.
+    admit(keepMarker(home))
     return await assemble(home, settings, options, undo, lease)
   } catch (error) {
     for (const step of undo.reverse()) await step()
@@ -308,7 +386,7 @@ async function assemble(
   const run = privateFolder(join(home, "run"))
   const monitor = openMonitor(join(home, "logs"), now)
   const grant = grantOf(settings)
-  const workspaceId = `studio-${envelopeOf(grant).slice(0, 32)}`
+  const workspaceId = workspaceIdOf(grant)
   privateFolder(join(home, "workspaces"))
   const root = privateFolder(join(home, "workspaces", workspaceId))
   const directory = join(root, "state")
@@ -388,9 +466,12 @@ async function assemble(
         reason: null
       })
     } catch (error) {
-      const code = error instanceof GitError ? error.code : "unexpected"
+      const { code, detail } = error instanceof GitError ? error : { code: "unexpected", detail: null }
       monitor.fault(`repository/${place.settings.id}`, code)
-      Object.assign(place, { reason: REPOSITORY_REASONS[code] ?? "Git could not read this repository." })
+      // Only these two codes describe the repository itself. The detail of any other one names a step of Git.
+      const isFeature = detail !== null && (code === "unsupported" || code === "unsafe_path")
+      const known = isFeature ? REPOSITORY_DETAILS[detail] : undefined
+      Object.assign(place, { reason: known ?? REPOSITORY_REASONS[code] ?? "Git could not read this repository." })
     }
   }
 
@@ -413,8 +494,10 @@ async function assemble(
     kind: "gui", door: "frame", plugin: VOICE_ACTOR, subject: OWNER, session: VOICE_ACTOR, capabilities: []
   }
 
-  const { enact, fileCounts, limits, priorChange, resolve } = await openEnactment({
-    grant, git, stateDir, evidence, now, onRequest: monitor.request,
+  /** The same rule for every client, asked when a branch is proposed, when it is approved and right before Git. */
+  const hold: Hold = (proposal) => holdOf(home, proposal)
+  const { attachable, enact, fileCounts, limits, priorChange, resolve } = await openEnactment({
+    grant, git, stateDir, evidence, hold, now, onRequest: monitor.request,
     workers: seats.flatMap(({ worker }) => (worker === null ? [] : [worker])),
     baseOf: (repo) => places.find(({ settings: { id } }) => id === repo)?.head ?? null
   })
@@ -430,12 +513,20 @@ async function assemble(
   }
 
   const workspace = await openWorkspace({
-    store, directory, person, rows: rows(), resolve, now,
+    store, directory, person, rows: rows(), resolve, hold, now,
     ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
     credentials: Principal.make({
       verify: Principal.sessions(sessions, Object.fromEntries([VOICE_ACTOR, ...frames.keys()].map((id) => [id, []])))
     }),
     readBlob: (digest) => evidence.read(digest),
+    trays: {
+      keep: (text) => evidence.log(text),
+      read: (digest) => {
+        const bytes = evidence.read(digest)
+        return bytes === null ? null : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+      },
+      allows: attachable
+    },
     enact: async (launch, signal, accept, channel) => {
       const { flow, run: id, task } = launch
       const started = performance.now()
@@ -478,19 +569,25 @@ async function assemble(
   async function inspectUnknown(): Promise<void> {
     const open = inspectable()
     if (open.length === 0) return
-    // A child of the crashed host may still finish, so nothing is settled while one is alive.
-    const held = await isHeldByOrphan(root).catch(() => true)
+    const started = performance.now()
+    // A child of the crashed host may still finish, so nothing is settled while one is alive or while nobody can tell.
+    const waits = await isHeldByOrphan(root, options.processes ?? PROCESS_LIST, stopping.signal)
+      .then((held) => (held ? "process_left" : null), codeOf)
+    const ms = Math.round(performance.now() - started)
+    // The next host finds the same work and looks again.
+    if (closed) return
+    if (waits !== null && open.some(({ reconcilable }) => reconcilable)) monitor.record("inspect.waiting", { code: waits, ms })
     for (const { flow, launch, reconcilable, run: id, task } of open) {
       try {
         if (!reconcilable) {
           workspace.retry(id)
           continue
         }
-        if (held) continue
+        if (waits !== null) continue
         const commit = launch.flow === "apply" ? await branchOf(launch) : null
         if (commit === undefined) continue
         workspace.reconcile(id, { commit, evidence: launch.flow === "apply" ? "branch-inspected" : "no-process-left" })
-        monitor.record("launch.reconciled", { flow, run: id, task, found: commit !== null })
+        monitor.record("launch.reconciled", { flow, run: id, task, found: commit !== null, ms })
       } catch (error) {
         monitor.fault("inspect", codeOf(error))
       }
@@ -592,7 +689,8 @@ async function assemble(
     tokens: identity.tokens, socket, port, assets: options.assets,
     // The server announces the capability of its reader. The history and the apps answer through the same one.
     capabilities: [
-      FOLLOWUP_CAPABILITY, QUEUE_CAPABILITY, LAYOUT_CAPABILITY, history.capability, ...(apps === null ? [] : [apps.capability])
+      FOLLOWUP_CAPABILITY, QUEUE_CAPABILITY, LAYOUT_CAPABILITY, TRAY_CAPABILITY, history.capability,
+      ...(apps === null ? [] : [apps.capability])
     ].map((id) => ({ id, state: "proven" as const })),
     reader: {
       capability: source.capability,
