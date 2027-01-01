@@ -1,0 +1,70 @@
+/* The workbench's layout: its top bar, panes and columns. Colors, type and spacing come from the theme's tokens;
+   components come from @smthrs/ui. */
+.workbench-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  accent-color: var(--brand);
+  /* Paths, slugs and URLs break inside the pane instead of pushing its status badges out of view. */
+  overflow-wrap: anywhere;
+}
+
+.workbench-stack { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.workbench-cluster { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; }
+
+.workbench-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2) var(--sp-4); }
+.workbench-topbar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; }
+@media (min-width: 60rem) {
+  /* Sets the audience apart from the panes: each holds a pressed button. */
+  .workbench-topbar-controls { column-gap: var(--sp-4); }
+}
+.workbench-panes { display: flex; flex-wrap: wrap; gap: var(--sp-1); min-width: 0; }
+
+.workbench-body { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: var(--sp-3); min-width: 0; }
+.workbench-body[data-columns="split"] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+.workbench-bursts { display: flex; flex-direction: column; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.workbench-bursts .sui-button { max-width: 100%; padding-block: 2px; text-align: start; white-space: normal; }
+.workbench-bursts .sui-badge { flex: none; }
+
+/* Focusable only from script and by a click on the pane, so the pane's keys work after either. */
+.workbench-pane { min-width: 0; outline: none; }
+
+/* Whatever a pane holds shrinks to the pane: a long label takes another line, never the page's width. */
+.workbench-pane .sui-card,
+.workbench-pane .sui-card-content { grid-template-columns: minmax(0, 1fr); }
+.workbench-pane .sui-card-header { flex-wrap: wrap; }
+.workbench-pane .sui-card-action { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+.workbench-pane .sui-badge { padding-block: 1px; border-radius: var(--r-2); white-space: normal; }
+.workbench-pane [data-slot="pane-frame-title"] { white-space: nowrap; }
+.workbench-pane [data-slot="pane-frame-controls"] { margin-inline-start: auto; }
+
+/* A row's badges move under its title when no readable width is left beside them: plan nodes, workflow steps and state
+   transitions alike. */
+.workbench-pane div:has(> [data-slot="plan-tree-select"]),
+.workbench-pane [data-slot="workflow-execution-view-node"] > div,
+.workbench-pane [data-transition-id] > * { flex-wrap: wrap; }
+.workbench-pane [data-slot="plan-tree-select"],
+.workbench-pane [data-slot="workflow-execution-view-node"] button[aria-pressed],
+.workbench-pane [data-transition-id] > * > :first-child { flex: 1 1 10rem; min-width: 0; }
+.workbench-pane [data-transition-id] > * > :last-child { flex-wrap: wrap; max-width: 100%; }
+
+.workbench-pane [data-slot="plan-tree-select"]:hover,
+.workbench-pane [data-slot="workflow-execution-view-node"] button[aria-pressed]:hover { text-decoration: underline; text-underline-offset: 2px; }
+.workbench-pane button[aria-pressed]:not(.sui-button):focus-visible { outline: 2px solid var(--ring-border); outline-offset: 2px; border-radius: var(--r-1); }
+
+/* The empty plan reads like every other empty pane (@smthrs/ui EmptyState). */
+.workbench-pane [data-slot="plan-tree"][data-empty="true"] { padding: var(--sp-6); font-size: var(--fs-3); font-weight: 650; text-align: center; }
+.workbench-plan-placeholder { height: 4rem; }
+
+.workbench-playground-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.workbench-playground-about { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.workbench-playground-about > strong { font-size: var(--fs-3); }
+.workbench-playground-about > span { color: var(--text-muted); font-size: var(--fs-2); }
+/* The sandboxed document paints its own dark page (playgroundController.vibe); the frame matches it as it loads. */
+.workbench-playground-frame { box-sizing: border-box; width: 100%; min-height: 320px; border: 1px solid var(--border); border-radius: var(--r-2); background: #0e1116; }
+
+/* Key hints are for a keyboard: on a phone their room goes to the controls, as in the chat's composer. */
+@media (max-width: 40rem) {
+  .workbench-shell kbd { display: none; }
+}

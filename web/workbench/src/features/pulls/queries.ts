@@ -170,6 +170,7 @@ export const viewQuery = (view: View, writes: Synced<WriteRow>) =>
         mergeRefused: view.mergeRefused,
         reviewing: view.reviewing,
         reviewNotice: view.reviewNotice,
+        hideWhitespace: view.hideWhitespace,
         installed: view.installed,
         pullAbsent: view.pullAbsent,
         pullStatus: view.pullStatus,

@@ -2,6 +2,7 @@ import type { AudienceRole, PaneSize } from "@smthrs/ui"
 import {
   defaultWorkbenchLayout,
   parseWorkbenchSearch,
+  type WorkbenchAction,
   type WorkbenchLayout,
 } from "./layout"
 
@@ -100,4 +101,12 @@ export function effectivePaneSize(size: PaneSize, viewportWidth: number): PaneSi
     return size === "side" ? "full" : size
   }
   return size
+}
+
+/**
+ * Resolve an action against the tiers the active viewport can show. A compact viewport renders the side tier as full,
+ * so restoring a full pane to the side would change nothing on screen: it closes to the inline card instead.
+ */
+export function effectiveWorkbenchAction(action: WorkbenchAction, viewportWidth: number): WorkbenchAction {
+  return action.type === "restore" && effectivePaneSize("side", viewportWidth) !== "side" ? { type: "close" } : action
 }

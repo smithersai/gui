@@ -4,10 +4,12 @@ import {
   Badge,
   Button,
   CauseTrail,
+  EmptyState,
   ForkBadge,
   FrameScrubber,
   PaneFrame,
   PlanTree,
+  Skeleton,
   StateMachineView,
   WaitlistCard,
   WorkflowExecutionView,
@@ -28,6 +30,7 @@ import {
   type WorkbenchLayout,
   type WorkbenchPaneId,
 } from "./layout.ts"
+import "./workbench-shell.css"
 
 export type ActivityBurst = {
   readonly id: string
@@ -51,6 +54,8 @@ export type WorkbenchShellProps = {
   readonly activityBursts?: ReadonlyArray<ActivityBurst>
   readonly chatColumn?: ReactNode
   readonly planNodes: ReadonlyArray<PlanTreeNodeItem>
+  /** The plan is on its way: placeholders stand in for the nodes until any are known. */
+  readonly planLoading?: boolean
   readonly onToggleAssumption?: (nodeId: string, assumptionId: string) => void
   readonly attachHref: string
   readonly workflow?: {
@@ -93,6 +98,10 @@ const DIFF_SCOPE_LABEL: Record<DiffScope, string> = {
   all: "All changes",
 }
 
+const EmptyPane = ({ children }: { readonly children: string }) => (
+  <EmptyState data-slot="workbench-empty-pane" title={children} />
+)
+
 /**
  * Ultra-thin React workbench presentation shell over URL-owned WorkbenchLayout.
  * Zero useState or useEffect hooks for application state.
@@ -109,6 +118,7 @@ export function WorkbenchShell({
   activityBursts = [],
   chatColumn,
   planNodes,
+  planLoading = false,
   onToggleAssumption,
   attachHref,
   workflow,
@@ -120,7 +130,7 @@ export function WorkbenchShell({
   diffContent,
   actionStrip,
 }: WorkbenchShellProps) {
-  const paneContainerRef = useRef<HTMLDivElement>(null)
+  const pendingPaneFocus = useRef<string | null>(null)
   const effectiveAudience = clampAudienceRole(layout.audience, maxRole)
   const safeTotal = Number.isSafeInteger(totalFrames) && totalFrames > 0 ? totalFrames : 0
   const maxFrame = Math.max(0, safeTotal - 1)
@@ -129,18 +139,24 @@ export function WorkbenchShell({
     ? maxFrame
     : Math.min(Math.max(0, Number.isSafeInteger(layout.frame) ? layout.frame : maxFrame), maxFrame)
   const isFull = layout.size === "full"
+  // An empty column would hold half the workbench blank beside a side pane.
+  const hasChatColumn = !isFull && ((chatColumn !== undefined && chatColumn !== null) || activityBursts.length > 0)
 
   const focusPaneControlAfterTransition = (targetLabel: string) => {
-    if (typeof queueMicrotask !== "function") return
-    queueMicrotask(() => {
-      const container = paneContainerRef.current
-      if (!container) return
-      const target =
-        container.querySelector<HTMLElement>(`button[aria-label="${targetLabel}"]`) ??
-        container.querySelector<HTMLElement>('[data-slot="pane-frame-controls"] button') ??
-        container
-      target.focus()
-    })
+    pendingPaneFocus.current = targetLabel
+  }
+
+  // The layout lives in the URL, so a new size renders only once its navigation commits, and the pressed control
+  // unmounts then. This ref runs on every commit and hands focus over in the one that shows the target, unless the
+  // person has moved on to something outside the pane.
+  const settlePaneFocus = (container: HTMLDivElement | null) => {
+    const label = pendingPaneFocus.current
+    if (container === null || label === null) return
+    const target = container.querySelector<HTMLElement>(`button[aria-label="${label}"]`)
+    if (target === null) return
+    pendingPaneFocus.current = null
+    const active = document.activeElement
+    if (active === null || active === document.body || container.contains(active)) target.focus()
   }
 
   const paneTitle = PANE_LABEL[layout.pane]
@@ -148,7 +164,13 @@ export function WorkbenchShell({
   const paneBody = (() => {
     switch (layout.pane) {
       case "plan":
-        return (
+        return planLoading && planNodes.length === 0 ? (
+          <div data-slot="workbench-plan-loading" className="workbench-stack" role="group" aria-busy="true" aria-label={paneTitle}>
+            <Skeleton className="workbench-plan-placeholder" />
+            <Skeleton className="workbench-plan-placeholder" />
+            <Skeleton className="workbench-plan-placeholder" />
+          </div>
+        ) : (
           <PlanTree
             nodes={planNodes}
             {...(layout.selectedId !== undefined ? { selectedId: layout.selectedId } : {})}
@@ -171,7 +193,7 @@ export function WorkbenchShell({
             onRevealCause={(receipt) => onDispatch({ type: "revealCause", causeRef: receipt.outputRef })}
           />
         ) : (
-          <div data-slot="workbench-empty-pane">No workflow run selected.</div>
+          <EmptyPane>No workflow run selected.</EmptyPane>
         )
       case "state-machine":
         return stateMachine ? (
@@ -185,12 +207,12 @@ export function WorkbenchShell({
             {...(stateMachine.onVerifyProof !== undefined ? { onVerifyProof: stateMachine.onVerifyProof } : {})}
           />
         ) : (
-          <div data-slot="workbench-empty-pane">No state machine loaded.</div>
+          <EmptyPane>No state machine loaded.</EmptyPane>
         )
       case "diff":
         return (
-          <div data-slot="workbench-diff-pane" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <div role="group" aria-label="Diff scope" style={{ display: "flex", gap: "6px" }}>
+          <div data-slot="workbench-diff-pane" className="workbench-stack">
+            <div role="group" aria-label="Diff scope" className="workbench-cluster">
               {(["turn", "branch", "all"] as const).map((scope) => (
                 <Button
                   key={scope}
@@ -204,14 +226,14 @@ export function WorkbenchShell({
                 </Button>
               ))}
             </div>
-            {diffContent ?? <div data-slot="workbench-empty-pane">No diff changes in this scope.</div>}
+            {diffContent ?? <EmptyPane>No diff changes in this scope.</EmptyPane>}
           </div>
         )
       case "waitlist":
         return waitlist ? (
           <WaitlistCard {...waitlist} />
         ) : (
-          <div data-slot="workbench-empty-pane">Waitlist unavailable.</div>
+          <EmptyPane>Waitlist unavailable.</EmptyPane>
         )
       case "playground":
         return playground ? (
@@ -220,7 +242,7 @@ export function WorkbenchShell({
             {...(playground.onInvoke !== undefined ? { onInvoke: playground.onInvoke } : {})}
           />
         ) : (
-          <div data-slot="workbench-empty-pane">No interactive playground is configured for this repository.</div>
+          <EmptyPane>No interactive playground is configured for this repository.</EmptyPane>
         )
     }
   })()
@@ -228,6 +250,7 @@ export function WorkbenchShell({
   return (
     <div
       data-slot="workbench-shell"
+      className="workbench-shell"
       data-repo={repoSlug}
       data-pane={layout.pane}
       data-size={layout.size}
@@ -239,19 +262,9 @@ export function WorkbenchShell({
           focusPaneControlAfterTransition(`Maximize ${paneTitle}`)
         }
       }}
-      style={{ display: "flex", flexDirection: "column", gap: "12px", maxWidth: "100%", overflowX: "clip" }}
     >
-      <header
-        data-slot="workbench-topbar"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "10px",
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+      <header data-slot="workbench-topbar" className="workbench-topbar">
+        <div className="workbench-cluster">
           <strong data-slot="workbench-repo-slug">{repoSlug}</strong>
           {fork ? (
             <ForkBadge
@@ -262,8 +275,8 @@ export function WorkbenchShell({
           ) : null}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-          <nav aria-label="Workbench panes" style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+        <div className="workbench-topbar-controls">
+          <nav aria-label="Workbench panes" className="workbench-panes">
             {(["plan", "attach", "workflow", "state-machine", "diff", "waitlist", "playground"] as const).map((paneId) => (
               <Button
                 key={paneId}
@@ -308,29 +321,21 @@ export function WorkbenchShell({
 
       <div
         data-slot="workbench-body"
-        style={{
-          display: "grid",
-          gridTemplateColumns:
-            isFull || layout.size === "inline"
-              ? "minmax(0, 1fr)"
-              : "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
-          gap: "12px",
-          alignItems: "start",
-          minWidth: 0,
-        }}
+        className="workbench-body"
+        data-columns={hasChatColumn && layout.size === "side" ? "split" : "single"}
       >
-        {!isFull ? (
+        {hasChatColumn ? (
           <section
             data-slot="workbench-chat-column"
             aria-label="Chat and activity"
-            style={{ display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 }}
+            className="workbench-stack"
           >
             {chatColumn}
             {activityBursts.length > 0 ? (
               <ul
                 data-slot="workbench-activity-bursts"
                 aria-label="Recent workflow activity"
-                style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "6px" }}
+                className="workbench-bursts"
               >
                 {activityBursts.map((burst) => (
                   <li key={burst.id}>
@@ -350,7 +355,7 @@ export function WorkbenchShell({
           </section>
         ) : null}
 
-        <div ref={paneContainerRef} tabIndex={-1} style={{ minWidth: 0, outline: "none" }}>
+        <div ref={settlePaneFocus} tabIndex={-1} className="workbench-pane">
           <PaneFrame
             paneId={layout.pane}
             title={paneTitle}

@@ -331,6 +331,7 @@ export {
   PAGINATE_VISIBLE,
   type ParseUnifiedFileOverrides,
 } from "./diff-paginate";
+export { hideWhitespaceChanges, type WhitespaceHidden } from "./diff-whitespace";
 export type { DataAttributes } from "@smthrs/ui-css";
 export {
   FileTree,

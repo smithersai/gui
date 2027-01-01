@@ -13,7 +13,7 @@ import {
   workbenchShortcutAction,
   type WorkbenchAction,
 } from "../../features/workbench/layout"
-import { effectivePaneSize } from "../../features/workbench/conversationState"
+import { effectivePaneSize, effectiveWorkbenchAction } from "../../features/workbench/conversationState"
 import { branchPath } from "../../features/conversations/contract"
 import { roleToAudience } from "../../features/workbench/store.vibe"
 import { useWorkbenchOptional } from "../../features/workbench/WorkbenchContext"
@@ -56,7 +56,7 @@ export function WorkbenchScreen() {
   const playgroundPreset = playgroundPresetFor(repoSlug)
 
   const handleDispatch = (action: WorkbenchAction) => {
-    const next = reduceWorkbenchLayout(layout, action)
+    const next = reduceWorkbenchLayout(layout, effectiveWorkbenchAction(action, viewportWidth))
     workbench?.actions.saveConversation(repoSlug, next)
     const serialized = serializeWorkbenchSearch(next, maxRole)
     void navigate({
@@ -159,8 +159,9 @@ function WorkbenchBound({
 
   const totalFrames = planMatchesRepo ? plan.totalFrames : 1
   const planNodes = planMatchesRepo ? plan.nodes : []
+  const planLoading = planMatchesRepo && plan.status === "loading"
   return (
-    <div onKeyDown={(event) => onKeyDown(event, totalFrames)}>
+    <div className="workbench-screen-body" onKeyDown={(event) => onKeyDown(event, totalFrames)}>
       {planError !== null ? (
         <p className="workbench-screen-status" role="status">
           {planError}
@@ -175,6 +176,7 @@ function WorkbenchBound({
         {...(fork !== undefined ? { fork } : {})}
         {...(playgroundPresetFor(`${owner}/${repo}`) !== undefined ? { playground: { preset: playgroundPresetFor(`${owner}/${repo}`)! } } : {})}
         planNodes={planNodes}
+        planLoading={planLoading}
         attachHref={branchPath(`${owner}/${repo}`, branch) + "#attach-agent"}
         waitlist={{
           repoUrl: waitlist?.repoUrl ?? `https://github.com/${owner}/${repo}`,

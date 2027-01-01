@@ -13,6 +13,8 @@ consume it through the workspace.
 
 ### Added
 
+- `hideWhitespaceChanges` reads a parsed `DiffFile` the way `git diff -w` does,
+  from the patch alone.
 - Generated views (decision 0004). `GeneratedView` shows a view's HTML in a
   `sandbox="allow-scripts"` frame whose CSP admits only `frameRuntime`, pinned
   by hash; the runtime sanitizes the HTML and reports clicks on `data-event`

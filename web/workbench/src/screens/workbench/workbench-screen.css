@@ -7,11 +7,12 @@
 .workbench-screen-body {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--sp-4);
+  min-width: 0;
 }
 
 .workbench-screen-status {
-  font-size: var(--sui-font-sm, 13px);
-  color: var(--sui-text-muted, #6b7280);
+  font-size: var(--fs-3);
+  color: var(--text-muted);
   margin: 0;
 }
