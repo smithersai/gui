@@ -12,6 +12,21 @@ comptime {
     }
 }
 
+fn addUsageErrorTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    args: []const []const u8,
+    message: []const u8,
+) void {
+    const run = b.addRunArtifact(exe);
+    run.addArgs(args);
+    run.expectExitCode(2);
+    run.addCheck(.{ .expect_stderr_match = message });
+    run.addCheck(.{ .expect_stderr_match = "Usage: smithers-bench" });
+    test_step.dependOn(&run.step);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(
@@ -54,4 +69,11 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     const run_step = b.step("run", "Run smithers-bench");
     run_step.dependOn(&run_cmd.step);
+
+    const test_step = b.step("test", "Run smithers-bench tests");
+    const unit_tests = b.addTest(.{ .root_module = exe_mod });
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    addUsageErrorTest(b, test_step, exe, &.{ "--group", "bogus" }, "error: unknown group 'bogus'");
+    addUsageErrorTest(b, test_step, exe, &.{"--group"}, "error: MissingGroupName");
+    addUsageErrorTest(b, test_step, exe, &.{"--unknown"}, "error: UnknownArgument");
 }

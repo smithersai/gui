@@ -70,7 +70,7 @@ poc/zig-ws-pty/
 ```bash
 cd poc/zig-ws-pty
 
-# Just the pure unit tests (no network).
+# Library + unit tests (loopback sockets only; no live stack needed).
 zig build unit --summary all
 
 # All tests — unit + integration. Integration is gated: without
@@ -157,7 +157,8 @@ Key variants:
 - `PeerClosed` — graceful close frame received; inspect `Client.close_code`.
 - `AbruptDisconnect` — socket EOF without a close frame.
 - `ProtocolError` — peer violated RFC-6455 (rsv bits, reserved opcodes, etc).
-- `MessageTooLarge` — reassembled payload exceeded `max_message_size`.
+- `MessageTooLarge` — reassembled payload exceeded `max_message_size`, or the
+  reason passed to `Client.close` exceeded 123 bytes (nothing is sent).
 
 ## Quality bar
 

@@ -8,8 +8,9 @@
 //!   - The loop thread drains the queue under the mutex, releases the mutex,
 //!     then invokes every live subscriber for each drained value in order.
 //!   - Subscribers live in an `ArrayList(Subscriber)` protected by `sub_mutex`.
-//!     The loop takes a snapshot of (callback, user_data, id) under the mutex,
-//!     releases, then dispatches — so callbacks never run with `sub_mutex` held.
+//!     For each delivery the loop copies the next live subscriber under the
+//!     mutex, then releases it, so callbacks never run with `sub_mutex` held
+//!     and the loop never allocates.
 //!   - Unsubscribe removes the handle from the live set. Other threads wait
 //!     for its callback to finish, but the callback cannot wait on itself.
 //!   - Close signals stop. The loop delivers queued events before exiting,
@@ -101,7 +102,7 @@ pub const Session = struct {
         // Remove before waiting so a queued tick cannot start another delivery.
         for (self.subs.items, 0..) |sub, i| {
             if (sub.id == handle) {
-                _ = self.subs.swapRemove(i);
+                _ = self.subs.orderedRemove(i);
                 break;
             }
         }
@@ -111,10 +112,20 @@ pub const Session = struct {
         }
     }
 
-    fn snapshotSubs(self: *Session) ![]Subscriber {
+    /// Mark the next live subscriber with `after < id < limit` as in flight and
+    /// return it. `subs` stays sorted by id: ids only increase and removal
+    /// keeps order.
+    fn beginDispatch(self: *Session, after: u64, limit: u64) ?Subscriber {
         self.sub_mutex.lock();
         defer self.sub_mutex.unlock();
-        return try self.allocator.dupe(Subscriber, self.subs.items);
+        for (self.subs.items) |sub| {
+            if (sub.id >= limit) break;
+            if (sub.id > after) {
+                self.inflight_id = sub.id;
+                return sub;
+            }
+        }
+        return null;
     }
 
     fn loop(self: *Session) void {
@@ -134,45 +145,28 @@ pub const Session = struct {
                 self.queue_mutex.unlock();
                 return;
             }
-            // Drain into a local buffer, release the mutex before dispatching.
-            const drained = self.queue.toOwnedSlice(self.allocator) catch {
-                self.queue_mutex.unlock();
-                if (finishing) return;
-                continue;
-            };
+            // Take the whole queue without allocating, then release the mutex
+            // before dispatching. An accepted tick cannot be lost here.
+            var drained = self.queue;
+            self.queue = .empty;
             self.queue_mutex.unlock();
-            defer self.allocator.free(drained);
+            defer drained.deinit(self.allocator);
 
-            // Take a subscriber snapshot under sub_mutex.
-            const snapshot = self.snapshotSubs() catch {
-                continue;
-            };
-            defer self.allocator.free(snapshot);
+            // Subscribers added after this point start with the next batch.
+            self.sub_mutex.lock();
+            const id_limit = self.next_sub_id;
+            self.sub_mutex.unlock();
 
-            for (drained) |value| {
-                for (snapshot) |sub| {
-                    // Re-check membership so unsubscribe during dispatch works.
-                    self.sub_mutex.lock();
-                    var is_live = false;
-                    for (self.subs.items) |s| {
-                        if (s.id == sub.id) {
-                            is_live = true;
-                            break;
-                        }
-                    }
-                    if (!is_live) {
-                        self.sub_mutex.unlock();
-                        continue;
-                    }
-                    self.inflight_id = sub.id;
-                    self.sub_mutex.unlock();
-
+            for (drained.items) |value| {
+                var last_id: u64 = 0;
+                while (self.beginDispatch(last_id, id_limit)) |sub| {
                     sub.cb(value, sub.user_data);
 
                     self.sub_mutex.lock();
                     self.inflight_id = 0;
                     self.inflight_cond.broadcast();
                     self.sub_mutex.unlock();
+                    last_id = sub.id;
                 }
             }
             if (finishing) return;
@@ -285,8 +279,16 @@ test "unsubscribe stops callbacks" {
 
     const h = try s.subscribe(&testCb, &ctx);
     _ = s.tick();
-    // Give the loop a moment to deliver the first tick.
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    // Wait for the first tick so the test cannot pass without any delivery.
+    {
+        const deadline = std.time.nanoTimestamp() + 3 * std.time.ns_per_s;
+        ctx.mu.lock();
+        defer ctx.mu.unlock();
+        while (ctx.values.items.len == 0) {
+            if (std.time.nanoTimestamp() > deadline) return error.Timeout;
+            ctx.cond.timedWait(&ctx.mu, 100 * std.time.ns_per_ms) catch {};
+        }
+    }
 
     s.unsubscribe(h);
 
@@ -296,6 +298,7 @@ test "unsubscribe stops callbacks" {
         defer ctx.mu.unlock();
         break :blk ctx.values.items.len;
     };
+    try testing.expectEqual(@as(usize, 1), before);
     _ = s.tick();
     _ = s.tick();
     std.Thread.sleep(50 * std.time.ns_per_ms);
@@ -305,6 +308,55 @@ test "unsubscribe stops callbacks" {
         break :blk ctx.values.items.len;
     };
     try testing.expectEqual(before, after);
+}
+
+test "unsubscribe keeps the remaining subscribers in insertion order" {
+    const Tagged = struct {
+        log: *TestCtx,
+        id: u64,
+
+        fn receive(_: u64, data: ?*anyopaque) callconv(.c) void {
+            const ctx: *@This() = @ptrCast(@alignCast(data.?));
+            testCb(ctx.id, ctx.log);
+        }
+    };
+    const alloc = testing.allocator;
+    var log = TestCtx{ .allocator = alloc };
+    defer log.values.deinit(alloc);
+    var a = Tagged{ .log = &log, .id = 1 };
+    var b = Tagged{ .log = &log, .id = 2 };
+    var c = Tagged{ .log = &log, .id = 3 };
+
+    const s = try Session.create(alloc);
+    const first = try s.subscribe(&Tagged.receive, &a);
+    _ = try s.subscribe(&Tagged.receive, &b);
+    _ = try s.subscribe(&Tagged.receive, &c);
+    s.unsubscribe(first);
+    _ = s.tick();
+    s.destroy();
+
+    try testing.expectEqualSlices(u64, &.{ 2, 3 }, log.values.items);
+}
+
+test "an accepted tick is delivered when the loop cannot allocate" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const s = try Session.create(failing.allocator());
+    var ctx = TestCtx{ .allocator = testing.allocator };
+    defer ctx.values.deinit(testing.allocator);
+    _ = try s.subscribe(&testCb, &ctx);
+
+    // Queue a tick and start failing allocations before the loop can drain it.
+    {
+        s.queue_mutex.lock();
+        defer s.queue_mutex.unlock();
+        s.counter += 1;
+        try s.queue.append(s.allocator, s.counter);
+        failing.fail_index = failing.alloc_index;
+        s.queue_cond.signal();
+    }
+    s.destroy();
+
+    try testing.expectEqualSlices(u64, &.{1}, ctx.values.items);
 }
 
 test "a callback can unsubscribe itself while a peer receives all queued ticks" {
@@ -377,7 +429,8 @@ test "a different thread must wait for the active callback to return" {
         if (std.time.nanoTimestamp() > deadline) return error.Timeout;
         Thread.sleep(std.time.ns_per_ms);
     }
-    try testing.expect(!ctx.unsubscribed.isSet());
+    // Allow time for an unsubscribe that wrongly skips the wait to finish.
+    try testing.expectError(error.Timeout, ctx.unsubscribed.timedWait(100 * std.time.ns_per_ms));
     ctx.release.set();
     try ctx.unsubscribed.timedWait(3 * std.time.ns_per_s);
 }

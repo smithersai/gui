@@ -3,7 +3,8 @@
 /**
  * Normalize a workflow/dispatch route. Lowercases, collapses runs of `/`,
  * strips leading/trailing slashes, removes a trailing `/index`, and
- * percent-decodes safely (idempotent — never double-encodes).
+ * percent-decodes safely. A literal `%` stays encoded as `%25`, so percent
+ * handling is idempotent.
  *
  * Returns null on invalid input.
  */
@@ -18,7 +19,8 @@ export function normalizeRoute(input: string): string | null {
     const decoded = decodeURIComponent(s);
     // If decoding yields something with control chars, reject.
     if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
-    s = decoded;
+    // Keep a literal "%" encoded so the result can be normalized again.
+    s = decoded.replace(/%/g, "%25");
   } catch {
     return null;
   }

@@ -62,11 +62,7 @@ pub fn main() !void {
     defer posix.close(socket_fd);
 
     // Send attach request.
-    const attach_req = try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.attach\",\"params\":{{\"sessionId\":\"{s}\"}}}}\n",
-        .{sid},
-    );
+    const attach_req = try attachRequest(allocator, sid);
     defer allocator.free(attach_req);
     try writeAll(socket_fd, attach_req);
 
@@ -136,7 +132,7 @@ fn runLoop(
             .{ .fd = pty_fd, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = daemon_fd, .events = posix.POLL.IN, .revents = 0 },
         };
-        const ready = try posix.poll(&fds, 1000);
+        const ready = try pollInterruptible(&fds, 1000);
         if (ready == 0) continue;
 
         // The daemon pushes notifications on this connection. Discard them so
@@ -157,7 +153,12 @@ fn runLoop(
             try writeAllFd(stdout_fd, buf[0..n]);
         }
 
-        if ((fds[1].revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0) return;
+        if ((fds[1].revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+            // Unread output can remain after a hangup. Keep reading until EOF
+            // or EIO, and stop forwarding input to the closed PTY.
+            if ((fds[1].revents & posix.POLL.IN) == 0) return;
+            continue;
+        }
 
         if ((fds[0].revents & posix.POLL.IN) != 0) {
             const n = posix.read(stdin_fd, &buf) catch |err| switch (err) {
@@ -172,8 +173,21 @@ fn runLoop(
             try writeAllFd(pty_fd, buf[0..n]);
         }
 
-        if ((fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0) return;
+        // Unread input can remain after a hangup; a read of zero ends the loop.
+        if ((fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0 and (fds[0].revents & posix.POLL.IN) == 0) return;
     }
+}
+
+/// Like `posix.poll`, but reports no ready descriptors when a signal arrives
+/// instead of retrying, so the caller can act on the signal promptly.
+fn pollInterruptible(fds: []posix.pollfd, timeout_ms: c_int) !usize {
+    const rc = std.c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
+    return switch (posix.errno(rc)) {
+        .SUCCESS => @as(usize, @intCast(rc)),
+        .INTR => 0,
+        .NOMEM => error.SystemResources,
+        else => |err| posix.unexpectedErrno(err),
+    };
 }
 
 fn connectWithRetry(allocator: std.mem.Allocator, path: []const u8, spawn_daemon: bool) !posix.fd_t {
@@ -295,9 +309,9 @@ fn installSigwinchHandler() void {
 }
 
 fn installExitRestoreHandlers() void {
-    // HUP/PIPE/QUIT: restore termios before default action takes us down.
-    // We deliberately do NOT handle INT/TERM — the PTY's own signals reach
-    // the child through pty_fd in raw mode.
+    // Restore termios before the default action takes us down. Raw mode turns
+    // off ISIG, so control keys still reach the child through pty_fd; these
+    // handlers cover signals sent to this process.
     var act: posix.Sigaction = undefined;
     @memset(std.mem.asBytes(&act), 0);
     act.handler = .{ .handler = exitRestoreHandler };
@@ -306,6 +320,29 @@ fn installExitRestoreHandlers() void {
     posix.sigaction(std.c.SIG.HUP, &act, null);
     posix.sigaction(std.c.SIG.PIPE, &act, null);
     posix.sigaction(std.c.SIG.QUIT, &act, null);
+    // A parent may start us with INT or TERM ignored; leave those alone.
+    for ([_]u8{ std.c.SIG.INT, std.c.SIG.TERM }) |sig| {
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &current);
+        if (current.handler.handler == posix.SIG.IGN) continue;
+        posix.sigaction(sig, &act, null);
+    }
+}
+
+fn attachRequest(allocator: std.mem.Allocator, session_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.attach\",\"params\":{{\"sessionId\":{f}}}}}\n",
+        .{std.json.fmt(session_id, .{})},
+    );
+}
+
+fn resizeRequest(allocator: std.mem.Allocator, session_id: []const u8, cols: u16, rows: u16) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.resize\",\"params\":{{\"sessionId\":{f},\"cols\":{d},\"rows\":{d}}}}}\n",
+        .{ std.json.fmt(session_id, .{}), cols, rows },
+    );
 }
 
 fn sendResize(
@@ -322,11 +359,7 @@ fn sendResize(
     const fd = tryConnect(socket_path) catch return;
     defer posix.close(fd);
 
-    const msg = try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.resize\",\"params\":{{\"sessionId\":\"{s}\",\"cols\":{d},\"rows\":{d}}}}}\n",
-        .{ session_id, wsz.col, wsz.row },
-    );
+    const msg = try resizeRequest(allocator, session_id, wsz.col, wsz.row);
     defer allocator.free(msg);
     writeAll(fd, msg) catch {};
     // Drain response (best-effort; we don't care about the body).
@@ -485,6 +518,125 @@ test "attach error is reported without a descriptor" {
     const response = try readAttachResponse(allocator, &reader);
     defer response.deinit();
     try std.testing.expectEqualStrings("session not found", response.value.@"error".?.message);
+}
+
+fn testPayload() [40 * 1024]u8 {
+    var payload: [40 * 1024]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @truncate(i);
+    return payload;
+}
+
+fn testRunLoop(in: posix.fd_t, out: posix.fd_t, pty_fd: posix.fd_t, close_fd: posix.fd_t) void {
+    defer posix.close(close_fd);
+    runLoop(in, out, pty_fd, -1, std.testing.allocator, "", "") catch {};
+}
+
+fn expectUntilEof(fd: posix.fd_t, expected: []const u8) !void {
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(std.testing.allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try posix.read(fd, &buf);
+        if (n == 0) break;
+        try received.appendSlice(std.testing.allocator, buf[0..n]);
+    }
+    try std.testing.expectEqualSlices(u8, expected, received.items);
+}
+
+test "runLoop forwards all output pending when the PTY hangs up" {
+    const payload = testPayload();
+    const stdin = try posix.pipe();
+    defer for (stdin) |fd| posix.close(fd);
+    const stdout = try posix.pipe();
+    defer posix.close(stdout[0]);
+    const pty = try posix.pipe();
+    defer posix.close(pty[0]);
+    try writeAll(pty[1], &payload);
+    posix.close(pty[1]);
+
+    const loop = try std.Thread.spawn(.{}, testRunLoop, .{ stdin[0], stdout[1], pty[0], stdout[1] });
+    defer loop.join();
+    try expectUntilEof(stdout[0], &payload);
+}
+
+test "runLoop forwards all piped input after the writer closes" {
+    const payload = testPayload();
+    const stdin = try posix.pipe();
+    defer posix.close(stdin[0]);
+    try writeAll(stdin[1], &payload);
+    posix.close(stdin[1]);
+    const pty = try testSocketPair();
+    defer posix.close(pty[1]);
+
+    const loop = try std.Thread.spawn(.{}, testRunLoop, .{ stdin[0], @as(posix.fd_t, -1), pty[0], pty[0] });
+    defer loop.join();
+    try expectUntilEof(pty[1], &payload);
+}
+
+test "pollInterruptible returns when a signal arrives" {
+    var saved: posix.Sigaction = undefined;
+    posix.sigaction(std.c.SIG.WINCH, null, &saved);
+    defer posix.sigaction(std.c.SIG.WINCH, &saved, null);
+    installSigwinchHandler();
+    defer g_winch_flag.store(false, .seq_cst);
+
+    const parent = std.c.getpid();
+    const child = try posix.fork();
+    if (child == 0) {
+        std.Thread.sleep(100 * std.time.ns_per_ms);
+        posix.kill(parent, std.c.SIG.WINCH) catch {};
+        std.c._exit(0);
+    }
+    defer _ = posix.waitpid(child, 0);
+
+    var fds = [_]posix.pollfd{.{ .fd = -1, .events = posix.POLL.IN, .revents = 0 }};
+    const started = std.time.milliTimestamp();
+    try std.testing.expectEqual(@as(usize, 0), try pollInterruptible(&fds, 5000));
+    try std.testing.expect(std.time.milliTimestamp() - started < 2500);
+    try std.testing.expect(g_winch_flag.load(.seq_cst));
+}
+
+test "exit restore handlers cover INT and TERM but not ignored signals" {
+    const signals = [_]u8{ std.c.SIG.HUP, std.c.SIG.PIPE, std.c.SIG.QUIT, std.c.SIG.INT, std.c.SIG.TERM };
+    var saved: [signals.len]posix.Sigaction = undefined;
+    for (signals, &saved) |sig, *old| posix.sigaction(sig, null, old);
+    defer for (signals, &saved) |sig, *old| posix.sigaction(sig, old, null);
+
+    const expected: ?posix.Sigaction.handler_fn = exitRestoreHandler;
+    for ([_]u8{ std.c.SIG.INT, std.c.SIG.TERM }) |sig| {
+        var act: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, &act, null);
+        installExitRestoreHandlers();
+        posix.sigaction(sig, null, &current);
+        try std.testing.expect(current.handler.handler == expected);
+
+        act.handler = .{ .handler = posix.SIG.IGN };
+        posix.sigaction(sig, &act, null);
+        installExitRestoreHandlers();
+        posix.sigaction(sig, null, &current);
+        try std.testing.expect(current.handler.handler == posix.SIG.IGN);
+    }
+}
+
+test "requests escape the session id" {
+    const allocator = std.testing.allocator;
+    const id = "a\"b\\c";
+    const attach = try attachRequest(allocator, id);
+    defer allocator.free(attach);
+    const resize = try resizeRequest(allocator, id, 80, 24);
+    defer allocator.free(resize);
+
+    const Request = struct { params: struct { sessionId: []const u8 } };
+    for ([_][]const u8{ attach, resize }) |request| {
+        const parsed = try std.json.parseFromSlice(Request, allocator, request, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(id, parsed.value.params.sessionId);
+    }
 }
 
 test "runLoop drains daemon notifications and survives the daemon closing" {

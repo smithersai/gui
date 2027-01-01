@@ -161,7 +161,10 @@ pub export fn smithers_core_subscribe(
     params_json: ?[*:0]const u8,
     out_err: ?*structs.Error,
 ) u64 {
-    const s = s_opt orelse return 0;
+    const s = s_opt orelse {
+        if (out_err) |e| e.* = parent_ffi.errorMessage(1, "session is null");
+        return 0;
+    };
     const name = if (shape_name) |p| std.mem.sliceTo(p, 0) else "";
     const params = if (params_json) |p| std.mem.sliceTo(p, 0) else "";
     const id = s.subscribe(name, params) catch |err| {
@@ -196,7 +199,10 @@ pub export fn smithers_core_cache_query(
     out_err: ?*structs.Error,
 ) structs.String {
     _ = where_sql; // TODO(0120-followup): safely bind WHERE substring.
-    const s = s_opt orelse return parent_ffi.emptyString();
+    const s = s_opt orelse {
+        if (out_err) |e| e.* = parent_ffi.errorMessage(1, "session is null");
+        return parent_ffi.emptyString();
+    };
     const t = if (table) |p| std.mem.sliceTo(p, 0) else "";
     const rows = s.queryCache(t, limit, offset) catch |err| {
         if (out_err) |e| e.* = parent_ffi.errorFrom("smithers_core_cache_query", err);
@@ -213,7 +219,10 @@ pub export fn smithers_core_write(
     payload_json: ?[*:0]const u8,
     out_err: ?*structs.Error,
 ) u64 {
-    const s = s_opt orelse return 0;
+    const s = s_opt orelse {
+        if (out_err) |e| e.* = parent_ffi.errorMessage(1, "session is null");
+        return 0;
+    };
     const a = if (action) |p| std.mem.sliceTo(p, 0) else "";
     const payload = if (payload_json) |p| std.mem.sliceTo(p, 0) else "";
     const fut = s.write(a, payload) catch |err| {
@@ -229,7 +238,10 @@ pub export fn smithers_core_attach_pty(
     session_id: ?[*:0]const u8,
     out_err: ?*structs.Error,
 ) ?*anyopaque {
-    const s = s_opt orelse return null;
+    const s = s_opt orelse {
+        if (out_err) |e| e.* = parent_ffi.errorMessage(1, "session is null");
+        return null;
+    };
     const sid = if (session_id) |p| std.mem.sliceTo(p, 0) else "";
     const h = s.attachPty(sid) catch |err| {
         if (out_err) |e| e.* = parent_ffi.errorFrom("smithers_core_attach_pty", err);
@@ -280,6 +292,30 @@ pub export fn smithers_core_cache_wipe(s_opt: ?*Session) structs.Error {
     const s = s_opt orelse return parent_ffi.errorMessage(1, "null session");
     s.wipeCache() catch |err| return parent_ffi.errorFrom("cache_wipe", err);
     return parent_ffi.errorSuccess();
+}
+
+fn expectNullSessionError(err: *structs.Error) !void {
+    defer err.* = .{ .code = -1, .msg = null };
+    defer parent_ffi.errorFree(err.*);
+    try std.testing.expectEqual(@as(i32, 1), err.code);
+    try std.testing.expectEqualStrings("session is null", std.mem.span(err.msg.?));
+}
+
+test "null sessions report an error through out_err" {
+    var err = structs.Error{ .code = -1, .msg = null };
+
+    try std.testing.expectEqual(@as(u64, 0), smithers_core_subscribe(null, null, null, &err));
+    try expectNullSessionError(&err);
+
+    const rows = smithers_core_cache_query(null, null, null, 10, 0, &err);
+    try std.testing.expect(rows.ptr == null);
+    try expectNullSessionError(&err);
+
+    try std.testing.expectEqual(@as(u64, 0), smithers_core_write(null, null, null, &err));
+    try expectNullSessionError(&err);
+
+    try std.testing.expect(smithers_core_attach_pty(null, null, &err) == null);
+    try expectNullSessionError(&err);
 }
 
 /// Test hook — not exported through smithers.h. Drives the event pump so

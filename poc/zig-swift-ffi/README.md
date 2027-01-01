@@ -51,11 +51,14 @@ typedef void (*ffi_callback_t)(uint64_t counter, void *user_data);
 - **Producers (any thread):** `ffi_tick` takes `queue_mutex`, increments the
   counter, appends to `queue`, signals `queue_cond`. Zero allocations on
   the hot path beyond `ArrayList.append`.
-- **Consumer (loop thread):** waits on `queue_cond`, drains `queue` into a
-  local buffer under the mutex, releases it, snapshots the subscriber list
-  under `sub_mutex`, then dispatches each `(value, subscriber)` pair. Each
-  dispatch re-checks the live-state under `sub_mutex` so a concurrent
-  unsubscribe cannot race with an in-flight callback.
+  If that append runs out of memory, the counter still advances and its new
+  value is returned, but no subscriber receives that value.
+- **Consumer (loop thread):** waits on `queue_cond`, takes the whole `queue`
+  under the mutex, releases it, then dispatches each value to the subscribers
+  in order. It picks each live subscriber under `sub_mutex` so a concurrent
+  unsubscribe cannot race with an in-flight callback. Subscribers added during
+  a batch start with the next one. The loop never allocates, so a queued tick
+  is not lost when memory runs out.
 - **Unsubscribe:** a callback can unsubscribe itself. The current invocation
   finishes normally and later ticks skip the handle, even in the same batch.
   A caller on another thread waits for that callback to return.

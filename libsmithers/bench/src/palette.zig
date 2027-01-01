@@ -8,7 +8,10 @@ const common = @import("common.zig");
 // fixtures immutable and outside the timed loop.
 
 const narrative =
-    "Palette query plus items_json scores and serializes synthetic workspace candidates for 10, 1k, and 100k-item backing stores; the public ABI currently has no safe bulk-load hook.";
+    "Palette query plus items_json scores synthetic workspace candidates for 10, 1k, and 100k-item backing stores; plain rows match and serialize one item, _broad rows match, sort, and serialize all items. The public ABI currently has no safe bulk-load hook.";
+
+// Prefix-matches every fixture title, so sorting and serialization run at full scale.
+const broad_query = "repo";
 
 const BackingItem = struct {
     id: []u8,
@@ -74,9 +77,13 @@ const Fixture = struct {
     }
 
     fn run(self: *Fixture, allocator: std.mem.Allocator) void {
+        self.runQuery(self.query, allocator);
+    }
+
+    fn runQuery(self: *Fixture, query: []const u8, allocator: std.mem.Allocator) void {
         var arena = common.freshArena(allocator);
         defer arena.deinit();
-        const out = itemsJson(arena.allocator(), self.items, self.query) catch @panic("palette json failed");
+        const out = itemsJson(arena.allocator(), self.items, query) catch @panic("palette json failed");
         common.consumeBytes(out);
     }
 };
@@ -117,6 +124,30 @@ pub fn add(bench: *zbench.Benchmark, registry: *common.Registry) !void {
         .unit = "items",
         .cliff_ns = 10_000_000,
     }, benchLarge, common.withLimits(16, 500_000_000));
+    try registry.addSimple(bench, .{
+        .name = "palette.query_json_10_broad",
+        .group = "palette",
+        .narrative = narrative,
+        .units_per_run = 10,
+        .unit = "items",
+        .cliff_ns = 10_000_000,
+    }, benchSmallBroad, common.default_config);
+    try registry.addSimple(bench, .{
+        .name = "palette.query_json_1k_broad",
+        .group = "palette",
+        .narrative = narrative,
+        .units_per_run = 1_000,
+        .unit = "items",
+        .cliff_ns = 10_000_000,
+    }, benchMediumBroad, common.withLimits(128, 200_000_000));
+    try registry.addSimple(bench, .{
+        .name = "palette.query_json_100k_broad",
+        .group = "palette",
+        .narrative = narrative,
+        .units_per_run = 100_000,
+        .unit = "items",
+        .cliff_ns = 10_000_000,
+    }, benchLargeBroad, common.withLimits(16, 500_000_000));
 }
 
 fn cleanupFixture(ptr: *anyopaque) void {
@@ -233,6 +264,48 @@ fn lessThan(_: void, lhs: JsonItem, rhs: JsonItem) bool {
     if (lhs.score != rhs.score) return lhs.score < rhs.score;
     if (!std.mem.eql(u8, lhs.kind, rhs.kind)) return std.mem.lessThan(u8, lhs.kind, rhs.kind);
     return std.mem.lessThan(u8, lhs.title, rhs.title);
+}
+
+fn benchSmallBroad(allocator: std.mem.Allocator) void {
+    (small orelse @panic("palette small fixture missing")).runQuery(broad_query, allocator);
+}
+
+fn benchMediumBroad(allocator: std.mem.Allocator) void {
+    (medium orelse @panic("palette medium fixture missing")).runQuery(broad_query, allocator);
+}
+
+fn benchLargeBroad(allocator: std.mem.Allocator) void {
+    (large orelse @panic("palette large fixture missing")).runQuery(broad_query, allocator);
+}
+
+test "palette registers selective and broad query rows" {
+    const allocator = std.heap.c_allocator;
+    var registry = common.Registry.init(allocator);
+    defer registry.deinit();
+    var bench = zbench.Benchmark.init(allocator, common.default_config);
+    defer bench.deinit();
+    try add(&bench, &registry);
+
+    for ([_][]const u8{
+        "palette.query_json_10_broad",
+        "palette.query_json_1k_broad",
+        "palette.query_json_100k_broad",
+    }) |name| {
+        try std.testing.expect(registry.metaFor(name) != null);
+    }
+
+    for ([_]*Fixture{ small.?, medium.? }) |fixture| {
+        try std.testing.expectEqual(@as(usize, 1), try resultCount(fixture, fixture.query));
+        try std.testing.expectEqual(fixture.items.len, try resultCount(fixture, broad_query));
+    }
+}
+
+fn resultCount(fixture: *Fixture, query: []const u8) !usize {
+    var arena = common.freshArena(std.heap.c_allocator);
+    defer arena.deinit();
+    const out = try itemsJson(arena.allocator(), fixture.items, query);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), out, .{});
+    return parsed.array.items.len;
 }
 
 fn benchSmall(allocator: std.mem.Allocator) void {

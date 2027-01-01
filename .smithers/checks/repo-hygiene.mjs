@@ -56,6 +56,17 @@ const versionIssue = (lines, value) => {
   return written ? undefined : `step ${id} does not write ${variable[1]} to ${name}`
 }
 
+// The version a setup-zig step declares: unquoted, single-quoted, or double-quoted.
+const declaredVersion = (text) => text.match(/version:\s*(["']?)(\$\{\{[^}]*\}\}|[^"'\s]+)\1/)?.[2]
+
+test("setup-zig versions parse with any YAML quoting", () => {
+  for (const value of [pinned, "${{ steps.zig.outputs.version }}"]) {
+    for (const quote of ["", "'", '"']) {
+      assert.equal(declaredVersion(`  version: ${quote}${value}${quote}`), value)
+    }
+  }
+})
+
 test("every GitHub Actions setup-zig step installs the pinned Zig", () => {
   const dir = ".github/workflows"
   let steps = 0
@@ -63,9 +74,9 @@ test("every GitHub Actions setup-zig step installs the pinned Zig", () => {
     const lines = read(`${dir}/${name}`).split("\n")
     lines.forEach((line, index) => {
       if (!/uses:\s*mlugg\/setup-zig@/.test(line)) return
-      const version = lines.slice(index + 1, index + 4).join("\n").match(/version:\s*(\$\{\{[^}]*\}\}|"?[^"\s]+"?)/)
+      const version = declaredVersion(lines.slice(index + 1, index + 4).join("\n"))
       assert.ok(version, `${name}:${index + 1} setup-zig has no version`)
-      const issue = versionIssue(lines, version[1].replaceAll('"', ""))
+      const issue = versionIssue(lines, version)
       assert.equal(issue, undefined, `${name}:${index + 1} ${issue}`)
       steps += 1
     })

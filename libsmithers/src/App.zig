@@ -135,6 +135,8 @@ pub fn openWorkspace(self: *App, requested_path: []const u8) !*Workspace {
             maybe_action_path = try self.allocator.dupe(u8, existing.path);
             try self.upsertRecentLocked(resolved);
             self.active_workspace = existing;
+            self.allocator.free(resolved);
+            owns_resolved = false;
             break :blk existing;
         }
 
@@ -452,6 +454,20 @@ pub fn removeRecent(self: *App, path: []const u8) void {
     }
 
     if (did_remove) self.notifyStateChanged();
+}
+
+test "reopening a workspace frees the second resolved path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+
+    const app = try App.create(std.testing.allocator, .{});
+    defer app.destroy();
+    const first = try app.openWorkspace(path);
+    const second = try app.openWorkspace(path);
+    try std.testing.expectEqual(first, second);
+    try std.testing.expectEqual(@as(usize, 1), app.workspaces.items.len);
 }
 
 test "app opens valid workspace and records recent" {

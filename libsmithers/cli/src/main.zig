@@ -245,6 +245,22 @@ fn printHelp(ctx: *Context) !void {
     );
 }
 
+test {
+    // Zig only collects tests from files that a test references.
+    _ = @import("args.zig");
+    _ = context;
+    _ = lib;
+    _ = info_cmd;
+    _ = cwd_cmd;
+    _ = workspace_cmd;
+    _ = slash_cmd;
+    _ = palette_cmd;
+    _ = session_cmd;
+    _ = client_cmd;
+    _ = persistence_cmd;
+    _ = event_cmd;
+}
+
 test "parse top-level globals and command" {
     const inv = try parseInvocation(&.{ "--json", "--verbose", "info" });
     try std.testing.expect(inv.globals.json);

@@ -1,9 +1,12 @@
 # PoC 0103: Zig + SQLite on iOS
 
-Stage 0 de-risking PoC. Proves that the existing
-`libsmithers/src/persistence/sqlite.zig` extern-based wrapper compiles,
-links, and *runs* on both the iOS simulator and real iOS hardware using
-the system `libsqlite3`. No vendored SQLite, no cgo, no workarounds.
+Stage 0 de-risking PoC. Checks that a small extern-based wrapper, adapted
+from the production `libsmithers/src/persistence/sqlite.zig`, compiles and
+links for the iOS simulator and iOS devices and runs on the simulator using
+the system `libsqlite3`. The production wrapper itself is not built here, and
+running on real iOS hardware is still unconfirmed (see
+[Device-run reproduction](#device-run-reproduction-hand-off)). No vendored
+SQLite, no cgo, no workarounds.
 
 Zig source lives here. The XCTest + Xcode target live at
 `../ios-harness/`. Both share one Xcode project with two test schemes
@@ -88,7 +91,7 @@ final app bundle. No incremental system-library bytes.**
 
 ## C ABI
 
-See `include/sqlite_poc.h`. Six functions:
+See `include/sqlite_poc.h`. Seven functions:
 
 ```c
 sqpoc_handle_t *sqpoc_open(const char *path);

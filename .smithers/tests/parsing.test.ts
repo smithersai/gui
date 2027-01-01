@@ -11,6 +11,11 @@ describe("parseTicketId", () => {
     expect(parseTicketId("0042-baz")).toEqual({ number: "0042", num: 42, slug: "baz" });
   });
 
+  test("keeps a dotted version in the slug", () => {
+    expect(parseTicketId("0042-support-v1.2")).toEqual({ number: "0042", num: 42, slug: "support-v1.2" });
+    expect(parseTicketId("0042-support-v1.2.md")).toEqual({ number: "0042", num: 42, slug: "support-v1.2" });
+  });
+
   test("parses absolute paths", () => {
     expect(parseTicketId("/Users/foo/.smithers/tickets/0123-thing.md"))
       .toEqual({ number: "0123", num: 123, slug: "thing" });

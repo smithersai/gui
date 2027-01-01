@@ -19,8 +19,8 @@ comptime {
     const builtin = @import("builtin");
     if (builtin.zig_version.order(required_zig) != .eq) {
         @compileError(std.fmt.comptimePrint(
-            "This PoC requires Zig {}. You have {}.",
-            .{ required_zig, builtin.zig_version },
+            "This PoC requires Zig {d}.{d}.{d}. You have {s}.",
+            .{ required_zig.major, required_zig.minor, required_zig.patch, builtin.zig_version_string },
         ));
     }
 }

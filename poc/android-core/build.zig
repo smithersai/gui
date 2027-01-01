@@ -52,7 +52,10 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSmall });
 
     const ndk_opt = b.option([]const u8, "ndk", "Path to the Android NDK root (sysroot parent). Defaults to $ANDROID_NDK_ROOT / $ANDROID_NDK_HOME.");
-    const ndk_root = resolveNdkRoot(b, ndk_opt);
+    // The NDK paths below are AArch64 Bionic only, so ignore the NDK for any
+    // other target (e.g. a host sanity build).
+    const is_android_arm64 = target.result.cpu.arch == .aarch64 and target.result.abi == .android;
+    const ndk_root = if (is_android_arm64) resolveNdkRoot(b, ndk_opt) else null;
 
     const lib_mod = b.createModule(.{
         // The JNI wrappers `@import("ffi_core")` at build time. The
@@ -122,10 +125,26 @@ pub fn build(b: *std.Build) void {
         const warn = b.addSystemCommand(&.{
             "sh",
             "-c",
-            "echo '[android-core] No Android NDK found; emitted static archive only. Set ANDROID_NDK_ROOT to produce libsmithers_core.so.'",
+            "echo '[android-core] Emitted static archive only. libsmithers_core.so needs the aarch64-linux-android target and ANDROID_NDK_ROOT (or -Dndk).'",
         });
         b.getInstallStep().dependOn(&warn.step);
     }
+
+    // Host-run regression tests for the JNI layer; never needs the NDK.
+    const test_core_mod = b.createModule(.{
+        .root_source_file = b.path("../zig-swift-ffi/src/ffi_poc.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+    });
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/jni_bindings.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+    });
+    test_mod.addImport("ffi_core", test_core_mod);
+    const tests = b.addTest(.{ .root_module = test_mod });
+    const test_step = b.step("test", "Run the JNI binding tests on the host");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 fn resolveNdkRoot(b: *std.Build, override: ?[]const u8) ?[]const u8 {

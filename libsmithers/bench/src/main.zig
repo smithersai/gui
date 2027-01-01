@@ -50,6 +50,7 @@ pub fn main() !void {
     const invocation = parseArgs(if (argv.len > 0) argv[1..] else &.{}) catch |err| {
         try stderr_writer.interface.print("error: {s}\n\n", .{@errorName(err)});
         try printHelp(&stderr_writer.interface);
+        stderr_writer.interface.flush() catch {};
         std.process.exit(2);
     };
     if (invocation.help) {
@@ -60,6 +61,7 @@ pub fn main() !void {
         if (!knownGroup(group)) {
             try stderr_writer.interface.print("error: unknown group '{s}'\n\n", .{group});
             try printHelp(&stderr_writer.interface);
+            stderr_writer.interface.flush() catch {};
             std.process.exit(2);
         }
     }
@@ -74,6 +76,10 @@ pub fn main() !void {
 
     try addSelected(invocation.group, &bench, &registry);
     try runBenchmarks(allocator, &bench, &registry, invocation.group, &stdout_writer.interface);
+}
+
+test {
+    _ = palette;
 }
 
 fn parseArgs(args: []const []const u8) !Invocation {

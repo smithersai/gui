@@ -27,6 +27,9 @@ pub const Error = error{
     /// Observed offset went backwards relative to our stored offset — the
     /// server violated the protocol's monotonic-offset guarantee.
     OffsetRegression,
+    /// `catchUp` saw `must-refetch`. The cursor is reset; clear the shape's
+    /// stale rows before fetching again.
+    MustRefetch,
 
     // --- State layer ---
     /// Caller tried to operate on a client that was already unsubscribed.

@@ -3,13 +3,13 @@ const zbench = @import("zbench");
 const common = @import("common.zig");
 const capi = common.capi;
 
-// Measures the smithers_event_stream_next drain loop using local fixture
-// streams created by smithers_client_stream. The reported throughput uses
-// events-per-second so regressions in orderedRemove, payload duplication, or
-// event freeing are visible.
+// Measures creating a local fixture stream with smithers_client_stream, draining
+// it with smithers_event_stream_next, and freeing it. Events-per-second covers
+// all three steps, so a regression here may come from construction (including
+// parsing the event array) as well as from the drain loop.
 
 const narrative =
-    "smithers_event_stream_next drains fixture JSON streams of 10, 1k, and 10k events and reports events-per-second.";
+    "Each run creates a fixture JSON stream of 10, 1k, or 10k events, drains it with smithers_event_stream_next, and frees it; events-per-second covers all three steps.";
 
 const Fixture = struct {
     app: capi.App,

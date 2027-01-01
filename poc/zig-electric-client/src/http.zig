@@ -163,7 +163,8 @@ fn decodeChunked(allocator: std.mem.Allocator, buf: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var pos: usize = 0;
-    while (pos < buf.len) {
+    // Only the zero-size chunk ends the body; EOF before it is truncation.
+    while (true) {
         const line_end = std.mem.indexOfPos(u8, buf, pos, "\r\n") orelse return error.Truncated;
         const size_line = buf[pos..line_end];
         // Strip possible ";ext" after the hex count.
@@ -231,6 +232,12 @@ test "parseResponse: chunked body reassembles" {
     var r = try parseResponse(testing.allocator, raw);
     defer r.deinit();
     try testing.expectEqualStrings("hello", r.body);
+}
+
+test "parseResponse: chunked body without the final chunk is rejected" {
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try testing.expectError(Err.HttpMalformed, parseResponse(testing.allocator, head));
+    try testing.expectError(Err.HttpMalformed, parseResponse(testing.allocator, head ++ "3\r\nhel\r\n"));
 }
 
 test "parseResponse: short body -> ShortRead" {

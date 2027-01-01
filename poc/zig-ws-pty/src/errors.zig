@@ -3,7 +3,8 @@
 
 pub const Error = error{
     // --- Handshake layer ---
-    /// Server replied with a non-101 HTTP status. See `Client.last_status`.
+    /// Server replied with a non-101 HTTP status other than 401 or 403. The
+    /// status code itself is not exposed to callers of `Client.connect`.
     HandshakeBadStatus,
     /// Specifically: server replied 403 Forbidden. Plue returns this for a bad
     /// Origin. Caller can distinguish from other 4xx via this variant.
@@ -23,7 +24,8 @@ pub const Error = error{
     /// Frame decoded that violates RFC 6455 (reserved bits set, bad opcode,
     /// control-frame > 125 bytes, masked server frame, etc.)
     ProtocolError,
-    /// Payload length exceeded the configured read limit.
+    /// Message payload exceeded the configured read limit, or the reason passed
+    /// to `Client.close` does not fit in a control frame (max 123 bytes).
     MessageTooLarge,
     /// Decoder needs more bytes; caller should read from transport and retry.
     /// Not actually returned to callers of `Client.readEvent` — they see it as

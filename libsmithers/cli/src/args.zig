@@ -58,7 +58,7 @@ pub const Parser = struct {
         if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return null;
         if (arg[1] != short_name) return null;
         if (arg.len == 2) return self.next() orelse error.MissingOptionValue;
-        if (arg.len > 3 and arg[2] == '=') return arg[3..];
+        if (arg.len >= 3 and arg[2] == '=') return arg[3..];
         return null;
     }
 };
@@ -103,6 +103,9 @@ test "option value supports short split and equals forms" {
 
     var equals = Parser.init(&.{"-m=files"});
     try std.testing.expectEqualStrings("files", (try equals.optionValueAny(equals.next().?, "mode", 'm')).?);
+
+    var empty = Parser.init(&.{"-m="});
+    try std.testing.expectEqualStrings("", (try empty.optionValueAny(empty.next().?, "mode", 'm')).?);
 }
 
 test "help flag aliases" {

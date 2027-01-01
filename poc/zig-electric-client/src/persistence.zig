@@ -152,6 +152,29 @@ pub const Persistence = struct {
         if (sqlite3_step(stmt) != SQLITE_DONE) return Err.IoError;
     }
 
+    /// Apply an update that may carry only the key and changed columns
+    /// (Electric's default replica mode), keeping the other stored columns.
+    pub fn mergeItem(self: *Persistence, pk: []const u8, changes_json: []const u8) !void {
+        const current = (try self.getItem(pk)) orelse return self.upsertItem(pk, changes_json);
+        defer self.allocator.free(current);
+        if (changes_json.len == 0) return;
+        if (current.len == 0) return self.upsertItem(pk, changes_json);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var row = try std.json.parseFromSliceLeaky(std.json.Value, a, current, .{});
+        const changes = try std.json.parseFromSliceLeaky(std.json.Value, a, changes_json, .{});
+        if (row != .object or changes != .object) return self.upsertItem(pk, changes_json);
+
+        var it = changes.object.iterator();
+        while (it.next()) |e| try row.object.put(e.key_ptr.*, e.value_ptr.*);
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(row, .{}, &out.writer);
+        try self.upsertItem(pk, try out.toOwnedSlice());
+    }
+
     pub fn deleteItem(self: *Persistence, pk: []const u8) !void {
         const sql = "DELETE FROM poc_items WHERE pk=?1;";
         var stmt: ?*sqlite3_stmt = null;
@@ -159,6 +182,11 @@ pub const Persistence = struct {
         defer _ = sqlite3_finalize(stmt);
         _ = sqlite3_bind_text(stmt, 1, pk.ptr, @intCast(pk.len), SQLITE_STATIC);
         if (sqlite3_step(stmt) != SQLITE_DONE) return Err.IoError;
+    }
+
+    /// Delete every row, for example before refetching after `MustRefetch`.
+    pub fn clearItems(self: *Persistence) !void {
+        try self.exec("DELETE FROM poc_items;");
     }
 
     pub fn countItems(self: *Persistence) !usize {
@@ -213,6 +241,19 @@ test "Persistence: round-trip cursor" {
 
     try p.deleteCursor("shape:A");
     try testing.expect((try p.loadCursor("shape:A")) == null);
+}
+
+test "Persistence: merge keeps unchanged columns and stores nulls" {
+    const p = try Persistence.openInMemory(testing.allocator);
+    defer p.close();
+    try p.upsertItem("k", "{\"id\":1,\"name\":\"a\",\"n\":5}");
+    try p.mergeItem("k", "{\"id\":1,\"name\":null}");
+    const v = (try p.getItem("k")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("{\"id\":1,\"name\":null,\"n\":5}", v);
+
+    try p.clearItems();
+    try testing.expectEqual(@as(usize, 0), try p.countItems());
 }
 
 test "Persistence: upsert and delete items" {

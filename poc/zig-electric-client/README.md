@@ -133,7 +133,12 @@ only the gate paths. `zig build test` combines both test tiers.
 - **`electric-handle` arrives as an HTTP response header**, not in the
   JSON body. Missing the header on the first response is a hard fail.
 - **`must-refetch` resets the cursor.** The next request starts at
-  `offset=-1`. The caller is responsible for clearing stale rows.
+  `offset=-1`, whether the control arrives in a 200 or a 409 response.
+  `catchUp` returns `MustRefetch` so the caller can clear stale rows, then
+  call it again. `Persistence.clearItems` empties the whole shared table.
+  With `pollOnce`, check `stats.must_refetch_seen` after each call.
+- **Updates may be partial.** By default they carry only the key and the
+  changed columns, so the client merges them into the stored row.
 - **`connection: close` is the norm** for non-live requests. Electric
   streams via long-poll, not SSE in the shape API; the reverse-proxy
   FlushInterval of -1 in plue is there for a different endpoint.
