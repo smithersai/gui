@@ -8,6 +8,7 @@ use crate::files::compact_references;
 use crate::review::{FOLDED_LINES, request_size, summary_with_caption};
 use gpui::{Div, FontWeight, KeyDownEvent, Role as Aria, ScrollStrategy, Stateful, div, px, rgb};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use studio_model::{Proof, ProofKind, Verdict};
 
 #[path = "apps.rs"]
@@ -156,9 +157,18 @@ impl<T> Output<T> {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct CloudFlow {
+    epoch: String,
+    identity: proposal::Identity,
+    diff: String,
+    command: String,
+}
+
 pub(super) struct Workspace<T> {
     view: View,
     epoch: Option<String>,
+    copied_cloud: Option<u64>,
     turns: VecDeque<Turn>,
     earlier: Option<past::Earlier<T>>,
     apps: Option<apps::Installed<T>>,
@@ -192,6 +202,7 @@ impl<T> Workspace<T> {
         Self {
             view: View::Thread,
             epoch: None,
+            copied_cloud: None,
             turns: VecDeque::new(),
             earlier: None,
             apps: None,
@@ -220,6 +231,7 @@ impl<T> Workspace<T> {
 
     pub fn close(&mut self) {
         self.view = View::Thread;
+        self.copied_cloud = None;
         self.apps = None;
         self.layout = None;
         self.clear_request();
@@ -459,6 +471,9 @@ impl<P: Port> WorkingPage<P> {
             }
             if view != View::Activity {
                 self.workspace.clear_request();
+            }
+            if view != View::Evidence {
+                self.workspace.copied_cloud = None;
             }
             self.workspace.view = view;
             let focus = match view {
@@ -1166,6 +1181,94 @@ impl<P: Port> WorkingPage<P> {
         list
     }
 
+    fn cloud_flow(&self, model: &Model) -> Option<CloudFlow> {
+        let task = self.current(model)?;
+        let epoch = &model.resume()?.epoch;
+        let diff = &task.candidate.as_ref()?.diff;
+        if self.workspace.view != View::Evidence
+            || self.workspace.epoch.as_ref() != Some(epoch)
+            || !model.is_live()
+            || model.door() != Some(Door::Person)
+            || !matches!(task.phase, Phase::Review | Phase::Deciding)
+            || !model.repo(&task.plan.repo)?.ready
+            || &self.diff.as_ref()?.digest != diff
+            || self.local_draft.is_some()
+            || self.busy()
+        {
+            return None;
+        }
+        let identity = proposal::Identity::of(task)?;
+        let command = self.port.borrow().cloud_flow_command(&identity)?;
+        (!command.trim().is_empty()).then(|| CloudFlow {
+            epoch: epoch.clone(),
+            identity,
+            diff: diff.clone(),
+            command,
+        })
+    }
+
+    fn cloud_flow_line(&self, model: &Model, cx: &Cx<P>) -> Option<Div> {
+        const HELP: &str = "Copying sends nothing. Paste in Terminal to choose a sandbox and files, then confirm the upload and compute use.";
+        let shown = self.cloud_flow(model)?;
+        // A redraw between press and release must not retarget the gesture. Without
+        // a redraw, check the full identity and the port's current offer on release.
+        let mut hash = DefaultHasher::new();
+        shown.hash(&mut hash);
+        let id = hash.finish();
+        let copy = button(
+            ("copy-cloud-flow", id),
+            "Copy Cloud flow command",
+            self.recording.is_none(),
+            cx.listener(move |page, _, w, cx| {
+                if !w.is_visible()
+                    || !w.is_window_active()
+                    || page.sheet.is_some()
+                    || page.files.is_some()
+                    || page.recording.is_some()
+                    || page.cloud_flow(page.port.borrow().model()).as_ref() != Some(&shown)
+                {
+                    return;
+                }
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(shown.command.clone()));
+                page.workspace.copied_cloud = Some(id);
+                cx.notify();
+            }),
+        )
+        .debug_selector(|| "copy-cloud-flow".into())
+        .aria_description(HELP)
+        .border_color(rgb(EDGE))
+        .flex_none();
+        let copied = self.workspace.copied_cloud == Some(id);
+        let title = if copied {
+            "Command copied"
+        } else {
+            "Smithers Cloud"
+        };
+        let status = small()
+            .id("cloud-flow-status")
+            .role(Aria::Status)
+            .aria_label(title)
+            .min_w(px(114.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if copied { GREEN } else { INK }))
+            .child(title);
+        Some(
+            column()
+                .gap(px(4.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(status)
+                        .child(copy),
+                )
+                .child(note(HELP)),
+        )
+    }
+
     fn results(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
         let mut body = column()
             .gap(px(12.))
@@ -1183,7 +1286,8 @@ impl<P: Port> WorkingPage<P> {
         body = body
             .child(note(summary_with_caption(task, named)))
             .children(review::coverage_note(task))
-            .children(self.proposal_line(task, model, true, cx));
+            .children(self.proposal_line(task, model, true, cx))
+            .children(self.cloud_flow_line(model, cx));
         for (i, proof) in task.proofs.iter().enumerate() {
             let kind = review::proof_kind(proof);
             let (state, color) = review::proof_status(task, proof);

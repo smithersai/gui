@@ -2,17 +2,33 @@
 
 **Experimental.** The local flow and the Cloud protocol have tests. An authenticated hosted run still needs verification.
 
-Use this command from a source checkout for a small set of Bun tests that need no installed packages. It reads the **sealed revision** of a Studio task, so you can test a change before you create a branch. It leaves your checkout and the task's review unchanged.
+Use a Smithers Cloud check for a small set of Bun tests that need no installed packages. It reads the **sealed revision** of a Studio task, so you can test a change before you create a branch. It leaves your checkout and the task's review unchanged.
 
 Only the selected files go to the sandbox. The agents, their logins and the Studio journal stay on this machine. ChatGPT cannot run this command. You can [share the saved exit code](#share-a-result-with-chatgpt) for one revision.
 
-## Preview on this machine
+Choose an existing **dedicated scratch sandbox** at [smithers.sh/app](https://smithers.sh/app). The command does not open, buy or stop a machine. Review your remaining allowance. Running the tests uses compute. The service can reuse an empty sandbox. Remove anything sensitive from it before using it, keep it private and use only code you trust. Code in the sandbox can access its network and other files.
+
+## Start from the Mac app
+
+1. Open the proposal you want to test and read **Changes**. When the connected app has loaded the proposal for review, open **Evidence** and choose **Copy Cloud flow command**. Copying sends nothing. The command includes the local app and home paths and identifies this exact revision. Keep it on this Mac.
+2. Paste the command into Terminal. Enter your scratch sandbox ID, then list the files with a space between paths. For example, enter `src/slug.ts src/slug.test.ts`. Press Return for attempt 1.
+3. Read the preview. Check the revision, candidate, sandbox, file hashes and run. If you need to change anything, press Return to stop. If the proposal has changed, copy a fresh command from **Evidence**.
+4. To upload these files and use compute, type `SEND`. At the hidden prompt, enter a pairing token from **MCP / CLI** in your Smithers Cloud workspace. Keep the token out of Studio, chat and shell commands. This prompt is separate from Studio's own pairing code.
+5. Keep Terminal open. If the reply is lost, use the printed `cloud-status` command to read the local record. An unknown result can mean the tests ran. Inspect your sandbox before trying a new attempt.
+
+You can [share a saved exit code with ChatGPT](#share-a-result-with-chatgpt) later. Neither copying the command nor running it requires an open conversation.
+
+### How the flow works
+
+The Mac command asks the sandbox to run `studio/CloudTestV1` with the Smithers engine already installed there. One Node process runs the selected Bun tests as a single action. A second process opens the same database with the same run ID and no test command. Both must return the same code without a second action. A missing engine, incompatible version or failed replay leaves the result unknown.
+
+The sandbox removes its temporary files and database during normal cleanup. Only the ledger on your computer survives that cleanup. This replay checks one submission. A new submission starts a new ledger in the sandbox and can run the tests again. The tests and engine run as the same user, so send only trusted code.
+
+## Preview from a source checkout
 
 From `studio/host`, use Bun 1.4.1 with the [host dependencies](package.json) installed and SQLite 3.51.3 or later. Get the task id and revision from the latest builder entry for this task in the [host log](MONITORING.md). Use the folder that you gave Studio with `--home`, or the default below. On Linux the default is `$HOME/.local/share/smithers-studio`.
 
-Choose an existing **dedicated scratch sandbox** at [smithers.sh/app](https://smithers.sh/app). The command does not open, buy or stop a machine. Review your remaining allowance. Running the tests uses compute. The service can reuse an empty sandbox. Remove anything sensitive from it before using it, keep it private and use only code you trust. Code in the sandbox can access its network and other files.
-
-Replace the example values in this Bash session.
+Replace the example values in this Bash session. For the same flow as the Mac app, add `--flow` immediately after `"$attempt"` in the function below. Without that flag, the sandbox runs Bun directly. Each mode needs its own preview and confirmation.
 
 ```bash
 studio_home="$HOME/Library/Application Support/Smithers Studio"
@@ -112,3 +128,13 @@ To share the code, use the same values and the ticket from that preview.
 ```
 
 If the grant, proposal or saved result changes, review the new state in Studio. An earlier preview cannot authorize sharing into new access. Neither command uploads files, repeats a test, opens access or extends it.
+
+## Verify the engine locally
+
+From `studio/host`, run the opt-in check with absolute paths to Node 26.15.1, Bun 1.4.5, the installed `smthrs@1.0.0-rc.31` package manifest and a directory containing GNU `timeout`. Use paths without spaces. The Smithers installation needs matching versions of `@smthrs/cli`, `@smthrs/flows` and `@smthrs/platform-node`.
+
+```bash
+bun --no-install --no-env-file acceptance/cloud-flow.ts "$node" "$bun" "$manifest" "$timeout_dir"
+```
+
+This runs small passing and failing tests and checks that a missing or empty ledger cannot produce a result. It needs no token and makes no hosted request.

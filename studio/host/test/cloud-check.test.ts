@@ -14,6 +14,7 @@ import { dirname, join } from "node:path"
 import { openStudio } from "../src/app.ts"
 import { cloudCheck, savedCloudExit } from "../src/cloud-check.ts"
 import { type Outcome, prepare } from "../src/cloud-exec.ts"
+import { CLOUD_FLOW } from "../src/cloud-flow.ts"
 import { Operations } from "../src/operations.ts"
 import { recordPath } from "../src/proposal-hold.ts"
 import { keepMarker } from "../src/state-reader.ts"
@@ -35,6 +36,8 @@ const NO_MATCH = "0".repeat(64)
 const TEST = "src/slug.test.ts"
 /** In the order of the manifest. The checkout has another version of each, or none. */
 const FILES = ["src/other.ts", TEST, "src/slug.ts"]
+/** The same files behind the option that tests them in a flow inside the sandbox. */
+const IN_FLOW = ["--flow", ...FILES]
 
 const sha256 = (value: string | Uint8Array): string => createHash("sha256").update(value).digest("hex")
 const exited = (code: number) => async (): Promise<Outcome> => ({ status: "exited", code })
@@ -346,6 +349,111 @@ describe("a manual cloud check", () => {
     expect(existsSync(recordPath(home, identityOf(row)))).toBe(false)
     expect(branches(project)).toEqual(["main"])
     expect(fingerprint(project)).toEqual(before)
+  }, LIMIT)
+
+  test("a flow preview names one stable run of exactly this change, and the direct preview stays as it was", async () => {
+    const { args, home, id, leaks, peer, sealed } = await desk()
+    const { calls, send } = sender(exited(0))
+    const preview = async (change: Change) => {
+      const answer = await cloudCheck(args(change), undefined, send)
+      expect(answer).toMatchObject({ exit: 0, result: { status: "preview" } })
+      expect(leaks(JSON.stringify(answer))).toEqual([])
+      return answer.result as { confirmation: string; manifest: Record<string, any> }
+    }
+    const direct = await preview({})
+    // The confirmation covers these fields in this order, so a new one would change every earlier confirmation.
+    expect(Object.keys(direct.manifest)).toEqual([
+      "version", "origin", "homeSha256", "sandbox", "attempt", "proposal", "files", "test", "timeout", "commandSha256",
+      "warning"
+    ])
+    expect(direct.manifest.commandSha256).toBe(sha256(prepare(SANDBOX, sealed())))
+    expect(direct.confirmation).toBe(sha256(JSON.stringify(direct.manifest)))
+
+    const first = await preview({ files: IN_FLOW })
+    const { commandSha256, flow, warning, ...same } = first.manifest
+    expect(flow).toEqual({
+      name: CLOUD_FLOW, run: expect.stringMatching(/^[0-9a-f]{64}$/), engine: "1.0.0-rc.31", replay: true
+    })
+    expect(commandSha256).toBe(sha256(prepare(SANDBOX, sealed(), flow.run)))
+    expect(direct.manifest).toMatchObject(same)
+    expect(warning).toStartWith(direct.manifest.warning)
+    // The person reads how the replay is checked, that nothing remote lasts and that this is no hosting.
+    for (const limit of [
+      /one action of a Smithers Flow/, /without running the tests again, or the result is unknown/,
+      /no remote state is kept/, /does not host Studio or an agent/
+    ]) {
+      expect(warning).toMatch(limit)
+    }
+    expect(direct.manifest.warning).not.toMatch(/flow/i)
+    expect(first.confirmation).toBe(sha256(JSON.stringify(first.manifest)))
+    expect(first.confirmation).not.toBe(direct.confirmation)
+    expect(await preview({ files: ["--flow", ...FILES.toReversed()] })).toEqual(first)
+
+    const runs: string[] = [flow.run]
+    const changes: Change[] = [
+      { attempt: "2", files: IN_FLOW }, { sandbox: "sb-99zz88yy", files: IN_FLOW }, { files: ["--flow", TEST] }
+    ]
+    for (const change of changes) runs.push((await preview(change)).manifest.flow.run)
+    await follow(peer, id, FIX)
+    runs.push((await preview({ revision: "2", files: IN_FLOW })).manifest.flow.run)
+    expect(new Set(runs).size).toBe(5)
+    expect(calls).toEqual([])
+    expect(existsSync(join(home, "cloud-checks"))).toBe(false)
+  }, LIMIT)
+
+  test("takes --flow only once and only right before the files", async () => {
+    const { calls, send } = sender(exited(0))
+    // Wrong arguments are refused before anything looks for this home.
+    const plain = ["no-such-home", "task", "1", SANDBOX, "1", ...FILES]
+    const wrong = [
+      ...[0, 1, 2, 3, 4, 6, 7, 8].map((index) => plain.toSpliced(index, 0, "--flow")),
+      ...[["--flow"], ["--flow", ...IN_FLOW], [...IN_FLOW, "--flow"], ["--flow=1", ...FILES], ["--Flow", ...FILES]]
+        .map((files) => [...plain.slice(0, 5), ...files])
+    ]
+    for (const input of [
+      ...wrong, ...wrong.map((words) => [...words, "--send", NO_MATCH]),
+      [...plain, "--send", NO_MATCH, "--flow"], [...plain, "--send", "--flow"],
+      ["no-such-home", "--status", "--flow"], ["no-such-home", "--status", NO_MATCH, "--flow"]
+    ]) {
+      expect(await cloudCheck(input, TOKEN, send), input.join(" ")).toMatchObject({ exit: 2, result: { status: "invalid" } })
+    }
+    expect(calls).toEqual([])
+  }, LIMIT)
+
+  test("a flow check is sent once, keeps its exit code and stays apart from the direct check", async () => {
+    const { args, home, id, leaks, peer, sealed } = await desk()
+    const { calls, send } = sender(exited(3))
+    const input = await confirmed(args({ files: IN_FLOW }))
+    const confirmation = input.at(-1) ?? ""
+    // The option is part of what the person confirmed, in both directions.
+    const direct = (await confirmed(args())).at(-1) ?? ""
+    for (const other of [
+      [...args(), "--send", confirmation], [...args({ files: IN_FLOW }), "--send", direct],
+      [...args({ attempt: "2", files: IN_FLOW }), "--send", confirmation]
+    ]) {
+      expect(await cloudCheck(other, TOKEN, send)).toMatchObject({ exit: 2, result: { status: "mismatch" } })
+    }
+    expect(await cloudCheck(input, undefined, send)).toMatchObject({ exit: 2, result: { status: "signed_out" } })
+    expect(calls).toEqual([])
+
+    const { result } = await cloudCheck(args({ files: IN_FLOW }), undefined, send)
+    const { flow } = result.manifest as Record<string, any>
+    for (const source of ["this_call", "saved_report", "saved_report"]) {
+      // The same fields as for a direct check.
+      expect(await cloudCheck(input, TOKEN, send)).toEqual({
+        exit: 1, result: { status: "exited", confirmation, code: 3, source, guidance: expect.any(String) }
+      })
+    }
+    expect(calls).toEqual([{ sandbox: SANDBOX, command: prepare(SANDBOX, sealed(), flow.run), token: TOKEN }])
+
+    // The direct check of the same attempt is another launch, and neither result replaces the other.
+    expect(await settled(args(), 0)).toBe(direct)
+    expect(await readBack(home, confirmation))
+      .toMatchObject({ exit: 1, result: { status: "exited", code: 3, source: "saved_report" } })
+    expect(savedCloudExit(home, peer.task(id), confirmation)).toBe(3)
+    expect(savedCloudExit(home, peer.task(id), direct)).toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(leaks(ledger(home))).toEqual([])
   }, LIMIT)
 
   test("a send without a clear answer stays unknown and is never repeated", async () => {

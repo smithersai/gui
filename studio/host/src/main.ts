@@ -23,9 +23,18 @@
  *   bun src/main.ts voice-close                     ends it and drops its connections
  *   bun src/main.ts voice-mcp                       connects ChatGPT over standard input and output
  *
+ * Tests of one proposal in the person's own sandbox on Smithers Cloud. The first one asks its questions in a
+ * terminal and sends nothing before the person typed SEND and a hidden token. The second one only reads.
+ *
+ *   bun src/main.ts cloud-flow TASK REVISION REPO BASE CANDIDATE TREE
+ *                                                   previews one run through a flow there, then asks
+ *   bun src/main.ts cloud-status CONFIRMATION       prints the saved result of an earlier send
+ *
  * `--home PATH` selects another private folder. Exit codes are 0 for success, 1 for a problem that the
  * message explains and 2 for a wrong command. `voice-inspect` also ends with 2 if the running host is too old for
  * it, so a caller sees the same code whichever side is older and can ask `voice-status` instead.
+ * `cloud-flow` and `cloud-status` end with 0 if the tests exited with 0, with 1 for another exit code of the tests
+ * and with 2 for everything else, such as a canceled or unknown run.
  *
  * This file only chooses what to load. surfaces.ts is the runner, and cli.ts is everything else. The runner is a
  * second process beside the host and has to stay small, so neither one ever loads the other.

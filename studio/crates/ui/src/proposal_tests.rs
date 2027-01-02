@@ -8,6 +8,7 @@ use std::time::Duration;
 struct Local {
     model: Model,
     supported: bool,
+    cloud: Option<&'static str>,
     /// Returned for every question, whatever change it was about, as a broken port would.
     known: Option<Evidence>,
     active: Option<Identity>,
@@ -54,6 +55,15 @@ impl Port for Local {
     fn tests_proposals(&self) -> bool {
         self.supported
     }
+    fn cloud_flow_command(&self, identity: &Identity) -> Option<String> {
+        let command = self.cloud?;
+        assert_eq!(
+            Identity::of(self.model.task(&identity.task)?).as_ref(),
+            Some(identity)
+        );
+        // Deliberately return the same command even when the sealed change differs.
+        Some(command.to_owned())
+    }
     fn proposal_evidence(&self, _: &Identity) -> Option<Evidence> {
         self.known.clone()
     }
@@ -84,6 +94,7 @@ impl Desk {
         let port = Rc::new(RefCell::new(Local {
             model,
             supported: true,
+            cloud: None,
             known: None,
             active: None,
             tested: vec![],
@@ -791,6 +802,151 @@ fn clipboard(cx: &mut VisualTestContext) -> String {
     cx.read_from_clipboard()
         .and_then(|item| item.text())
         .unwrap()
+}
+
+const CLOUD: &str = "'/private host/preview' 'a' '1'";
+
+#[gpui::test]
+fn copying_a_cloud_flow_preserves_local_evidence_and_submits_nothing(cx: &mut TestAppContext) {
+    let (desk, cx) = held(cx, sealed_review());
+    assert!(cx.debug_bounds("copy-cloud-flow").is_none());
+    desk.port.borrow_mut().cloud = Some(CLOUD);
+    desk.event(cx, Event::Updated);
+    let before = accessible(cx);
+    for words in [
+        "Test proposal locally again",
+        "Copy Cloud flow command",
+        "Copying sends nothing",
+        "Paste in Terminal",
+        "sandbox and files",
+        "confirm the upload and compute use",
+    ] {
+        assert!(before.contains(words), "{words}");
+    }
+    assert!(!before.contains(CLOUD) && !before.contains("Command copied"));
+    assert_eq!(clipboard(cx), KEPT);
+    let evidence = line(cx);
+    click(cx, "copy-cloud-flow");
+    assert_eq!(clipboard(cx), CLOUD);
+    assert!(accessible(cx).contains("Command copied"));
+    assert!(!sheet_open(&desk, cx));
+    assert_eq!(line(cx), evidence);
+    assert!(cx.debug_bounds("copy-patch").is_some());
+    assert!(desk.sent().is_empty());
+    assert!(desk.port.borrow().tested.is_empty() && desk.port.borrow().stopped.is_empty());
+
+    look(&desk, cx, workspace::View::Thread);
+    assert!(cx.debug_bounds("copy-cloud-flow").is_none());
+    look(&desk, cx, workspace::View::Evidence);
+    assert!(!accessible(cx).contains("Command copied"));
+}
+
+#[gpui::test]
+fn cloud_copy_rechecks_the_live_offer_even_before_an_update(cx: &mut TestAppContext) {
+    for change in [
+        "repo",
+        "task",
+        "revision",
+        "base",
+        "digest",
+        "tree",
+        "diff",
+        "phase",
+        "offline",
+        "frame",
+        "withdrawn",
+        "command",
+        "redrawn",
+    ] {
+        let (desk, cx) = Desk::open(cx, marker_only_review());
+        desk.port.borrow_mut().cloud = Some(CLOUD);
+        look(&desk, cx, workspace::View::Evidence);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(KEPT.into()));
+        let point = cx.debug_bounds("copy-cloud-flow").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        let mut row = marker_only_review();
+        match change {
+            "repo" => row.row.get_mut("plan").unwrap()["repo"] = "another".into(),
+            "task" => {
+                row.id = "b".into();
+                row.row.insert("id".into(), "b".into());
+            }
+            "revision" => {
+                row.row.insert("revision".into(), 2.into());
+                row.row.insert("updated".into(), 2.into());
+            }
+            "base" => row.row.get_mut("plan").unwrap()["base"] = "e".repeat(40).into(),
+            "digest" | "tree" | "diff" => {
+                let length = row.row["candidate"][change].as_str().unwrap().len();
+                row.row.get_mut("candidate").unwrap()[change] = "e".repeat(length).into();
+            }
+            "phase" => {
+                row.row.insert("phase".into(), "applying".into());
+            }
+            "redrawn" => row.row.get_mut("candidate").unwrap()["tree"] = "e".repeat(40).into(),
+            "command" => desk.port.borrow_mut().cloud = Some("another preview"),
+            "withdrawn" => desk.port.borrow_mut().cloud = None,
+            "offline" | "frame" => {}
+            _ => unreachable!(),
+        }
+        let mut model = recap_model(row);
+        if change == "offline" {
+            model.disconnect();
+        } else if change == "frame" {
+            // The same rows can remain visible after a reconnect with a different door.
+            model
+                .apply(HostFrame::Welcome {
+                    proto: Proto,
+                    door: Door::Frame,
+                    epoch: "e1".into(),
+                    capabilities: vec![],
+                })
+                .unwrap();
+            model
+                .apply(HostFrame::Delta {
+                    epoch: "e1".into(),
+                    from: "c1".into(),
+                    to: "c2".into(),
+                    changes: vec![],
+                })
+                .unwrap();
+            assert!(model.is_live());
+        }
+        desk.port.borrow_mut().model = model;
+        if change == "redrawn" {
+            desk.event(cx, Event::Updated);
+            assert!(cx.debug_bounds("copy-cloud-flow").unwrap().contains(&point));
+        }
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(clipboard(cx), KEPT, "{change}");
+        assert!(!accessible(cx).contains("Command copied"), "{change}");
+        if matches!(change, "phase" | "offline" | "frame" | "withdrawn" | "diff") {
+            assert!(cx.debug_bounds("copy-cloud-flow").is_none(), "{change}");
+        }
+        assert!(desk.sent().is_empty() && desk.port.borrow().tested.is_empty());
+    }
+}
+
+#[gpui::test]
+fn a_cloud_flow_needs_no_local_runner_and_fits_a_narrow_window(cx: &mut TestAppContext) {
+    let (desk, cx) = Desk::open(cx, task("a", "deciding"));
+    desk.port.borrow_mut().supported = false;
+    desk.port.borrow_mut().cloud = Some(CLOUD);
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    look(&desk, cx, workspace::View::Evidence);
+    assert!(cx.debug_bounds("test-proposal").is_none());
+    press(cx, "tab");
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("copy-cloud-flow").unwrap();
+    assert!(bounds.left() >= px(0.) && bounds.right() <= px(390.));
+    assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(544.));
+    press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx), CLOUD);
+    assert!(accessible(cx).contains("Command copied"));
+    assert_eq!(cx.debug_bounds("copy-cloud-flow").unwrap(), bounds);
+    assert!(desk.sent().is_empty() && desk.port.borrow().tested.is_empty());
 }
 
 fn sheet_open(desk: &Desk, cx: &mut VisualTestContext) -> bool {
