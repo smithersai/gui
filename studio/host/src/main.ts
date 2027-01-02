@@ -30,11 +30,19 @@
  *                                                   previews one run through a flow there, then asks
  *   bun src/main.ts cloud-status CONFIRMATION       prints the saved result of an earlier send
  *
+ * A host whose attempts, checks and reviews run here and are each confirmed by a flow in the person's own sandbox on
+ * Smithers Cloud. It asks for CONNECT and a hidden token in a terminal, tests both stages there and then runs like
+ * `serve`. It refuses the usual folder, so it always needs `--home`.
+ *
+ *   bun src/main.ts cloud-serve SANDBOX --home PATH
+ *                                                   runs that host until it is stopped
+ *
  * `--home PATH` selects another private folder. Exit codes are 0 for success, 1 for a problem that the
  * message explains and 2 for a wrong command. `voice-inspect` also ends with 2 if the running host is too old for
  * it, so a caller sees the same code whichever side is older and can ask `voice-status` instead.
  * `cloud-flow` and `cloud-status` end with 0 if the tests exited with 0, with 1 for another exit code of the tests
  * and with 2 for everything else, such as a canceled or unknown run.
+ * `cloud-serve` ends with 2 if its questions were canceled or an answer could not be used, and then it sent nothing.
  *
  * This file only chooses what to load. surfaces.ts is the runner, and cli.ts is everything else. The runner is a
  * second process beside the host and has to stay small, so neither one ever loads the other.

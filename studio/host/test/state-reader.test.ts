@@ -25,7 +25,8 @@ const REQUEST = "append src/slug.ts export const limit = 40"
 const MARKER = '{"minimumReader":1}\n'
 const TOO_NEW = "A newer version of Studio has used this folder, and this version cannot read its work safely. This start changed none of it. Open the newer version again, or restore the whole Studio folder from the backup made before the update."
 const DAMAGED = "reader.json in it is damaged"
-const LATER = { reads: 2, needs: 2 }
+/** The number 2 belongs to folders that delegate their work, as cloud-binding.test.ts shows. A later version starts at 3. */
+const LATER = { reads: 3, needs: 3 }
 
 function makeDesk() {
   const { base, project, root } = makeProject()
@@ -139,7 +140,7 @@ test("a refused start does not even create the lease, whatever is in the place o
     ...texts.map((text) => [DAMAGED, () => writeFileSync(marker, text)] as const),
     [DAMAGED, () => symlinkSync(real, marker)], [DAMAGED, () => symlinkSync(join(root, "missing.json"), marker)],
     [DAMAGED, () => mkdirSync(marker)], [DAMAGED, () => execFileSync("/usr/bin/mkfifo", [marker])],
-    [TOO_NEW, () => writeFileSync(marker, '{"minimumReader":2}')]
+    [TOO_NEW, () => writeFileSync(marker, '{"minimumReader":3}')]
   ]
   for (const [problem, make] of ways) {
     make()
@@ -157,8 +158,8 @@ test("the number never goes down, also when a later host could still write for e
   mkdirSync(home, { mode: 0o700 })
   expect([checkMarker(home), readdirSync(home)]).toEqual([null, []])
   expect([keepMarker(home), readFileSync(marker, "utf8")]).toEqual([null, MARKER])
-  expect([keepMarker(home, LATER), readFileSync(marker, "utf8")]).toEqual([null, '{"minimumReader":2}\n'])
-  expect([keepMarker(home, { reads: 3, needs: 1 }), readFileSync(marker, "utf8")]).toEqual([null, '{"minimumReader":2}\n'])
+  expect([keepMarker(home, LATER), readFileSync(marker, "utf8")]).toEqual([null, '{"minimumReader":3}\n'])
+  expect([keepMarker(home, { reads: 4, needs: 1 }), readFileSync(marker, "utf8")]).toEqual([null, '{"minimumReader":3}\n'])
   expect([checkMarker(home), keepMarker(home), readFileSync(marker, "utf8")])
-    .toEqual(["state_too_new", "state_too_new", '{"minimumReader":2}\n'])
+    .toEqual(["state_too_new", "state_too_new", '{"minimumReader":3}\n'])
 })

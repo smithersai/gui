@@ -26,6 +26,9 @@
  *   waits for running work.
  * - Work with an unknown outcome is reported once and then parked. It stays in the outbox and in
  *   `unresolved()` across restarts. Inspect the outside world and call `reconcile` to close it.
+ * - With a delegation, a finished result can still wait for its cloud receipt. It is parked without a
+ *   claim and nothing is reported. `retry` and the next host ask for the receipt again and never repeat
+ *   the work. A stop closes it here as failed, so a sandbox that is gone cannot hold a stopped task.
  * - Nothing polls. The pump wakes after a commit, after a delivery and on `start`, `retry` and `reconcile`.
  *
  * If `close` returns false, some work ignored its abort. Wait again, or exit without closing the store.
@@ -37,8 +40,9 @@ import {
   type CatalogOptions, type FrameClient, type FrameCredential, openCatalog, type Outcome, type PersonCredential,
   type Reply,
 } from "./catalog.ts";
+import type { Delegation } from "./cloud-delegation.ts";
 import { isLaunch, isTask, type Launch, type Report, TASK_TABLE } from "./domain.ts";
-import { type Enact, openFlows, type TerminalReport } from "./flows.ts";
+import { type Enact, openFlows, RECEIPT_PENDING, type TerminalReport } from "./flows.ts";
 import { type Claim, type Finding, type Operation, Operations } from "./operations.ts";
 import type { Outcome as Answer, PressCommand, Projection, StudioService, Transport } from "./server.ts";
 import { type StateStore, StoreError } from "./store.ts";
@@ -54,6 +58,8 @@ const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SAFE_CODE = /^[A-Za-z0-9_]{1,64}$/;
 /** The run was withdrawn, replaced or never acknowledged, so its result cannot be used. */
 const UNUSABLE: ReadonlySet<string> = new Set(["stale_run", "stale_subject", "not_acknowledged"]);
+/** Ends a run that its task gave up. The ledger keeps it as evidence, so a repeat reports the same. */
+const WITHDRAWN = "withdrawn";
 
 /** Speaks for the worker of exactly one attempt. It stops working when `enact` returns. */
 export interface AttemptChannel {
@@ -88,6 +94,8 @@ export interface WorkspaceOptions {
   /** Returns null unless the person may read the digest. */
   readonly readBlob: StudioService["blob"];
   readonly enact: WorkspaceEnact;
+  /** Gates every launch except an apply on a run in this sandbox. Pin it to `directory` before opening. */
+  readonly delegation?: Delegation;
   /** How many launches may be enacted at once. */
   readonly concurrency?: number;
   readonly now?: () => number;
@@ -104,7 +112,10 @@ export interface Unresolved {
   readonly flow: Launch["flow"];
   readonly launch: Launch;
   readonly code: string;
-  /** False when delivery failed on the host side. Use `retry` once the cause is gone. */
+  /**
+   * False when delivery failed on the host side. Use `retry` once the cause is gone. It is also false for
+   * "cloud_receipt_pending", where the result is safe. Retry that one only when the person asks for it.
+   */
   readonly reconcilable: boolean;
 }
 
@@ -130,7 +141,7 @@ export interface Workspace {
   readonly configure: (rows: readonly Row[]) => void;
   readonly unresolved: () => Unresolved[];
   readonly reconcile: (run: string, inspection: Inspection) => void;
-  /** Offers a parked launch again. This never repeats an effect. */
+  /** Offers a parked launch again. This never repeats an effect. A pending cloud receipt is asked for once. */
   readonly retry: (run: string) => void;
   /** Refuses new commands and aborts work. True means that everything ended within the limit. */
   readonly close: (limitMs?: number) => Promise<boolean>;
@@ -142,6 +153,8 @@ interface Entry {
   controller: AbortController;
   code: string;
   claim: Claim | null;
+  /** This host has seen the result wait for its cloud receipt. Never true for an apply. */
+  staged: boolean;
 }
 
 type Check = (value: unknown) => boolean;
@@ -286,6 +299,10 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   const tell = (request: string, report: Report): Promise<Outcome> =>
     record(() => catalog.workers.fromHost(request, report));
 
+  /** The runs that the catalog still wants. Every other run was withdrawn or has already ended. */
+  const liveRuns = () =>
+    new Set(catalog.workers.runs().filter(({ withdrawn }) => !withdrawn).map(({ id }) => id));
+
   /** Runs inside the transaction that grants the work and reads what is committed there. */
   const isCurrent = (launch: Launch): boolean => {
     const found = store.db.query<{ body: string | null }, [string, string]>(
@@ -317,7 +334,15 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     }
   };
 
-  const flows = await openFlows({ directory: options.directory, db: store.db, incarnation, isCurrent, enact, onWarning: (code) => fault("engine", code) });
+  const flows = await openFlows({
+    directory: options.directory,
+    db: store.db,
+    incarnation,
+    isCurrent,
+    enact,
+    onWarning: (code) => fault("engine", code),
+    ...(options.delegation === undefined ? {} : { delegation: options.delegation }),
+  });
 
   const park = (entry: Entry, code: string): void => {
     entry.state = "parked";
@@ -361,8 +386,38 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     park(entry, code);
   };
 
+  /**
+   * Closes the staged result of a withdrawn run without its sandbox. The ledger holds the failure first, so
+   * a crash after that repeats this same report. A local failure parks the entry, so this never loops.
+   */
+  const retire = (entry: Entry): Promise<void> => {
+    const { launch } = entry;
+    store.db.transaction(() => {
+      const recovery = operations.recover(launch.run, incarnation);
+      if (recovery.kind === "settled") return;
+      operations.reconcile(recovery.claim, { outcome: "failed", receipt: WITHDRAWN, evidence: WITHDRAWN });
+    }).immediate();
+    return finish(entry, ended(launch, WITHDRAWN));
+  };
+
+  /**
+   * The result is staged on this host, so it is neither unknown nor lost. Nothing is told and no claim is
+   * taken. Only the catalog can say that the run was withdrawn, because closing also cuts a confirmation
+   * short. Every other launch waits for `retry` or the next host, so a failing sandbox never causes a loop.
+   */
+  const awaitReceipt = (entry: Entry): Promise<void> | void => {
+    const { flow, run } = entry.launch;
+    entry.staged = flow !== "apply";
+    return entry.staged && !liveRuns().has(run) ? retire(entry) : park(entry, RECEIPT_PENDING);
+  };
+
   const deliver = async (entry: Entry): Promise<void> => {
     const { launch } = entry;
+    const recorded = operations.get(launch.run);
+    const retired = recorded?.state === "failed" && recorded.evidence === WITHDRAWN;
+    // A stopped result that waits for its receipt ends here, and the sandbox is not asked again.
+    const stopped = entry.state === "withdrawing" && entry.staged && recorded?.settledAt === null;
+    if (retired || stopped) return retire(entry);
     const result = await flows.run(launch, entry.controller.signal);
     switch (result.kind) {
       case "reported":
@@ -370,7 +425,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       case "reconciled":
         return finish(entry, reconciledReport(launch, result.operation));
       case "withheld":
-        if (result.reason === "withdrawn") return finish(entry, ended(launch, "withdrawn"));
+        if (result.reason === "withdrawn") return finish(entry, ended(launch, WITHDRAWN));
         // Nothing was granted. The next offer learns whether the run was withdrawn.
         entry.state = "queued";
         return;
@@ -378,7 +433,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
         // Another call in this process may still be working, so its claim must not be taken.
         return result.owner === incarnation ? park(entry, "busy") : suspend(entry, "host_lost");
       case "unknown":
-        return suspend(entry, result.code);
+        return result.code === RECEIPT_PENDING ? awaitReceipt(entry) : suspend(entry, result.code);
     }
   };
 
@@ -397,7 +452,9 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
         position = item.position;
         const launch: unknown = item.input;
         if (isLaunch(launch) && launch.run === item.id) {
-          entries.set(item.id, { launch, state: "queued", controller: new AbortController(), code: "", claim: null });
+          entries.set(item.id, {
+            launch, state: "queued", controller: new AbortController(), code: "", claim: null, staged: false,
+          });
         } else {
           fault("outbox", "invalid_launch");
         }
@@ -411,7 +468,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     try {
       load();
       if (entries.size === 0) return;
-      const live = new Set(catalog.workers.runs().filter(({ withdrawn }) => !withdrawn).map(({ id }) => id));
+      const live = liveRuns();
       const shares = new Map<string, number>();
       let working = 0;
       let withdrawing = 0;
@@ -425,7 +482,9 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       // Admission refuses these, so they can never be enacted. They only need their end recorded.
       for (const entry of entries.values()) {
         if (withdrawing >= limit) break;
-        if (entry.state !== "queued" || live.has(entry.launch.run)) continue;
+        // A stop also frees a result that waits for its receipt. Any other parked launch stays parked.
+        const waits = entry.staged && entry.state === "parked" && entry.code === RECEIPT_PENDING;
+        if ((entry.state !== "queued" && !waits) || live.has(entry.launch.run)) continue;
         withdrawing++;
         begin(entry, "withdrawing");
       }

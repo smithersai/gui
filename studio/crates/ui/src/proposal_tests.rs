@@ -807,6 +807,119 @@ fn clipboard(cx: &mut VisualTestContext) -> String {
 const CLOUD: &str = "'/private host/preview' 'a' '1'";
 
 #[gpui::test]
+fn cloud_coordination_is_a_live_host_label_and_never_a_proposal_test(cx: &mut TestAppContext) {
+    let at = |location| recap_at(marker_only_review(), location);
+    let (desk, cx) = Desk::with(cx, at("This Mac"));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(KEPT.into()));
+    let before = accessible(cx);
+    assert!(before.contains("This Mac") && !before.contains("Cloud flows"));
+    let evidence = line(cx);
+
+    desk.port.borrow_mut().model = at("This Mac · Cloud flows");
+    desk.event(cx, Event::Updated);
+    let place = cx.debug_bounds("host-coordination").unwrap();
+    assert!(place.size.height <= px(36.) && place.right() <= px(236.));
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("host-coordination").is_none());
+    for selector in ["task-coordination", "request-details"] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(bounds.left() >= px(0.) && bounds.right() <= px(390.));
+    }
+    click(cx, "request-details");
+    assert!(cx.debug_bounds("request-hints").is_some());
+    let shown = accessible(cx);
+    for words in [
+        "This Mac · Cloud flows",
+        "Studio schedules work on the Mac, where agent clients and Git run",
+        "A Smithers Cloud flow must confirm each job before and after it runs",
+        "only the job type and digests",
+        "never source code or client credentials",
+        "Cloud proposal tests send files only if you approve the upload",
+    ] {
+        assert!(shown.contains(words), "{words}");
+    }
+    look(&desk, cx, workspace::View::Evidence);
+    assert!(cx.debug_bounds("copy-cloud-flow").is_none());
+    assert_eq!(line(cx), evidence);
+    look(&desk, cx, workspace::View::Thread);
+
+    desk.port.borrow_mut().model.disconnect();
+    desk.event(cx, Event::Updated);
+    assert!(!accessible(cx).contains("Cloud flows"));
+    for location in ["This Mac · Cloud flows ", "Cloud flows", "This Mac", CLOUD] {
+        desk.port.borrow_mut().model = at(location);
+        desk.event(cx, Event::Updated);
+        assert!(cx.debug_bounds("task-coordination").is_none(), "{location}");
+        let shown = accessible(cx);
+        assert!(!shown.contains("Cloud flows") && !shown.contains("A Smithers Cloud flow"));
+    }
+    assert_eq!(clipboard(cx), KEPT);
+    assert!(desk.sent().is_empty());
+    assert!(desk.port.borrow().tested.is_empty() && desk.port.borrow().stopped.is_empty());
+}
+
+#[gpui::test]
+fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
+    cx: &mut TestAppContext,
+) {
+    let at = |location| recap_at(marker_only_review(), location);
+    let (desk, cx) = Desk::with(cx, at("This Mac · Cloud flows"));
+    let evidence = line(cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(KEPT.into()));
+    desk.port.borrow_mut().model = at("This Mac · Cloud paused");
+    desk.event(cx, Event::Updated);
+    let shown = accessible(cx);
+    assert!(shown.contains("Connected") && shown.contains("This Mac · Cloud paused"));
+    assert!(!shown.contains("Cloud flows"));
+    let place = cx.debug_bounds("host-coordination").unwrap();
+    assert!(place.size.height <= px(36.) && place.right() <= px(236.));
+    let full = cx.debug_bounds("task-coordination").unwrap();
+
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    cx.run_until_parked();
+    let narrow = cx.debug_bounds("task-coordination").unwrap();
+    assert_eq!(narrow.size, full.size);
+    assert!(narrow.left() >= px(0.) && narrow.right() <= px(390.));
+    click(cx, "request-details");
+    let shown = accessible(cx);
+    for words in [
+        "This Mac · Cloud paused",
+        "A result for this repository is saved on the Mac",
+        "Retry Cloud confirmation in the terminal running Studio",
+        "Retrying won’t repeat the work",
+        "To discard the result, choose Stop on the waiting job",
+    ] {
+        assert!(shown.contains(words), "{words}");
+    }
+    assert!(!shown.contains("approve the upload"));
+    assert!(cx.debug_bounds("copy-cloud-flow").is_none());
+    assert_eq!(line(cx), evidence);
+
+    desk.port.borrow_mut().model.disconnect();
+    desk.event(cx, Event::Updated);
+    let offline = accessible(cx);
+    assert!(offline.contains("Offline") && !offline.contains("Cloud paused"));
+    for location in [
+        "This Mac · Cloud paused ",
+        "Cloud paused",
+        "This Mac · Cloud flows",
+    ] {
+        desk.port.borrow_mut().model = at(location);
+        desk.event(cx, Event::Updated);
+        let shown = accessible(cx);
+        assert!(!shown.contains("Cloud paused") && !shown.contains("Retry Cloud confirmation"));
+        assert_eq!(
+            shown.contains("This Mac · Cloud flows"),
+            location == "This Mac · Cloud flows"
+        );
+    }
+    assert_eq!(clipboard(cx), KEPT);
+    assert!(desk.sent().is_empty());
+    assert!(desk.port.borrow().tested.is_empty() && desk.port.borrow().stopped.is_empty());
+}
+
+#[gpui::test]
 fn copying_a_cloud_flow_preserves_local_evidence_and_submits_nothing(cx: &mut TestAppContext) {
     let (desk, cx) = held(cx, sealed_review());
     assert!(cx.debug_bounds("copy-cloud-flow").is_none());

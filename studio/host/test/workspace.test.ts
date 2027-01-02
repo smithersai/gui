@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTO_BRANCH, type PlanRequest } from "../src/catalog.ts";
+import type { Delegation } from "../src/cloud-delegation.ts";
 import { type Candidate, isLaunch, type Launch, type Plan, type TaskRow } from "../src/domain.ts";
 import { Operations } from "../src/operations.ts";
 import type { PressCommand, SubmitCommand } from "../src/server.ts";
@@ -421,4 +422,419 @@ test("the view reuses rows, covers its configuration and offers only usable rout
   const again = await open(base, happy, { rows: ROWS.slice(0, 2) });
   expect(again.service.view().cursor).toBe(third.cursor);
   expect(again.service.view().epoch).not.toBe(third.epoch);
+});
+
+interface Ask {
+  readonly kind: string;
+  readonly run: string;
+  readonly receipt: string | undefined;
+}
+type Answering = (said: boolean, ask: Ask, signal: AbortSignal) => boolean | Promise<boolean>;
+
+/**
+ * A sandbox that outlives every host. It parks each run once and keeps its first receipt for good, so a second
+ * job or a changed receipt gets a no. `reply` decides what the host hears after that was recorded.
+ */
+const cloud = (reply: Answering = (said) => said) => {
+  const asks: Ask[] = [];
+  const kept = new Map<string, string | null>();
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d",
+    location: "local",
+    dispatch: async (kind, run, receipt, signal) => {
+      const ask: Ask = { kind, run, receipt };
+      asks.push(ask);
+      const held = kept.get(run);
+      const said = receipt === undefined ? held === undefined : held === null || held === receipt;
+      if (said) kept.set(run, receipt ?? null);
+      return reply(said, ask, signal);
+    },
+  };
+  /** What was sent for the oldest run. Undefined stands for the parking itself. */
+  const first = () => asks.filter(({ run }) => run === asks[0]?.run).map(({ receipt }) => receipt);
+  return { asks, delegation, first };
+};
+
+/** Holds the first confirmation until the host gives up, so its yes is late. `later` answers the others. */
+const slowCloud = (later: () => boolean = () => true) => {
+  const asked = Promise.withResolvers<void>();
+  let holding = true;
+  const remote = cloud(async (said, { receipt }, signal) => {
+    if (receipt === undefined) return said;
+    if (!holding) return said && later();
+    holding = false;
+    asked.resolve();
+    await aborted(signal);
+    return said;
+  });
+  return { ...remote, asked: asked.promise };
+};
+
+const PENDING = { code: "cloud_receipt_pending", reconcilable: false };
+
+test("a sandbox parks each job first, confirms it before it is shown and never hears of an apply", async () => {
+  const seen: unknown[] = [];
+  const remote = cloud((said, { kind, receipt }) => {
+    const { candidate, phase } = taskAt(app);
+    const shown = kind === "attempt" ? candidate !== null : phase !== "checking";
+    seen.push([receipt === undefined ? "park" : "confirm", kind, app.calls.length, shown]);
+    return said;
+  });
+  const app: App = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.press(await decide(app));
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "applied", applied: { commit: COMMIT } });
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check", "apply"]);
+  expect(seen).toEqual([
+    ["park", "attempt", 0, false],
+    ["confirm", "attempt", 1, false],
+    ["park", "check", 1, false],
+    ["confirm", "check", 2, false],
+  ]);
+  expect(app.faults).toEqual([]);
+
+  // Only a kind and opaque digests ever leave this host.
+  for (const { receipt, run } of remote.asks) {
+    for (const value of [run, receipt ?? run]) expect(value).toMatch(/^[0-9a-f]{64}$/);
+  }
+  const sent = JSON.stringify(remote.asks);
+  for (const secret of [CANDIDATE.digest, ...app.calls.flatMap(({ run, task }) => [run, task])]) {
+    expect(sent).not.toContain(secret);
+  }
+});
+
+test("a job that the sandbox does not park never starts here and the queue continues", async () => {
+  const replies: Array<() => boolean> = [() => false, () => {
+    throw new Error("offline");
+  }];
+  const remote = cloud((said) => said && (replies.shift()?.() ?? true));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.service.submit(start("r2"));
+  await app.idle();
+  for (const task of tasks(app)) {
+    expect(task).toMatchObject({ phase: "failed", problem: "cloud_not_started", candidate: null, runs: [] });
+  }
+  expect(app.calls).toEqual([]);
+  expect(remote.asks).toHaveLength(2);
+  expect(app.unresolved()).toEqual([]);
+  expect(app.store.outbox().items).toEqual([]);
+
+  await app.service.submit(start("r3"));
+  await app.idle();
+  expect(taskAt(app, 2).phase).toBe("review");
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check"]);
+});
+
+test("a stop while the sandbox parks a job starts nothing here", async () => {
+  const asked = Promise.withResolvers<void>();
+  const remote = cloud(async (said, _ask, signal) => {
+    asked.resolve();
+    await aborted(signal);
+    return said;
+  });
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await asked.promise;
+  await app.service.submit(stop("r2", taskAt(app)));
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(app.calls).toEqual([]);
+  expect(remote.asks).toHaveLength(1);
+  expect(app.store.outbox().items).toEqual([]);
+});
+
+test("a lost confirmation waits for the next host, which asks again without repeating the work", async () => {
+  const base = scratch();
+  const replies = [true, false, false];
+  const remote = cloud((said) => said && (replies.shift() ?? true));
+  const options = { concurrency: 1, delegation: remote.delegation };
+  const app = await open(base, happy, options);
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  const [found] = app.unresolved();
+  expect(found).toMatchObject({ flow: "attempt", ...PENDING });
+  expect(taskAt(app).candidate).toBeNull();
+  expect(taskAt(app).phase).not.toBe("unknown");
+
+  // An inspection cannot stand in for the sandbox, and a retry asks it exactly once.
+  const run = found?.run ?? "";
+  for (const commit of [null, COMMIT]) {
+    expect(() => app.reconcile(run, { commit, evidence: "process-group-empty" })).toThrow("not_found");
+  }
+  app.retry(run);
+  await app.idle();
+  expect(app.unresolved()).toMatchObject([{ run, ...PENDING }]);
+  expect(app.faults).toEqual(["unresolved/cloud_receipt_pending", "unresolved/cloud_receipt_pending"]);
+  expect(app.calls).toHaveLength(1);
+  expect(remote.asks).toHaveLength(3);
+
+  // The parked result does not keep the only slot.
+  await app.service.submit(start("r2"));
+  await app.idle();
+  expect(taskAt(app, 1).phase).toBe("review");
+  expect(taskAt(app).candidate).toBeNull();
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "attempt", "check"]);
+  expect(app.store.outbox().items.map(({ id }) => id)).toEqual([run]);
+  await app.shut();
+
+  const again = await open(base, happy, options);
+  again.start();
+  await again.idle();
+  expect(tasks(again).map(({ phase }) => phase)).toEqual(["review", "review"]);
+  expect(again.calls.map(({ flow, task }) => [flow, task])).toEqual([["check", taskAt(again).id]]);
+  const [, receipt] = remote.first();
+  expect(remote.first()).toEqual([undefined, receipt, receipt, receipt]);
+  expect(again.unresolved()).toEqual([]);
+  expect(again.store.outbox().items).toEqual([]);
+  await again.shut();
+
+  const last = await open(base, happy, options);
+  last.start();
+  await last.idle();
+  expect(last.calls).toEqual([]);
+  expect(remote.asks).toHaveLength(10);
+});
+
+test("closing during a confirmation hides the result until the same sandbox confirms it", async () => {
+  const base = scratch();
+  const remote = slowCloud();
+  const app = await open(base, happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await remote.asked;
+  expect(await app.close()).toBe(true);
+  expect(app.unresolved()[0]).toMatchObject(PENDING);
+  expect(taskAt(app).candidate).toBeNull();
+  await app.shut();
+
+  const strangers: Array<Partial<WorkspaceOptions>> = [
+    {},
+    { delegation: { ...remote.delegation, sandbox: "sb-99999999" } },
+  ];
+  for (const options of strangers) {
+    const other = await open(base, happy, options);
+    other.start();
+    await other.idle();
+    const [found] = other.unresolved();
+    expect(found).toMatchObject({ code: "archive_damaged", reconcilable: false });
+    expect(() => other.reconcile(found?.run ?? "", { commit: null, evidence: "process-group-empty" }))
+      .toThrow("not_found");
+    expect(taskAt(other).candidate).toBeNull();
+    expect(other.calls).toEqual([]);
+    await other.shut();
+  }
+  expect(remote.asks).toHaveLength(2);
+
+  const again = await open(base, happy, { delegation: remote.delegation });
+  again.start();
+  await again.idle();
+  expect(taskAt(again).phase).toBe("review");
+  expect(again.calls.map(({ flow }) => flow)).toEqual(["check"]);
+  const [, receipt] = remote.first();
+  expect(remote.first()).toEqual([undefined, receipt, receipt]);
+});
+
+test("interrupted work is never confirmed, repeated or inspected into a success", async () => {
+  const base = scratch();
+  const remote = cloud();
+  const options = { delegation: remote.delegation };
+  const app = await open(base, async (_launch, signal) => {
+    await aborted(signal);
+    throw new Error("lost worker");
+  }, options);
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.called(1);
+  await app.shut();
+
+  const again = await open(base, happy, options);
+  again.start();
+  await again.idle();
+  expect(taskAt(again)).toMatchObject({ phase: "unknown", problem: "aborted", candidate: null });
+  const [found] = again.unresolved();
+  expect(found).toMatchObject({ flow: "attempt", reconcilable: true });
+  const run = found?.run ?? "";
+  again.retry(run);
+  await again.idle();
+  expect(taskAt(again).phase).toBe("unknown");
+  expect(() => again.reconcile(run, { commit: COMMIT, evidence: "process-group-empty" })).toThrow("invalid_input");
+  again.reconcile(run, { commit: null, evidence: "process-group-empty" });
+  await again.idle();
+  expect(taskAt(again)).toMatchObject({ phase: "failed", candidate: null, runs: [] });
+  expect(again.calls).toEqual([]);
+  expect(remote.first()).toEqual([undefined]);
+  expect(remote.asks).toHaveLength(1);
+
+  await again.service.submit(start("r2"));
+  await again.idle();
+  expect(taskAt(again, 1).phase).toBe("review");
+  expect(again.store.outbox().items).toEqual([]);
+});
+
+test("a stop during the confirmation ends the task and never shows its result", async () => {
+  const remote = slowCloud();
+  const app = await open(scratch(), happy, { concurrency: 1, delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await remote.asked;
+  await app.service.submit(start("r2"));
+  await app.service.submit(stop("r3", taskAt(app)));
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(app.faults).toEqual([]);
+  // The stop is recorded here and the sandbox is not asked a second time.
+  expect(remote.first()).toHaveLength(2);
+  const ledger = new Operations(app.store.db);
+  expect(ledger.page("failed").items).toMatchObject([
+    { id: app.calls[0]?.run, state: "failed", evidence: "withdrawn" },
+  ]);
+  expect(ledger.page("undelivered").items).toEqual([]);
+
+  expect(taskAt(app, 1).phase).toBe("review");
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "attempt", "check"]);
+  expect(app.unresolved()).toEqual([]);
+  expect(app.store.outbox().items).toEqual([]);
+});
+
+test("a stop ends a result here while its sandbox is away, during the receipt and after parking", async () => {
+  const base = scratch();
+  let away = true;
+  const remote = slowCloud(() => !away);
+  const options = { delegation: remote.delegation };
+  const app = await open(base, happy, options);
+  app.start();
+  await app.service.submit(start("r1"));
+  await remote.asked;
+  await app.service.submit(stop("r2", taskAt(app)));
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(remote.first()).toHaveLength(2);
+
+  // This result is already parked when its stop arrives.
+  await app.service.submit(start("r3"));
+  await app.idle();
+  expect(app.unresolved()).toMatchObject([PENDING]);
+  await app.service.submit(stop("r4", taskAt(app, 1)));
+  await app.idle();
+  expect(taskAt(app, 1)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(app.unresolved()).toEqual([]);
+  expect(app.store.outbox().items).toEqual([]);
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "attempt"]);
+  expect(remote.asks).toHaveLength(4);
+
+  // The same host takes new work once the sandbox is back.
+  away = false;
+  await app.service.submit(start("r5"));
+  await app.idle();
+  expect(taskAt(app, 2).phase).toBe("review");
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "attempt", "attempt", "check"]);
+  const final = app.service.view();
+  await app.shut();
+
+  const again = await open(base, happy, options);
+  again.start();
+  await again.idle();
+  expect(again.service.view()).toEqual(final);
+  expect(again.calls).toEqual([]);
+  expect(again.unresolved()).toEqual([]);
+  expect(remote.asks).toHaveLength(8);
+});
+
+test("an explicit retry asks only for the receipt and never repeats the local work", async () => {
+  let away = true;
+  const remote = cloud((said, { receipt }) => said && (receipt === undefined || !away));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  const run = app.unresolved()[0]?.run ?? "";
+
+  // While the sandbox is away, each retry asks once and then waits again.
+  for (const asked of [3, 4]) {
+    app.retry(run);
+    await app.idle();
+    expect(app.unresolved()).toMatchObject([{ run, ...PENDING }]);
+    expect(remote.asks).toHaveLength(asked);
+  }
+  expect(taskAt(app).candidate).toBeNull();
+  expect(app.calls).toHaveLength(1);
+
+  away = false;
+  app.retry(run);
+  await app.idle();
+  expect(taskAt(app).phase).toBe("review");
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check"]);
+  const [, receipt] = remote.first();
+  expect(remote.first()).toEqual([undefined, receipt, receipt, receipt, receipt]);
+  expect(app.unresolved()).toEqual([]);
+  expect(app.store.outbox().items).toEqual([]);
+  expect(() => app.retry(run)).toThrow("not_found");
+});
+
+test("the next host ends a stopped result while its sandbox is away and replays a recorded stop", async () => {
+  for (const recorded of [false, true]) {
+    const base = scratch();
+    const remote = cloud((said, { receipt }) => said && receipt === undefined);
+    const options = { delegation: remote.delegation };
+    const app = await open(base, happy, options);
+    app.start();
+    await app.service.submit(start("r1"));
+    await app.idle();
+    const run = app.unresolved()[0]?.run ?? "";
+    await app.shut();
+
+    const again = await open(base, happy, options);
+    await again.service.submit(stop("r2", taskAt(again)));
+    if (recorded) {
+      // This is the durable state that a crash leaves behind right after the ledger closed the run.
+      const ledger = new Operations(again.store.db);
+      const recovery = ledger.recover(run, "lost-host");
+      if (recovery.kind !== "claimed") throw new Error("expected a claim");
+      ledger.reconcile(recovery.claim, { outcome: "failed", receipt: "withdrawn", evidence: "withdrawn" });
+    }
+    again.start();
+    await again.idle();
+    expect(taskAt(again)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+    expect(again.calls).toEqual([]);
+    expect(again.unresolved()).toEqual([]);
+    expect(again.store.outbox().items).toEqual([]);
+    // Without a recorded stop, a new host may ask once to learn that the result still waits.
+    expect(remote.asks.length).toBeLessThanOrEqual(recorded ? 2 : 3);
+  }
+});
+
+test("a local storage failure after a stop waits for a retry and never loops", async () => {
+  const remote = cloud((said, { receipt }) => said && receipt === undefined);
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  const run = app.unresolved()[0]?.run ?? "";
+
+  const release = app.store.acknowledge.bind(app.store);
+  let failures = 0;
+  app.store.acknowledge = () => {
+    failures++;
+    throw new Error("disk full");
+  };
+  await app.service.submit(stop("r2", taskAt(app)));
+  await app.idle();
+  expect(failures).toBe(1);
+  expect(app.unresolved()).toMatchObject([{ run, code: "unexpected", reconcilable: false }]);
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+
+  // The report was already committed, so the retry repeats it and only then releases the outbox.
+  app.store.acknowledge = release;
+  app.retry(run);
+  await app.idle();
+  expect(app.unresolved()).toEqual([]);
+  expect(app.store.outbox().items).toEqual([]);
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(app.calls).toHaveLength(1);
+  expect(remote.asks).toHaveLength(2);
 });

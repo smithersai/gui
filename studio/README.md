@@ -222,6 +222,8 @@ The [file format](protocol/CHECKLIST.md) accepts a title and a short list of unc
 
 ## Run the host
 
+To keep the model clients here and require a Smithers Cloud flow to confirm each job, follow [Run local agents with Smithers Cloud](host/CLOUD-DELEGATION.md). This experimental mode uses its own Studio folder.
+
 You need macOS 27 or Linux, Bun 1.4.1, Git 2.32 or later, and a signed-in Claude Code client. On Linux, Git must be at `/usr/bin/git` and `/bin/ps` must be the one from procps. Install the host dependencies as shown in [Run the checks](#run-the-checks), then work from `studio/host`.
 
 ```sh

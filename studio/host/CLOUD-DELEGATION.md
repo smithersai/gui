@@ -1,0 +1,50 @@
+# Run local agents with Smithers Cloud
+
+**Experimental.** The two processes that start and finish a Cloud flow have been tested locally. Verification on a signed-in Smithers Cloud sandbox is still open.
+
+Studio schedules work on your computer. For each attempt, check and review, it starts a Smithers flow in your sandbox and waits for the flow to pause. Only then can the local job run. Studio saves the result on this computer and waits for that same flow to confirm the receipt before showing the result. A lost reply never authorizes another call to the model.
+
+| Where | What runs there |
+|---|---|
+| Studio host | Conversation, queue, repository, proposal, local Git and model clients |
+| Smithers Cloud | One durable wait and one confirmation for each job |
+| Model providers | The requests you allow their local clients to send |
+| Other configured services | Existing project checks, under their own settings |
+
+The sandbox gets a fixed program, a job type and two digests. This feature sends no project files, messages, model replies or model credentials to the sandbox. You still approve any local branch yourself. A [Cloud proposal test](CLOUD-CHECK.md) is a separate action that sends the files you select.
+
+## Connect
+
+1. Choose a dedicated, private, ready **empty scratch sandbox** in [Smithers Cloud](https://smithers.sh/app). Use a clean one with no repository, other viewers or shared processes. Keep it for the life of this Studio folder. Check your allowances. The connection test and each job use Cloud compute. The command never buys or opens a machine.
+2. Use a **new** private folder. A folder that already holds local work cannot be converted. From `studio/host`, with the [host requirements](../README.md#run-the-host) installed, replace the example path and sandbox. After `init`, review the settings and configure your local logins before continuing.
+
+```bash
+desk="$HOME/Studio with Cloud"
+sandbox=sb-12345678
+bun --no-env-file --no-install src/main.ts init --repo /path/to/repository --home "$desk"
+# Review settings.json in the new folder before continuing.
+bun --no-env-file --no-install src/main.ts check --home "$desk"
+bun --no-env-file --no-install src/main.ts cloud-serve "$sandbox" --home "$desk"
+```
+
+3. Review the terms in the terminal. Return cancels. To proceed, type `CONNECT` and enter the sandbox owner's **MCP / CLI** pairing token at the hidden prompt. Keep it out of settings, commands, environment variables and chat. The token stays in process memory and goes to Smithers Cloud in the authorization header. Both stages of a real test must succeed before the host starts.
+4. Keep this terminal open. After the ready line appears, connect the native app to **the same folder**. For example, in a second terminal on a Mac with the app installed in Applications, run the following command.
+
+```bash
+open -n "/Applications/Smithers Studio.app" --args --home "$HOME/Studio with Cloud"
+```
+
+You can also use the browser pairing command printed by the host. Keep its pairing code private. For [ChatGPT access](CHATGPT.md), use the same `--home` on every command. The microphone is optional.
+
+## If a connection drops
+
+- **No start confirmation** means no agent ran for that job. Inspect the connection before asking again. A failed connection may have left a wait in the sandbox.
+- **Cloud paused** means a result is saved here. Type `RETRY` and press Return in the hosting terminal to retry all pending confirmations. Input stays hidden. No model runs again for that result. Stop the waiting job in Studio to discard it.
+- **Restart** the host with the same `cloud-serve` command and enter a fresh token if needed. Studio reopens saved receipts with the original sandbox. It refuses a plain local start or a different sandbox for this folder.
+- **Keep the sandbox** until all results are settled. It stores a database per job under `/tmp/studio-dispatch-<digest>`. Deletion, eviction or a lost database can prevent further confirmation. An empty replacement cannot confirm an earlier run. A sandbox controlled by another process cannot be trusted. Retire this dedicated sandbox only when you no longer need it.
+
+Studio records its local work in the [host log](MONITORING.md). A confirmed receipt establishes that this flow accepted a digest. Check **Evidence** to see what actually passed.
+
+## Check the engine locally
+
+Run `bun --no-install acceptance/cloud-delegation.ts NODE SMTHRS_PACKAGE_JSON TOOLS_DIRECTORY` from `studio/host`. Supply absolute paths to Node 26.15.1, the installed smthrs 1.0.0-rc.31 package manifest and a folder containing GNU timeout. The check substitutes those executable paths for the sandbox paths. It makes no network requests.

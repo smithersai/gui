@@ -4,6 +4,9 @@
  *
  * It previews first. It sends only after the person typed SEND, and only then asks for the token. The token is never
  * an argument, an environment variable, a file or a part of any output.
+ *
+ * `promptDelegation` asks in the same way before a host lets a sandbox confirm all of its jobs. It only asks, and it
+ * sends nothing itself.
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -12,6 +15,7 @@ import { isAbsolute, resolve } from "node:path"
 import { isatty } from "node:tty"
 import { isDeepStrictEqual } from "node:util"
 import { cloudCheck } from "./cloud-check.ts"
+import { cloudDelegation, type Delegation } from "./cloud-delegation.ts"
 import { CLOUD_ORIGIN, TEST_ARGUMENTS, TEST_TIMEOUT } from "./cloud-exec.ts"
 import { CLOUD_FLOW } from "./cloud-flow.ts"
 
@@ -23,6 +27,8 @@ export interface CloudTerminalIO {
   write(line: string): void
   /** Comes right before the send. From then on a signal must not end this process, so that the ledger can close. */
   sending?(): void
+  /** Gives the signals back, for a process that goes on after its questions. */
+  close?(): void
 }
 
 /** These only stop a damaged command before the first question. The sealed proposal decides what is right. */
@@ -41,6 +47,24 @@ const MAX_LINE = 64 * 1024
 const UNSEEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
 
 const CANCELED = "Canceled. Nothing was sent."
+const NO_TERMINAL = "Run this command yourself in a terminal, without a pipe or a file. Nothing was sent."
+const NO_SANDBOX = "That is not a sandbox id. Nothing was sent."
+const BAD_TOKEN = "The token must not contain a space or a control character. Nothing was sent."
+/** What the person accepts with CONNECT. */
+const DELEGATION = [
+  "While this host runs, a Smithers Flow in that sandbox tracks every attempt, check and review. One process there " +
+    "starts the flow and lets it wait. After the work ends here, a second process resumes it and confirms the result.",
+  "Smithers Cloud gets a fixed program, the kind of each job and opaque hashes of its run and receipt. This feature " +
+    "sends no source, prompts or model answers.",
+  "Your local clients still do the work on this computer with the permissions they already have. Tests that are set " +
+    "up to run elsewhere still run there. Applying a change stays your own step here.",
+  "Jobs may use the quotas of your model accounts and of Smithers Cloud. Check your limits first.",
+  "A result that the sandbox does not confirm is not accepted, and nothing falls back to this computer alone.",
+  "Use your own private scratch sandbox that is shared with nobody and was empty at the first start. Each job leaves " +
+    "a store there until you delete the sandbox.",
+  "Use a fresh private Studio folder, and the same sandbox at each restart.",
+  "CONNECT and the token start a real test of both stages there. Studio starts only if that test succeeds."
+].join("\n")
 const WARNING = "SEND copies these files into that sandbox. A Smithers Flow there runs the test command once, and a " +
   "second process reads its exit code back. Code there can use the network, and the run uses compute. The flow is " +
   "deleted there at the end, so only the answer on this computer stays."
@@ -76,6 +100,9 @@ function forTerminal(result: Readonly<Record<string, unknown>>): Readonly<Record
 
 /** True for a full path that looks on the screen like the one that a shell gets. */
 const isPlain = (path: string): boolean => isAbsolute(path) && !UNSEEN.test(path)
+
+/** True for a token without a space or a character that a terminal hides. */
+const isToken = (text: string): boolean => !/\s/.test(text) && !UNSEEN.test(text)
 
 /** One word for a shell, whatever the path contains. */
 const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`
@@ -154,12 +181,12 @@ function ask(prompt: string, hidden: boolean): string | null {
  */
 function terminal(): CloudTerminalIO {
   let isSending = false
-  for (const name of ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const) {
-    process.on(name, () => {
-      // An exit during the send would lose its answer and leave the ledger open.
-      if (!isSending) process.exit(2)
-    })
+  const signals = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const
+  const end = (): void => {
+    // An exit during the send would lose its answer and leave the ledger open.
+    if (!isSending) process.exit(2)
   }
+  for (const name of signals) process.on(name, end)
   // After a line that could not be shown there are no more questions, so nobody confirms what they did not see.
   let isLost = false
   return {
@@ -181,6 +208,9 @@ function terminal(): CloudTerminalIO {
     },
     sending() {
       isSending = true
+    },
+    close() {
+      for (const name of signals) process.off(name, end)
     }
   }
 }
@@ -234,7 +264,7 @@ export async function cloudTerminal(
   const isWhole = words.length === 6 && TASK.test(task) && isPositive(revision) && REPO.test(repo) &&
     isDigest(candidate) && OBJECT.test(base) && OBJECT.test(tree) && base.length === tree.length
   if (!isWhole) return stop("This command is not complete. Copy it again from Evidence in Smithers Studio. Nothing was sent.")
-  if (!io.tty) return stop("Run this command yourself in a terminal, without a pipe or a file. Nothing was sent.")
+  if (!io.tty) return stop(NO_TERMINAL)
   // The status command is the only way back to a lost answer, so its paths have to be usable before the first question.
   if (![process.execPath, process.argv[1] ?? "", resolve(home)].every(isPlain)) {
     return stop("The path of Smithers Studio or of its folder is missing or cannot be shown safely. Nothing was sent.")
@@ -243,7 +273,7 @@ export async function cloudTerminal(
   io.write(`Task ${task} at revision ${revision} in ${repo}. This makes a preview first and sends nothing yet.`)
   const sandbox = io.ask("Id of your own empty scratch sandbox: ", false)?.trim()
   if (!sandbox) return stop(CANCELED)
-  if (!SANDBOX.test(sandbox)) return stop("That is not a sandbox id. Nothing was sent.")
+  if (!SANDBOX.test(sandbox)) return stop(NO_SANDBOX)
   const typed = io.ask("Test files and every file they need, such as scripts/check-bundle.test.mjs, with spaces between: ", false)?.trim()
   if (!typed) return stop(CANCELED)
   const files = typed.split(/ +/)
@@ -279,9 +309,7 @@ export async function cloudTerminal(
   if (io.ask("Type SEND to send exactly this, or press Return to stop: ", false) !== "SEND") return stop(CANCELED)
   const token = io.ask("Smithers Cloud pairing token, not the Studio pairing code. It stays hidden and is not saved: ", true)?.trim()
   if (!token) return stop(CANCELED)
-  if (/\s/.test(token) || UNSEEN.test(token)) {
-    return stop("The token must not contain a space or a control character. Nothing was sent.")
-  }
+  if (!isToken(token)) return stop(BAD_TOKEN)
   // A signal that arrived during a question gets its turn here and ends this process before the send.
   await new Promise<void>((done) => setTimeout(done, 0))
   io.sending?.()
@@ -293,4 +321,47 @@ export async function cloudTerminal(
   io.write(`Answer for task ${task} at revision ${revision}, tree ${tree}:`)
   io.write(JSON.stringify(forTerminal(answer.result)))
   return answer.exit
+}
+
+/**
+ * Asks for everything that `cloud-serve` needs and sends nothing. Returns undefined if the person stopped or an answer
+ * could not be used, after a line that says so. The signals are free again when it returns.
+ */
+export async function promptDelegation(
+  home: string,
+  sandbox: string,
+  io: CloudTerminalIO = terminal(),
+  connect: typeof cloudDelegation = cloudDelegation
+): Promise<Delegation | undefined> {
+  // Only the hidden question gives a token. An inherited one is ignored, and no client of the host may see it.
+  delete process.env.SMITHERS_TOKEN
+  const stop = (line: string): undefined => {
+    io.write(line)
+    return undefined
+  }
+  try {
+    if (!SANDBOX.test(sandbox)) return stop(NO_SANDBOX)
+    if (!io.tty) return stop(NO_TERMINAL)
+    // These paths appear here and in the next steps, so they have to look like what a shell gets.
+    if (![process.execPath, process.argv[1] ?? "", resolve(home)].every(isPlain)) {
+      return stop("The path of Smithers Studio or of its folder is missing or cannot be shown safely. Nothing was sent.")
+    }
+
+    io.write(`Sandbox ${sandbox} on Smithers Cloud for the Studio folder ${quoted(resolve(home))}.`)
+    io.write(DELEGATION)
+    if (io.ask("Type CONNECT to accept this, or press Return to stop. ", false) !== "CONNECT") return stop(CANCELED)
+    const token = io.ask("Smithers Cloud pairing token, not the Studio pairing code. It stays hidden and is not saved. ", true)?.trim()
+    if (!token) return stop(CANCELED)
+    if (!isToken(token)) return stop(BAD_TOKEN)
+    // A signal that arrived during a question gets its turn here and ends this process before anything is sent.
+    await new Promise<void>((done) => setTimeout(done, 0))
+    try {
+      return connect(sandbox, token)
+    } catch {
+      // The reason stays unsaid, because it might repeat the token.
+      return stop("The token or the network settings of this terminal could not be used. Nothing was sent.")
+    }
+  } finally {
+    io.close?.()
+  }
 }

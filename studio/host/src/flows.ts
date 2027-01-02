@@ -32,8 +32,19 @@
  *   publish for it. Once that owner is proven gone, use `Operations.recover` with `launch.run`,
  *   inspect the outside world and `reconcile`.
  * - "unknown" means the work may have happened. Report it as unknown and investigate as above.
+ * - "unknown" as "cloud_receipt_pending" is the exception. The work has ended and its result is staged
+ *   here until the sandbox confirms it. Never recover or reconcile it. Offer it again from the next host.
  * - "reconciled" returns what the host recorded. The host builds the report from its finding.
  * - A rejection means that this call started no work.
+ *
+ * With a delegation
+ * - Every launch except an apply also has a run in a sandbox. That run is parked before `enact` is called
+ *   and resumed with a digest of the result afterwards. If it cannot be parked, nothing starts here.
+ *   The launch then ends as "cloud_not_started", or as "aborted" when it was stopped first.
+ * - The result is staged before the second command and released only after a clear yes. A later host
+ *   repeats that command, which is idempotent, and never the work.
+ * - The sandbox learns the kind of the launch and two digests. Everything else stays on this host.
+ * - `dispatch` returns soon after an abort, like `enact`.
  *
  * What the host guarantees
  * - `directory` is private and lies outside every worktree. Use the one StateStore accepted.
@@ -60,13 +71,31 @@ import * as Schema from "effect/Schema"
 import { createHash } from "node:crypto"
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
+import type { Delegation } from "./cloud-delegation.ts"
 import { isLaunch, isReport, type Launch, type Report } from "./domain.ts"
-import { type Admission, type Claim, type Operation, OperationError, Operations } from "./operations.ts"
+import {
+  type Admission,
+  type Claim,
+  type Operation,
+  OperationError,
+  Operations,
+  type Settlement
+} from "./operations.ts"
 
 /** Stable across restarts. The engine tells live owners from dead ones by process. */
 const ENGINE_HOST = "studio"
 
+/** The code of a launch whose result is staged here and not yet confirmed by its sandbox. */
+export const RECEIPT_PENDING = "cloud_receipt_pending"
+
 const SCHEMA = [
+  // A stage counts only while its launch is unsettled. It is never a released result.
+  `CREATE TABLE IF NOT EXISTS studio_flow_stage (
+    run TEXT PRIMARY KEY, report TEXT NOT NULL, receipt TEXT NOT NULL) STRICT, WITHOUT ROWID`,
+  `CREATE TRIGGER IF NOT EXISTS studio_flow_stage_update BEFORE UPDATE ON studio_flow_stage
+    BEGIN SELECT RAISE(ABORT, 'immutable stage'); END`,
+  `CREATE TRIGGER IF NOT EXISTS studio_flow_stage_delete BEFORE DELETE ON studio_flow_stage
+    BEGIN SELECT RAISE(ABORT, 'immutable stage'); END`,
   `CREATE TABLE IF NOT EXISTS studio_flow_report (
     run TEXT PRIMARY KEY, report TEXT NOT NULL, receipt TEXT NOT NULL) STRICT, WITHOUT ROWID`,
   `CREATE TRIGGER IF NOT EXISTS studio_flow_report_update BEFORE UPDATE ON studio_flow_report
@@ -104,7 +133,13 @@ export interface FlowOptions {
   readonly incarnation: string
   readonly isCurrent: (launch: Launch) => boolean
   readonly enact: Enact
-  /** Receives warnings of the engine as fixed words. Nothing is ever printed. It must not throw. */
+  /** Gates every launch except an apply on a durable run in a sandbox. Always reopen with the same one. */
+  readonly delegation?: Delegation
+  /**
+   * Receives warnings of the engine as fixed words, and "disk_full", "archive_damaged" or
+   * "settlement_failed" when a delegated result cannot be stored. Nothing is ever printed.
+   * It must not throw.
+   */
   readonly onWarning?: (code: string) => void
 }
 
@@ -155,9 +190,26 @@ export class FlowError extends Error {
 
 type Trace = "settled" | "unresolved" | "withdrawn"
 
+/** The remote half of one launch. */
+interface Remote {
+  /** A digest of the launch and its sandbox. It is the only name the sandbox ever learns. */
+  readonly run: string
+  /** Parks the remote run, or resumes it with a receipt. Only a clear yes gives true. It never rejects. */
+  readonly send: (receipt: string | undefined, signal: AbortSignal) => Promise<boolean>
+}
+
+/** A known result that nobody outside this module may see before the sandbox confirms its receipt. */
+interface Staged {
+  readonly remote: Remote
+  readonly report: TerminalReport
+  readonly receipt: string
+}
+
 interface Call {
   readonly launch: Launch
   readonly digest: string
+  /** Null when the launch stays on this host. */
+  readonly remote: Remote | null
   readonly signal: AbortSignal
   readonly answer: PromiseWithResolvers<FlowResult>
   phase: "offered" | "admitted" | "gone"
@@ -167,7 +219,15 @@ const WITHDRAWN: FlowResult = { kind: "withheld", reason: "withdrawn" }
 const CANCELLED: FlowResult = { kind: "withheld", reason: "cancelled" }
 const unresolved = (code: string): FlowResult => ({ kind: "unknown", code })
 
-const receiptOf = (text: string): string => `report:${createHash("sha256").update(text).digest("hex")}`
+/** The work has ended and only its confirmation is missing. */
+const WAITING: FlowResult = unresolved(RECEIPT_PENDING)
+
+const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex")
+const receiptOf = (text: string): string => `report:${sha256(text)}`
+
+/** What the sandbox confirms. It binds the report to the remote run, and so to the launch and the sandbox. */
+const commitmentOf = (remote: Remote, report: TerminalReport): string =>
+  sha256(CauseReceipt.canonical([remote.run, report]))
 
 /**
  * Names the logical effect in the ledger, whose operation id is always the run. The domain gives
@@ -203,6 +263,14 @@ function flowError(error: unknown): FlowError {
   return new FlowError(conflict ? "launch_conflict" : "store_failed", { cause: error })
 }
 
+/** Names a local failure for `onWarning`. The error is dropped here because it may hold private text. */
+function faultOf(error: unknown): "archive_damaged" | "disk_full" | "settlement_failed" {
+  if (error instanceof FlowError && error.code === "archive_damaged") return "archive_damaged"
+  const full = [error, error instanceof Error ? error.cause : undefined].some((one) =>
+    one instanceof Error && "code" in one && one.code === "SQLITE_FULL")
+  return full ? "disk_full" : "settlement_failed"
+}
+
 /**
  * True only for a real, usable and completely empty folder. A database, a sidecar, a link, an
  * abandoned first start or a denial all give false, so the engine itself judges them at once.
@@ -235,7 +303,7 @@ function engineLocation(directory: string): { filename: string; workspaceRoot: s
  * until its launch is offered again.
  */
 export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
-  const { db, enact, incarnation, isCurrent } = options
+  const { db, delegation, enact, incarnation, isCurrent } = options
   if (incarnation === "") throw new FlowError("invalid_input")
   const { unused, ...location } = engineLocation(options.directory)
   const operations = new Operations(db)
@@ -280,8 +348,117 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
     return { kind: "reported", report, receipt: saved.receipt }
   }
 
+  /** Null without a delegation and for every apply, which never leaves this host. */
+  const remoteOf = (launch: Launch): Remote | null => {
+    const { flow } = launch
+    if (delegation === undefined || flow === "apply") return null
+    const { location, sandbox } = delegation
+    const run = sha256(CauseReceipt.canonical(["studio/DelegateV1", location, sandbox, launch]))
+    return {
+      run,
+      send: async (receipt, signal) => {
+        if (signal.aborted) return false
+        try {
+          // A yes that arrives after an abort does not count, so stopped work cannot succeed here.
+          return await delegation.dispatch(flow, run, receipt, signal) === true && !signal.aborted
+        } catch {
+          return false
+        }
+      }
+    }
+  }
+
+  /** The result that still waits for its confirmation, or null. */
+  const stagedFor = (launch: Launch, remote: Remote | null): Staged | null => {
+    if (operations.get(launch.run)?.settledAt !== null) return null
+    const saved = db.query<{ report: string; receipt: string }, [string]>(
+      "SELECT report, receipt FROM studio_flow_stage WHERE run = ?"
+    ).get(launch.run)
+    if (saved === null) return null
+    const report: unknown = JSON.parse(saved.report)
+    // The receipt covers the report, the launch and the sandbox. A host that was opened without the
+    // delegation, or with another sandbox, is refused here and cannot release the result.
+    if (
+      remote === null || !isReport(report) || !answers(launch, report) ||
+      saved.receipt !== commitmentOf(remote, report)
+    ) {
+      throw new FlowError("archive_damaged")
+    }
+    return { remote, report, receipt: saved.receipt }
+  }
+
+  /** Makes a known result durable before the sandbox is asked, and returns it as it was stored. */
+  const stage = (launch: Launch, remote: Remote, report: TerminalReport, claim: Claim): Staged | null => {
+    atomic(() => {
+      // A recovery leaves "dispatching" for good, so this holds only for the admitted claim.
+      const held = operations.get(launch.run)
+      if (held?.state !== "dispatching" || held.owner !== claim.owner) throw new OperationError("stale_owner")
+      db.query<unknown, [string, string, string]>(
+        "INSERT INTO studio_flow_stage (run, report, receipt) VALUES (?, ?, ?)"
+      ).run(launch.run, CauseReceipt.canonical(report), commitmentOf(remote, report))
+    })
+    return stagedFor(launch, remote)
+  }
+
+  /** Stores a final report. A refused settlement throws and stores nothing. */
+  const archive = (
+    launch: Launch,
+    report: TerminalReport,
+    settle: (settlement: Settlement) => Operation
+  ): FlowResult => {
+    const text = CauseReceipt.canonical(report)
+    const receipt = receiptOf(text)
+    // The settlement and the report commit together, so neither can exist without the other.
+    atomic(() => {
+      settle({ outcome: report.t === "settled" ? "failed" : "succeeded", receipt })
+      db.query<unknown, [string, string, string]>(
+        "INSERT INTO studio_flow_report (run, report, receipt) VALUES (?, ?, ?)"
+      ).run(launch.run, text, receipt)
+    })
+    return known(launch) ?? unresolved("settlement_failed")
+  }
+
+  /**
+   * Asks the sandbox once to confirm a staged result and settles the launch only after a clear yes. It
+   * never enacts and never rejects. Whatever fails, the stage stays and a later offer can ask again.
+   * A failure of the local store is also named in a warning.
+   */
+  const release = async (launch: Launch, staged: Staged, signal: AbortSignal): Promise<FlowResult> => {
+    const { receipt, remote, report } = staged
+    try {
+      // The ledger wants its evidence after a recovery. This also ends the claim of a lost host.
+      const recovery = operations.recover(launch.run, incarnation)
+      if (recovery.kind === "settled") return known(launch) ?? WAITING
+      if (!(await remote.send(receipt, signal)) || signal.aborted) return WAITING
+      const evidence = `sandbox:${receipt}`
+      return archive(launch, report, (settlement) =>
+        operations.reconcile(recovery.claim, { ...settlement, evidence }))
+    } catch (error) {
+      options.onWarning?.(faultOf(error))
+      return WAITING
+    }
+  }
+
   /** Runs the granted work once. It never rejects, because the work may already have happened. */
-  const perform = async (launch: Launch, claim: Claim, signal: AbortSignal): Promise<FlowResult> => {
+  const perform = async ({ launch, remote }: Call, claim: Claim, signal: AbortSignal): Promise<FlowResult> => {
+    const settle = (report: TerminalReport): FlowResult => {
+      try {
+        // A claim that was recovered in the meantime is refused here and stores nothing.
+        return archive(launch, report, (settlement) => operations.settle(claim, settlement))
+      } catch {
+        return unresolved("settlement_failed")
+      }
+    }
+    // The grant is single, so the sandbox is asked once. Without its yes no local work ever starts.
+    if (remote !== null) {
+      const parked = await remote.send(undefined, signal)
+      // A stop can still arrive after the yes, so the signal is read again before any work.
+      if (signal.aborted || !parked) {
+        const { run, task } = launch
+        const code = signal.aborted ? "aborted" : "cloud_not_started"
+        return settle({ t: "settled", task, run, outcome: "ended", code })
+      }
+    }
     let answer: unknown
     try {
       answer = await enact(launch, signal, (providerRef) => {
@@ -294,18 +471,11 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
       if (!isReport(answer) || !answers(launch, answer)) return unresolved("report_refused")
       const report = answer
       if (report.t === "settled" && report.outcome === "unknown") return unresolved(report.code)
-      const text = CauseReceipt.canonical(report)
-      const receipt = receiptOf(text)
-      // The settlement and the report commit together, so neither can exist without the other.
-      // A claim that was recovered in the meantime is refused here and stores nothing.
-      atomic(() => {
-        operations.settle(claim, { outcome: report.t === "settled" ? "failed" : "succeeded", receipt })
-        db.query<unknown, [string, string, string]>(
-          "INSERT INTO studio_flow_report (run, report, receipt) VALUES (?, ?, ?)"
-        ).run(launch.run, text, receipt)
-      })
-      return known(launch) ?? unresolved("settlement_failed")
-    } catch {
+      if (remote === null) return settle(report)
+      const staged = stage(launch, remote, report, claim)
+      return staged === null ? unresolved("settlement_failed") : await release(launch, staged, signal)
+    } catch (error) {
+      options.onWarning?.(faultOf(error))
       return unresolved("settlement_failed")
     }
   }
@@ -337,7 +507,7 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
     // Another owner was admitted first. The next look at the ledger ends this entry.
     if (admission.kind !== "granted") return null
     call.phase = "admitted"
-    const result = await perform(launch, admission.claim, AbortSignal.any([signal, interrupted]))
+    const result = await perform(call, admission.claim, AbortSignal.any([signal, interrupted]))
     answer.resolve(result)
     return result.kind === "reported" ? "settled" : "unresolved"
   }
@@ -420,20 +590,28 @@ export async function openFlows(options: FlowOptions): Promise<StudioFlows> {
     const launch: Launch = Object.freeze(structuredClone(input))
     const { revision, run: id, task } = launch
     let digest: string
+    let remote: Remote | null
+    let waiting: Staged | null
     try {
       // This comes first, so a changed launch is refused in every state.
       const intent = { id, task, revision, effect: effectOf(launch), input: launch }
       digest = atomic(() => operations.prepare(intent)).operation.inputDigest
       if (active.has(id)) return { kind: "held", owner: incarnation }
-      const found = known(launch)
+      remote = remoteOf(launch)
+      // This comes before the ledger, which would call a staged launch held or unknown.
+      waiting = stagedFor(launch, remote)
+      const found = waiting === null ? known(launch) : null
       if (found !== null) return found
     } catch (error) {
       throw flowError(error)
     }
     const either = AbortSignal.any([signal, closing.signal])
-    if (either.aborted) return CANCELLED
+    if (waiting === null && either.aborted) return CANCELLED
     const answer = Promise.withResolvers<FlowResult>()
-    const work = serve({ launch, digest, signal: either, answer, phase: "offered" })
+    // A staged launch needs no engine, because only its confirmation is missing.
+    const work = (waiting === null
+      ? serve({ launch, digest, remote, signal: either, answer, phase: "offered" })
+      : release(launch, waiting, either))
       .finally(() => active.delete(id))
     active.set(id, work)
     return work

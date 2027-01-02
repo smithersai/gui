@@ -1156,6 +1156,10 @@ fn repair_action_tracks_the_proof_even_while_the_same_log_is_open(cx: &mut TestA
 }
 
 fn recap_model(row: Row) -> Model {
+    recap_at(row, "private location")
+}
+
+fn recap_at(row: Row, location: &str) -> Model {
     let id = row.row["plan"]["repo"].as_str().unwrap().to_owned();
     let mut repo = Row {
         table: "repo".into(),
@@ -1169,7 +1173,7 @@ fn recap_model(row: Row) -> Model {
     repo.row.insert("name".into(), "private project".into());
     repo.row.insert("branch".into(), "private branch".into());
     repo.row.insert("excluded".into(), 0.into());
-    repo.row.insert("where".into(), "private location".into());
+    repo.row.insert("where".into(), location.into());
     repo.row.insert("ready".into(), true.into());
     repo.row.insert("reason".into(), Default::default());
     live(vec![row, repo])

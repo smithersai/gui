@@ -39,6 +39,8 @@
  *   completes cleanly. Work that was cut off holds it until a person removes it. See protocol/FOLLOWUP.md.
  * - A check that runs on Cloudflare can outlive every process here. When its end is not confirmed it stays
  *   unknown, also after a restart, and its task creates no branch.
+ * - Work that a sandbox has to confirm can end here before that confirmation arrives. Its result then waits, also
+ *   after a restart. Only a person sends the receipt again or stops the task, and the work itself never runs twice.
  */
 import { Principal } from "@smthrs/app-core"
 import { Database } from "bun:sqlite"
@@ -55,12 +57,14 @@ import { openAttachment, scopedTasks } from "./attachment.ts"
 import { FOLLOWUP_CAPABILITY, type FrameCredential, QUEUE_CAPABILITY } from "./catalog.ts"
 import { commandSpec } from "./checks.ts"
 import { savedCloudExit } from "./cloud-check.ts"
+import { type Delegation, pinDelegation } from "./cloud-delegation.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
 import type { Launch } from "./domain.ts"
 import {
   clientCode, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE
 } from "./enact.ts"
 import { type Apply, EvidenceStore } from "./evidence.ts"
+import { RECEIPT_PENDING } from "./flows.ts"
 import { GitError, GitWorkspaces } from "./git.ts"
 import { findGit } from "./git-program.ts"
 import { openHistory } from "./history.ts"
@@ -85,6 +89,9 @@ export const SESSION_FILE = "session.json"
 const OWNER = "owner"
 const PERSON_ACTOR = "you"
 const THIS_COMPUTER = "This Mac"
+const CLOUD_FLOWS = "This Mac · Cloud flows"
+/** Shown while finished work of that repository still waits for the sandbox to confirm it. */
+const CLOUD_PAUSED = "This Mac · Cloud paused"
 const NO_COMMIT = "0".repeat(40)
 /** A commit and its checkout touch several files, so one refresh waits for all of them. */
 const SETTLE_MS = 120
@@ -112,6 +119,13 @@ export interface StudioOptions {
   readonly processes?: ProcessList
   readonly now?: () => number
   readonly concurrency?: number
+  /** Delegates every attempt, check and review through a durable flow. A folder keeps the choice it started with. */
+  readonly delegation?: Delegation
+  /**
+   * Called when work finished here but the sandbox has not confirmed it, and again when a retry failed. It carries no
+   * cause. The work then waits for `retryReceipts` or for a stop.
+   */
+  readonly onReceiptPending?: () => void
 }
 
 export interface Studio {
@@ -124,6 +138,11 @@ export interface Studio {
   readonly agents: ReadonlyMap<string, string>
   /** Reads repositories and models again. It also runs by itself when a repository moves. */
   readonly refresh: () => Promise<void>
+  /**
+   * Asks the sandbox again about every result that it has not confirmed. Only a person starts this, and it repeats no
+   * local work. Returns how many receipts were offered again.
+   */
+  readonly retryReceipts: () => number
   /** Resolves when no command, launch, inspection or refresh is in progress. */
   readonly idle: () => Promise<void>
   /**
@@ -135,12 +154,14 @@ export interface Studio {
 }
 
 export type AppErrorCode =
-  | MarkerProblem | "already_running" | "disk_full" | "git_missing" | "port_in_use" | "system_too_old" | "unsafe_home"
+  | MarkerProblem | "already_running" | "delegation_changed" | "disk_full" | "git_missing" | "port_in_use"
+  | "system_too_old" | "unsafe_home"
 // The Mac app shows the first line of a refused start, and only if it has at most 400 bytes.
 const APP_ERRORS: Record<AppErrorCode, string> = {
   state_too_new: "A newer version of Studio has used this folder, and this version cannot read its work safely. This start changed none of it. Open the newer version again, or restore the whole Studio folder from the backup made before the update.",
   marker_unreadable: "Studio cannot tell which versions may open this folder, because reader.json in it is damaged. This start changed none of your work. Keep that file, and restore the whole Studio folder from a backup.",
   already_running: "Studio is already running for this folder.",
+  delegation_changed: "Studio cannot confirm that this folder was set up to run its work this way. If it was made with cloud-serve, start cloud-serve again with the same sandbox and the same --home. Otherwise start with a new, empty folder.",
   unsafe_home: "The Studio folder must be a private directory that belongs to you.",
   port_in_use: "The browser port is in use by another program. Set another port in settings.json.",
   disk_full: "This disk is full, so Studio cannot record work safely. Free some space and start it again.",
@@ -384,6 +405,14 @@ export async function openStudio(options: StudioOptions): Promise<Studio> {
   try {
     // Again, because a newer host may have run since the first look. From here on nobody else can mark the folder.
     admit(keepMarker(home))
+    try {
+      pinDelegation(home, options.delegation)
+    } catch (error) {
+      const problem = startProblem(error)
+      const isFull = problem instanceof AppError && problem.code === "disk_full"
+      // Without its cause, because that could name the sandbox or hold a secret.
+      throw new AppError(isFull ? "disk_full" : "delegation_changed")
+    }
     return await assemble(home, settings, options, undo, lease)
   } catch (error) {
     for (const step of undo.reverse()) await step()
@@ -460,11 +489,19 @@ async function assemble(
   const places: Place[] = settings.repositories.map((item) =>
     ({ settings: item, head: null, branch: null, excluded: 0, reason: "Reading this repository." }))
 
+  // Finished work that the sandbox has not confirmed, by repository and by run. In memory, so `rows` reads no state.
+  let paused: ReadonlySet<string> = new Set()
+  let parkedRuns: ReadonlySet<string> = new Set()
+  /** True from the moment that work is parked until `readReceipts` has told the person. */
+  let isParked = false
+  let isQueued = false
+
   const rows = (): Row[] => [
     ...places.map(({ branch, excluded, head, reason, settings: { id, name } }): Row => ({
       table: "repo", id, rev: 1,
       row: {
-        id, name, base: head ?? NO_COMMIT, branch, excluded, where: THIS_COMPUTER,
+        id, name, base: head ?? NO_COMMIT, branch, excluded,
+        where: options.delegation?.location !== "cloud" ? THIS_COMPUTER : paused.has(id) ? CLOUD_PAUSED : CLOUD_FLOWS,
         ready: head !== null && reason === null, reason
       }
     })),
@@ -540,6 +577,7 @@ async function assemble(
   const workspace = await openWorkspace({
     store, directory, person, rows: rows(), resolve, hold, now,
     ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
+    ...(options.delegation === undefined ? {} : { delegation: options.delegation }),
     credentials: Principal.make({
       verify: Principal.sessions(sessions, Object.fromEntries([VOICE_ACTOR, ...frames.keys()].map((id) => [id, []])))
     }),
@@ -564,7 +602,11 @@ async function assemble(
     },
     onFault: (where, code) => {
       monitor.fault(where, code)
-      if (where === "unresolved") investigate()
+      if (where !== "unresolved") return
+      if (code === RECEIPT_PENDING) {
+        isParked = true
+        queueReceipts()
+      } else investigate()
     }
   })
   undo.push(() => workspace.close())
@@ -589,7 +631,9 @@ async function assemble(
   const isElsewhere = (launch: Launch): boolean => launch.flow === "check" &&
     settings.repositories.some(({ checks, id }) => id === launch.repo && checks.some((item) => item.id === launch.requirement))
   /** What a look at this computer can settle. A failed delivery is only offered again, so it always counts. */
-  const inspectable = () => workspace.unresolved().filter(({ launch, reconcilable }) => !reconcilable || !isElsewhere(launch))
+  const inspectable = () => workspace.unresolved().filter(({ code, launch, reconcilable }) =>
+    // Only the sandbox can confirm a receipt, and only a person asks it again.
+    code !== RECEIPT_PENDING && (!reconcilable || !isElsewhere(launch)))
 
   async function inspectUnknown(): Promise<void> {
     const open = inspectable()
@@ -632,6 +676,53 @@ async function assemble(
         else investigate()
       })
     }, looks === 0 ? SETTLE_MS : INSPECT_MS)
+  }
+
+  // Finished work that the sandbox has not confirmed
+
+  const unconfirmed = () => workspace.unresolved().filter(({ code }) => code === RECEIPT_PENDING)
+
+  function readReceipts(): void {
+    if (closed) return
+    const open = unconfirmed()
+    const isNew = isParked || open.some(({ run: id }) => !parkedRuns.has(id))
+    const repos = new Set(open.map(({ launch }) => launch.repo))
+    const isChanged = repos.size !== paused.size || [...repos].some((id) => !paused.has(id))
+    isParked = false
+    parkedRuns = new Set(open.map(({ run: id }) => id))
+    paused = repos
+    // Its own commit leads here once more and then finds no change.
+    if (isChanged) workspace.configure(rows())
+    if (isNew && open.length > 0) options.onReceiptPending?.()
+  }
+
+  /** Waits for the current step to end, so a commit or a fault never starts another commit inside itself. */
+  function queueReceipts(): void {
+    if (isQueued || options.delegation === undefined) return
+    isQueued = true
+    queueMicrotask(() => {
+      isQueued = false
+      try {
+        readReceipts()
+      } catch (error) {
+        monitor.fault("receipts", codeOf(error))
+      }
+    })
+  }
+
+  function retryReceipts(): number {
+    if (closed) return 0
+    let offered = 0
+    for (const { run: id } of unconfirmed()) {
+      try {
+        workspace.retry(id)
+        offered += 1
+      } catch (error) {
+        monitor.fault("receipts", codeOf(error))
+      }
+    }
+    queueReceipts()
+    return offered
   }
 
   // Live status of repositories and models
@@ -813,10 +904,14 @@ async function assemble(
   undo.push(() => voice.close())
   // Also called when a repository or a model changes, so a connection that says nothing ends as well.
   workspace.onCommit(voice.check)
+  // A confirmation, a retry or a stop changes what a repository shows.
+  workspace.onCommit(queueReceipts)
 
   publish(join(run, SESSION_FILE), JSON.stringify({ version: 1, pid: process.pid, url, socket, workspace: workspaceId, startedAt: now() }))
   monitor.record("host.started", { workspace: workspaceId, repositories: places.length, models: seats.length })
   workspace.start()
+  // An earlier host can have left work that still waits for its confirmation.
+  queueReceipts()
   void readRepositories()
   void readModels()
 
@@ -824,6 +919,7 @@ async function assemble(
   return {
     url, socket, workspace, monitor, agents,
     tokens: identity.tokens,
+    retryReceipts,
     refresh: async () => {
       looks = 0
       if (inspectable().length > 0) investigate()
