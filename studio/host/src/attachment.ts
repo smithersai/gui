@@ -151,6 +151,12 @@ export interface AttachmentOptions {
    * neither. A receipt that is missing, does not fit the task or throws leaves out its field and changes nothing else.
    */
   readonly receipts?: QueueReceipts;
+  /**
+   * True when a person talks with the harness and waits for each answer. Only the host decides this. It allows nothing
+   * and changes only advice. The instructions, the tools and `nextStep` then leave a wait to what the person asks for.
+   * The first two also ask for short spoken answers, and the last names a passed merge-marker scan during the checks.
+   */
+  readonly isConversation?: boolean;
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
@@ -217,12 +223,42 @@ const REPEAT = "Choose a new key for each new action. After a lost reply or an u
   "send the same arguments, also the old task name, with the same key. A recorded call then gives its first answer " +
   "and never runs twice. A used key with other arguments is refused. Keys last until access ends, also after a " +
   "reconnect. Under new access, read the status before you repeat anything.";
-const INSTRUCTIONS = [
+/** Stands in for the two lines that tell other harnesses to follow a task. Here a person waits for every answer. */
+const TURN_RULES: readonly string[] = [
+  "Outcome accepted means that the request is recorded, not that the work runs or is done. Say briefly what was " +
+  "recorded and give the turn back, unless the person explicitly asked you to wait. First make at most one status " +
+  "read, and only if the tool asks for it.",
+  "For a question about progress or a result, call task__status once and answer now with what is known.",
+  "Call task__wait only when the person explicitly asks you to wait, also in words like tell me when it is done. " +
+  "Starting, queueing, correcting or stopping work is no such request, and neither is a question about progress or a " +
+  "result. While they still want it, repeat the wait, also for a later revision, and never poll task__status. When " +
+  "they say something else, answer that first.",
+  "When the person has to decide about a branch, tell them to do it in Studio and give the turn back, also after a " +
+  "wait. Wait for the decision only if they ask for that afterwards.",
+  "Nothing tells you when work ends, so never promise to report back on your own.",
+  "The nextStep of a task says what can happen now. It offers choices and is no permission, also where a tool says to " +
+  "follow it. Tell the person what matters in it and change something only if they asked for exactly that.",
+  "The person decides what is separate work, what comes after the running work and what corrects it now. If the right " +
+  "tool is missing or refuses, tell them. Never change something with another tool instead unless they explicitly agree " +
+  "to exactly that.",
+  "Always say what failed or has no result, which warning or limit nextStep names, what became of a queued message " +
+  "and which consent you need. Do not say tool names. Tool calls still need the exact task names, ids, keys, tickets " +
+  "and digests.",
+];
+/**
+ * Added to the instructions and to every tool in a conversation, because a harness can ignore the instructions. Every
+ * tool repeats it, so it stays below 200 bytes and TURN_RULES holds the rest.
+ */
+const SPOKEN = "Answer in one or two short plain sentences without Markdown. Wait only if explicitly asked. " +
+  "Leave out task names, ids, keys, tickets and digests unless asked, but never a failure or warning.";
+const instructionsFor = (isConversation: boolean): string => [
   "Studio runs coding tasks on one repository, base and route. A person sees every task, and only a person " +
   "can confirm a branch.",
   "A task is named id@revision. Pass the name back exactly as you received it, so you act on what you saw.",
-  "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
-  "The nextStep of a task says what can happen now. Follow it.",
+  ...(isConversation ? [...TURN_RULES, SPOKEN] : [
+    "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
+    "The nextStep of a task says what can happen now. Follow it.",
+  ]),
   "An open task__wait holds nothing back. When the person speaks, call the other tools at once and do not wait for it " +
   "to end.",
   "A task with queued has one message that waits for the running work. While held is true, it never starts by itself.",
@@ -261,6 +297,13 @@ const NEW_TICKET = "An accepted answer holds ticket, the id of exactly the messa
   "show that the message still waits. If ticket is missing, the message was accepted all the same and Studio only cannot " +
   "prove its id. Then do not queue it again, and do not take queued.id for it, which can be the id of another message.";
 
+/** Added to the status tool in a conversation. A short answer must still hold the bad news. */
+const PROGRESS_RULE = "For a question about progress or a result, call it once and answer now with what is known, " +
+  "without leaving out a failure, a missing result or what report says. Never repeat it to follow the work.";
+/** Added to the queue tool in a conversation. The next step after a refusal can offer a follow-up, which is no consent. */
+const QUEUE_REFUSED = "When this call is refused, tell the person. Never send the message with task__followup instead, " +
+  "which can replace running work, unless they explicitly agree to exactly that.";
+
 /** Both kinds of access take the same arguments. A focus holds one task, so there the first answer never leaves it out. */
 const statusTool = (isFocused: boolean): Tool => ({
   name: "status",
@@ -278,6 +321,26 @@ const statusTool = (isFocused: boolean): Tool => ({
   optional: ["task", "after"],
 });
 const FOCUSED_STATUS = statusTool(true);
+
+/** Only the rule for when to call it differs. In a conversation the person has to want the wait. */
+const waitTool = (isConversation: boolean): Tool => ({
+  name: "wait",
+  title: "Wait for a task",
+  description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
+    "returns its status. " +
+    (isConversation
+      ? "Call it only when the person explicitly asks you to wait, also in words like tell me when it is done. Never " +
+        "call it just because work was started, queued or corrected, or for a question about progress or a result. " +
+        "While they still want the wait, call it again as long as the work goes on, and never poll task__status. Once " +
+        "the person has to decide in Studio, tell them and give the turn back instead. When they say something else, " +
+        "answer that first. "
+      : "Call it again while nextStep says so. Use it and never poll task__status. ") +
+    "If a queued message starts in the meantime, the wait goes on with it and the answer names the new revision. Every " +
+    "other tool is answered while a wait is open. Only one wait can be open, so another one returns the status at once. " +
+    `Cancelling a wait never stops the work. ${COUNTS}`,
+  required: ["task"],
+});
+const REQUESTED_WAIT = waitTool(true);
 
 /** The host measures the whole request, so a message that is short enough alone can still be refused. */
 const FITS = `Together with the whole request, the new message must fit into ${LIMITS.textBytes} UTF-8 bytes. ` +
@@ -328,16 +391,7 @@ const FIND_SUGGESTION = "Tell the person to open Work if it is hidden, then Need
 
 const TOOLS: readonly Tool[] = [
   statusTool(false),
-  {
-    name: "wait",
-    title: "Wait for a task",
-    description: "Waits up to 25 seconds while Studio works on a task or the person decides about it, and then " +
-      "returns its status. Call it again while nextStep says so. Use it and never poll task__status. If a queued " +
-      "message starts in the meantime, the wait goes on with it and the answer names the new revision. Every other tool " +
-      "is answered while a wait is open. Only one wait can be open, so another one returns the status at once. " +
-      `Cancelling a wait never stops the work. ${COUNTS}`,
-    required: ["task"],
-  },
+  waitTool(false),
   {
     name: "text",
     title: "Read task text",
@@ -533,17 +587,26 @@ const startRules = (may: readonly Permission[]): readonly string[] => [
   "the nextStep of a fresh task__status offers it.",
 ];
 
-const toolsFor = (grant: Grant, hasReceipts: boolean): Tool[] =>
+const toolsFor = (grant: Grant, hasReceipts: boolean, isConversation: boolean): Tool[] =>
   TOOLS.filter((tool) => isOffered(tool, grant)).map((tool) => {
     const isFocused = grant.focus !== undefined;
     if (tool.name === "queue") {
-      return explained(canReplace(grant.may) ? REPLACING_QUEUE : tool, ...(hasReceipts ? [NEW_TICKET] : []));
+      return explained(
+        canReplace(grant.may) ? REPLACING_QUEUE : tool,
+        ...(isConversation ? [QUEUE_REFUSED] : []), ...(hasReceipts ? [NEW_TICKET] : []),
+      );
     }
     if (tool.name === "start") return explained(tool, ...startRules(grant.may));
     if (tool.name !== "status" && tool.name !== "wait") return tool;
-    const reader = isFocused && tool.name === "status" ? FOCUSED_STATUS : tool;
-    return explained(reader, ...(isFocused ? [FILE_COUNTS, PRIOR_CHANGE] : []), ...(hasReceipts ? [LAST_QUEUE] : []));
-  });
+    let reader = tool;
+    if (tool.name === "status" && isFocused) reader = FOCUSED_STATUS;
+    if (tool.name === "wait" && isConversation) reader = REQUESTED_WAIT;
+    return explained(
+      reader,
+      ...(tool.name === "status" && isConversation ? [PROGRESS_RULE] : []),
+      ...(isFocused ? [FILE_COUNTS, PRIOR_CHANGE] : []), ...(hasReceipts ? [LAST_QUEUE] : []),
+    );
+  }).map((tool) => (isConversation ? explained(tool, SPOKEN) : tool));
 
 const inScope = ({ plan }: TaskRow, { base, repo, route }: Scope): boolean =>
   plan.repo === repo && plan.base === base && plan.route.id === route;
@@ -581,7 +644,7 @@ const hasPassed = ({ proofs }: TaskRow): boolean =>
 const isEnding = (row: TaskRow): boolean =>
   row.phase === "review" && row.blocked === "busy" && row.queued?.held !== true && hasPassed(row);
 
-/** True while Studio goes on by itself. `nextStep` asks for a wait in each of these states, so no wait ends early. */
+/** True while Studio goes on by itself. `nextStep` names the wait in each of these states, so no wait ends early. */
 const isMoving = (row: TaskRow): boolean => MOVING.has(row.phase) || isEnding(row);
 
 /** Fixed words for a weaker pass. They never name a file, a check or a command. */
@@ -756,6 +819,13 @@ const REQUEST_FULL = "The request has no room for another message. If the person
   "Edit request in Studio when it is available and shorten the whole request. An edit replaces work that still runs, so " +
   "to keep that work they should let it finish first. Do not stop or restart work on your own.";
 
+/** Stands in for the advice to wait in a conversation. An open wait returns it too, so it also holds while one is wanted. */
+const WAIT_ON_REQUEST = "Call task__wait only if the person explicitly asked you to wait and still wants it. " +
+  "Otherwise answer now.";
+/** Takes its place while the person decides, because a wait would hold up the same person that it waits for. */
+const DECIDE_FIRST = "Tell the person to decide in Studio and give the turn back now, even if they asked you to wait " +
+  "before. Wait for the decision only if they ask for that afterwards.";
+
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
 /**
@@ -763,8 +833,11 @@ type LimitsOf = (row: TaskRow) => CheckLimits | null;
  * revision of a confirmed earlier change, or null when none is confirmed. Then nothing here speaks of one, except after
  * `reference_incomplete`, because the host gives that problem only when it has read the earlier change.
  */
-function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): string {
+function nextStep(
+  row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null, isConversation: boolean,
+): string {
   const { applied, candidate, evidence, phase, problem, proofs, queued, seed } = row;
+  const follow = isConversation ? WAIT_ON_REQUEST : "Call task__wait.";
   const isWeaker = evidence.consistent > 0;
   /**
    * What the passes of this candidate leave open. An approval does not change that. Used only where everything required
@@ -808,19 +881,22 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
   switch (phase) {
     case "starting":
     case "working":
-      return `The model is working. Call task__wait.${earlier}${steer}`;
-    case "checking":
-      return `The change is being checked.${known} Call task__wait.${steer}`;
+      return `The model is working. ${follow}${earlier}${steer}`;
+    case "checking": {
+      // The passed check is already counted, so a person hears at once what it was. Open reviews have their own report.
+      const scanned = isConversation && isScanOnly(row) ? SCAN_ONLY : "";
+      return `The change is being checked.${known}${scanned} ${follow}${steer}`;
+    }
     case "applying":
-      return `Studio is creating the branch.${caution(false)} Call task__wait.${pending}`;
+      return `Studio is creating the branch.${caution(false)} ${follow}${pending}`;
     case "stopping":
-      return `The work is stopping. Call task__wait.${earlier}${pending}`;
+      return `The work is stopping. ${follow}${earlier}${pending}`;
     case "review": {
       // `blocked` names only one reason. Older work can hide a failed check, and a queued message is no failure.
       // Only a failure needs a correction. Without one, the same tool is offered in words that blame nothing.
       if (!hasPassed(row)) return `${unproven(row)}${failed === "" && canFollowUp ? add : ` ${correct}`}`;
       if (isEnding(row)) {
-        return `The change is finished, and older work that it replaced is still ending. Call task__wait.${add}${pending}`;
+        return `The change is finished, and older work that it replaced is still ending. ${follow}${add}${pending}`;
       }
       // Nobody can approve a branch while a message is queued, so only the other case speaks of it.
       const open = caution(queue === null);
@@ -843,7 +919,7 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
     }
     case "deciding":
       return "The person decides about the branch in Studio. You cannot." +
-        `${caution(true)} Call task__wait only if you need the decision.${pending}`;
+        `${caution(true)} ${isConversation ? DECIDE_FIRST : "Call task__wait only if you need the decision."}${pending}`;
     case "applied": {
       const open = hasPassed(row) ? caution(false) : ` ${unproven(row)}`;
       // The task records the creation. Nobody looks at the branch again after that.
@@ -909,12 +985,14 @@ function openReviews({ candidate, phase, proofs }: TaskRow): JsonObject {
  * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
  * queued message stay with the person.
  */
-const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): JsonObject => {
+const summary = (
+  row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null, isConversation: boolean,
+): JsonObject => {
   const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
   return {
     task: nameOf(id, revision),
     phase,
-    nextStep: nextStep(row, may, limitsOf, prior),
+    nextStep: nextStep(row, may, limitsOf, prior, isConversation),
     blocked,
     problem,
     candidate: candidate?.digest ?? null,
@@ -935,12 +1013,12 @@ function plainCounts({ added, deleted, modified }: FileCounts): JsonObject | nul
 
 /** Opens one connection of an approved grant. Throws when the grant itself is not valid. */
 export function openAttachment(options: AttachmentOptions): Attachment {
-  const { client, onFault, signal } = options;
+  const { client, isConversation = false, onFault, signal } = options;
   const now = options.now ?? Date.now;
   const grant = checkedGrant(options.grant);
   const { base, focus, repo, route } = grant;
   const waitMs = options.waitMs ?? WAIT_MS;
-  const tools = toolsFor(grant, options.receipts !== undefined);
+  const tools = toolsFor(grant, options.receipts !== undefined, isConversation);
   const offered = McpAdapter.project(tools.map(entryOf));
   let stage: "new" | "greeted" | "ready" = "new";
   let ended: End | null = null;
@@ -1031,7 +1109,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     const changedFiles = isCurrent ? countsOf(row) : null;
     const priorChange = isCurrent ? priorOf(row) : null;
     return {
-      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null),
+      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null, isConversation),
       ...(lastQueue === null ? {} : { lastQueue }),
       ...(changedFiles === null ? {} : { changedFiles }),
       ...(priorChange === null ? {} : { priorChange }),
@@ -1251,7 +1329,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
           protocolVersion: McpAdapter.protocolVersion,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "smithers-studio", version: "1.0.0" },
-          instructions: INSTRUCTIONS,
+          instructions: instructionsFor(isConversation),
         });
       case "tools/list":
         return stage === "ready" ? result(id, { tools: offered.tools }) : failure(id, RPC.notReady, "Not initialized");
