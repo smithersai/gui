@@ -322,15 +322,19 @@ sign() {
   forget
   trap forget EXIT
   mkdir -m 700 "$keys"
-  (umask 077; printf '%s' "$p12" | tr -d '[:space:]' | base64 -D > "$keys/identity.p12")
+  if ! (umask 077; printf '%s' "$p12" | tr -d '[:space:]' | base64 -D > "$keys/identity.p12") 2>/dev/null ||
+    [[ ! -s "$keys/identity.p12" ]]; then
+    fail "MACOS_DEVELOPER_ID_P12_BASE64 cannot be decoded from base64 or gives an empty file."
+  fi
   p12=
   pass="$(openssl rand -hex 24)"
   security create-keychain -p "$pass" "$keychain"
   security set-keychain-settings -u -t 1800 "$keychain"
   security unlock-keychain -p "$pass" "$keychain"
   # `security` takes this password only as an argument. No program of another account runs at this point.
+  # Its answer stays hidden because it could hold a secret, so the message cannot name the cause.
   security import "$keys/identity.p12" -k "$keychain" -f pkcs12 -P "$password" -T /usr/bin/codesign >/dev/null 2>&1 ||
-    fail "The Developer ID certificate does not open with its password."
+    fail "The Developer ID certificate cannot be imported. The P12 file, its password or the keychain can be the cause."
   rm "$keys/identity.p12"
   password=
   # Without this, codesign waits for a person who allows the use of the key.

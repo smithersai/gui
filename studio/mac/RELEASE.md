@@ -193,12 +193,16 @@ A run ends well only if all of this holds.
 | `lacks at least one of the six secrets` | Complete the `macos-release` environment. |
 | `The build account does not use the Xcode of this machine's checks` | `DEVELOPER_DIR` names another Xcode than `xcode-select`. Make `xcode-select` name Xcode 27 before the run creates the build account. |
 | `The build account cannot compile Metal shaders` | Read Xcode's answer above this line. After a failed download, start a new run. If the code is 0 or it fails again, the Metal Toolchain of this Xcode does not work for a new account on this machine, and a new run will not help. |
-| `There must be exactly one valid Developer ID Application identity` | Check the team, the end date and the type of the certificate in the P12 file. |
+| `MACOS_DEVELOPER_ID_P12_BASE64 cannot be decoded` | The secret is not base64 or holds no file. Test the original P12 file as described below this table, then encode that file again. |
+| `The Developer ID certificate cannot be imported` | The log does not show why, because the raw answer of macOS could hold a secret. Test the P12 file and its password as described below this table. |
+| `There must be exactly one valid Developer ID Application identity` | The P12 file was imported. Check the team, the end date and the type of the certificate in it. |
 | `Programs of the build account are still running` | The log names them. Start a new run. |
 | `HTTP status code: 401` or `403` | Check the App Store Connect key, its role and any agreement that waits for you at Apple. |
 | `Answer: Invalid` | The log lists Apple's issues by file. Fix them and start a new run. |
 | `Answer: In Progress` | Apple took longer than an hour. Start a new run later. |
 | `Apple's ticket cannot be attached` | The app was accepted. Start a new run, because nothing is kept. |
+
+To test the P12 file, take the original and the password that is known to match it. Import it the usual way with Keychain Access on a Mac, only into a throwaway keychain or under a throwaway user account. Do not guess passwords. If the import works there, the secrets in GitHub may still differ from what you tested. Change them in the authorized `macos-release` environment only after the owner of the certificate has confirmed the file and its password.
 
 ## Test the steps
 
