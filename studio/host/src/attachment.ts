@@ -49,6 +49,10 @@
  *   earlier change that new work starts from and the same counts for it. It is a record and no result of this revision.
  * - `manualCloud` is no permission. Only `task__status` in a `focus` can hold it, after the person shared the exit code of
  *   one manual Cloud command for exactly the current change. It changes no count, and no other tool ever shows it.
+ * - `cloudPaused` is no permission. A status or a wait holds it, always as true, while work of the current revision waits
+ *   for Smithers Cloud. Either the work has not begun because Smithers Cloud did not choose it, or its result is saved here
+ *   and not confirmed. The harness never learns which one. Only the person can let the task go on, so a wait ends at once
+ *   and `nextStep` says what to ask of them.
  * - `receipts` is no permission either. A host that passes them lets the harness follow its queued message. An accepted
  *   `task__queue` then returns the `ticket` of that message, and a status can hold `lastQueue`, the last message that left
  *   the queue and how. `advanced` says that it made the next revision and not that a model received it.
@@ -164,6 +168,12 @@ export interface AttachmentOptions {
    * it gives no usable code or throws, the answer does not speak of one.
    */
   readonly cloudExit?: (row: TaskRow) => number | null;
+  /**
+   * True while work of exactly this revision waits for a person, because Smithers Cloud did not choose it to run or did not
+   * confirm its saved result. Both give the same answer. It is asked only for a task in reach whose work still goes on, also
+   * again and again during a wait, so it must answer from memory. Without it, or when it gives anything but true or throws, no answer speaks of a pause.
+   */
+  readonly cloudPaused?: (row: TaskRow) => boolean;
   /**
    * True when a person talks with the harness and waits for each answer. Only the host decides this. It allows nothing
    * and changes only advice. The instructions, the tools and `nextStep` then leave a wait to what the person asks for.
@@ -645,6 +655,8 @@ const nameOf = (task: string, revision: number): string => `${task}@${revision}`
 
 /** Phases that end without the harness. */
 const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
+/** Those in which work can wait for Smithers Cloud. It has no part in a branch, and a stop ends the pause of its task. */
+const PAUSABLE: ReadonlySet<Phase> = new Set(["starting", "working", "checking"]);
 
 /** True when no required check or review failed or is open. One that proves less has passed as well. */
 const hasPassed = ({ proofs }: TaskRow): boolean =>
@@ -847,17 +859,27 @@ const WAIT_ON_REQUEST = "Call task__wait only if the person explicitly asked you
 const DECIDE_FIRST = "Tell the person to decide in Studio and give the turn back now, even if they asked you to wait " +
   "before. Wait for the decision only if they ask for that afterwards.";
 
+/**
+ * Stands in for every other advice while only the person can go on. It is the same for work that has not begun and for a
+ * result that is not confirmed, so it names both and claims neither. It also says that a retry can start work.
+ */
+const CLOUD_PAUSE = "This task is paused because Studio could not get what it needs from Smithers Cloud. Its next work may " +
+  "not have begun, or a finished result may still need confirmation. You cannot tell which, so do not guess. Ask the " +
+  "person to check the connection, then type RETRY and press Return in the terminal running Studio. RETRY can start work " +
+  "that has not begun and never repeats finished work. Do not keep waiting, and do not add or repeat any work for this. " +
+  "Until the task goes on, do not report its work as done.";
+
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
 /**
  * Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. `prior` is the
  * revision of a confirmed earlier change, or null when none is confirmed. Then nothing here speaks of one, except after
  * `reference_incomplete`, because the host gives that problem only when it has read the earlier change. `hasCloudExit`
- * is true when the same answer holds `manualCloud`.
+ * is true when the same answer holds `manualCloud`, and `isPaused` when it holds `cloudPaused`.
  */
 function nextStep(
   row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null,
-  isConversation: boolean, hasCloudExit: boolean,
+  isConversation: boolean, hasCloudExit: boolean, isPaused: boolean,
 ): string {
   const { applied, candidate, evidence, phase, problem, proofs, queued, seed } = row;
   const follow = isConversation ? WAIT_ON_REQUEST : "Call task__wait.";
@@ -903,6 +925,8 @@ function nextStep(
   const failed = requiredWith("failed", row);
   const known = failed === "" ? "" : ` ${capitalized(failed)} already failed.${NO_CAUSE}`;
   const earlier = prior === null ? "" : priorStep(prior, phase, canFollowUp && room > 0);
+  // A pause offers no other step, but it must not hide a failure that is already known.
+  if (isPaused) return `${CLOUD_PAUSE}${known}`;
   switch (phase) {
     case "starting":
     case "working":
@@ -1012,13 +1036,15 @@ function openReviews({ candidate, phase, proofs }: TaskRow): JsonObject {
  */
 const summary = (
   row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null,
-  isConversation: boolean, hasCloudExit: boolean,
+  isConversation: boolean, hasCloudExit: boolean, isPaused: boolean,
 ): JsonObject => {
   const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
+  const step = nextStep(row, may, limitsOf, prior, isConversation, hasCloudExit, isPaused);
   return {
     task: nameOf(id, revision),
     phase,
-    nextStep: `${nextStep(row, may, limitsOf, prior, isConversation, hasCloudExit)}${hasCloudExit ? MANUAL_CLOUD : ""}`,
+    nextStep: `${step}${hasCloudExit ? MANUAL_CLOUD : ""}`,
+    ...(isPaused ? { cloudPaused: true } : {}),
     blocked,
     problem,
     candidate: candidate?.digest ?? null,
@@ -1093,6 +1119,19 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     });
   }
 
+  /**
+   * True while work of this exact revision waits for a person because of Smithers Cloud. An open wait asks this at every
+   * look, so a host that cannot tell counts as no pause and leaves no fault.
+   */
+  function isCloudPaused(row: TaskRow): boolean {
+    if (!PAUSABLE.has(row.phase)) return false;
+    try {
+      return options.cloudPaused?.(row) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The earlier change behind a revision that has none of its own. A revision that is not earlier is left out as a whole. */
   function priorOf(row: TaskRow): { revision: number; changedFiles: JsonObject } | null {
     if (row.id !== focus || row.candidate !== null || row.seed === null) return null;
@@ -1138,6 +1177,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
    * `isCurrent` is false when the call named another revision than the one that the answer is about. Like `queued`, the
    * last departure belongs to the task and not to one revision, so it is there in both cases.
    * `showsCloud` is true only for `task__status` itself, so no other tool ever asks for a shared Cloud exit code.
+   * Like the phase, a pause belongs to the revision that the answer names, so an old name in the call never hides it.
    */
   function describe(row: TaskRow, isCurrent = true, showsCloud = false): JsonObject {
     const lastQueue = departureOf(row);
@@ -1146,7 +1186,9 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     const priorChange = isCurrent ? priorOf(row) : null;
     const cloudExit = isCurrent && showsCloud ? cloudExitOf(row) : null;
     return {
-      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null, isConversation, cloudExit !== null),
+      ...summary(
+        row, grant.may, limitsOf, priorChange?.revision ?? null, isConversation, cloudExit !== null, isCloudPaused(row),
+      ),
       ...(lastQueue === null ? {} : { lastQueue }),
       ...(changedFiles === null ? {} : { changedFiles }),
       ...(priorChange === null ? {} : { priorChange }),
@@ -1184,7 +1226,9 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     const from = locate(task)?.row.phase;
     for (const end = performance.now() + waitMs; performance.now() < end && lapse() === null && !quit.aborted;) {
       const row = locate(task)?.row;
-      if (row === undefined || (!isMoving(row) && (row.phase !== "deciding" || from !== "deciding"))) break;
+      // Only a person can end a pause, so waiting any longer would just hide it from them.
+      if (row === undefined || isCloudPaused(row)) break;
+      if (!isMoving(row) && (row.phase !== "deciding" || from !== "deciding")) break;
       // It rejects only when `quit` is aborted, and the loop then ends.
       await sleep(POLL_MS, undefined, { signal: quit }).catch(() => {});
     }

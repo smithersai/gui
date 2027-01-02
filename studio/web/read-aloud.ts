@@ -5,6 +5,7 @@ type TaskStatus = {
   kind: "task";
   phase: string;
   blocked: string | null;
+  repoPaused?: boolean;
   queue?: "queued" | "held";
   results?: Result[];
 };
@@ -13,7 +14,7 @@ type TaskStatus = {
 // phrases from this vocabulary and validated counts may reach the browser.
 type Status =
   | { kind: "unpaired" | "connecting" | "offline" | "missing" | "pending" }
-  | { kind: "overview"; total: number; attention: number; running: number }
+  | { kind: "overview"; total: number; attention: number; running: number; pausedRepos?: number }
   | { kind: "recap"; counts: { files: number; added: number; removed: number } | null }
   | TaskStatus;
 
@@ -38,9 +39,10 @@ function currentResults(task: TaskRow): Result[] | undefined {
   return results;
 }
 
-export function taskStatus(task: TaskRow): Status {
+export function taskStatus(task: TaskRow, repoPaused = false): Status {
   const { phase, blocked, candidate, queued } = task;
   const status: Status = { kind: "task", phase, blocked };
+  if (repoPaused) status.repoPaused = true;
   if (candidate && (phase === "review" || phase === "deciding" || phase === "checking")) {
     status.results = currentResults(task);
   }
@@ -77,6 +79,9 @@ function spokenResults({ results = [], phase }: TaskStatus): string {
 
 const UNAVAILABLE = "Current status is unavailable.";
 const NO_RECAP = "No change summary is ready.";
+const cloudNotice = (scope: string) =>
+  `Cloud scheduling or result confirmation is paused for ${scope}. In the terminal running Studio, type RETRY in all caps, ` +
+  "then press Return. This can start queued jobs without repeating finished work.";
 
 export function spokenStatus(status: Status): string {
   switch (status.kind) {
@@ -96,16 +101,25 @@ export function spokenStatus(status: Status): string {
         `${removed} ${removed === 1 ? "line" : "lines"} removed.`;
     }
     case "overview": {
-      const { total, attention, running } = status;
+      const { total, attention, running, pausedRepos = 0 } = status;
       if (![total, attention, running].every(n => Number.isSafeInteger(n) && n >= 0 && n <= total)) return UNAVAILABLE;
-      if (!total) return "No tasks yet.";
+      if (!Number.isSafeInteger(pausedRepos) || pausedRepos < 0) return UNAVAILABLE;
+      if (!total && !pausedRepos) return "No tasks yet.";
       const needs = !attention ? "No tasks need" : attention === 1 ? "One task needs" : `${attention} tasks need`;
-      const active = !running ? "" : running === 1 ? " One task is in progress." : ` ${running} tasks are in progress.`;
-      return `${needs} your attention.${active}`;
+      const parts: string[] = [];
+      if (pausedRepos) {
+        const scope = pausedRepos === 1 ? "one repository" : `${pausedRepos} repositories`;
+        parts.push(cloudNotice(scope));
+      }
+      if (!pausedRepos || attention) parts.push(`${needs} your attention.`);
+      const state = pausedRepos ? "unfinished" : "in progress";
+      if (running) parts.push(running === 1 ? `One task is ${state}.` : `${running} tasks are ${state}.`);
+      return parts.join(" ");
     }
     case "task": {
-      const message = spokenTask(status);
-      if (message === UNAVAILABLE) return message;
+      const state = spokenTask(status);
+      if (state === UNAVAILABLE) return state;
+      const message = status.repoPaused ? `${cloudNotice("this repository")} ${state}` : state;
       if (status.queue === "held") return message +
         " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it.";
       return status.queue === "queued" ? message + " A follow-up is queued." : message;
@@ -116,6 +130,8 @@ export function spokenStatus(status: Status): string {
 
 function spokenTask(status: TaskStatus): string {
   const { phase, blocked, queue } = status;
+  if (status.repoPaused && (phase === "starting" || phase === "working" || phase === "checking"))
+    return ["This task is unfinished.", spokenResults(status)].join(" ").trimEnd();
   switch (phase) {
     case "starting": return "This task is starting.";
     case "working": return "This task is in progress.";

@@ -43,7 +43,10 @@ const TOOLS = {
   security: `case "$1" in
   create-keychain) for path; do :; done; echo keychain > "$path" ;;
   delete-keychain) rm "$2" ;;
-  import) [[ -s "$2" ]] || exit 1; stat -f "identity %Lp" "$2" >> "$CALLS"; exit "$IMPORT" ;;
+  import) [[ -s "$2" ]] || exit 1; stat -f "identity %Lp" "$2" >> "$CALLS"
+    # A failing import shows the password on both outputs, and release.sh must hide them.
+    [[ "$IMPORT" == 0 ]] || { echo "$*"; echo "$*" >&2; }
+    exit "$IMPORT" ;;
   list-keychains) [[ " $* " == *" -s "* ]] || echo '    "/Users/ada/Library/Keychains/login.keychain-db"' ;;
   find-identity) printf '%s\\n' "$FOUND" ;;
 esac`,
@@ -272,7 +275,9 @@ test("sign stops without a trace of the key when something is wrong", () => {
   const cases: ReadonlyArray<readonly [Record<string, string>, string]> = [
     [{ APPLE_TEAM_ID: "" }, "APPLE_TEAM_ID is missing"],
     [{ MACOS_DEVELOPER_ID_P12_PASSWORD: "" }, "certificate or its password is missing"],
-    [{ IMPORT: "1" }, "does not open with its password"],
+    [{ MACOS_DEVELOPER_ID_P12_BASE64: `${SECRET}!` }, "cannot be decoded from base64 or gives an empty file"],
+    [{ MACOS_DEVELOPER_ID_P12_BASE64: " \n" }, "cannot be decoded from base64 or gives an empty file"],
+    [{ IMPORT: "1" }, "certificate cannot be imported"],
     [{ FOUND: "     0 valid identities found" }, "exactly one valid Developer ID"],
     [{ FOUND: `  1) ${IDENTITY} "Developer ID Application: Eve (OTHER12345)"` }, "exactly one valid Developer ID"],
     [{ FOUND: `  1) ${IDENTITY} "Apple Development: Ada (${TEAM})"` }, "exactly one valid Developer ID"],
@@ -280,11 +285,16 @@ test("sign stops without a trace of the key when something is wrong", () => {
     [{ STAMP: "Signed Time=1 Jan 2027" }, "bun has no secure timestamp"]
   ]
   for (const [extra, reason] of cases) {
-    const { called, release, work } = setup()
+    const { called, release, root, work } = setup()
     const { code, err, out } = release(["sign"], { ...signing, ...extra })
     expect([reason, code, err.includes(reason), `${out}${err}`.includes(SECRET)]).toEqual([reason, 1, true, false])
     expect(existsSync(join(work, "keys"))).toBe(false)
     expect(called().filter((line) => line.endsWith("saw a secret"))).toEqual([])
+    // Nothing reaches the public result page, a keychain that was made is deleted, and only the last two cases sign.
+    expect(existsSync(join(root, "summary"))).toBe(false)
+    const count = (call: string): number => called().filter((line) => line.startsWith(call)).length
+    expect([reason, count("security delete-keychain")]).toEqual([reason, count("security create-keychain")])
+    expect([reason, count("codesign --force") > 0]).toEqual([reason, reason.startsWith("bun has")])
   }
 })
 

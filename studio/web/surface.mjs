@@ -67,6 +67,9 @@ const routeLabel = r => `${r.name} · ${r.model} · ${r.effort}`
 /** False until the host has read the repository, and in one without a commit. */
 const hasCommit = repo => /[^0]/.test(repo.base)
 const repoLabel = r => `${r.name}${hasCommit(r) ? ` / ${r.branch ?? "Detached"}` : ""} · ${r.where}`
+const cloudFlows = "This Mac · Cloud flows"
+const cloudPaused = "This Mac · Cloud paused"
+const uploadApproval = "Cloud proposal tests need separate upload approval."
 const changed = (row, stamp) => Boolean(stamp) && (!row || !["", stamp].includes(choiceOf(row)))
 const destination = r => `${r.provider} · ${r.account} · Paid by ${r.payer} · ${r.destination}`
 /** What a person chose. Its status may change under the choice: "Checking this account" and then ready, or
@@ -76,6 +79,9 @@ const choiceOf = row => {
   const { ready: _ready, reason: _reason, excluded: _excluded, ...chosen } = row
   return JSON.stringify(chosen)
 }
+// A pause changes the status of the selected repository, not the destination.
+// Correction confirmations and voice captures still compare the exact row.
+const repoChoice = repo => repo?.where === cloudPaused ? { ...repo, where: cloudFlows } : repo
 const sameSelection = (a, b) => a.anchor === b.anchor && a.head === b.head
 
 // Only the accepted revision has a plan. A model's presence in the picker
@@ -175,6 +181,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   let layouts = new Map()
   let trays = new Map()
   let repos = new Map()
+  let pausedRepos = new Set()
   let routes = new Map()
   let view
   let current
@@ -1421,9 +1428,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const voice = node("p", "meta", "ChatGPT Voice is optional and experimental. Set it up separately in Studio on Mac.")
     const intro = node("div", "stack", status, step, voice)
     const catalog = node("div", "stack")
+    const pause = node("p")
+    pause.setAttribute("role", "status")
+    const coordination = node("p", "meta")
     const guidance = node("div", "stack")
     const tips = node("details", "meta", node("summary", "", "How Studio uses models"), guidance)
-    dialog.body.append(intro, catalog, tips)
+    dialog.body.append(pause, intro, catalog, coordination, tips)
     // Only fold the standard host checklist. Show unfamiliar fields and errors in full.
     const prompt = 'Add to "confirmed" in settings.json what is true, then restart the host: '
     const checks = new Set(["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile",
@@ -1436,10 +1446,20 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (current !== state) return dialog.close()
       const lock = modelLock()
       const { version } = state
+      const online = view.status === "online"
+      const location = online && repos.get(state.repo)?.where
+      message(pause, location === cloudPaused ?
+        "Cloud paused. Work is waiting for Smithers Cloud to schedule a job or confirm a saved result. " +
+        "In the terminal running Studio, type RETRY and press Return. This can start queued jobs without repeating " +
+        "finished work. “Stop work” cancels the job and discards any pending result. " + uploadApproval : "")
+      message(coordination, location === cloudFlows ?
+        "Smithers Cloud picks the next jobs from the Mac’s queue. A Cloud flow must start before each attempt, " +
+        "check or review and confirm its result. The Mac runs agent clients and Git and enforces approvals and stops. " +
+        "Scheduling and confirmation use anonymous queue data, job types and hashes, never source code or client credentials. " +
+        uploadApproval : "")
       // Preserve keyboard focus while unrelated task and speech updates arrive.
       if (previous?.rows === view.routes && previous.version === version && previous.lock === lock) return
       previous = { rows: view.routes, version, lock }
-      const online = view.status === "online"
       catalog.hidden = !online || !view.routes.length
       tips.hidden = !online || !view.routes.length
       const focused = document.activeElement
@@ -1621,7 +1641,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
 
   function syncDestinations() {
     const state = current
-    const repo = repos.get(state.repo)
+    const repo = repoChoice(repos.get(state.repo))
     const route = routes.get(state.route)
     if (state.id == null && state.repo && changed(repo, state.repoStamp)) {
       state.repo = ""
@@ -1632,7 +1652,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       state.version++
     }
     chooseOnly(state)
-    if (state.repo && !state.repoStamp) state.repoStamp = choiceOf(repos.get(state.repo))
+    if (state.repo && !state.repoStamp) state.repoStamp = choiceOf(repoChoice(repos.get(state.repo)))
     if (state.route && !state.routeStamp) state.routeStamp = choiceOf(routes.get(state.route))
     if (view.repos !== lastRepoRows) {
       options(repoSelect, "Choose repository", view.repos, repoLabel, state.repo)
@@ -2118,15 +2138,23 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (pending(current)) return { kind: "pending" }
     if (current.id != null) {
       const task = tasks.get(current.id)
-      return task ? spoken.taskStatus(task) : { kind: "missing" }
+      return task ? spoken.taskStatus(task, pausedRepos.has(task.plan.repo)) : { kind: "missing" }
     }
+    return spokenOverview()
+  }
+
+  function spokenOverview(onAttention) {
     let attention = 0
-    let running = 0
+    let unfinished = 0
     for (const task of view.tasks) {
-      if (requiresAttention(task, sessions.get(keyFor(task.id)))) attention++
-      if (task.runs.length) running++
+      // A repository pause doesn't tell us which tasks are waiting or still running.
+      if (running(task) || task.phase === "applying" || task.phase === "stopping") unfinished++
+      const state = sessions.get(keyFor(task.id))
+      if (!requiresAttention(task, state)) continue
+      attention++
+      onAttention?.(task, state)
     }
-    return { kind: "overview", total: view.tasks.length, attention, running }
+    return { kind: "overview", total: view.tasks.length, attention, running: unfinished, pausedRepos: pausedRepos.size }
   }
 
   function micBusy() {
@@ -2315,23 +2343,21 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (view.status !== "online") return [spoken.spokenStatus({ kind: view.status })]
     const lines = []
     const suggestions = []
-    let count = 0
-    for (const task of view.tasks) {
-      const state = sessions.get(keyFor(task.id))
-      if (!requiresAttention(task, state)) continue
-      count++
-      if (lines.length === 3) continue
+    const summary = spokenOverview((task, state) => {
+      if (lines.length === 3) return
       const why = task.decision ? `Branch decision ${task.decision.id}` :
         task.queued?.held ? "Follow-up held" :
         state?.suggestions.length ? suggestionTitle(state.suggestions[0]) :
-        needsAttention(task) ? phaseName(task) :
+        needsAttention(task) ? (running(task) && pausedRepos.has(task.plan.repo) ? "Unfinished" : phaseName(task)) :
         dirty(state) ? state.followup ? "Unsent follow-up" : "Unsent correction" : null
       // A view suggestion alone never displaces a decision, problem or draft.
       const group = why ? lines : suggestions
       if (group.length < 3) group.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why || viewSuggestion}`)
-    }
+    })
+    const count = summary.attention
     lines.push(...suggestions.slice(0, 3 - lines.length))
     if (count > lines.length) lines.push(`See ${count - lines.length} more in Needs you.`)
+    if (pausedRepos.size) return [spoken.spokenStatus(summary), lines.join("\n")]
     return [count === 0 ? "No tasks need you." : count === 1 ? "1 task needs you." : `${count} tasks need you.`,
       lines.join("\n")]
   }
@@ -2708,18 +2734,27 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (previous?.tasks !== view.tasks) tasks = new Map(view.tasks.map(t => [t.id, t]))
     if (layoutsChanged) layouts = new Map(liveLayouts(view)?.map(row => [row.id, row]))
     if (previous?.trays !== view.trays) trays = new Map(view.trays?.map(row => [row.id, row]))
-    if (previous?.repos !== view.repos) repos = new Map(view.repos.map(r => [r.id, r]))
+    const earlierPauses = pausedRepos
+    if (previous?.repos !== view.repos) {
+      repos = new Map(view.repos.map(r => [r.id, r]))
+      pausedRepos = new Set(view.repos.filter(r => r.where === cloudPaused).map(r => r.id))
+    }
+    const pauseChanged = earlierPauses !== pausedRepos && (earlierPauses.size !== pausedRepos.size ||
+      [...pausedRepos].some(id => !earlierPauses.has(id)))
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)
     resumeTask()
-    if (speaker?.active && (micBusy() || previous?.status !== view.status ||
-        (current.id == null ? workChanged : previousTask?.rev !== tasks.get(current.id)?.rev)))
-      speaker.stop()
+    if (speaker?.active) {
+      const task = tasks.get(current.id)
+      const outdated = current.id == null ? workChanged || pauseChanged : previousTask?.rev !== task?.rev ||
+        earlierPauses.has(previousTask?.plan.repo ?? current.repo) !== pausedRepos.has(task?.plan.repo ?? current.repo)
+      if (micBusy() || previous?.status !== view.status || outdated) speaker.stop()
+    }
     if (view.status === "online" && previous?.status !== "online") {
       // The visible editor waits for composition or dictation to finish in draw().
       for (const state of sessions.values()) if (state !== current) restoreDraft(state)
     }
-    if (reply && (previous?.status !== view.status || workChanged)) {
+    if (reply && (previous?.status !== view.status || workChanged || pauseChanged)) {
       if (reply.intent === "status") put(answer, spoken.spokenStatus(spokenSummary()))
       // Retire a stale answer, never replace it with counts from a new patch.
       if (reply.intent === "recap" && (previous?.status !== view.status || voiceSubject(reply.state) !== reply.subject)) {
@@ -2776,7 +2811,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
   on(repoSelect, "change", () => {
     if (capture) finishVoice(true)
     current.repo = repoSelect.value
-    current.repoStamp = choiceOf(repos.get(current.repo))
+    current.repoStamp = choiceOf(repoChoice(repos.get(current.repo)))
     current.version++
     draw()
   })

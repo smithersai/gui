@@ -284,14 +284,69 @@ fn left_out(repo: &Repo) -> String {
     format!("{} local {items} excluded", repo.excluded)
 }
 
-fn repo_label(repo: &Repo) -> String {
+const CLOUD_FLOWS: &str = "This Mac · Cloud flows";
+const CLOUD_PAUSED: &str = "This Mac · Cloud paused";
+
+struct Coordination {
+    label: &'static str,
+    help: &'static str,
+    color: u32,
+}
+
+fn coordination(location: &str) -> Option<Coordination> {
+    match location {
+        CLOUD_FLOWS => Some(Coordination {
+            label: "Cloud flows",
+            help: "Smithers Cloud picks the next jobs from the Mac’s queue. A Cloud flow must start before each attempt, check or review and confirm its result. The Mac runs agent clients and Git and enforces approvals and stops. Scheduling and confirmation use anonymous queue data, job types and hashes, never source code or client credentials. Cloud proposal tests need separate upload approval.",
+            color: DIM,
+        }),
+        CLOUD_PAUSED => Some(Coordination {
+            label: "Cloud paused",
+            help: "Work is waiting for Smithers Cloud to schedule a job or confirm a saved result. In the terminal running Studio, type RETRY and press Return. This can start queued jobs without repeating finished work. “Stop work” cancels the job and discards any pending result. Cloud proposal tests need separate upload approval.",
+            color: GOLD,
+        }),
+        _ => None,
+    }
+}
+
+/// The host can leave its last rows on screen while disconnected. Only a live,
+/// exact location label describes Cloud coordination. It never authorizes work.
+fn repo_location<'a>(model: &Model, repo: &'a Repo) -> &'a str {
+    match repo.location.as_str() {
+        location @ (CLOUD_FLOWS | CLOUD_PAUSED) if model.is_live() => location,
+        CLOUD_FLOWS | CLOUD_PAUSED => "This Mac",
+        // A truncated or padded lookalike must not read as Studio's own indicator.
+        location if location.contains("Cloud flows") || location.contains("Cloud paused") => "Host",
+        location => location,
+    }
+}
+
+pub(super) fn cloud_paused(model: &Model, repo: &Repo) -> bool {
+    repo_location(model, repo) == CLOUD_PAUSED
+}
+
+pub(super) fn repo_coordination(model: &Model, repo: &Repo) -> Option<Stateful<Div>> {
+    let location = repo_location(model, repo);
+    let mode = coordination(location)?;
+    Some(
+        note(location)
+            .id("task-coordination")
+            .debug_selector(|| "task-coordination".into())
+            .flex_none()
+            .text_color(rgb(mode.color))
+            .tooltip(tip(mode.help)),
+    )
+}
+
+fn repo_label(model: &Model, repo: &Repo) -> String {
     // Zeros until the host has read the repository, and in one without a commit.
     let read = repo.base.bytes().any(|digit| digit != b'0');
     let branch = repo.branch.as_deref().unwrap_or("Detached");
+    let location = repo_location(model, repo);
     if read {
-        format!("{} / {branch} · {}", repo.name, repo.location)
+        format!("{} / {branch} · {location}", repo.name)
     } else {
-        format!("{} · {}", repo.name, repo.location)
+        format!("{} · {location}", repo.name)
     }
 }
 
@@ -1042,7 +1097,7 @@ impl<P: Port> WorkingPage<P> {
         } else if self.key.is_none() {
             let target = self.here.draft.target.as_ref();
             let repo = target.and_then(|(id, _)| model.repo(id));
-            let label = repo.map_or_else(|| "Choose repository".into(), repo_label);
+            let label = repo.map_or_else(|| "Choose repository".into(), |r| repo_label(model, r));
             let shown = repo.map_or("Choose repository", |r| r.name.as_str());
             context_room = 18. + 16. + 6. + text_room(shown, 13.).min(180.) + 6. + 12. + 2.;
             let mut select = hit(
@@ -1866,12 +1921,33 @@ impl<P: Port> WorkingPage<P> {
                 Status::Live => "Connected",
                 _ => "Offline",
             };
-            let target = self
+            let location = self
                 .here
                 .draft
                 .target
                 .as_ref()
-                .and_then(|(id, _)| model.repo(id));
+                .and_then(|(id, _)| model.repo(id))
+                .map_or("Host", |repo| repo_location(model, repo));
+            // Keep both the host and its coordination mode legible beside the connection state.
+            let place = if let Some(mode) = coordination(location) {
+                small()
+                    .id("host-coordination")
+                    .debug_selector(|| "host-coordination".into())
+                    .role(Aria::Label)
+                    .aria_label(location.to_owned())
+                    .aria_description(mode.help)
+                    .tooltip(tip(mode.help))
+                    .text_color(rgb(mode.color))
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .child(format!("This Mac\n{}", mode.label))
+                    .into_any_element()
+            } else {
+                note(location)
+                    .text_size(px(12.))
+                    .truncate()
+                    .into_any_element()
+            };
             rail = rail.child(
                 row()
                     .h(px(36.))
@@ -1880,11 +1956,7 @@ impl<P: Port> WorkingPage<P> {
                     .border_t_1()
                     .border_color(rgb(RULE))
                     .child(icon(Glyph::Device).text_color(rgb(DIM)))
-                    .child(
-                        note(target.map_or("Host", |repo| repo.location.as_str()))
-                            .text_size(px(12.))
-                            .truncate(),
-                    )
+                    .child(place)
                     .child(div().flex_1())
                     .child(
                         div()
@@ -2084,7 +2156,7 @@ impl<P: Port> WorkingPage<P> {
                             div()
                                 .text_size(px(17.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(words(repo_label(repo))),
+                                .child(words(repo_label(model, repo))),
                         )
                         .child(note(format!("Base {} · {}", repo.base, left_out(repo))));
                     if enabled {
@@ -2411,20 +2483,28 @@ impl<P: Port> WorkingPage<P> {
     ) -> Div {
         let draft = &self.here.draft;
         let task = self.current(model);
-        let mut summary = String::from("Details");
+        let mut summary = None;
         let mut details = Vec::new();
         if let Some((id, base)) = &draft.target {
             if let Some(repo) = model.repo(id) {
                 if task.is_none() && repo.base == *base {
-                    summary = if repo.excluded == 0 {
+                    summary = Some(if repo.excluded == 0 {
                         "Isolated copy".to_owned()
                     } else if narrow {
                         format!("{} excluded", repo.excluded)
                     } else {
                         format!("Isolated copy · {}", left_out(repo))
-                    };
+                    });
                 }
-                details.push(format!("{} · {} · Base {base}", repo.name, repo.location));
+                let location = repo_location(model, repo);
+                details.push(format!("{} · {location} · Base {base}", repo.name));
+                if let Some(mode) = coordination(location) {
+                    summary = Some(match summary {
+                        Some(label) => format!("{} · {label}", mode.label),
+                        None => mode.label.into(),
+                    });
+                    details.push(mode.help.to_owned());
+                }
                 if task.is_none() && repo.base == *base && repo.excluded != 0 {
                     details.push(left_out(repo));
                 }
@@ -2505,7 +2585,12 @@ impl<P: Port> WorkingPage<P> {
                 .size(px(13.))
                 .text_color(rgb(DIM)),
             )
-            .child(div().truncate().min_w_0().child(summary));
+            .child(
+                div()
+                    .truncate()
+                    .min_w_0()
+                    .child(summary.unwrap_or_else(|| "Details".into())),
+            );
             line = line.child(detail);
         }
         if let Some(task) = task {

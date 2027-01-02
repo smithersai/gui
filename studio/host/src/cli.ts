@@ -3,16 +3,17 @@
  * and loads this file only for these.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { homedir } from "node:os"
 import { basename, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
+import { AppError, connectClient, GIT, openStudio, SESSION_FILE, type Studio } from "./app.ts"
 import { type Arguments, HOME } from "./arguments.ts"
 import { loadBrowser } from "./assets.ts"
 import { cloudCheck } from "./cloud-check.ts"
-import { cloudTerminal } from "./cloud-terminal.ts"
+import { type Delegation, preflight } from "./cloud-delegation.ts"
+import { cloudTerminal, promptDelegation } from "./cloud-terminal.ts"
 import { ProposalTestError, serveProposalTest } from "./proposal-test.ts"
 import { LOOPBACK } from "./server.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
@@ -66,11 +67,20 @@ Smithers Cloud, for the tests of one proposal in your own scratch sandbox
                      and send it only after you type SEND and a hidden token in this terminal,
                      Evidence in Smithers Studio copies this command for the proposal it shows
   cloud-status CONFIRMATION
-                     print the saved result of an earlier send, and send nothing`
+                     print the saved result of an earlier send, and send nothing
+
+Smithers Cloud scheduling for a separate Studio folder
+  cloud-serve SANDBOX --home PATH
+                     let your scratch sandbox pick the next jobs from the local queue,
+                     start a flow for each attempt, check and review, and confirm each result.
+                     Agent clients and Git run on this computer. Type CONNECT and enter a hidden
+                     token to test the connection and start the host. If Cloud pauses,
+                     type RETRY here and press Return to retry scheduling or confirmation.
+                     This can start queued jobs without repeating finished work.`
 /** How many words a command takes, including its own name. Every other one stands alone. */
 const WORDS: Readonly<Record<string, number>> = {
   mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6,
-  "cloud-flow": 7, "cloud-status": 2
+  "cloud-flow": 7, "cloud-status": 2, "cloud-serve": 2
 }
 const GPUI_PAGE = "/gpui/index.html"
 const GPUI_SERVED = "HTTP/1.1 200 "
@@ -80,6 +90,8 @@ const GPUI_MS = 1_000
 /** Carries a message for the person who typed the command. */
 class Stop extends Error {}
 const say = (line: string): void => void process.stdout.write(`${line}\n`)
+/** Goes to standard error, so the ready line of `serve` stays alone on its own. */
+const tell = (line: string): void => void process.stderr.write(`${line}\n`)
 
 interface Session {
   readonly pid: number
@@ -118,14 +130,113 @@ async function requireSession(home: string): Promise<Session> {
 
 const settingsFile = (home: string): string => join(home, "settings.json")
 
-async function serve(home: string): Promise<void> {
-  const studio = await openStudio({ home, settings: readSettings(settingsFile(home)), assets: await loadBrowser(STUDIO) })
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+
+const RETRY = "RETRY"
+/** Fixed words without a cause, because a cause could repeat something private. */
+const PENDING = "Cloud paused. Work is waiting for the sandbox to schedule a job or confirm a saved result.\n" +
+  "Check the sandbox and your connection. Then type RETRY here and press Return. This can start queued jobs " +
+  "without repeating finished work. “Stop work” in Studio cancels the job and discards any pending result. " +
+  "What you type here stays hidden."
+
+/**
+ * Lets the person ask the sandbox again with RETRY and Return. What they type could be a secret, so it is never shown
+ * and only its first few letters are held until Return. Returns the way to end this and restore the terminal.
+ */
+function listenForRetry(studio: Studio, stop: () => void): () => void {
+  const { stdin } = process
+  if (!stdin.isTTY) return () => undefined
+  let typed = ""
+  const enter = (): void => {
+    const line = typed
+    typed = ""
+    if (line === "") return
+    if (line !== RETRY) return tell("That was not RETRY, so nothing was sent.")
+    tell(studio.retryReceipts() === 0
+      ? "No jobs or results are waiting for a retry."
+      : "Studio is retrying pending Cloud requests. If a retry fails, this terminal will let you know.")
+  }
+  const read = (chunk: Buffer): void => {
+    for (const key of chunk.toString("latin1")) {
+      // A terminal in raw mode sends no signal for Ctrl-C, so it is read here.
+      if (key === "\x03") stop()
+      else if (key === "\r" || key === "\n") enter()
+      else if (key === "\x7f" || key === "\b") typed = typed.slice(0, -1)
+      else if (typed.length <= RETRY.length) typed += key
+    }
+  }
+  // A closed terminal ends the host through SIGHUP. This stays, because restoring such a terminal fails as well.
+  stdin.on("error", () => undefined)
+  stdin.setRawMode(true)
+  stdin.on("data", read)
+  stdin.resume()
+  return () => {
+    stdin.off("data", read)
+    stdin.setRawMode(false)
+    stdin.pause()
+  }
+}
+
+async function serve(home: string, delegation?: Delegation): Promise<void> {
+  const studio = await openStudio({
+    home, settings: readSettings(settingsFile(home)), assets: await loadBrowser(STUDIO),
+    ...(delegation === undefined ? {} : { delegation, onReceiptPending: () => tell(PENDING) })
+  })
   const done = Promise.withResolvers<void>()
-  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(name, () => done.resolve())
+  for (const name of SIGNALS) process.on(name, () => done.resolve())
   // One line for the app that started this process. It holds no token.
   say(JSON.stringify({ ready: true, url: studio.url, socket: studio.socket }))
+  // Only `cloud-serve` has a delegation, and its token was read before this starts.
+  const unlisten = delegation === undefined ? undefined : listenForRetry(studio, () => done.resolve())
   await done.promise
+  unlisten?.()
   await studio.close()
+}
+
+/** True if both paths lead to one folder, also through a link or in another letter case. */
+function isSameFolder(one: string, other: string): boolean {
+  if (one === other) return true
+  const [first, second] = [one, other].map((path) => statSync(path, { throwIfNoEntry: false }))
+  return first !== undefined && second !== undefined && first.dev === second.dev && first.ino === second.ino
+}
+
+/** Runs the real test in the sandbox. The first signal cancels it, and a second one ends this process as usual. */
+async function isConfirmed(delegation: Delegation): Promise<boolean> {
+  const canceled = new AbortController()
+  const cancel = (): void => canceled.abort()
+  for (const name of SIGNALS) process.once(name, cancel)
+  try {
+    return await preflight(delegation, canceled.signal) && !canceled.signal.aborted
+  } catch {
+    // The reason stays unsaid, because it might repeat the token.
+    return false
+  } finally {
+    for (const name of SIGNALS) process.off(name, cancel)
+  }
+}
+
+/** Runs a host that accepts a job only after a flow in the person's own sandbox confirmed it. Returns the exit code. */
+async function cloudServe(home: string, sandbox: string): Promise<number> {
+  if (isSameFolder(home, HOME)) {
+    throw new Stop("Name a fresh private folder with --home PATH. The usual Studio folder cannot be used for this.")
+  }
+  // Both of these stop before the person types a token. `serve` reads the settings again.
+  readSettings(settingsFile(home))
+  if ((await readSession(home)) !== null) throw new Stop("Studio already runs in that folder. Stop it first.")
+  const delegation = await promptDelegation(home, sandbox)
+  if (delegation === undefined) return 2
+  tell("Testing scheduling in the sandbox, then starting a test flow and confirming its result. Ctrl-C cancels this.")
+  if (!await isConfirmed(delegation)) {
+    throw new Stop("Studio could not verify all three steps and did not start. The test may have run in the sandbox. " +
+      "Check the sandbox, the token and your connection before you try again.")
+  }
+  tell("The sandbox chose the expected jobs, started a test flow and confirmed its result. Studio starts here. Ctrl-C stops it.")
+  tell("The native app reaches this host only if it uses exactly this folder. Opened as usual, it starts its own host " +
+    `without this sandbox.\n  ${quoted(home)}`)
+  tell("After the ready line appears, open a second terminal in the current folder. This command prints the browser " +
+    `address and pairing code there.\n  ${next(home, "pair")}`)
+  await serve(home, delegation)
+  return 0
 }
 
 /**
@@ -333,6 +444,7 @@ export async function main(asked: Arguments | null): Promise<number> {
       case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
       case "cloud-flow": return await cloudTerminal(home, words.slice(1))
       case "cloud-status": return await cloudStatus(home, name ?? "")
+      case "cloud-serve": return await cloudServe(home, name ?? "")
       default:
         process.stderr.write(`${USAGE}\n`)
         return 2
@@ -342,7 +454,8 @@ export async function main(asked: Arguments | null): Promise<number> {
     const known = error instanceof Stop || error instanceof SettingsError || error instanceof AppError ||
       error instanceof VoiceError || error instanceof ProposalTestError
     process.stderr.write(`${known ? error.message : "Studio stopped because of an unexpected problem."}\n`)
-    if (!known && process.env.STUDIO_DEBUG === "1") console.error(error)
+    // `cloud-serve` holds a token, so its raw errors are never shown.
+    if (!known && command !== "cloud-serve" && process.env.STUDIO_DEBUG === "1") console.error(error)
     return error instanceof VoiceError && error.code === "not_inspectable" ? 2 : 1
   }
 }

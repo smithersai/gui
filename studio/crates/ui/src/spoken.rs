@@ -53,10 +53,12 @@ enum Summary {
     Empty,
     Overview {
         waiting: usize,
-        active: usize,
+        unfinished: usize,
+        paused_repos: usize,
     },
     Current {
         phase: Phase,
+        repo_paused: bool,
         // Cancels playback if the scope changes, even in the same phase.
         revision: u64,
         checks: Checks,
@@ -64,6 +66,52 @@ enum Summary {
         proposal: Option<(&'static str, bool)>,
         held: Option<bool>,
     },
+}
+
+// Only the repository is marked. A sibling task can still be running.
+fn paused_repos(model: &Model) -> usize {
+    model
+        .repos()
+        .iter()
+        .filter(|repo| controls::cloud_paused(model, repo))
+        .count()
+}
+
+fn repo_paused(model: &Model, task: &Task) -> bool {
+    model
+        .repo(&task.plan.repo)
+        .is_some_and(|repo| controls::cloud_paused(model, repo))
+}
+
+pub(super) fn attention_phase(model: &Model, task: &Task) -> &'static str {
+    match task.phase {
+        Phase::Starting | Phase::Working | Phase::Checking if repo_paused(model, task) => {
+            "Unfinished"
+        }
+        _ => controls::phase(task),
+    }
+}
+
+fn cloud_notice(scope: &str) -> String {
+    format!(
+        "Cloud scheduling or result confirmation is paused for {scope}. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work."
+    )
+}
+
+pub(super) fn paused_overview(model: &Model) -> String {
+    match paused_repos(model) {
+        0 => String::new(),
+        count => Summary::overview(model, count).words(),
+    }
+}
+
+fn add_sentence(status: &mut String, sentence: &str) {
+    if !sentence.is_empty() {
+        if !status.is_empty() {
+            status.push(' ');
+        }
+        status.push_str(sentence);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,6 +234,7 @@ impl Summary {
             };
             return Self::Current {
                 phase: task.phase,
+                repo_paused: repo_paused(model, task),
                 revision: task.revision,
                 checks: Checks::for_task(task),
                 // The row of the host says nothing about it. See `spoken_summary`.
@@ -193,10 +242,14 @@ impl Summary {
                 held: task.queued.as_ref().map(|queued| queued.held),
             };
         }
-        if model.tasks().is_empty() {
+        Self::overview(model, paused_repos(model))
+    }
+
+    fn overview(model: &Model, paused_repos: usize) -> Self {
+        if model.tasks().is_empty() && paused_repos == 0 {
             return Self::Empty;
         }
-        let (mut waiting, mut active) = (0, 0);
+        let (mut waiting, mut unfinished) = (0, 0);
         let attention = controls::Attention::new(model);
         for task in model.tasks() {
             // A task can keep running while its suggested view awaits review.
@@ -209,10 +262,14 @@ impl Summary {
                     | Phase::Applying
                     | Phase::Stopping
             ) {
-                active += 1;
+                unfinished += 1;
             }
         }
-        Self::Overview { waiting, active }
+        Self::Overview {
+            waiting,
+            unfinished,
+            paused_repos,
+        }
     }
 
     fn words(self) -> String {
@@ -223,26 +280,47 @@ impl Summary {
             Self::Stale => "Status is out of date. Reconnect for an update.".into(),
             Self::Unlisted => "This task is no longer listed.".into(),
             Self::Empty => "No tasks yet.".into(),
-            Self::Overview { waiting, active } => {
-                let mut status = match waiting {
-                    0 => "No tasks need your attention.".to_owned(),
-                    1 => "One task needs your attention.".to_owned(),
-                    n => format!("{n} tasks need your attention."),
+            Self::Overview {
+                waiting,
+                unfinished,
+                paused_repos,
+            } => {
+                let mut status = match paused_repos {
+                    0 => String::new(),
+                    1 => cloud_notice("one repository"),
+                    n => cloud_notice(&format!("{n} repositories")),
                 };
-                match active {
+                match waiting {
+                    0 if paused_repos > 0 => {}
+                    0 => status.push_str("No tasks need your attention."),
+                    1 => add_sentence(&mut status, "One task needs your attention."),
+                    n => add_sentence(&mut status, &format!("{n} tasks need your attention.")),
+                }
+                let state = if paused_repos == 0 {
+                    "in progress"
+                } else {
+                    "unfinished"
+                };
+                match unfinished {
                     0 => {}
-                    1 => status.push_str(" One task is in progress."),
-                    n => status.push_str(&format!(" {n} tasks are in progress.")),
+                    1 => status.push_str(&format!(" One task is {state}.")),
+                    n => status.push_str(&format!(" {n} tasks are {state}.")),
                 }
                 status
             }
             Self::Current {
                 phase,
+                repo_paused,
                 checks,
                 proposal,
                 held,
                 ..
             } => {
+                let mut status = if repo_paused {
+                    cloud_notice("this repository")
+                } else {
+                    String::new()
+                };
                 let follow_up = match held {
                     Some(true) => {
                         " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it."
@@ -251,9 +329,14 @@ impl Summary {
                     None => "",
                 };
                 if let Some(issue) = checks.issue {
-                    return format!("{}{follow_up}", issue.advice());
+                    add_sentence(&mut status, issue.advice());
+                    status.push_str(follow_up);
+                    return status;
                 }
                 let state = match phase {
+                    Phase::Starting | Phase::Working | Phase::Checking if repo_paused => {
+                        "This task is unfinished."
+                    }
                     Phase::Starting => "This task is starting.",
                     Phase::Working => "This task is in progress.",
                     Phase::Checking => "Checking the changes.",
@@ -266,16 +349,18 @@ impl Summary {
                     Phase::Failed => "This task failed.",
                     Phase::Unknown => "The outcome of this task is unknown.",
                 };
+                add_sentence(&mut status, state);
                 if matches!(phase, Phase::Checking | Phase::Review | Phase::Deciding) {
-                    let tested = match proposal {
-                        Some((words, true)) => format!(" {words} Branch creation is on hold."),
-                        Some((words, false)) => format!(" {words}"),
-                        None => String::new(),
-                    };
-                    format!("{state}{}{tested}{follow_up}", checks.sentence())
-                } else {
-                    format!("{state}{follow_up}")
+                    status.push_str(&checks.sentence());
+                    if let Some((words, hold)) = proposal {
+                        add_sentence(&mut status, words);
+                        if hold {
+                            status.push_str(" Branch creation is on hold.");
+                        }
+                    }
                 }
+                status.push_str(follow_up);
+                status
             }
         }
     }

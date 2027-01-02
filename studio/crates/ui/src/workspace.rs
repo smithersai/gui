@@ -860,7 +860,12 @@ impl<P: Port> WorkingPage<P> {
             } else {
                 "Smithers"
             }))
-            .child(note(acknowledged).text_color(rgb(color)));
+            .child(note(acknowledged).text_color(rgb(color)))
+            .children(
+                model
+                    .repo(&task.plan.repo)
+                    .and_then(|repo| repo_coordination(model, repo)),
+            );
         work = work.child(status);
         if let Some(note) = &task.note {
             work = work.child(summary_of_model(note).line_height(px(22.)));

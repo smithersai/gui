@@ -91,6 +91,65 @@ fn ask_attention(f: &Fixture, cx: &mut VisualTestContext) {
     });
 }
 
+#[gpui::test]
+fn attention_shows_cloud_pause_once_alongside_pending_decisions(cx: &mut TestAppContext) {
+    let model = |location, decision| {
+        let work = task("a", "working");
+        let repo = repo_at(&work, location);
+        live(vec![
+            repo,
+            work,
+            task("b", if decision { "deciding" } else { "working" }),
+        ])
+    };
+    let (f, cx) = Fixture::mount(cx, model(PAUSED, false));
+    ask_attention(&f, cx);
+    let answer = |cx: &mut VisualTestContext| {
+        let tree: Json = accessible(cx).parse().unwrap();
+        aria(&tree, "voice-answer")["label"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let notice = format!("“Smithers, what needs me?”   {PAUSED_ONE}");
+    assert_eq!(answer(cx), format!("{notice} 2 tasks are unfinished."));
+    let suggested = task("a", "working");
+    f.port.borrow_mut().model = with_layout(vec![
+        repo_at(&suggested, PAUSED),
+        suggested,
+        layout(1, "", None, Some("activity")),
+    ]);
+    f.event(cx, Event::Updated);
+    assert_eq!(
+        answer(cx),
+        format!(
+            "{notice} One task needs your attention. One task is unfinished.\nUnfinished · View suggestion · smithers/private-branch · r1"
+        )
+    );
+    f.port.borrow_mut().model = model(PAUSED, true);
+    f.event(cx, Event::Updated);
+    assert_eq!(
+        answer(cx),
+        format!(
+            "{notice} One task needs your attention. One task is unfinished.\nDecision needed · smithers/private-branch · r1"
+        )
+    );
+    f.port.borrow_mut().model = model(FLOWS, false);
+    f.event(cx, Event::Updated);
+    assert_eq!(
+        answer(cx),
+        "“Smithers, what needs me?”   Nothing needs your attention."
+    );
+    f.port.borrow_mut().model = model(PAUSED, false);
+    f.port.borrow_mut().model.disconnect();
+    f.event(cx, Event::Updated);
+    assert_eq!(
+        answer(cx),
+        "“Smithers, what needs me?”   Connect to see current work."
+    );
+    assert!(f.port.borrow().actions.is_empty());
+}
+
 fn queued(id: &str, held: bool) -> Row {
     let mut row = task(id, if held { "stopped" } else { "working" });
     let mut queued = Json::Null;

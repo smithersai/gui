@@ -12,8 +12,9 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { execute, prepare, readyToSend } from "../src/cloud-exec.ts"
+import { execute, prepare, readyToSend, scheduleInCloud } from "../src/cloud-exec.ts"
 import { CLOUD_FLOW, flowLines } from "../src/cloud-flow.ts"
+import { type Round, scheduleCommand } from "../src/cloud-schedule.ts"
 
 // Every reply here is made up. These tests show what is sent and how replies are read, not that a hosted run works.
 
@@ -28,6 +29,7 @@ interface Options {
   readonly token?: string
   readonly current?: () => boolean
   readonly signal?: AbortSignal
+  readonly round?: Round
 }
 
 const SANDBOX = "sb-1a2b3c4d"
@@ -277,6 +279,119 @@ test("an abort is unavailable before the send and unknown after it", async () =>
   }
   const { outcome, calls } = await run(GOOD, { signal: stop.signal, current })
   expect({ outcome, calls: calls.length }).toEqual({ outcome: { status: "unavailable" }, calls: 2 })
+})
+
+type Answer = (nonce: string) => Response | Promise<Response>
+const ROUND: Round = { slots: 2, busy: [1, 0], queue: [0, 1, 1] }
+const choice = (nonce: string, places = "1,0") => ({
+  exitCode: 0,
+  output: `studio-cloud-schedule ${SANDBOX} ${nonce} ${places}\n`,
+  durationMs: 12,
+})
+const CHOSEN: readonly Answer[] = [session, box, (nonce) => Response.json(choice(nonce))]
+
+/** Asks for one choice. Each reply gets the nonce of the sent command, so it can answer as the sandbox does. */
+async function ask(replies: readonly Answer[], options: Options = {}) {
+  const calls: Call[] = []
+  let nonce = ""
+  const request = async (url: string, init: RequestInit): Promise<Response> => {
+    const reply = replies[calls.push({ url, init }) - 1]
+    nonce = /schedule \S+ ([0-9a-f]{64}) \$order/.exec(String(init.body))?.[1] ?? nonce
+    if (reply === undefined) throw new Error("There is no reply for this call.")
+    return reply(nonce)
+  }
+  const result = await scheduleInCloud(
+    options.sandbox ?? SANDBOX,
+    options.token ?? TOKEN,
+    options.round ?? ROUND,
+    options.signal ?? new AbortController().signal,
+    request as unknown as typeof fetch,
+  )
+  return { calls, nonce, result }
+}
+
+test("asks the sandbox once for each round and returns the places in its order", async () => {
+  const nonces = new Set<string>()
+  const target = `https://smithers.sh/api/sandboxes/${SANDBOX}`
+  // Any valid choice counts, even one that differs from the order here, because the sandbox decides.
+  for (const places of [[1, 0], [0, 1], [2, 0]]) {
+    const reply: Answer = (nonce) => Response.json(choice(nonce, places.join(",")))
+    const { calls, nonce, result } = await ask([session, box, reply])
+    expect(result).toEqual(places)
+    const sent = calls.map(({ url, init }) => `${init.method} ${url}`)
+    expect(sent).toEqual(["GET https://smithers.sh/api/session", `GET ${target}`, `POST ${target}/exec`])
+    const command = scheduleCommand(SANDBOX, nonce, ROUND)
+    expect(calls[2]?.init.body).toBe(JSON.stringify({ command, timeoutMs: 75_000 }))
+    expect(command).not.toContain(TOKEN)
+    nonces.add(nonce)
+  }
+  expect(nonces.size).toBe(3)
+})
+
+test("refuses every reply that is not the exact answer to this round", async () => {
+  const { nonce: earlier } = await ask(CHOSEN)
+  const wrong = ["", "1", "1,0,2", "1,1", "1,3", "-1,0", "1,-0", "01,0", "1,0,", "1.5,0", "NaN,0", "[1,0]", "1,0\n"]
+  const bodies: readonly ((nonce: string) => unknown)[] = [
+    () => null,
+    () => choice(earlier),
+    (nonce) => [choice(nonce)],
+    ...wrong.map((places) => (nonce: string) => choice(nonce, places)),
+    ...[1, 7, 124, -1, "0", null].map((exitCode) => (nonce: string) => ({ ...choice(nonce), exitCode })),
+    ...[null, [1, 0], `${MARKER} 0\n`].map((output) => (nonce: string) => ({ ...choice(nonce), output })),
+    (nonce) => ({ ...choice(nonce), durationMs: -1 }),
+    (nonce) => ({ ...choice(nonce), output: choice(nonce).output.trimEnd() }),
+    (nonce) => ({ ...choice(nonce), output: `x\n${choice(nonce).output}` }),
+    (nonce) => ({ ...choice(nonce), output: choice(nonce).output.replace(SANDBOX, "sb-00000000") }),
+  ]
+  for (const make of bodies) {
+    const { calls, nonce, result } = await ask([session, box, (given) => Response.json(make(given))])
+    const body = make(nonce)
+    expect({ body, result, calls: calls.length }).toEqual({ body, result: null, calls: 3 })
+  }
+})
+
+test("gives no choice after the first failure, refusal or stop, and asks nothing more", async () => {
+  const fails: readonly Answer[] = [
+    () => Promise.reject(new TypeError("made-up connection failure")),
+    (nonce) => Response.json(choice(nonce), { status: 503 }),
+    (nonce) => new Response(JSON.stringify(choice(nonce)).slice(0, -1), { headers: JSON_HEADERS }),
+  ]
+  const boxes = [{ ownerId: "u2" }, { id: "sb-00000000" }, { status: "stopped" }]
+  const cases: readonly (readonly Answer[])[] = [
+    [() => Response.json({ ...SESSION, authenticated: false })],
+    ...boxes.map((change) => [session, () => Response.json({ sandbox: { ...BOX, ...change } })]),
+    ...fails.flatMap((fail) => [[fail], [session, fail], [session, box, fail]]),
+  ]
+  for (const replies of cases) {
+    // Good replies follow, so only the refusal itself can end the round.
+    const { calls, result } = await ask([...replies, ...CHOSEN.slice(replies.length)])
+    expect({ result, calls: calls.length }).toEqual({ result: null, calls: replies.length })
+  }
+  for (const stage of [0, 1, 2]) {
+    const stop = new AbortController()
+    const replies = CHOSEN.map((reply, index): Answer => (nonce) => {
+      if (index === stage) stop.abort()
+      return reply(nonce)
+    })
+    const { calls, result } = await ask(replies, { signal: stop.signal })
+    expect({ result, calls: calls.length }).toEqual({ result: null, calls: stage + 1 })
+  }
+})
+
+test("sends nothing for a round, sandbox, token or signal that is not valid", async () => {
+  const bad: Options[] = [
+    ...[0, 1, 1.5, 32].map((slots) => ({ round: { ...ROUND, slots } })),
+    ...[[], [1], [-1, 0], [1, 0, 0]].map((busy) => ({ round: { ...ROUND, busy } })),
+    ...[[], [0], [0, 2], [0, 1, 1, 1], [0, Number.NaN]].map((queue) => ({ round: { ...ROUND, queue } })),
+    { round: { ...ROUND, queue: "0,1,1" as never } },
+    ...["", "sb-1A2B3C4D", `${SANDBOX}\n`].map((sandbox) => ({ sandbox })),
+    ...["", `${TOKEN}\n`].map((token) => ({ token })),
+    { signal: AbortSignal.abort() },
+  ]
+  for (const options of bad) {
+    const asked = await ask(CHOSEN, options)
+    expect({ options, ...asked }).toEqual({ options, calls: [], nonce: "", result: null })
+  }
 })
 
 test("the command is stable and holds source only as base64", () => {

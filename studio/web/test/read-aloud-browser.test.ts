@@ -141,6 +141,63 @@ test("only explicit gestures read a local status, interrupted by dictation, navi
     expect(await stopped()).toBe(6);
   }), 90_000);
 
+test("Needs you counts siblings and playback follows the task's live repository", () =>
+  withReader(async tab => {
+    await tab.read(`(async () => {
+      const { mount } = await import("/surface.mjs")
+      window.dispatchEvent(new PageTransitionEvent("pagehide"))
+      const repo = (id, paused) => ({ id, name: id, base: "a".repeat(40), branch: "main", ready: true,
+        where: paused ? "This Mac · Cloud paused" : "This Mac · Cloud flows" })
+      const task = (id, project) => ({
+        id, rev: 1, revision: 1, text: id, branch: "feature/" + id, phase: "working",
+        plan: { repo: project, base: "a".repeat(40), route: { id: "builder" }, requirements: [] },
+        runs: [{ id, flow: "attempt", revision: 1, status: "acknowledged", withdrawn: false, at: 1 }],
+        proofs: [], blocked: "busy"
+      })
+      let view = { status: "online", voice: { state: "ready", partial: "", seconds: 0, reason: null }, routes: [],
+        repos: [repo("a", true), repo("b", false)],
+        tasks: [task("Sibling", "a"), task("Pending", "a"), task("Elsewhere", "b")] }
+      let publish
+      const reader = {
+        available: true, active: false, dispose() {},
+        start(summary) { this.summary = summary; this.active = true; this.onChange() },
+        stop() { this.active = false; this.onChange() }
+      }
+      const dispose = mount(document.getElementById("studio"), {
+        subscribe(fn) { publish = fn; fn(view); return () => {} },
+        save() {}, draft: () => null, dictate: () => "Smithers, what needs me?"
+      }, reader, null, {
+        parse: () => "attention", spokenStatus(summary) { reader.answer = summary; return "Overview" },
+        taskStatus: (row, repoPaused) => ({ id: row.id, repoPaused })
+      })
+      window.cloudDemo = {
+        reader, dispose,
+        move() {
+          view = { ...view, tasks: [{ ...task("Sibling", "b"), rev: 2 }, ...view.tasks.slice(1)] }
+          publish(view)
+        },
+        pause(a, b) { publish({ ...view, repos: [repo("a", a), repo("b", b)] }) }
+      }
+    })()`);
+    const overview = { kind: "overview", total: 3, attention: 0, running: 3, pausedRepos: 1 };
+    await tab.click("Read status");
+    expect(await tab.read("cloudDemo.reader.summary")).toEqual(overview);
+    await tab.click("Dictate");
+    await tab.shows("Overview");
+    expect(await tab.read("cloudDemo.reader.answer")).toEqual(overview);
+    await tab.click("Sibling");
+    // The session was opened in A. The live task is now in B.
+    await tab.read("cloudDemo.move()");
+    await tab.click("Read status");
+    expect(await tab.read("cloudDemo.reader.summary")).toEqual({ id: "Sibling", repoPaused: false });
+    expect(await tab.read("cloudDemo.pause(false, false); cloudDemo.reader.active")).toBe(true);
+    expect(await tab.read("cloudDemo.pause(false, true); cloudDemo.reader.active")).toBe(false);
+    await tab.click("Read status");
+    expect(await tab.read("cloudDemo.reader.summary")).toEqual({ id: "Sibling", repoPaused: true });
+    expect(await tab.read("cloudDemo.pause(false, false); cloudDemo.reader.active")).toBe(false);
+    await tab.read("cloudDemo.dispose()");
+  }), 90_000);
+
 test("releasing Stop after speech ends cannot restart audio or cancel a newer reading", () =>
   withReader(async tab => {
     const key = (code: "Space" | "Enter", type: "keyDown" | "keyUp", autoRepeat = false) =>

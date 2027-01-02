@@ -25,6 +25,7 @@
   "client_failed": { "what": "The model program stopped with an error.", "next": "Send the request again, or choose another model." },
   "client_unavailable": { "what": "The model program could not be started.", "next": "Check that it is installed, or choose another model." },
   "closed": { "what": "Studio was closing when this step was due.", "next": "Send the request again." },
+  "cloud_not_started": { "what": "Smithers Cloud did not confirm this job, so it never started on the Mac.", "next": "Check the connection to Smithers Cloud and try again." },
   "commit_mismatch": { "what": "The new commit did not match the reviewed change, so Studio did not use it.", "next": "Review the change and create the branch again." },
   "confirmed_ended": { "what": "The work ended without a result.", "next": "Send the request again." },
   "conflict": { "what": "Different evidence is already saved for this change.", "next": "Send the request again to make a new change." },

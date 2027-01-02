@@ -12,6 +12,7 @@ import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
 import { openStudio, type Studio } from "../src/app.ts"
 import type { FrameClient, SubmitFrame } from "../src/catalog.ts"
+import type { Delegation } from "../src/cloud-delegation.ts"
 import { type Task, type TaskRow, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
 import { workspaceFile } from "../src/store.ts"
@@ -21,6 +22,7 @@ import {
 } from "../src/voice-session.ts"
 import type { JsonObject, Subject } from "../src/wire.ts"
 import { WorkerError } from "../src/worker.ts"
+import { SCHEDULE_PENDING } from "../src/workspace.ts"
 import { launch, makePlace } from "./support/hosts.ts"
 import { build, git, judge, makeProject, makeSettings, Peer, type Scripted, scripted } from "./support/scripted.ts"
 
@@ -131,14 +133,22 @@ const voiceLines = (home: string): Array<Record<string, unknown>> => readFileSyn
   .filter(({ event }) => String(event).startsWith("voice."))
   .map(({ at: _at, ...line }) => line)
 
-/** A whole host in this process. Its builder has an approved alternate that is always ready. */
-async function desk(name = "home", now: () => number = Date.now, agents: readonly object[] = []) {
+/**
+ * A whole host in this process. Its builder has an approved alternate that is always ready. The project at `grove`
+ * becomes a second repository, and work of both can then run at the same time.
+ */
+async function desk(
+  name = "home", now: () => number = Date.now, agents: readonly object[] = [], delegation?: Delegation,
+  onReceiptPending?: () => void, grove?: string
+) {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, name)
   const usual = makeSettings(project, { agents })
   const settings = {
     ...usual,
+    repositories: usual.repositories.flatMap((item) =>
+      (grove === undefined ? [item] : [item, { ...item, id: "grove", name: "Grove", path: grove }])),
     models: usual.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
       { ...model, alternates: ["backup"] },
       { ...model, name: "Backup", route: { ...model.route, id: "backup", model: "backup-1" } }
@@ -149,6 +159,9 @@ async function desk(name = "home", now: () => number = Date.now, agents: readonl
   const open = async (isEarly = false): Promise<Studio> => {
     const studio = await openStudio({
       home, settings, assets: PAGE, now,
+      ...(delegation === undefined ? {} : { delegation }),
+      ...(onReceiptPending === undefined ? {} : { onReceiptPending }),
+      ...(grove === undefined ? {} : { concurrency: 3 }),
       connect: ({ route }) => {
         const known = models.get(route.id) ?? scripted(route, route.id === "second" ? judge : build)
         models.set(route.id, known)
@@ -167,14 +180,19 @@ async function desk(name = "home", now: () => number = Date.now, agents: readonl
   return { base, home, model, open, project, root }
 }
 
-/** Sends a command from the person's own window, waits until the work has ended and returns the task. */
-async function act(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
+/** Sends a command from the person's own window and returns the task. Its work may still go on. */
+async function submit(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
   const answer = await studio.workspace.service.submit({
     via: "web", client: "window", req: randomUUID(), tag: `task.${name}`, payload, expect: seen
   })
   if (!answer.ok) throw new Error(answer.code)
-  await studio.idle()
   return answer.run
+}
+/** The same, and waits until the work has ended. */
+async function act(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
+  const task = await submit(studio, name, payload, seen)
+  await studio.idle()
+  return task
 }
 const begins = (studio: Studio, base: string, route = "builder", text = REQUEST): Promise<string> =>
   act(studio, "start", { text, repo: "orchard", base, route, branch: "smithers/auto" })
@@ -1213,7 +1231,8 @@ test("a model check that takes too long refuses only the access that needs it, a
 async function bench(
   lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] }),
   submit: FrameClient["submit"] = () => Promise.reject(new Error("not used")),
-  cloudExit?: VoiceOptions["cloudExit"], now: VoiceOptions["now"] = Date.now
+  cloudExit?: VoiceOptions["cloudExit"], now: VoiceOptions["now"] = Date.now,
+  cloudPaused?: VoiceOptions["cloudPaused"]
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
   cleanups.push(() => rmSync(home, { recursive: true, force: true }))
@@ -1229,7 +1248,7 @@ async function bench(
       reads += 1
       return gate.promise
     },
-    problem: () => null, view, cloudExit,
+    problem: () => null, view, cloudExit, ...(cloudPaused === undefined ? {} : { cloudPaused }),
     frame: (grant) => {
       grants.push(grant)
       return { submit }
@@ -1627,6 +1646,418 @@ test("a ticket stands for one cloud result on one grant, even if the next grant 
   for (const text of [first.heard(), second.heard(), log()]) {
     for (const secret of [confirmation, ticket, changed, renewed, ...grants]) expect(text).not.toContain(secret)
   }
+})
+
+/** Chooses as the real sandbox does. The least busy task goes first and then the older job. */
+function fair(queue: readonly number[], slots: number, busy: (task: number) => number): number[] {
+  const turns = queue.map((task, place) =>
+    busy(task) + queue.slice(0, place).filter((earlier) => earlier === task).length)
+  return [...queue.keys()].sort((a, b) => (turns[a] ?? 0) - (turns[b] ?? 0)).slice(0, slots)
+}
+
+test("a result that the cloud has not confirmed is told for its own task alone, and a retry never builds it again", async () => {
+  /** What the sandbox got for attempts. It begins every run and loses a confirmation only when the test says so. */
+  const attempts: Array<[run: string, receipt: string | undefined]> = []
+  let isLost = false
+  /** How many jobs the sandbox chose and how many of them it began. */
+  let chosen = 0
+  let begun = 0
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d", location: "cloud",
+    schedule: async ({ busy, queue, slots }) => {
+      const choice = fair(queue, slots, (task) => busy[task] ?? 0)
+      chosen += choice.length
+      return choice
+    },
+    dispatch: async (kind, run, receipt) => {
+      if (receipt === undefined) begun += 1
+      if (kind !== "attempt") return true
+      attempts.push([run, receipt])
+      return receipt === undefined || !isLost
+    }
+  }
+  const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start"] }
+  const f = await desk("home", Date.now, [agent], delegation)
+  const studio = await f.open()
+  const other = await begins(studio, f.base)
+  attempts.length = 0
+  chosen = 0
+  begun = 0
+  isLost = true
+
+  const [builder, second] = [f.model("builder"), f.model("second")]
+  const [builds, reviews] = [builder.prompts.length, second.prompts.length]
+  const built = Promise.withResolvers<void>()
+  const judged = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await built.promise
+    return build(prompt)
+  }
+  second.reply = async (prompt) => {
+    await judged.promise
+    return judge(prompt)
+  }
+  const scope = ["orchard", "builder", f.base]
+  await askVoice(f.home, "open", ...scope)
+  const wide = await attach(f.home)
+  const { task } = await wide.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  const [id = ""] = String(task).split("@")
+  /** The task keeps its real phase and shows no change. Only the advice is another one. */
+  const warns = (found: Record<string, any>): void => {
+    expect(found).toMatchObject({ task, phase: rowOf(studio, id)?.phase, candidate: null })
+    expect(found.cloudPaused).toBe(true)
+    expect(found.nextStep).toContain("RETRY")
+    expect(found.nextStep).not.toMatch(/The model is working|Call task__wait/)
+    expect(found).not.toHaveProperty("manualCloud")
+  }
+
+  // The model still works, so there is nothing to confirm yet. The pause then ends a wait that is already open.
+  await until(() => builder.prompts.length > builds)
+  expect((await wide.tool("task__status", { task })).tasks[0]).not.toHaveProperty("cloudPaused")
+  const waiting = wide.tool("task__wait", { task })
+  built.resolve()
+  warns((await waiting).tasks[0])
+  const asked = performance.now()
+  warns((await wide.tool("task__wait", { task })).tasks[0])
+  expect(performance.now() - asked).toBeLessThan(5_000)
+
+  // Both kinds of client see two tasks, and only one of them is paused.
+  const helper = await attach(f.home, studio.agents.get("helper"))
+  for (const client of [wide, helper]) {
+    const all: any[] = (await client.tool("task__status")).tasks
+    expect(all).toHaveLength(2)
+    const paused = all.filter((found) => "cloudPaused" in found)
+    expect(paused).toHaveLength(1)
+    warns(paused[0])
+  }
+
+  // Access to the other task alone learns nothing of it.
+  await askVoice(f.home, "close")
+  await askVoice(f.home, "focus", ...scope, other, "1")
+  const elsewhere = await attach(f.home)
+  expect((await elsewhere.tool("task__status")).tasks).toMatchObject([{ task: `${other}@1`, phase: "review" }])
+  expect(await elsewhere.tool("task__status", { task })).toMatchObject({ code: "not_found" })
+  expect(elsewhere.heard()).not.toMatch(/cloudPaused|RETRY/)
+
+  await askVoice(f.home, "close")
+  await askVoice(f.home, "focus", ...scope, id, "1")
+  const live = await attach(f.home)
+  warns((await live.tool("task__status")).tasks[0])
+  // No question from a client sent anything to the sandbox.
+  const run = attempts[0]?.[0] ?? ""
+  const receipt = attempts[1]?.[1] ?? ""
+  expect(attempts).toEqual([[run, undefined], [run, receipt]])
+  expect([chosen, begun]).toEqual([1, 1])
+
+  // The person retries. The review is held, so the field has to go while the task is still at work.
+  isLost = false
+  let retried = 0
+  for (let tries = 0; retried === 0 && tries < 200; tries += 1) {
+    retried = await studio.retryReceipts()
+    if (retried === 0) await Bun.sleep(20)
+  }
+  expect(retried).toBe(1)
+  await until(() => second.prompts.length > reviews &&
+    !JSON.stringify(studio.workspace.service.view().rows).includes("Cloud paused"))
+  const [resumed] = (await live.tool("task__status")).tasks
+  expect(resumed.task).toBe(task)
+  expect(resumed).not.toHaveProperty("cloudPaused")
+  expect(resumed.nextStep).not.toContain("RETRY")
+  judged.resolve()
+  const { tasks: [done] } = await live.tool("task__wait", { task })
+  expect(done).toMatchObject({ task, phase: "review" })
+  expect(done).not.toHaveProperty("cloudPaused")
+
+  // The same receipt was confirmed, and the model worked once.
+  expect(attempts).toEqual([[run, undefined], [run, receipt], [run, receipt]])
+  // Every choice began a new job, so the retry never put the old one back in the queue.
+  expect(chosen).toBe(begun)
+  expect(builder.prompts).toHaveLength(builds + 1)
+  for (const { heard } of [wide, helper, elsewhere, live]) {
+    for (const secret of [run, receipt, delegation.sandbox, "limit = 40"]) expect(heard()).not.toContain(secret)
+  }
+})
+
+test("work that the cloud did not choose never begins before a retry, and one retry also sends a lost receipt", async () => {
+  /** Everything that the sandbox was asked to begin or to confirm. */
+  const sent: Array<[kind: string, run: string, receipt: string | undefined]> = []
+  let isDown = false
+  let isLost = false
+  /** How often the sandbox was asked what can run next. */
+  let asked = 0
+  /** How often the person was told that work waits for them. */
+  let told = 0
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d", location: "cloud",
+    schedule: async ({ busy, queue, slots }) => {
+      asked += 1
+      if (isDown) throw new Error("Private words")
+      return fair(queue, slots, (task) => busy[task] ?? 0)
+    },
+    dispatch: async (kind, run, receipt) => {
+      sent.push([kind, run, receipt])
+      return kind !== "attempt" || receipt === undefined || !isLost
+    }
+  }
+  const f = await desk("home", Date.now, [], delegation, () => { told += 1 })
+  const studio = await f.open()
+  await begins(studio, f.base)
+  const builder = f.model("builder")
+  const builds = builder.prompts.length
+  const log = (): string => readFileSync(join(f.home, "logs/host.jsonl"), "utf8")
+  const launches = (): number => log().split("launch.started").length
+  const launched = launches()
+  const isShown = (): boolean => JSON.stringify(studio.workspace.service.view().rows).includes("Cloud paused")
+  expect([told, isShown()]).toEqual([0, false])
+  sent.length = 0
+  isDown = true
+
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const live = await attach(f.home)
+  const start = async (key: string): Promise<string> =>
+    String((await live.tool("task__start", { key, text: REQUEST })).task)
+  const seen = async (task: string): Promise<Record<string, any>> =>
+    (await live.tool("task__status", { task })).tasks[0]
+  /** A wait ends early with the pause. Returns its advice, which has to hold for both causes. */
+  const pauses = async (task: string): Promise<string> => {
+    const from = performance.now()
+    const { tasks: [found] } = await live.tool("task__wait", { task })
+    expect(performance.now() - from).toBeLessThan(10_000)
+    expect(found).toMatchObject({ task, cloudPaused: true, candidate: null })
+    expect(found.nextStep).toContain("type RETRY and press Return")
+    expect(found.nextStep).toContain("RETRY can start work that has not begun")
+    expect(found.nextStep).not.toMatch(/task__|is saved|The model is working/)
+    return found.nextStep
+  }
+
+  // A stop takes its pause along.
+  const dropped = await start("voice-key-1")
+  await pauses(dropped)
+  await until(isShown)
+  expect(await live.tool("task__stop", { key: "voice-key-2", task: dropped })).toMatchObject({ outcome: "accepted" })
+  const [droppedId = ""] = dropped.split("@")
+  await until(() => rowOf(studio, droppedId)?.phase === "stopped" && !isShown())
+  expect(await seen(dropped)).not.toHaveProperty("cloudPaused")
+
+  // Only the task that waits is marked, and nobody asks the sandbox again by themselves.
+  const task = await start("voice-key-3")
+  const advice = await pauses(task)
+  const listed: any[] = (await live.tool("task__status")).tasks
+  expect(listed).toHaveLength(3)
+  expect(listed.filter((found) => "cloudPaused" in found).map((found) => found.task)).toEqual([task])
+  const before = asked
+  await Bun.sleep(500)
+  expect(asked).toBe(before)
+  expect(told).toBeGreaterThan(0)
+
+  // The sandbox is still down, so one retry asks once, tells the person again and begins nothing.
+  const toldBefore = told
+  expect(studio.retryReceipts()).toBe(1)
+  await until(() => told > toldBefore)
+  expect(await pauses(task)).toBe(advice)
+  expect(asked).toBe(before + 1)
+  expect(sent).toEqual([])
+  expect(launches()).toBe(launched)
+  expect(builder.prompts).toHaveLength(builds)
+
+  // The next retry releases it, and the pause is gone while the model still works.
+  const gate = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  isDown = false
+  expect(studio.retryReceipts()).toBe(1)
+  await until(() => builder.prompts.length > builds && !isShown())
+  const resumed = await seen(task)
+  expect(resumed.task).toBe(task)
+  expect(resumed).not.toHaveProperty("cloudPaused")
+  expect(resumed.nextStep).not.toContain("RETRY")
+  expect(studio.retryReceipts()).toBe(0)
+
+  // Its receipt gets lost, and the next task is not chosen. Both look the same from here.
+  isDown = true
+  isLost = true
+  gate.resolve()
+  expect(await pauses(task)).toBe(advice)
+  const next = await start("voice-key-4")
+  expect(await pauses(next)).toBe(advice)
+  isDown = false
+  isLost = false
+  let retried = 0
+  await until(() => {
+    retried += studio.retryReceipts()
+    return retried > 1
+  })
+  expect(retried).toBe(2)
+  await until(() => !isShown())
+  for (const name of [task, next]) {
+    const { tasks: [done] } = await live.tool("task__wait", { task: name })
+    expect(done).toMatchObject({ task: name, phase: "review" })
+    expect(done).not.toHaveProperty("cloudPaused")
+  }
+
+  // Each task began once and was built once. The lost receipt was sent again as it was.
+  const attempts = sent.filter(([kind]) => kind === "attempt")
+  const runs = [...new Set(attempts.map(([, run]) => run))]
+  expect(runs).toHaveLength(2)
+  const [mine = "", last = ""] = runs
+  const receiptsOf = (wanted: string) => attempts.filter(([, run]) => run === wanted).map(([, , receipt]) => receipt)
+  const [, receipt] = receiptsOf(mine)
+  expect(receipt).toBeString()
+  expect(receiptsOf(mine)).toEqual([undefined, receipt, receipt])
+  const [begun, ...confirmed] = receiptsOf(last)
+  expect(begun).toBeUndefined()
+  expect(confirmed).toHaveLength(1)
+  expect(builder.prompts).toHaveLength(builds + 2)
+  for (const secret of [SCHEDULE_PENDING, "Private words", delegation.sandbox, mine, last, "limit = 40"]) {
+    expect(live.heard()).not.toContain(secret)
+  }
+  expect(log()).not.toContain("Private words")
+})
+
+test("a cloud that chooses nothing pauses every repository, and a result it has not confirmed pauses only its own", async () => {
+  let isDown = false
+  let isLost = false
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d", location: "cloud",
+    schedule: async ({ busy, queue, slots }) => {
+      if (isDown) throw new Error("Private words")
+      return fair(queue, slots, (task) => busy[task] ?? 0)
+    },
+    dispatch: async (kind, _run, receipt) => kind !== "attempt" || receipt === undefined || !isLost
+  }
+  const grove = makeProject()
+  cleanups.push(() => rmSync(grove.root, { recursive: true, force: true }))
+  const f = await desk("home", Date.now, [], delegation, undefined, grove.project)
+  const studio = await f.open()
+  const [builder, backup] = [f.model("builder"), f.model("backup")]
+  const usual = "This Mac · Cloud flows"
+  const paused = "This Mac · Cloud paused"
+  const whereOf = (repo: string): unknown =>
+    studio.workspace.service.view().rows.find(({ id, table }) => table === "repo" && id === repo)?.row?.where
+  /** Waits until both repositories show exactly this. */
+  const shows = (inOrchard: string, inGrove: string): Promise<void> =>
+    until(() => whereOf("orchard") === inOrchard && whereOf("grove") === inGrove)
+  const start = (repo: string, base: string, route: string): Promise<string> =>
+    submit(studio, "start", { text: REQUEST, repo, base, route, branch: "smithers/auto" })
+  /** The only task that voice sees with access to this repository and model. */
+  const look = async (repo: string, base: string, model: string): Promise<Record<string, any>> => {
+    await askVoice(f.home, "open", repo, model, base)
+    const { tasks } = await (await attach(f.home)).tool("task__status")
+    await askVoice(f.home, "close")
+    expect(tasks).toHaveLength(1)
+    return tasks[0]
+  }
+  await shows(usual, usual)
+
+  // Work in the second repository began before the sandbox went away, and it goes on during the whole test.
+  const gate = Promise.withResolvers<void>()
+  backup.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  const running = await start("grove", grove.base, "backup")
+  await until(() => backup.prompts.length === 1)
+
+  // Only the first repository has a job that waits. New work could begin in neither, so both say so.
+  isDown = true
+  const parked = await start("orchard", f.base, "builder")
+  await shows(paused, paused)
+  // The task at work is not the one that waits, so voice hears of no pause there.
+  const busy = await look("grove", grove.base, "backup")
+  expect(busy).toMatchObject({ task: `${running}@1`, candidate: null })
+  expect(busy).not.toHaveProperty("cloudPaused")
+  expect(busy.nextStep).toContain("The model is working")
+  expect(await look("orchard", f.base, "builder")).toMatchObject({ task: `${parked}@1`, cloudPaused: true })
+  expect(builder.prompts).toHaveLength(0)
+
+  // The sandbox chooses again and then loses a confirmation, which concerns the first repository alone.
+  isDown = false
+  isLost = true
+  expect(studio.retryReceipts()).toBe(1)
+  await shows(paused, usual)
+  expect(builder.prompts).toHaveLength(1)
+
+  // With both causes every repository pauses again. Stopping the job that waits leaves only the lost confirmation.
+  isDown = true
+  const dropped = await start("orchard", f.base, "builder")
+  await shows(paused, paused)
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const live = await attach(f.home)
+  expect(await live.tool("task__stop", { key: "voice-key-1", task: `${dropped}@1` })).toMatchObject({ outcome: "accepted" })
+  await shows(paused, usual)
+
+  isDown = false
+  isLost = false
+  await until(() => studio.retryReceipts() > 0)
+  await shows(usual, usual)
+  gate.resolve()
+  await until(() => [parked, running].every((task) => rowOf(studio, task)?.phase === "review"))
+  await shows(usual, usual)
+  expect(rowOf(studio, dropped)).toMatchObject({ phase: "stopped" })
+  // Each task that began was built once, and the one that was stopped never began.
+  expect([builder.prompts.length, backup.prompts.length]).toEqual([1, 1])
+})
+
+test("only a plain yes for a task at work, exactly as it is now, tells of a cloud pause", async () => {
+  // A real row of a task at work, so only the field that a case changes is different.
+  const f = await desk()
+  const studio = await f.open()
+  const builder = f.model("builder")
+  builder.reply = (_prompt, signal) => new Promise((_, fail) =>
+    signal.addEventListener("abort", () => fail(new WorkerError("cancelled", "admitted"))))
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const { task } = await (await attach(f.home)).tool("task__start", { key: "voice-key-1", text: REQUEST })
+  await until(() => builder.prompts.length === 1)
+  const [id = ""] = String(task).split("@")
+  const row = structuredClone(rowOf(studio, id)) as JsonObject
+
+  let shown: JsonObject = row
+  let answer: () => unknown = () => true
+  const { gate, home } = await bench(undefined, () => ({
+    rows: [
+      { table: "task", id, rev: 1, row: shown },
+      { table: "task", id: "task-2", rev: 1, row: { ...row, id: "task-2" } }
+    ]
+  }), undefined, undefined, undefined, (seen) => (seen.id === id && seen.revision === 1 && answer()) as boolean)
+  gate.resolve()
+  await askVoice(home, "open", "orchard", "builder", f.base)
+  const live = await attach(home)
+  /** Both tasks, which are always listed. */
+  const listed = async (): Promise<any[]> => {
+    const all: any[] = (await live.tool("task__status")).tasks
+    expect(all).toHaveLength(2)
+    return all
+  }
+  /** The names of the tasks that have the field. */
+  const paused = async (): Promise<string[]> =>
+    (await listed()).filter((found) => "cloudPaused" in found).map((found) => found.task)
+  expect(await paused()).toEqual([task])
+
+  const others: Array<() => unknown> = [
+    () => false, () => 1, () => "yes", () => { throw new Error("Private words") }
+  ]
+  for (const other of others) {
+    answer = other
+    expect(await paused()).toEqual([])
+  }
+  // The record still says yes for revision 1, but the task has moved on.
+  answer = () => true
+  shown = { ...row, revision: 2 }
+  expect((await listed()).map((found) => found.task)).toContain(`${id}@2`)
+  expect(await paused()).toEqual([])
+  // It is at revision 1 again, but it has stopped. Its phase is derived from these fields.
+  shown = { ...row, runs: [], stopRequested: true }
+  const stopped = (await listed()).find((found) => found.task === task)
+  expect(stopped?.phase).toBe("stopped")
+  expect(await paused()).toEqual([])
+  // A phase that is only written on the row of a task at work hides nothing.
+  shown = { ...row, phase: "stopped" }
+  expect(await paused()).toEqual([task])
+  shown = row
+  expect(await paused()).toEqual([task])
+  expect(live.heard()).not.toContain("Private words")
 })
 
 test("access whose host keeps no tickets answers as before and takes none from the message that waits", async () => {
