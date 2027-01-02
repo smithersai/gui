@@ -1273,6 +1273,86 @@ fn release_board_default() -> Catalog {
     catalog
 }
 
+/// Measure the actual controls against their natural widths in a roomy window. The accessible
+/// names alone would still be complete if the labels visibly read “Stu…” and “Claude…”.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_long_branch_yields_to_the_layout_model_and_stop_controls(cx: &mut TestAppContext) {
+    let branch = format!("smithers/{}-r1", "verify-native-rendering-".repeat(7));
+    let mut work = task("a", "checking");
+    work.row.insert("branch".into(), branch.clone().into());
+    work.row.insert("decision".into(), json!(null));
+    work.row.get_mut("proofs").unwrap()[0]["verdict"] = json!(null);
+    let run = json!({
+        "id": "check", "flow": "check", "ref": "unit", "revision": 1,
+        "candidate": work.row["candidate"]["digest"], "status": "requested", "withdrawn": false, "at": 1
+    });
+    work.row.insert("runs".into(), json!([run]));
+    let row = |table: &str, data: serde_json::Value| Row {
+        table: table.into(),
+        id: data["id"].as_str().unwrap().into(),
+        rev: 1,
+        row: data.as_object().unwrap().clone(),
+    };
+    let repo = row(
+        "repo",
+        json!({
+            "id": work.row["plan"]["repo"], "base": work.row["plan"]["base"],
+            "name": "Vite · Native Metal", "branch": "main", "excluded": 0,
+            "where": "This Mac", "ready": true, "reason": null
+        }),
+    );
+    let route = row(
+        "route",
+        json!({
+            "id": "opus", "name": "Claude Opus", "provider": "anthropic", "model": "opus",
+            "effort": "high", "account": "Main", "payer": "Plan", "destination": "US",
+            "role": "build", "ready": true, "reason": null
+        }),
+    );
+    let (page, _, cx) = mount_with(cx, live(vec![work, repo, route]), Catalog::default());
+    page.update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    let mut measure = |width| {
+        cx.simulate_resize(size(px(width), px(811.)));
+        let shown = tree(cx);
+        for name in [
+            "Layout · Studio",
+            "Models · Claude Opus",
+            "Stop work",
+            &branch,
+        ] {
+            assert!(shown.contains(name), "missing {name} at {width}");
+        }
+        let at = format!("at {width}");
+        let branch = inside(cx, "header-branch", width, &at);
+        let layout = inside(cx, "layouts", width, &at);
+        let models = inside(cx, "models", width, &at);
+        let stop = inside(cx, "header-stop", width, &at);
+        assert!(layout.right() <= models.left(), "{at}");
+        if width < 646. {
+            assert!(
+                branch.top() >= px(44.) && branch.right() <= stop.left(),
+                "{at}"
+            );
+            assert!(models.bottom() <= px(44.) && stop.top() >= px(44.), "{at}");
+        } else {
+            assert!(
+                branch.right() <= layout.left() && models.right() <= stop.left(),
+                "{at}"
+            );
+            assert!(stop.bottom() <= px(44.), "{at}");
+        }
+        [layout, models, stop, branch].map(|b| b.size.width)
+    };
+    let wide = measure(1920.);
+    let normal = measure(1280.);
+    assert_eq!(&normal[..3], &wide[..3]);
+    assert!(normal[3] > px(0.) && normal[3] < wide[3]);
+    let compact = measure(390.);
+    assert_eq!(compact[0], px(30.));
+    assert_eq!(compact[2], wide[2]);
+}
+
 /// Header entries take only the room that Studio's own controls leave. A narrow header keeps
 /// none in its title line. More holds the rest and opens them in a row under the header.
 #[cfg(debug_assertions)]
