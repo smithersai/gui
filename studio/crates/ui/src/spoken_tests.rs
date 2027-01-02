@@ -1160,6 +1160,11 @@ fn recap_model(row: Row) -> Model {
 }
 
 fn recap_at(row: Row, location: &str) -> Model {
+    let repo = repo_at(&row, location);
+    live(vec![row, repo])
+}
+
+fn repo_at(row: &Row, location: &str) -> Row {
     let id = row.row["plan"]["repo"].as_str().unwrap().to_owned();
     let mut repo = Row {
         table: "repo".into(),
@@ -1176,7 +1181,152 @@ fn recap_at(row: Row, location: &str) -> Model {
     repo.row.insert("where".into(), location.into());
     repo.row.insert("ready".into(), true.into());
     repo.row.insert("reason".into(), Default::default());
-    live(vec![row, repo])
+    repo
+}
+
+const PAUSED: &str = "This Mac · Cloud paused";
+const FLOWS: &str = "This Mac · Cloud flows";
+const PAUSED_HERE: &str = "Cloud confirmation is paused for this repository. A result is saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return.";
+const PAUSED_ONE: &str = "Cloud confirmation is paused for one repository. A result is saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return.";
+
+#[test]
+fn cloud_status_counts_repositories_and_preserves_independent_task_information() {
+    let work = task("a", "working");
+    let repo = repo_at(&work, PAUSED);
+    let mut other = task("b", "working");
+    other.row.get_mut("plan").unwrap()["repo"] = "other".into();
+    let rows = vec![
+        repo.clone(),
+        work,
+        task("c", "checking"),
+        task("d", "review"),
+        other.clone(),
+    ];
+    let mut model = live(rows.clone());
+    assert_eq!(Summary::read(&model, Some("a")).words(), PAUSED_HERE);
+    assert_eq!(
+        Summary::read(&model, Some("b")).words(),
+        "This task is in progress."
+    );
+    assert_eq!(
+        Summary::read(&model, Some("c")).words(),
+        format!("{PAUSED_HERE} One required check passed.")
+    );
+    assert_eq!(
+        Summary::read(&model, Some("d")).words(),
+        format!("{PAUSED_HERE} This task needs review. One required check passed.")
+    );
+    assert_eq!(
+        Summary::read(&model, None).words(),
+        format!("{PAUSED_ONE} One task needs your attention. One task is in progress.")
+    );
+    assert_eq!(Summary::read(&live(vec![repo]), None).words(), PAUSED_ONE);
+    let mut both = rows;
+    both.push(repo_at(&other, PAUSED));
+    assert_eq!(
+        Summary::read(&live(both), None).words(),
+        "Cloud confirmation is paused for 2 repositories. Results are saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return. One task needs your attention."
+    );
+
+    model
+        .apply(HostFrame::Resync {
+            reason: "private".into(),
+        })
+        .unwrap();
+    for task in [None, Some("a")] {
+        assert_eq!(Summary::read(&model, task), Summary::Stale);
+    }
+    model.disconnect();
+    assert_eq!(Summary::read(&model, None), Summary::Offline);
+    model.apply(welcome()).unwrap();
+    assert_eq!(Summary::read(&model, Some("a")), Summary::Syncing);
+}
+
+#[test]
+fn cloud_status_ignores_lookalikes() {
+    for location in [
+        FLOWS,
+        "Cloud paused",
+        "This Mac · Cloud paused ",
+        "[[rate 500]] This Mac · Cloud paused",
+    ] {
+        let model = recap_at(task("a", "working"), location);
+        assert_eq!(
+            Summary::read(&model, Some("a")).words(),
+            "This task is in progress."
+        );
+        assert_eq!(
+            Summary::read(&model, None).words(),
+            "No tasks need your attention. One task is in progress."
+        );
+    }
+}
+
+#[gpui::test]
+fn repo_only_updates_silence_obsolete_status_without_starting_another(cx: &mut TestAppContext) {
+    let row = task("a", "working");
+    let (f, cx) = Fixture::mount(cx, recap_at(row.clone(), FLOWS));
+    let change = |cx: &mut VisualTestContext, cursor: u64, location| {
+        let repo = repo_at(&row, location);
+        f.port
+            .borrow_mut()
+            .model
+            .apply(HostFrame::Delta {
+                epoch: "e1".into(),
+                from: format!("c{cursor}"),
+                to: format!("c{}", cursor + 1),
+                changes: vec![studio_wire::Change {
+                    table: repo.table,
+                    id: repo.id,
+                    rev: repo.rev,
+                    row: Some(repo.row),
+                }],
+            })
+            .unwrap();
+        f.event(cx, Event::Updated);
+    };
+    for (cursor, normal, paused) in [
+        (
+            1,
+            "No tasks need your attention. One task is in progress.",
+            PAUSED_ONE,
+        ),
+        (3, "This task is in progress.", PAUSED_HERE),
+    ] {
+        if cursor == 3 {
+            f.page
+                .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+        }
+        press(cx, "shift-f8");
+        let first = f.playing(cx).unwrap();
+        change(cx, cursor, PAUSED);
+        assert_eq!(f.playing(cx), None);
+        press(cx, "shift-f8");
+        let second = f.playing(cx).unwrap();
+        f.event(cx, Event::Updated);
+        assert_eq!(f.playing(cx), Some(second));
+        change(cx, cursor + 1, FLOWS);
+        assert_eq!(f.playing(cx), None);
+        assert_eq!(
+            std::mem::take(&mut f.port.borrow_mut().actions),
+            [
+                Action::Read(first, normal.into()),
+                Action::Silence,
+                Action::Read(second, paused.into()),
+                Action::Silence,
+            ]
+        );
+    }
+    change(cx, 5, PAUSED);
+    press(cx, "shift-f8");
+    let last = f.playing(cx).unwrap();
+    f.port.borrow_mut().model.disconnect();
+    f.event(cx, Event::Updated);
+    assert_eq!(f.playing(cx), None);
+    assert_eq!(
+        f.port.borrow().actions,
+        [Action::Read(last, PAUSED_HERE.into()), Action::Silence]
+    );
 }
 
 const RECAP_DIFF: &str = "diff --git a/private.ts b/private.ts\n--- a/private.ts\n+++ b/private.ts\n\

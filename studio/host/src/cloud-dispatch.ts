@@ -11,6 +11,9 @@
  * - Only begin starts a run. A finish is refused when the engine does not find the run in the store.
  * - The first receipt wins. The same receipt can be confirmed again, and any other receipt or kind is refused.
  * - The store stays until the user removes the folder or the sandbox.
+ * - The engine copies a large native helper into its temporary folder. Each command has its own temporary folder and
+ *   removes it once at the end, also after a failure. It stays in the folder of the run only when the shell is killed
+ *   or the removal fails.
  * - The receipt proves nothing alone, because any process of the sandbox user can write to the store.
  * - Every failure ends the shell before its final marker.
  */
@@ -178,11 +181,19 @@ export function dispatchCommand(sandbox: string, kind: Kind, run: string, receip
     `store="$root/${kind}"`,
     ...store,
     'cd "$root"',
+    // The private folder of the run holds it, so no other user can reach it and no other command shares it.
+    'temp=$(mktemp -d "$root/tmp.XXXXXX")',
+    // Only the new path from mktemp is ever removed, and only once, because the first call also ends the trap.
+    // Bash keeps the status of an earlier failure.
+    'cleanup() { trap - EXIT; rm -rf -- "$temp"; }',
+    "trap cleanup EXIT",
     // Node reads the program from stdin, so no file in the folder is ever run or replaced.
     `reply=$(printf %s "${Buffer.from(PROGRAM).toString("base64")}" | base64 -d | ` +
-      `env -i PATH=${REMOTE_PATH} HOME="$root" TMPDIR="$root" ` +
+      `env -i PATH=${REMOTE_PATH} HOME="$temp" TMPDIR="$temp" ` +
       `timeout --kill-after=3s ${LIMIT} ${REMOTE_NODE} - ${values.join(" ")})`,
     `[ "$reply" = "${SENTINEL} ${stage} ${kind} ${run} ${receipt ?? PARKED}" ]`,
+    // A temporary folder that cannot be removed is a failure too, so this comes before the marker.
+    "cleanup",
     `echo "studio-cloud-check ${sandbox} exited 0"`,
   ].join("\n")
   // The whole script is one single-quoted argument.

@@ -210,7 +210,7 @@ fn attention(model: &Model) -> String {
         .filter(|t| !waits(t) && attention.suggested(t))
         .map(|t| (t, true));
     let mut waiting = required.chain(optional);
-    let mut text = String::new();
+    let mut text = spoken::cloud_notice(spoken::paused_repos(model));
     for (task, suggested) in waiting.by_ref().take(3) {
         if !text.is_empty() {
             text.push('\n');

@@ -321,6 +321,10 @@ fn repo_location<'a>(model: &Model, repo: &'a Repo) -> &'a str {
     }
 }
 
+pub(super) fn cloud_paused(model: &Model, repo: &Repo) -> bool {
+    repo_location(model, repo) == CLOUD_PAUSED
+}
+
 pub(super) fn repo_coordination(model: &Model, repo: &Repo) -> Option<Stateful<Div>> {
     let location = repo_location(model, repo);
     let mode = coordination(location)?;

@@ -145,6 +145,8 @@ export interface VoiceOptions {
   readonly priorChange?: AttachmentOptions["priorChange"]
   /** Also handed on as it is, for both kinds of access. It lets ChatGPT tell what became of a queued message. */
   readonly receipts?: AttachmentOptions["receipts"]
+  /** Handed on in the same way. It lets ChatGPT tell the person that a saved result waits for them. */
+  readonly cloudPaused?: AttachmentOptions["cloudPaused"]
   /**
    * The saved exit code of a manual Cloud command if it belongs to exactly the change of this row, or null. Asked when the
    * person previews or shares it and again for every status that shows it. Without it, nothing can be shared.
@@ -444,7 +446,8 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
           : { t: "refused", req: frame.req, code: "forbidden", detail: VOICE_PROBLEMS.ended }
       },
       tasks: () => (holds() ? tasks() : []), limits: options.limits, fileCounts: options.fileCounts,
-      priorChange: options.priorChange, receipts: options.receipts, signal: revoked.signal, now,
+      priorChange: options.priorChange, receipts: options.receipts, cloudPaused: options.cloudPaused,
+      signal: revoked.signal, now,
       // The person waits for every answer, so ChatGPT waits for work only when they ask for that.
       isConversation: true,
       onFault: (where) => monitor.fault(where, "voice"),

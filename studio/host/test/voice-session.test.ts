@@ -12,6 +12,7 @@ import { dirname, join } from "node:path"
 import type { Readable, Writable } from "node:stream"
 import { openStudio, type Studio } from "../src/app.ts"
 import type { FrameClient, SubmitFrame } from "../src/catalog.ts"
+import type { Delegation } from "../src/cloud-delegation.ts"
 import { type Task, type TaskRow, taskRow } from "../src/domain.ts"
 import { openMonitor } from "../src/monitor.ts"
 import { workspaceFile } from "../src/store.ts"
@@ -132,7 +133,9 @@ const voiceLines = (home: string): Array<Record<string, unknown>> => readFileSyn
   .map(({ at: _at, ...line }) => line)
 
 /** A whole host in this process. Its builder has an approved alternate that is always ready. */
-async function desk(name = "home", now: () => number = Date.now, agents: readonly object[] = []) {
+async function desk(
+  name = "home", now: () => number = Date.now, agents: readonly object[] = [], delegation?: Delegation
+) {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, name)
@@ -149,6 +152,7 @@ async function desk(name = "home", now: () => number = Date.now, agents: readonl
   const open = async (isEarly = false): Promise<Studio> => {
     const studio = await openStudio({
       home, settings, assets: PAGE, now,
+      ...(delegation === undefined ? {} : { delegation }),
       connect: ({ route }) => {
         const known = models.get(route.id) ?? scripted(route, route.id === "second" ? judge : build)
         models.set(route.id, known)
@@ -1213,7 +1217,8 @@ test("a model check that takes too long refuses only the access that needs it, a
 async function bench(
   lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] }),
   submit: FrameClient["submit"] = () => Promise.reject(new Error("not used")),
-  cloudExit?: VoiceOptions["cloudExit"], now: VoiceOptions["now"] = Date.now
+  cloudExit?: VoiceOptions["cloudExit"], now: VoiceOptions["now"] = Date.now,
+  cloudPaused?: VoiceOptions["cloudPaused"]
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
   cleanups.push(() => rmSync(home, { recursive: true, force: true }))
@@ -1229,7 +1234,7 @@ async function bench(
       reads += 1
       return gate.promise
     },
-    problem: () => null, view, cloudExit,
+    problem: () => null, view, cloudExit, ...(cloudPaused === undefined ? {} : { cloudPaused }),
     frame: (grant) => {
       grants.push(grant)
       return { submit }
@@ -1627,6 +1632,175 @@ test("a ticket stands for one cloud result on one grant, even if the next grant 
   for (const text of [first.heard(), second.heard(), log()]) {
     for (const secret of [confirmation, ticket, changed, renewed, ...grants]) expect(text).not.toContain(secret)
   }
+})
+
+test("a result that the cloud has not confirmed is told for its own task alone, and a retry never builds it again", async () => {
+  /** What the sandbox got for attempts. It begins every run and loses a confirmation only when the test says so. */
+  const attempts: Array<[run: string, receipt: string | undefined]> = []
+  let isLost = false
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d", location: "cloud",
+    dispatch: async (kind, run, receipt) => {
+      if (kind !== "attempt") return true
+      attempts.push([run, receipt])
+      return receipt === undefined || !isLost
+    }
+  }
+  const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: ["start"] }
+  const f = await desk("home", Date.now, [agent], delegation)
+  const studio = await f.open()
+  const other = await begins(studio, f.base)
+  attempts.length = 0
+  isLost = true
+
+  const [builder, second] = [f.model("builder"), f.model("second")]
+  const [builds, reviews] = [builder.prompts.length, second.prompts.length]
+  const built = Promise.withResolvers<void>()
+  const judged = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await built.promise
+    return build(prompt)
+  }
+  second.reply = async (prompt) => {
+    await judged.promise
+    return judge(prompt)
+  }
+  const scope = ["orchard", "builder", f.base]
+  await askVoice(f.home, "open", ...scope)
+  const wide = await attach(f.home)
+  const { task } = await wide.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  const [id = ""] = String(task).split("@")
+  /** The task keeps its real phase and shows no change. Only the advice is another one. */
+  const warns = (found: Record<string, any>): void => {
+    expect(found).toMatchObject({ task, phase: rowOf(studio, id)?.phase, candidate: null })
+    expect(found.cloudPaused).toBe(true)
+    expect(found.nextStep).toContain("RETRY")
+    expect(found.nextStep).not.toMatch(/The model is working|Call task__wait/)
+    expect(found).not.toHaveProperty("manualCloud")
+  }
+
+  // The model still works, so there is nothing to confirm yet. The pause then ends a wait that is already open.
+  await until(() => builder.prompts.length > builds)
+  expect((await wide.tool("task__status", { task })).tasks[0]).not.toHaveProperty("cloudPaused")
+  const waiting = wide.tool("task__wait", { task })
+  built.resolve()
+  warns((await waiting).tasks[0])
+  const asked = performance.now()
+  warns((await wide.tool("task__wait", { task })).tasks[0])
+  expect(performance.now() - asked).toBeLessThan(5_000)
+
+  // Both kinds of client see two tasks, and only one of them is paused.
+  const helper = await attach(f.home, studio.agents.get("helper"))
+  for (const client of [wide, helper]) {
+    const all: any[] = (await client.tool("task__status")).tasks
+    expect(all).toHaveLength(2)
+    const paused = all.filter((found) => "cloudPaused" in found)
+    expect(paused).toHaveLength(1)
+    warns(paused[0])
+  }
+
+  // Access to the other task alone learns nothing of it.
+  await askVoice(f.home, "close")
+  await askVoice(f.home, "focus", ...scope, other, "1")
+  const elsewhere = await attach(f.home)
+  expect((await elsewhere.tool("task__status")).tasks).toMatchObject([{ task: `${other}@1`, phase: "review" }])
+  expect(await elsewhere.tool("task__status", { task })).toMatchObject({ code: "not_found" })
+  expect(elsewhere.heard()).not.toMatch(/cloudPaused|RETRY/)
+
+  await askVoice(f.home, "close")
+  await askVoice(f.home, "focus", ...scope, id, "1")
+  const live = await attach(f.home)
+  warns((await live.tool("task__status")).tasks[0])
+  // No question from a client sent anything to the sandbox.
+  const run = attempts[0]?.[0] ?? ""
+  const receipt = attempts[1]?.[1] ?? ""
+  expect(attempts).toEqual([[run, undefined], [run, receipt]])
+
+  // The person retries. The review is held, so the field has to go while the task is still at work.
+  isLost = false
+  let retried = 0
+  for (let tries = 0; retried === 0 && tries < 200; tries += 1) {
+    retried = await studio.retryReceipts()
+    if (retried === 0) await Bun.sleep(20)
+  }
+  expect(retried).toBe(1)
+  await until(() => second.prompts.length > reviews &&
+    !JSON.stringify(studio.workspace.service.view().rows).includes("Cloud paused"))
+  const [resumed] = (await live.tool("task__status")).tasks
+  expect(resumed.task).toBe(task)
+  expect(resumed).not.toHaveProperty("cloudPaused")
+  expect(resumed.nextStep).not.toContain("RETRY")
+  judged.resolve()
+  const { tasks: [done] } = await live.tool("task__wait", { task })
+  expect(done).toMatchObject({ task, phase: "review" })
+  expect(done).not.toHaveProperty("cloudPaused")
+
+  // The same receipt was confirmed, and the model worked once.
+  expect(attempts).toEqual([[run, undefined], [run, receipt], [run, receipt]])
+  expect(builder.prompts).toHaveLength(builds + 1)
+  for (const { heard } of [wide, helper, elsewhere, live]) {
+    for (const secret of [run, receipt, delegation.sandbox, "limit = 40"]) expect(heard()).not.toContain(secret)
+  }
+})
+
+test("only a plain yes for a task at work, exactly as it is now, tells of a cloud pause", async () => {
+  // A real row of a task at work, so only the field that a case changes is different.
+  const f = await desk()
+  const studio = await f.open()
+  const builder = f.model("builder")
+  builder.reply = (_prompt, signal) => new Promise((_, fail) =>
+    signal.addEventListener("abort", () => fail(new WorkerError("cancelled", "admitted"))))
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const { task } = await (await attach(f.home)).tool("task__start", { key: "voice-key-1", text: REQUEST })
+  await until(() => builder.prompts.length === 1)
+  const [id = ""] = String(task).split("@")
+  const row = structuredClone(rowOf(studio, id)) as JsonObject
+
+  let shown: JsonObject = row
+  let answer: () => unknown = () => true
+  const { gate, home } = await bench(undefined, () => ({
+    rows: [
+      { table: "task", id, rev: 1, row: shown },
+      { table: "task", id: "task-2", rev: 1, row: { ...row, id: "task-2" } }
+    ]
+  }), undefined, undefined, undefined, (seen) => (seen.id === id && seen.revision === 1 && answer()) as boolean)
+  gate.resolve()
+  await askVoice(home, "open", "orchard", "builder", f.base)
+  const live = await attach(home)
+  /** Both tasks, which are always listed. */
+  const listed = async (): Promise<any[]> => {
+    const all: any[] = (await live.tool("task__status")).tasks
+    expect(all).toHaveLength(2)
+    return all
+  }
+  /** The names of the tasks that have the field. */
+  const paused = async (): Promise<string[]> =>
+    (await listed()).filter((found) => "cloudPaused" in found).map((found) => found.task)
+  expect(await paused()).toEqual([task])
+
+  const others: Array<() => unknown> = [
+    () => false, () => 1, () => "yes", () => { throw new Error("Private words") }
+  ]
+  for (const other of others) {
+    answer = other
+    expect(await paused()).toEqual([])
+  }
+  // The record still says yes for revision 1, but the task has moved on.
+  answer = () => true
+  shown = { ...row, revision: 2 }
+  expect((await listed()).map((found) => found.task)).toContain(`${id}@2`)
+  expect(await paused()).toEqual([])
+  // It is at revision 1 again, but it has stopped. Its phase is derived from these fields.
+  shown = { ...row, runs: [], stopRequested: true }
+  const stopped = (await listed()).find((found) => found.task === task)
+  expect(stopped?.phase).toBe("stopped")
+  expect(await paused()).toEqual([])
+  // A phase that is only written on the row of a task at work hides nothing.
+  shown = { ...row, phase: "stopped" }
+  expect(await paused()).toEqual([task])
+  shown = row
+  expect(await paused()).toEqual([task])
+  expect(live.heard()).not.toContain("Private words")
 })
 
 test("access whose host keeps no tickets answers as before and takes none from the message that waits", async () => {

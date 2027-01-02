@@ -12,6 +12,9 @@
  * paths of the sandbox image are replaced. A finish that must be refused carries another receipt than the last one,
  * so a refusal that records anything makes the last one fail.
  *
+ * After every command the folder of the run may hold only the store. The engine copies a large native helper into its
+ * temporary folder, so a command that leaves that folder or the helper behind fails here.
+ *
  * It uses no account and no sandbox. It writes only to new folders in /tmp and removes them at the end. A pass says
  * nothing about the hosted service.
  */
@@ -23,6 +26,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -50,6 +54,8 @@ interface Job {
   readonly accept: (receipt?: string) => void
   /** Sends one command that must fail without output. It can name another kind than the one of the job. */
   readonly refuse: (receipt?: string, kind?: Kind) => void
+  /** Sends a begin whose engine parks the run but then reports a failure. It must fail without output. */
+  readonly breakBegin: () => void
 }
 
 /** Makes a job with a new run. */
@@ -107,6 +113,15 @@ const CHECKS: readonly Check[] = [
       job.refuse(OTHER, "check")
       job.accept(RECEIPT)
       job.refuse()
+    },
+  },
+  {
+    name: "a begin that fails after its engine ran leaves only the store",
+    steps(create) {
+      const job = create("attempt")
+      job.breakBegin()
+      // This passes only if the engine did park the run and the cleanup did not touch the store.
+      job.accept(RECEIPT)
     },
   },
   {
@@ -182,13 +197,15 @@ const CHECKS: readonly Check[] = [
 function main(args: readonly string[]): void {
   const tools = readTools(args)
   const folder = mkdtempSync("/tmp/studio-cloud-delegation.")
+  const brokenNode = join(folder, "broken-node")
   const made = [folder]
   const create: Create = (kind) => {
-    const job = createJob(tools, kind)
+    const job = createJob(tools, brokenNode, kind)
     made.push(job.root)
     return job
   }
   try {
+    writeFileSync(brokenNode, brokenProgram(tools.node), { mode: 0o700 })
     for (const { name, steps } of CHECKS) {
       // Printed first, so an error is always about the last line.
       console.log(`Checking that ${name}`)
@@ -200,26 +217,29 @@ function main(args: readonly string[]): void {
   console.log("Passed on this computer only. Nothing was sent to Smithers Cloud.")
 }
 
-function createJob(tools: Tools, kind: Kind): Job {
+function createJob(tools: Tools, brokenNode: string, kind: Kind): Job {
   const digest = randomBytes(32).toString("hex")
   // Written out here on purpose, so a change to the folders or to the marker is noticed.
   const root = `/tmp/studio-dispatch-${digest}`
   const store = join(root, kind)
   const state = join(store, "state")
 
-  const send = (accepted: boolean, receipt?: string, sentKind: Kind = kind): void => {
-    const command = localize(dispatchCommand(SANDBOX, sentKind, digest, receipt), tools)
+  const send = (accepted: boolean, receipt?: string, sentKind: Kind = kind, node = tools.node): void => {
+    const command = localize(dispatchCommand(SANDBOX, sentKind, digest, receipt), { ...tools, node })
     const { status, stdout } = run("/bin/bash", ["--noprofile", "--norc", "-c", command], COMMAND_MS)
     const expected = accepted
       ? { status: 0, stdout: `studio-cloud-check ${SANDBOX} exited 0\n` }
       : { status: 1, stdout: "" }
-    if (status === expected.status && stdout === expected.stdout) return
     const stage = receipt === undefined ? "begin" : "finish"
-    throw new Error(
+    ensure(
+      status === expected.status && stdout === expected.stdout,
       `The ${stage} of kind ${sentKind} was not ${accepted ? "accepted" : "refused"} as planned. ` +
         `The status was ${String(status)} and the output was ${JSON.stringify(stdout)}. ` +
         "Status 124 means that the time ran out.",
     )
+    // A refused finish without a begin has no folder at all.
+    const left = existsSync(root) ? readdirSync(root).filter((name) => name !== kind) : []
+    ensure(left.length === 0, `The ${stage} of kind ${sentKind} left ${left.join(" and ")} beside the store.`)
   }
 
   return {
@@ -230,7 +250,26 @@ function createJob(tools: Tools, kind: Kind): Job {
     database: join(state, "engine.db"),
     accept: (receipt) => send(true, receipt),
     refuse: (receipt, sentKind) => send(false, receipt, sentKind),
+    breakBegin: () => send(false, undefined, kind, brokenNode),
   }
+}
+
+/**
+ * A stand-in for node. It first checks that both folders that the engine can use are the private one of the command.
+ * It adds two files there, so the check does not depend on the native helper. Status 2 means that one of these steps
+ * failed, and `send` reports it. Then it runs the real program, drops the reply and fails with the planned status 1.
+ */
+function brokenProgram(node: string): string {
+  return [
+    "#!/bin/sh",
+    '[ "$HOME" = "$TMPDIR" ] || exit 2',
+    // Argument 6 is the store, and its parent is the private folder of the run.
+    'case "$TMPDIR" in "${6%/*}"/tmp.??????) ;; *) exit 2 ;; esac',
+    'touch "$HOME/home" "$TMPDIR/temp" || exit 2',
+    `${node} "$@" >/dev/null`,
+    "exit 1",
+    "",
+  ].join("\n")
 }
 
 function ensure(fact: boolean, message: string): void {

@@ -59,7 +59,7 @@ import { commandSpec } from "./checks.ts"
 import { savedCloudExit } from "./cloud-check.ts"
 import { type Delegation, pinDelegation } from "./cloud-delegation.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
-import type { Launch } from "./domain.ts"
+import type { Launch, TaskRow } from "./domain.ts"
 import {
   clientCode, envelopeOf, type Grant, MERGE_MARKERS, openEnactment, type RequirementGrant, reviewSpec, UNAVAILABLE
 } from "./enact.ts"
@@ -492,6 +492,11 @@ async function assemble(
   // Finished work that the sandbox has not confirmed, by repository and by run. In memory, so `rows` reads no state.
   let paused: ReadonlySet<string> = new Set()
   let parkedRuns: ReadonlySet<string> = new Set()
+  /** The same work by exact task revision. Only a host that is bound to Smithers Cloud ever fills it. */
+  let pausedRevisions: ReadonlySet<string> = new Set()
+  const revisionKey = (task: string, revision: number): string => `${task}@${revision}`
+  /** Asked again and again while an agent or voice waits for a task, so it reads no state either. */
+  const cloudPaused = ({ id, revision }: TaskRow): boolean => pausedRevisions.has(revisionKey(id, revision))
   /** True from the moment that work is parked until `readReceipts` has told the person. */
   let isParked = false
   let isQueued = false
@@ -690,6 +695,8 @@ async function assemble(
     const isChanged = repos.size !== paused.size || [...repos].some((id) => !paused.has(id))
     isParked = false
     parkedRuns = new Set(open.map(({ run: id }) => id))
+    const inCloud = options.delegation?.location === "cloud" ? open : []
+    pausedRevisions = new Set(inCloud.map(({ launch }) => revisionKey(launch.task, launch.revision)))
     paused = repos
     // Its own commit leads here once more and then finds no change.
     if (isChanged) workspace.configure(rows())
@@ -859,7 +866,7 @@ async function assemble(
       const attachment = openAttachment({
         grant: { id: grantId, caller: credential.actor, ...scope, may: agent.may, expiresAt },
         client: workspace.frame(credential, grantId),
-        tasks: scopedTasks(() => service.view(), scope), limits,
+        tasks: scopedTasks(() => service.view(), scope), limits, cloudPaused,
         signal: revoked.signal, now,
         onFault: (where) => monitor.fault(where, "agent")
       })
@@ -898,7 +905,7 @@ async function assemble(
       return voiceSeat(model)?.reason === null ? null : "model_unavailable"
     },
     frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(),
-    limits, fileCounts, priorChange, receipts,
+    limits, fileCounts, priorChange, receipts, cloudPaused,
     cloudExit: (row, confirmation) => savedCloudExit(home, row, confirmation)
   })
   undo.push(() => voice.close())

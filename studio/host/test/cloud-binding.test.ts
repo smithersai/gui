@@ -3,7 +3,7 @@
  * the real command text. The sandbox is always scripted, so nothing here needs a network or a login.
  */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
   writeFileSync
@@ -126,6 +126,41 @@ function losing(losses: number) {
     }
   })
   return { delegation, sent, attempts: () => sent.filter(([kind]) => kind === "attempt") }
+}
+
+/** Answers as the real program does when the engine confirmed. */
+const CONFIRM = 'echo "studio-cloud-dispatch $2 $3 $4 ${7:-parked}"'
+/** What a command prints in `makeShell` for each removal of its temporary folder. */
+const REMOVED = "rm -rf -- TEMP\n"
+const SUCCESS = `studio-cloud-check ${SANDBOX} exited 0\n`
+
+/**
+ * Runs the real text of a command with its fixed places moved into a folder of the test. Small scripts stand in for
+ * Node, `timeout` and `rm`. The one for `rm` prints its arguments first, so the output also shows the order.
+ */
+function makeShell(node: string, rm = 'exec /bin/rm "$@"') {
+  const { home } = makeHome()
+  const bin = join(home, "bin")
+  const root = join(home, `studio-dispatch-${RUN}`)
+  const programs = {
+    // It reads the whole program first, so the pipe never breaks early.
+    node: `cat >/dev/null\necho helper >"$TMPDIR/helper"\necho "$2" >>"$6/state/engine.db"\n${node}`,
+    rm: `echo "rm $*"\n${rm}`,
+    timeout: 'shift 2\nexec "$@"'
+  }
+  mkdirSync(bin)
+  for (const [name, text] of Object.entries(programs)) {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 })
+  }
+  const run = (receipt?: string) => {
+    const command = dispatchCommand(SANDBOX, "check", RUN, receipt)
+      // The quotes keep a temporary path with spaces in one piece.
+      .replaceAll("/usr/local/bin", `"${bin}"`).replaceAll("/tmp/studio-dispatch-", `"${home}"/studio-dispatch-`)
+    const { status, stdout } = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" })
+    const output = stdout.replaceAll(root, "ROOT").replace(/ROOT\/tmp\.\w{6}/g, "TEMP")
+    return { ok: status === 0, output }
+  }
+  return { root, run }
 }
 
 /** Retries as soon as the host has put the receipt aside, and returns how many receipts that affected. */
@@ -366,6 +401,47 @@ test("a command varies only in the sandbox, the kind and the two digests", () =>
     }
   }
   expect([programs.size, programs.has(undefined)]).toEqual([1, false])
+})
+
+test("a command removes only its temporary folder, once and before its marker", () => {
+  const { root, run } = makeShell(CONFIRM)
+  expect(run()).toEqual({ ok: true, output: REMOVED + SUCCESS })
+  expect(readdirSync(root)).toEqual(["check"])
+  expect(run(RECEIPT)).toEqual({ ok: true, output: REMOVED + SUCCESS })
+  // A repeated begin stops before it has a folder of its own, so it removes nothing.
+  expect(run()).toEqual({ ok: false, output: "" })
+  // The store outlives every command.
+  expect(readdirSync(root)).toEqual(["check"])
+  expect(readFileSync(join(root, "check", "state", "engine.db"), "utf8")).toBe("begin\nfinish\n")
+})
+
+test("a command that fails still removes its temporary folder once and prints no marker", () => {
+  for (const node of ["exit 3", "exit 0", "echo other", `${CONFIRM}\nexit 3`]) {
+    const { root, run } = makeShell(node)
+    expect(run()).toEqual({ ok: false, output: REMOVED })
+    expect(readdirSync(root)).toEqual(["check"])
+  }
+})
+
+test("a finish that fails cleans up once, keeps older data and succeeds when it is repeated", () => {
+  // Every call adds its stage to the store first, so only the first finish counts exactly one.
+  const { root, run } = makeShell(`[ "$(grep -c finish "$6/state/engine.db")" != 1 ] || exit 3\n${CONFIRM}`)
+  expect(run()).toEqual({ ok: true, output: REMOVED + SUCCESS })
+  const existing = join(root, "tmp.existing")
+  writeFileSync(existing, "kept")
+  for (const expected of [{ ok: false, output: REMOVED }, { ok: true, output: REMOVED + SUCCESS }]) {
+    expect(run(RECEIPT)).toEqual(expected)
+    expect(readdirSync(root).sort()).toEqual(["check", "tmp.existing"])
+    expect(readFileSync(existing, "utf8")).toBe("kept")
+  }
+  expect(readFileSync(join(root, "check", "state", "engine.db"), "utf8")).toBe("begin\nfinish\nfinish\n")
+})
+
+test("a temporary folder that cannot be removed is tried once and fails the command", () => {
+  for (const node of [CONFIRM, "exit 3"]) {
+    const { run } = makeShell(node, "exit 1")
+    expect(run()).toEqual({ ok: false, output: REMOVED })
+  }
 })
 
 test("a malformed or hostile value never becomes part of a command", () => {
