@@ -30,9 +30,9 @@
  *                                                   previews one run through a flow there, then asks
  *   bun src/main.ts cloud-status CONFIRMATION       prints the saved result of an earlier send
  *
- * A host whose attempts, checks and reviews run here and are each confirmed by a flow in the person's own sandbox on
- * Smithers Cloud. It asks for CONNECT and a hidden token in a terminal, tests both stages there and then runs like
- * `serve`. It refuses the usual folder, so it always needs `--home`.
+ * A host whose local attempts, checks and reviews are scheduled and confirmed in the person's Smithers Cloud sandbox.
+ * After CONNECT and a hidden token, it tests scheduling, starting a flow and confirming its result before running
+ * like `serve`. It refuses the usual folder, so it always needs `--home`.
  *
  *   bun src/main.ts cloud-serve SANDBOX --home PATH
  *                                                   runs that host until it is stopped

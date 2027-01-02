@@ -1,6 +1,8 @@
+import { randomBytes } from "node:crypto"
 import { posix } from "node:path"
 import { isSourcePath } from "./changes.ts"
 import { flowLines } from "./cloud-flow.ts"
+import { type Round, scheduleCommand } from "./cloud-schedule.ts"
 import type { Snapshot } from "./cloud-snapshot.ts"
 
 export const CLOUD_ORIGIN = "https://smithers.sh"
@@ -11,6 +13,11 @@ export const TEST_TIMEOUT = "45s"
 /** `exited` says only that the test command ended with this code. It is not a passing proof. */
 export type Outcome =
   | { readonly status: "exited"; readonly code: number }
+  | { readonly status: "unavailable" | "unknown" | "moved" }
+
+/** `replied` holds the JSON reply to the command. Nothing in it is checked yet. */
+type Delivery =
+  | { readonly status: "replied"; readonly value: unknown }
   | { readonly status: "unavailable" | "unknown" | "moved" }
 
 const SANDBOX = /^sb-[0-9a-z]{8}$/
@@ -126,6 +133,46 @@ export async function execute(
   signal: AbortSignal,
   request: typeof fetch = fetch,
 ): Promise<Outcome> {
+  // The marker ties the command to the sandbox it was prepared for.
+  if (!command.includes(marker(sandbox))) return { status: "unavailable" }
+  const delivery = await deliver(sandbox, command, token, current, signal, request)
+  if (delivery.status !== "replied") return delivery
+  const code = exitedCode(delivery.value, sandbox)
+  return code === null ? { status: "unknown" } : { status: "exited", code }
+}
+
+/**
+ * Asks the user's own scratch sandbox once which queued jobs run next. The result holds places in the queue, in order.
+ * Every failure, doubt or abort gives null. This process never makes the choice itself and never asks again.
+ */
+export async function scheduleInCloud(
+  sandbox: string,
+  token: string,
+  round: Round,
+  signal: AbortSignal,
+  request: typeof fetch = fetch,
+): Promise<readonly number[] | null> {
+  try {
+    // A fresh nonce ties the reply to this round, so an older reply never counts.
+    const nonce = randomBytes(32).toString("hex")
+    const command = scheduleCommand(sandbox, nonce, round)
+    const delivery = await deliver(sandbox, command, token, () => !signal.aborted, signal, request)
+    if (delivery.status !== "replied" || signal.aborted) return null
+    return chosenPlaces(delivery.value, `studio-cloud-schedule ${sandbox} ${nonce} `, round)
+  } catch {
+    return null
+  }
+}
+
+/** The only way to send a command. It checks the user and the sandbox first and sends the command at most once. */
+async function deliver(
+  sandbox: string,
+  command: string,
+  token: string,
+  current: () => boolean,
+  signal: AbortSignal,
+  request: typeof fetch,
+): Promise<Delivery> {
   const limit = AbortSignal.any([signal, AbortSignal.timeout(TOTAL_MS)])
   const call = async (path: string, body?: string): Promise<unknown> => {
     const response = await request(`${CLOUD_ORIGIN}${path}`, {
@@ -149,8 +196,7 @@ export async function execute(
   let sent = false
   try {
     limit.throwIfAborted()
-    // The marker ties the command to the sandbox it was prepared for.
-    if (!SANDBOX.test(sandbox) || !command.includes(marker(sandbox))) return { status: "unavailable" }
+    if (!SANDBOX.test(sandbox)) return { status: "unavailable" }
     if (Buffer.byteLength(command) > MAX_COMMAND_BYTES) return { status: "unavailable" }
     if (!readyToSend(token)) return { status: "unavailable" }
 
@@ -163,8 +209,7 @@ export async function execute(
     limit.throwIfAborted()
     sent = true
     const body = JSON.stringify({ command, timeoutMs: EXEC_TIMEOUT_MS })
-    const code = exitedCode(await call(`${path}/exec`, body), sandbox)
-    return code === null ? { status: "unknown" } : { status: "exited", code }
+    return { status: "replied", value: await call(`${path}/exec`, body) }
   } catch {
     // The error can hold server data or the request, so it goes no further.
     return { status: sent ? "unknown" : "unavailable" }
@@ -216,12 +261,34 @@ function isOwnScratch(reply: unknown, sandbox: string, user: string): boolean {
 
 /** The service reports its own failures as exit code 1, so a code counts only with its exact marker. */
 function exitedCode(value: unknown, sandbox: string): number | null {
+  const result = finished(value)
+  return result !== null && result.output === `${marker(sandbox)} ${result.code}\n` ? result.code : null
+}
+
+/**
+ * Returns the chosen places in the queue. Writing them again must give the exact output, so a padded number or any
+ * extra character is refused. It does not check that the choice is fair, because the sandbox decides that.
+ */
+function chosenPlaces(value: unknown, start: string, { slots, queue }: Round): readonly number[] | null {
+  const result = finished(value)
+  if (result === null || result.code !== 0 || typeof result.output !== "string") return null
+  const places = result.output.slice(start.length, -1).split(",").map(Number)
+  const valid =
+    result.output === `${start}${places.join(",")}\n` &&
+    places.length === Math.min(slots, queue.length) &&
+    new Set(places).size === places.length &&
+    places.every((place) => Number.isInteger(place) && place >= 0 && place < queue.length)
+  return valid ? places : null
+}
+
+/** Returns an ordinary exit code with the output, which the caller still has to check. */
+function finished(value: unknown): { readonly code: number; readonly output: unknown } | null {
   if (!isRecord(value)) return null
   const { exitCode, output, durationMs } = value
   if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) return null
   if (exitCode < 0 || exitCode >= FIRST_RESERVED_CODE) return null
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return null
-  return output === `${marker(sandbox)} ${exitCode}\n` ? exitCode : null
+  return { code: exitCode, output }
 }
 
 async function readJson(response: Response): Promise<unknown> {

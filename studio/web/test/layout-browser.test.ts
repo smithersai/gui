@@ -46,7 +46,7 @@ test("Models keeps the new request and its selection, and asks again when the ac
       const ui = route("ui", "Designer")
       const view = {
         status: "online", tasks: [], voice: { state: "off", reason: null, partial: "", seconds: 0 },
-        repos: [{ id: "orchard", name: "Orchard", base: "a".repeat(40), branch: "main", where: "This Mac", ready: true }],
+        repos: [{ id: "orchard", name: "Orchard", base: "a".repeat(40), branch: "main", where: "This Mac · Cloud flows", ready: true }],
         routes: [{ ...route("build", "Builder"), ready: false, reason: "Account paused" },
           ui, route("lead", "Planner"), route("review", "Reviewer")]
       }
@@ -93,10 +93,18 @@ test("Models keeps the new request and its selection, and asks again when the ac
 
     await tab.click("Models");
     await tab.shows("Selected · Ready");
+    await tab.click("How Studio uses models");
+    const scheduling = "Smithers Cloud picks the next jobs from the Mac’s queue";
+    await tab.shows(scheduling);
+    expect(await tab.read(`${dialog}.innerText`)).toContain("The Mac runs agent clients and Git");
+    expect(await tab.read(`${dialog}.innerText`)).toContain("anonymous queue data, job types and hashes");
+    expect(await tab.read(`${dialog}.scrollWidth <= ${dialog}.clientWidth`)).toBe(true);
     await tab.read("modelsDemo.offline()");
     await tab.shows("Reconnect to check model availability.");
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(scheduling);
     expect(await tab.read(`${dialog}.innerText`)).not.toContain("Selected · Ready");
     await tab.read("modelsDemo.online()");
+    await tab.shows(scheduling);
     await tab.shows("Selected · Ready");
     expect(await selection()).toEqual(["ui", false]);
     // Even the sole remaining route needs consent if its account changed.

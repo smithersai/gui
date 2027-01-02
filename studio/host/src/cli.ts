@@ -69,12 +69,13 @@ Smithers Cloud, for the tests of one proposal in your own scratch sandbox
   cloud-status CONFIRMATION
                      print the saved result of an earlier send, and send nothing
 
-Smithers Cloud, for every job of a separate Studio folder
+Smithers Cloud scheduling for a separate Studio folder
   cloud-serve SANDBOX --home PATH
-                     run the host until it is stopped, and let a flow in your own scratch sandbox
-                     confirm every attempt, check and review that runs on this computer,
-                     it starts only after you type CONNECT and a hidden token in this terminal,
-                     and RETRY typed there later asks again about results that were not confirmed`
+                     let your scratch sandbox pick the next jobs from the local queue,
+                     start a flow for each attempt, check and review, and confirm each result.
+                     Agent clients and Git run on this computer. Type CONNECT and enter a hidden
+                     token to test the connection and start the host. Type RETRY here later
+                     to retry pending confirmations.`
 /** How many words a command takes, including its own name. Every other one stands alone. */
 const WORDS: Readonly<Record<string, number>> = {
   mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6,
@@ -222,12 +223,12 @@ async function cloudServe(home: string, sandbox: string): Promise<number> {
   if ((await readSession(home)) !== null) throw new Stop("Studio already runs in that folder. Stop it first.")
   const delegation = await promptDelegation(home, sandbox)
   if (delegation === undefined) return 2
-  tell("Testing both stages in the sandbox. Ctrl-C cancels this.")
+  tell("Testing scheduling in the sandbox, then starting a test flow and confirming its result. Ctrl-C cancels this.")
   if (!await isConfirmed(delegation)) {
-    throw new Stop("The sandbox did not confirm both stages, so Studio did not start. The test may have run there. " +
+    throw new Stop("Studio could not verify all three steps and did not start. The test may have run in the sandbox. " +
       "Check the sandbox, the token and your connection before you try again.")
   }
-  tell("The sandbox confirmed both stages. Studio starts now in this terminal, and Ctrl-C stops it.")
+  tell("The sandbox chose the expected jobs, started a test flow and confirmed its result. Studio starts here. Ctrl-C stops it.")
   tell("The native app reaches this host only if it uses exactly this folder. Opened as usual, it starts its own host " +
     `without this sandbox.\n  ${quoted(home)}`)
   tell("After the ready line appears, open a second terminal in the current folder. This command prints the browser " +

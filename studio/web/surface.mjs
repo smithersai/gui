@@ -1421,8 +1421,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     const voice = node("p", "meta", "ChatGPT Voice is optional and experimental. Set it up separately in Studio on Mac.")
     const intro = node("div", "stack", status, step, voice)
     const catalog = node("div", "stack")
+    const coordination = node("p")
     const guidance = node("div", "stack")
-    const tips = node("details", "meta", node("summary", "", "How Studio uses models"), guidance)
+    const tips = node("details", "meta", node("summary", "", "How Studio uses models"), coordination, guidance)
     dialog.body.append(intro, catalog, tips)
     // Only fold the standard host checklist. Show unfamiliar fields and errors in full.
     const prompt = 'Add to "confirmed" in settings.json what is true, then restart the host: '
@@ -1436,10 +1437,14 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       if (current !== state) return dialog.close()
       const lock = modelLock()
       const { version } = state
+      const online = view.status === "online"
+      message(coordination, online && repos.get(state.repo)?.where === "This Mac · Cloud flows" ?
+        "Smithers Cloud picks the next jobs from the Mac’s queue. A Cloud flow must start before each attempt, " +
+        "check or review and confirm its result. The Mac runs agent clients and Git and enforces approvals and stops. " +
+        "Scheduling and confirmation use anonymous queue data, job types and hashes, never source code or client credentials." : "")
       // Preserve keyboard focus while unrelated task and speech updates arrive.
       if (previous?.rows === view.routes && previous.version === version && previous.lock === lock) return
       previous = { rows: view.routes, version, lock }
-      const online = view.status === "online"
       catalog.hidden = !online || !view.routes.length
       tips.hidden = !online || !view.routes.length
       const focused = document.activeElement

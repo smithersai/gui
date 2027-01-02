@@ -1638,9 +1638,21 @@ test("a result that the cloud has not confirmed is told for its own task alone, 
   /** What the sandbox got for attempts. It begins every run and loses a confirmation only when the test says so. */
   const attempts: Array<[run: string, receipt: string | undefined]> = []
   let isLost = false
+  /** How many jobs the sandbox chose and how many of them it began. */
+  let chosen = 0
+  let begun = 0
   const delegation: Delegation = {
     sandbox: "sb-0a1b2c3d", location: "cloud",
+    // The least busy task goes first and then the older job, as in the real sandbox.
+    schedule: async ({ busy, queue, slots }) => {
+      const turns = queue.map((task, place) =>
+        (busy[task] ?? 0) + queue.slice(0, place).filter((earlier) => earlier === task).length)
+      const choice = [...queue.keys()].sort((a, b) => (turns[a] ?? 0) - (turns[b] ?? 0)).slice(0, slots)
+      chosen += choice.length
+      return choice
+    },
     dispatch: async (kind, run, receipt) => {
+      if (receipt === undefined) begun += 1
       if (kind !== "attempt") return true
       attempts.push([run, receipt])
       return receipt === undefined || !isLost
@@ -1651,6 +1663,8 @@ test("a result that the cloud has not confirmed is told for its own task alone, 
   const studio = await f.open()
   const other = await begins(studio, f.base)
   attempts.length = 0
+  chosen = 0
+  begun = 0
   isLost = true
 
   const [builder, second] = [f.model("builder"), f.model("second")]
@@ -1715,6 +1729,7 @@ test("a result that the cloud has not confirmed is told for its own task alone, 
   const run = attempts[0]?.[0] ?? ""
   const receipt = attempts[1]?.[1] ?? ""
   expect(attempts).toEqual([[run, undefined], [run, receipt]])
+  expect([chosen, begun]).toEqual([1, 1])
 
   // The person retries. The review is held, so the field has to go while the task is still at work.
   isLost = false
@@ -1737,6 +1752,8 @@ test("a result that the cloud has not confirmed is told for its own task alone, 
 
   // The same receipt was confirmed, and the model worked once.
   expect(attempts).toEqual([[run, undefined], [run, receipt], [run, receipt]])
+  // Every choice began a new job, so the retry never put the old one back in the queue.
+  expect(chosen).toBe(begun)
   expect(builder.prompts).toHaveLength(builds + 1)
   for (const { heard } of [wide, helper, elsewhere, live]) {
     for (const secret of [run, receipt, delegation.sandbox, "limit = 40"]) expect(heard()).not.toContain(secret)

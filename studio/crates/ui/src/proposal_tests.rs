@@ -831,11 +831,12 @@ fn cloud_coordination_is_a_live_host_label_and_never_a_proposal_test(cx: &mut Te
     let shown = accessible(cx);
     for words in [
         "This Mac · Cloud flows",
-        "Studio schedules work on the Mac, where agent clients and Git run",
-        "A Smithers Cloud flow must confirm each job before and after it runs",
-        "only the job type and digests",
+        "Smithers Cloud picks the next jobs from the Mac’s queue",
+        "A Cloud flow must start before each attempt, check or review and confirm its result",
+        "The Mac runs agent clients and Git and enforces approvals and stops",
+        "anonymous queue data, job types and hashes",
         "never source code or client credentials",
-        "Cloud proposal tests send files only if you approve the upload",
+        "Cloud proposal tests need separate upload approval",
     ] {
         assert!(shown.contains(words), "{words}");
     }
@@ -852,7 +853,7 @@ fn cloud_coordination_is_a_live_host_label_and_never_a_proposal_test(cx: &mut Te
         desk.event(cx, Event::Updated);
         assert!(cx.debug_bounds("task-coordination").is_none(), "{location}");
         let shown = accessible(cx);
-        assert!(!shown.contains("Cloud flows") && !shown.contains("A Smithers Cloud flow"));
+        assert!(!shown.contains("Cloud flows") && !shown.contains("Smithers Cloud picks"));
     }
     assert_eq!(clipboard(cx), KEPT);
     assert!(desk.sent().is_empty());
@@ -892,7 +893,7 @@ fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
     ] {
         assert!(shown.contains(words), "{words}");
     }
-    assert!(!shown.contains("approve the upload"));
+    assert!(!shown.contains("Smithers Cloud picks") && !shown.contains("upload approval"));
     assert!(cx.debug_bounds("copy-cloud-flow").is_none());
     assert_eq!(line(cx), evidence);
 

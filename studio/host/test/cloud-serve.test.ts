@@ -110,6 +110,10 @@ async function play({
   const stub: Delegation = {
     sandbox: SANDBOX,
     location: "cloud",
+    schedule: async () => {
+      events.push("schedule")
+      return null
+    },
     dispatch: async () => {
       events.push("dispatch")
       return false
@@ -145,11 +149,20 @@ describe("the consent", () => {
   test("shows the sandbox, the folder and the terms before the first answer", async () => {
     const { seen } = await play()
     const terms = [
-      "every attempt, check and review",
-      "no source, prompts or model answers",
-      "Applying a change stays your own step",
-      "quotas",
-      "nothing falls back"
+      "Smithers Cloud picks the next batch of jobs from your local queue",
+      "start a flow before every attempt, check and review, then confirm its result",
+      "If scheduling fails, no model starts for that batch",
+      "waits for confirmation before accepting a result",
+      "fixed programs, a random ID per round, anonymous queue positions grouped by task",
+      "running job counts per task, free slots, job types and hashes of runs and receipts",
+      "no names, source code, prompts, model answers or model credentials",
+      "Cloud proposal tests require separate approval to upload files",
+      "keeps the queue and files, runs your agent clients and Git, and enforces approvals and stops",
+      "You decide whether to apply a change here",
+      "Restart with the same sandbox",
+      "Smithers Cloud and model account quotas",
+      "uses Cloud compute to test scheduling, then start a test flow and confirm its result",
+      "Studio starts only if all three steps succeed"
     ]
     for (const text of [SANDBOX, STUDIO, ...terms, "Type CONNECT"]) expect(seen[0] ?? "").toContain(text)
   })
@@ -340,6 +353,8 @@ describe("the command line", () => {
       expect(exit).toBe(2)
       expect(stdout).toBe("")
       expect(stderr).toContain("cloud-serve SANDBOX --home PATH")
+      expect(stderr).toContain("pick the next jobs from the local queue")
+      expect(stderr).toContain("Agent clients and Git run on this computer")
     }, COMMAND_MS)
   }
 
@@ -415,7 +430,7 @@ describe("the command line", () => {
     const { exit, stderr, stdout } = run("cloud-serve", SANDBOX, "--home", home)
     expect(exit).toBe(2)
     expect(stdout).toMatch(ONLY_A_TERMINAL)
-    expect(stderr).not.toContain("Testing both stages")
+    expect(stderr).toBe("")
     expect(readdirSync(home)).toEqual(["settings.json"])
   }, COMMAND_MS)
 })

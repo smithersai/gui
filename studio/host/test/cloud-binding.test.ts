@@ -44,7 +44,12 @@ const BAD_SANDBOXES = [
 ]
 
 function fake(changes: Partial<Delegation> = {}): Delegation {
-  return { sandbox: SANDBOX, location: "cloud", dispatch: async () => true, ...changes }
+  return {
+    sandbox: SANDBOX, location: "cloud", dispatch: async () => true,
+    // Any order of the first places is valid, and this one is also the fair choice for the round of `preflight`.
+    schedule: async ({ slots, queue }) => queue.map((_, place) => place).slice(0, slots).reverse(),
+    ...changes
+  }
 }
 /** Every way to open a bound folder that is not its own. */
 const OTHERS = [undefined, fake({ sandbox: OTHER }), fake({ location: "local" })]
@@ -380,6 +385,62 @@ test("preflight fails after any refusal, error or stop, and sends nothing more",
     }
   })
   expect([await preflight(delegation, AbortSignal.abort()), calls]).toEqual([false, 0])
+})
+
+test("preflight begins a run only after the sandbox made one fair choice for a known round", async () => {
+  const { signal } = new AbortController()
+  const steps: unknown[] = []
+  const delegation = fake({
+    schedule: async (round, given) => {
+      // The answer takes a moment, so a run that does not wait for it would be the first step.
+      await Bun.sleep(5)
+      steps.push([round, given === signal])
+      return [1, 0]
+    },
+    dispatch: async (kind, _, receipt, given) =>
+      steps.push([kind, receipt === undefined ? "begin" : "finish", given === signal]) > 0
+  })
+  expect(await preflight(delegation, signal)).toBe(true)
+  expect(steps).toEqual([
+    [{ slots: 2, busy: [1, 0], queue: [0, 1, 1] }, true], ["check", "begin", true], ["check", "finish", true]
+  ])
+})
+
+test("preflight dispatches nothing when the choice is missing, wrong, broken or stopped", async () => {
+  let dispatched = 0
+  const dispatch = async (): Promise<boolean> => ++dispatched > 0
+  const { signal } = new AbortController()
+  const bare = { sandbox: SANDBOX, dispatch }
+  expect([await preflight({ ...bare, location: "cloud" }, signal), dispatched]).toEqual([false, 0])
+
+  const ways: ReadonlyArray<(stop: () => void) => readonly number[] | null> = [
+    ...[null, [], [1], [0, 1], [1, 1], [1, 2], [1, 0, 2], [1, Number.NaN]].map((choice) => () => choice),
+    () => {
+      throw new Error("private detail")
+    },
+    (stop) => {
+      stop()
+      return [1, 0]
+    }
+  ]
+  for (const way of ways) {
+    const control = new AbortController()
+    let asked = 0
+    const delegation = fake({
+      dispatch,
+      schedule: async () => {
+        asked += 1
+        return way(() => control.abort())
+      }
+    })
+    expect([await preflight(delegation, control.signal), asked, dispatched]).toEqual([false, 1, 0])
+    // After a stop it does not even ask.
+    control.abort()
+    expect([await preflight(delegation, control.signal), asked, dispatched]).toEqual([false, 1, 0])
+  }
+  // Only a local delegation can go without a schedule, and a wrong choice stops it too.
+  expect(await preflight(fake({ location: "local", dispatch, schedule: async () => null }), signal)).toBe(false)
+  expect([await preflight({ ...bare, location: "local" }, signal), dispatched]).toEqual([true, 2])
 })
 
 test("a command varies only in the sandbox, the kind and the two digests", () => {

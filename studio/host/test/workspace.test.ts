@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTO_BRANCH, type PlanRequest } from "../src/catalog.ts";
 import type { Delegation } from "../src/cloud-delegation.ts";
+import type { Round, Schedule } from "../src/cloud-schedule.ts";
 import { type Candidate, isLaunch, type Launch, type Plan, type TaskRow } from "../src/domain.ts";
 import { Operations } from "../src/operations.ts";
 import type { PressCommand, SubmitCommand } from "../src/server.ts";
@@ -806,6 +807,261 @@ test("the next host ends a stopped result while its sandbox is away and replays 
     // Without a recorded stop, a new host may ask once to learn that the result still waits.
     expect(remote.asks.length).toBeLessThanOrEqual(recorded ? 2 : 3);
   }
+});
+
+/**
+ * Lets this sandbox choose what runs next. `reply` gets the number of the round and may hold it open. When it
+ * returns undefined, the oldest jobs are chosen.
+ */
+const choosing = (reply: (turn: number, signal: AbortSignal) => unknown = () => undefined, remote = cloud()) => {
+  const rounds: Round[] = [];
+  const schedule: Schedule = async (round, signal) => {
+    const said = await reply(rounds.push(round), signal);
+    return (said === undefined ? [...round.queue.keys()].slice(0, round.slots) : said) as readonly number[] | null;
+  };
+  const delegation: Delegation = { ...remote.delegation, location: "cloud", schedule };
+  return { ...remote, delegation, rounds };
+};
+const phases = (app: App) => tasks(app).map(({ phase }) => phase);
+
+/** The rounds of one task alone with the usual three slots. Its attempt still counts when its check is queued. */
+const ATTEMPT: Round = { slots: 3, busy: [0], queue: [0] };
+const CHECK: Round = { slots: 2, busy: [1], queue: [0] };
+
+test("the sandbox chooses what runs next from numbers alone, one round at a time", async () => {
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const choices = [[0], [0], [0], [1]];
+  const remote = choosing(async (turn) => {
+    if (turn === 2) {
+      asked.resolve();
+      await answer.promise;
+    }
+    return choices[turn - 1];
+  });
+  const held: Array<() => void> = [];
+  let holding = true;
+  let running = 0;
+  let peak = 0;
+  const app = await open(scratch(), async (launch, ...rest) => {
+    peak = Math.max(peak, ++running);
+    if (holding && launch.flow === "check") await new Promise<void>((resolve) => held.push(resolve));
+    running--;
+    return happy(launch, ...rest);
+  }, { concurrency: 2, delegation: remote.delegation, resolve: planWith("one", "two", "three") });
+  app.start();
+  await app.service.submit(start("r1"));
+  await asked.promise;
+  await app.service.submit(start("r2"));
+  expect(remote.rounds).toHaveLength(2);
+  expect(app.calls).toHaveLength(1);
+
+  // The host itself would take the second task here, because the first one already has a running check.
+  answer.resolve();
+  await app.called(3);
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check", "check"]);
+  held.shift()?.();
+  await app.called(4);
+  expect(app.calls[3]).toMatchObject({ flow: "attempt", task: taskAt(app, 1).id });
+  // With one free slot, each task shows only its oldest job.
+  const shared = { slots: 1, busy: [1, 0], queue: [0, 1] };
+  expect(remote.rounds).toStrictEqual([
+    { slots: 2, busy: [0], queue: [0] }, { slots: 1, busy: [1], queue: [0] }, shared, shared,
+  ]);
+
+  holding = false;
+  for (const release of held.splice(0)) release();
+  await app.idle();
+  expect(peak).toBe(2);
+  expect(phases(app)).toEqual(["review", "review"]);
+  expect(app.calls).toHaveLength(8);
+  expect(remote.asks).toHaveLength(16);
+  expect(app.faults).toEqual([]);
+});
+
+test("a stop during a round beats the choice and newer work waits for a round of its own", async () => {
+  const answer = Promise.withResolvers<void>();
+  let wait: (signal: AbortSignal) => unknown = () => answer.promise;
+  const remote = choosing((_turn, signal) => wait(signal));
+  const app = await open(scratch(), happy, { concurrency: 2, delegation: remote.delegation });
+  for (const req of ["r1", "r2", "r3"]) await app.service.submit(start(req));
+  app.start();
+  await app.service.submit(stop("r4", taskAt(app)));
+  await app.service.submit(start("r5"));
+  expect(remote.rounds).toHaveLength(1);
+  answer.resolve();
+  await app.idle();
+  // No round shows more idle tasks than it has free slots.
+  expect(remote.rounds.slice(0, 2)).toStrictEqual([
+    { slots: 2, busy: [0, 0], queue: [0, 1] }, { slots: 1, busy: [0], queue: [0] },
+  ]);
+  expect(phases(app)).toEqual(["stopped", "review", "review", "review"]);
+  expect(app.calls).toHaveLength(6);
+
+  // The host gives up on a round once all of its jobs were stopped. The late choice starts nothing.
+  const before = remote.rounds.length;
+  wait = (signal) => {
+    wait = () => undefined;
+    return aborted(signal);
+  };
+  await app.service.submit(start("r6"));
+  await app.service.submit(start("r7"));
+  expect(remote.rounds).toHaveLength(before + 1);
+  await app.service.submit(stop("r8", taskAt(app, 4)));
+  await app.idle();
+  const alone = { slots: 2, busy: [0], queue: [0] };
+  expect(remote.rounds.slice(before)).toStrictEqual([alone, alone, { slots: 1, busy: [1], queue: [0] }]);
+  expect(phases(app)).toEqual(["stopped", "review", "review", "review", "stopped", "review"]);
+  expect(app.calls).toHaveLength(8);
+  expect(app.store.outbox().items).toEqual([]);
+});
+
+test("closing ends the round and the next host asks again about the same job", async () => {
+  // The sandbox can still send its choice or nothing at all after the host gave up.
+  for (const late of [undefined, null]) {
+    const base = scratch();
+    const remote = choosing(async (turn, signal) => {
+      if (turn > 1) return undefined;
+      await aborted(signal);
+      return late;
+    });
+    const options = { delegation: remote.delegation };
+    const app = await open(base, happy, options);
+    app.start();
+    await app.service.submit(start("r1"));
+    const waiting = app.store.outbox().items;
+    const shown = tasks(app);
+    expect(await app.close()).toBe(true);
+    expect(app.store.outbox().items).toEqual(waiting);
+    expect(tasks(app)).toEqual(shown);
+    expect(app.calls).toEqual([]);
+    expect(remote.asks).toEqual([]);
+    await app.shut();
+
+    const again = await open(base, happy, options);
+    again.start();
+    await again.idle();
+    expect(phases(again)).toEqual(["review"]);
+    expect(again.calls.map(({ flow, run }) => [flow, run === waiting[0]?.id]))
+      .toEqual([["attempt", true], ["check", false]]);
+    expect(remote.rounds).toStrictEqual([ATTEMPT, ATTEMPT, CHECK]);
+    expect(remote.asks).toHaveLength(4);
+    await again.shut();
+  }
+});
+
+test("a cloud without a usable choice starts nothing and is asked only once", async () => {
+  const replies: Array<() => unknown> = [
+    () => null,
+    () => {
+      throw new Error("offline");
+    },
+    () => "01", () => [0], () => [0, 1, 1], () => new Array(2), () => [1, 1], () => [0, 2], () => [-1, 0],
+    () => [0, 0.5],
+  ];
+  const bare = cloud();
+  const silent = {
+    ...bare, delegation: { ...bare.delegation, location: "cloud" as const }, rounds: [] as Round[],
+  };
+  const failed = { phase: "failed", problem: "cloud_not_started", candidate: null, runs: [] };
+  for (const { asks, delegation, rounds } of [silent, ...replies.map((reply) => choosing(reply))]) {
+    const app = await open(scratch(), happy, { concurrency: 2, delegation });
+    await app.service.submit(start("r1"));
+    await app.service.submit(start("r2"));
+    app.start();
+    await app.idle();
+    expect(tasks(app)).toMatchObject([failed, failed]);
+    expect(rounds).toStrictEqual(
+      delegation === silent.delegation ? [] : [{ slots: 2, busy: [0, 0], queue: [0, 1] }],
+    );
+    expect(asks).toEqual([]);
+    expect(app.calls).toEqual([]);
+    expect(app.unresolved()).toEqual([]);
+    expect(app.store.outbox().items).toEqual([]);
+    expect(app.faults).toEqual([]);
+    await app.shut();
+  }
+});
+
+test("a failed round ends only its own jobs and newer work goes on", async () => {
+  const answer = Promise.withResolvers<null>();
+  const remote = choosing((turn) => (turn === 1 ? answer.promise : undefined));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.service.submit(start("r2"));
+  answer.resolve(null);
+  await app.idle();
+  expect(phases(app)).toEqual(["failed", "review"]);
+  expect(app.calls).toHaveLength(2);
+  expect(remote.rounds).toStrictEqual([ATTEMPT, ATTEMPT, CHECK]);
+});
+
+test("the next host releases a job whose refusal was already told", async () => {
+  const base = scratch();
+  const remote = choosing(() => null);
+  const options = { delegation: remote.delegation };
+  const app = await open(base, happy, options);
+  app.store.acknowledge = () => {
+    throw new Error("disk full");
+  };
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  expect(app.unresolved()).toMatchObject([{ code: "unexpected", reconcilable: false }]);
+  expect(taskAt(app)).toMatchObject({ phase: "failed", problem: "cloud_not_started" });
+  const final = tasks(app);
+  await app.shut();
+
+  const again = await open(base, happy, options);
+  again.start();
+  await again.idle();
+  expect(tasks(again)).toEqual(final);
+  expect(again.unresolved()).toEqual([]);
+  expect(again.store.outbox().items).toEqual([]);
+  expect([...app.calls, ...again.calls]).toEqual([]);
+  expect(remote.rounds).toHaveLength(1);
+});
+
+test("a pending receipt and an apply go on without a round", async () => {
+  const base = scratch();
+  const answer = Promise.withResolvers<void>();
+  let away = true;
+  const remote = choosing(
+    (turn) => (turn === 3 ? answer.promise : undefined),
+    cloud((said, { receipt }) => said && (receipt === undefined || !away)),
+  );
+  const options = { delegation: remote.delegation };
+  const app = await open(base, happy, options);
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  const run = app.unresolved()[0]?.run ?? "";
+  app.retry(run);
+  await app.idle();
+  expect(app.unresolved()).toMatchObject([{ run, ...PENDING }]);
+  expect(app.calls).toHaveLength(1);
+  expect(remote.rounds).toStrictEqual([ATTEMPT]);
+  await app.shut();
+
+  away = false;
+  const again = await open(base, happy, options);
+  again.start();
+  const press = await decide(again);
+  expect(remote.rounds).toStrictEqual([ATTEMPT, CHECK]);
+
+  // The apply ends while the round of another task is still open.
+  await again.service.submit(start("r4"));
+  expect(remote.rounds).toHaveLength(3);
+  expect(await again.service.press(press)).toMatchObject({ ok: true });
+  await until(again, () => taskAt(again).phase === "applied");
+  expect(again.calls.map(({ flow }) => flow)).toEqual(["check", "apply"]);
+  answer.resolve();
+  await again.idle();
+  expect(phases(again)).toEqual(["applied", "review"]);
+  expect(again.calls.map(({ flow }) => flow)).toEqual(["check", "apply", "attempt", "check"]);
+  expect(remote.rounds).toStrictEqual([ATTEMPT, CHECK, ATTEMPT, CHECK]);
+  expect(remote.asks).toHaveLength(10);
 });
 
 test("a local storage failure after a stop waits for a retry and never loops", async () => {

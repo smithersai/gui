@@ -5,8 +5,7 @@
  * It previews first. It sends only after the person typed SEND, and only then asks for the token. The token is never
  * an argument, an environment variable, a file or a part of any output.
  *
- * `promptDelegation` asks in the same way before a host lets a sandbox confirm all of its jobs. It only asks, and it
- * sends nothing itself.
+ * `promptDelegation` asks before a host lets a sandbox schedule and confirm its jobs. It sends nothing itself.
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -52,18 +51,20 @@ const NO_SANDBOX = "That is not a sandbox id. Nothing was sent."
 const BAD_TOKEN = "The token must not contain a space or a control character. Nothing was sent."
 /** What the person accepts with CONNECT. */
 const DELEGATION = [
-  "While this host runs, a Smithers Flow in that sandbox tracks every attempt, check and review. One process there " +
-    "starts the flow and lets it wait. After the work ends here, a second process resumes it and confirms the result.",
-  "Smithers Cloud gets a fixed program, the kind of each job and opaque hashes of its run and receipt. This feature " +
-    "sends no source, prompts or model answers.",
-  "Your local clients still do the work on this computer with the permissions they already have. Tests that are set " +
-    "up to run elsewhere still run there. Applying a change stays your own step here.",
-  "Jobs may use the quotas of your model accounts and of Smithers Cloud. Check your limits first.",
-  "A result that the sandbox does not confirm is not accepted, and nothing falls back to this computer alone.",
-  "Use your own private scratch sandbox that is shared with nobody and was empty at the first start. Each job leaves " +
-    "a store there until you delete the sandbox.",
-  "Use a fresh private Studio folder, and the same sandbox at each restart.",
-  "CONNECT and the token start a real test of both stages there. Studio starts only if that test succeeds."
+  "Smithers Cloud picks the next batch of jobs from your local queue. The sandbox must start a flow before " +
+    "every attempt, check and review, then confirm its result. If scheduling fails, no model starts for that batch. " +
+    "Studio waits for confirmation before accepting a result.",
+  "The sandbox gets fixed programs, a random ID per round, anonymous queue positions grouped by task, running job " +
+    "counts per task, free slots, job types and hashes of runs and receipts. Scheduling and confirmation send no " +
+    "names, source code, prompts, model answers or model credentials. Cloud proposal tests require separate approval " +
+    "to upload files.",
+  "This computer keeps the queue and files, runs your agent clients and Git, and enforces approvals and stops. " +
+    "Clients keep their existing permissions. Tests configured to run elsewhere still run there. " +
+    "You decide whether to apply a change here.",
+  "Use a fresh private Studio folder and your own empty, unshared scratch sandbox. Restart with the same sandbox. " +
+    "Each job leaves a record there until you delete the sandbox.",
+  "Check your Smithers Cloud and model account quotas. After CONNECT and your token, Studio uses Cloud compute to " +
+    "test scheduling, then start a test flow and confirm its result. Studio starts only if all three steps succeed."
 ].join("\n")
 const WARNING = "SEND copies these files into that sandbox. A Smithers Flow there runs the test command once, and a " +
   "second process reads its exit code back. Code there can use the network, and the run uses compute. The flow is " +
@@ -350,7 +351,8 @@ export async function promptDelegation(
     io.write(`Sandbox ${sandbox} on Smithers Cloud for the Studio folder ${quoted(resolve(home))}.`)
     io.write(DELEGATION)
     if (io.ask("Type CONNECT to accept this, or press Return to stop. ", false) !== "CONNECT") return stop(CANCELED)
-    const token = io.ask("Smithers Cloud pairing token, not the Studio pairing code. It stays hidden and is not saved. ", true)?.trim()
+    const token = io.ask("Enter your Smithers Cloud pairing token. The Studio pairing code won’t work here. " +
+      "Your token stays hidden and is not saved. ", true)?.trim()
     if (!token) return stop(CANCELED)
     if (!isToken(token)) return stop(BAD_TOKEN)
     // A signal that arrived during a question gets its turn here and ends this process before anything is sent.

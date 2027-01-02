@@ -297,7 +297,7 @@ fn coordination(location: &str) -> Option<Coordination> {
     match location {
         CLOUD_FLOWS => Some(Coordination {
             label: "Cloud flows",
-            help: "Studio schedules work on the Mac, where agent clients and Git run. A Smithers Cloud flow must confirm each job before and after it runs. It receives only the job type and digests, never source code or client credentials. Cloud proposal tests send files only if you approve the upload.",
+            help: "Smithers Cloud picks the next jobs from the Mac’s queue. A Cloud flow must start before each attempt, check or review and confirm its result. The Mac runs agent clients and Git and enforces approvals and stops. Scheduling and confirmation use anonymous queue data, job types and hashes, never source code or client credentials. Cloud proposal tests need separate upload approval.",
             color: DIM,
         }),
         CLOUD_PAUSED => Some(Coordination {
