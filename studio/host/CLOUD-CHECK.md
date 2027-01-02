@@ -4,7 +4,7 @@
 
 Use this command from a source checkout for a small set of Bun tests that need no installed packages. It reads the **sealed revision** of a Studio task, so you can test a change before you create a branch. It leaves your checkout and the task's review unchanged.
 
-Only the selected files go to the sandbox. The agents, their logins and the Studio journal stay on this machine. ChatGPT cannot run this command through the Studio tools or see its result.
+Only the selected files go to the sandbox. The agents, their logins and the Studio journal stay on this machine. ChatGPT cannot run this command. You can [share the saved exit code](#share-a-result-with-chatgpt) for one revision.
 
 ## Preview on this machine
 
@@ -83,3 +83,32 @@ Use the confirmation from your original preview, even after a follow-up or sign-
 ```
 
 A separate Smithers flow in `cloud-checks` under the Studio home records each confirmed request. Keep that folder intact. With the same current proposal, confirmation and ledger, repeating the command reads a saved report when available (`source: saved_report`). An unresolved submission stays unresolved. For an intentional new run, increase `attempt`, preview and confirm again. Changing files, sandbox or revision also changes the confirmation.
+
+## Share a result with ChatGPT
+
+The only result you can share is the exit code of one completed command for the exact revision in front of you. A zero exit gives no test count. This changes neither required checks nor branch approval.
+
+1. Open the same task in the native app. In **ChatGPT Voice**, [allow access to this task](CHATGPT.md#limit-access-to-one-task). The option is unavailable when the conversation has access to the whole repository.
+2. Copy the single JSON line with `"status":"exited"` from the send or recovery command. Never copy the pairing token into Studio or ChatGPT.
+3. Choose **Paste Cloud result**. Studio checks the local record against the current revision and displays the saved exit code. Pasting sends nothing to ChatGPT. A missing, stale or unreadable record cannot be shared.
+4. Confirm the receipt and revision, then choose **Share exit code**. Ask ChatGPT to check Studio status again. A connected client can read the result without opening another conversation.
+
+Any client with this focused access can see the code. Sharing another result replaces the previous one. Closing the sheet or pasting another receipt leaves the last shared code available. A different proposal or revision clears sharing. **Disconnect** ends access for every connected client. It cannot recall an answer already received.
+
+Only a fresh `task__status` for the current change can contain `manualCloud`. It gives the revision, the exit code and `historical: true`. The field is absent during a wait and when Studio cannot confirm the saved record. Absence says nothing about whether a job ran. No pairing token, sandbox, confirmation, ticket, path, output or file contents are added to the conversation.
+
+### Use the terminal
+
+Use the same runtime and private home as above. Take `expiresAt` from the focused grant you reviewed and `confirmation` from the Cloud result. The first command returns a local preview with `code` and `ticket`. Read it before you choose whether to run the second command. Keep the ticket local.
+
+```bash
+"${runtime[@]}" src/main.ts voice-preview-cloud "$task" "$revision" "$confirmation" "$expiresAt" --home "$studio_home"
+```
+
+To share the code, use the same values and the ticket from that preview.
+
+```bash
+"${runtime[@]}" src/main.ts voice-share-cloud "$task" "$revision" "$confirmation" "$expiresAt" "$ticket" --home "$studio_home"
+```
+
+If the grant, proposal or saved result changes, review the new state in Studio. An earlier preview cannot authorize sharing into new access. Neither command uploads files, repeats a test, opens access or extends it.

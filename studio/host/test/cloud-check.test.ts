@@ -3,24 +3,30 @@
  * the call to the sandbox, is replaced. Nothing here signs in, uses the network or runs code of a proposal.
  */
 import { Database } from "bun:sqlite"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
   symlinkSync, unlinkSync, writeFileSync
 } from "node:fs"
-import { join } from "node:path"
+import { connect, type Socket } from "node:net"
+import { dirname, join } from "node:path"
 import { openStudio } from "../src/app.ts"
-import { cloudCheck } from "../src/cloud-check.ts"
+import { cloudCheck, savedCloudExit } from "../src/cloud-check.ts"
 import { type Outcome, prepare } from "../src/cloud-exec.ts"
+import { Operations } from "../src/operations.ts"
 import { recordPath } from "../src/proposal-hold.ts"
 import { keepMarker } from "../src/state-reader.ts"
+import { askVoice, previewCloud } from "../src/voice-client.ts"
+import { VOICE_PROBLEMS, VOICE_SOCKET, type VoiceError } from "../src/voice-session.ts"
 import { branches } from "./support/hosts.ts"
 import { BROKEN, FIX, identityOf, writeSettings } from "./support/proposals.ts"
 import { build, fingerprint, git, judge, makeProject, makeSettings, Peer, PRIVATE, scripted, SLUG } from "./support/scripted.ts"
 
 type Send = NonNullable<Parameters<typeof cloudCheck>[2]>
 type Change = { attempt?: string; files?: readonly string[]; revision?: string; sandbox?: string; task?: string }
+/** What a look at a saved result names. A share repeats all of it and adds the ticket of that look. */
+type Seen = readonly [task: string, revision: string, confirmation: string, expiresAt: string]
 
 const LIMIT = 90_000
 const SANDBOX = "sb-12ab34cd"
@@ -93,6 +99,104 @@ function ledger(home: string): string {
   return paths.filter((path) => statSync(path).isFile()).map((path) => readFileSync(path, "latin1")).join("\n")
 }
 
+/** Runs one check to its saved result and returns the confirmation, which is all that a person can share. */
+async function settled(args: readonly string[], code: number): Promise<string> {
+  const input = await confirmed(args)
+  const { calls, send } = sender(exited(code))
+  expect(await cloudCheck(input, TOKEN, send)).toMatchObject({ result: { status: "exited", code, source: "this_call" } })
+  expect(calls).toHaveLength(1)
+  return input.at(-1) ?? ""
+}
+
+/** Flips one bit of the digest that binds a saved result to its launch. A second call undoes it. */
+function flipBinding(home: string, confirmation: string): void {
+  const db = new Database(join(home, "cloud-checks", confirmation, "ledger.db"))
+  try {
+    const digest = new Operations(db).get(confirmation)?.inputDigest ?? ""
+    const [row = {}] = db.query<Record<string, unknown>, []>("SELECT * FROM studio_op").all()
+    const column = Object.keys(row).find((name) => row[name] === digest)
+    const flipped = digest.replace(/[0-9a-f]$/, (digit) => (Number.parseInt(digit, 16) ^ 1).toString(16))
+    expect(flipped).not.toBe(digest)
+    expect(db.run(`UPDATE studio_op SET ${column} = ? WHERE ${column} = ?`, [flipped, digest]).changes).toBe(1)
+  } finally {
+    db.close()
+  }
+}
+
+/** One whole command of the person, in a process of its own and without any token. */
+async function cli(home: string, ...words: string[]) {
+  const main = join(import.meta.dir, "../src/main.ts")
+  const child = Bun.spawn([process.execPath, "--no-install", main, ...words, "--home", home], {
+    cwd: process.cwd(), stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    env: { PATH: "/usr/bin:/bin", HOME: dirname(home), TMPDIR: process.env.TMPDIR ?? "/tmp" }
+  })
+  const [code, out, err] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()
+  ])
+  return { code, out, err }
+}
+
+/** The end of the access that a command printed, exactly as a share must repeat it. */
+const endOf = ({ out }: { out: string }): string => String(JSON.parse(out).expiresAt)
+
+/** Opens access to one task without a process and returns its end, exactly as a share must repeat it. */
+const focus = async (home: string, ...words: string[]): Promise<string> =>
+  String((await askVoice(home, "focus", ...words)).expiresAt)
+
+/** Looks at a saved result with the real command, which prints one line with exactly these two values. */
+async function look(home: string, ...words: Seen): Promise<{ code: number; ticket: string }> {
+  const { code, err, out } = await cli(home, "voice-preview-cloud", ...words)
+  expect([code, err]).toEqual([0, ""])
+  const shown = JSON.parse(out)
+  expect(out).toBe(`${JSON.stringify(shown)}\n`)
+  expect(Object.keys(shown).sort()).toEqual(["code", "ticket"])
+  expect(shown.ticket).toMatch(/^[0-9a-f]{64}$/)
+  return shown
+}
+
+/** Looks without a process for each try. A refusal is only its code. */
+const peek = (home: string, ...words: Seen): Promise<string> =>
+  previewCloud(home, ...words).then(() => "shown", (error: unknown) => (error as VoiceError).code)
+
+/** Shares as the command line does, without a process for each try. A refusal is only its code. */
+const share = (home: string, ...words: string[]): Promise<string> =>
+  askVoice(home, "share-cloud", ...words).then(() => "shared", (error: unknown) => (error as VoiceError).code)
+
+/** ChatGPT's end of the voice socket, already greeted. `heard` returns every byte that Studio sent to it. */
+async function speak(socket: Socket) {
+  const waiting = new Map<unknown, (answer: Record<string, any>) => void>()
+  let text = ""
+  let read = 0
+  socket.on("error", () => {}) // A close event always follows.
+  const ended = new Promise<void>((done) => void socket.once("close", () => done()))
+  socket.on("data", (chunk: Buffer) => {
+    text += chunk.toString()
+    for (let end = text.indexOf("\n", read); end !== -1; end = text.indexOf("\n", read)) {
+      const answer = JSON.parse(text.slice(read, end))
+      read = end + 1
+      waiting.get(answer.id)?.(answer)
+    }
+  })
+  const send = (message: object): void => void socket.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+  const ask = async (method: string, params: object = {}): Promise<any> => {
+    const id = waiting.size + 1
+    const { promise, resolve } = Promise.withResolvers<Record<string, any>>()
+    waiting.set(id, resolve)
+    send({ id, method, params })
+    const answer = await Promise.race([promise, ended.then(() => { throw new Error("the connection has ended") })])
+    return answer.result ?? answer.error
+  }
+  const tool = async (name: string, args: object = {}): Promise<any> => {
+    const answer = await ask("tools/call", { name, arguments: args })
+    return answer.structuredContent ?? answer
+  }
+  /** The first task of a status. */
+  const status = async (args: object = {}): Promise<any> => (await tool("task__status", args)).tasks[0]
+  await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })
+  send({ method: "notifications/initialized" })
+  return { ask, ended, heard: () => text, socket, status, tool }
+}
+
 describe("a manual cloud check", () => {
   const cleanups: Array<() => unknown> = []
   afterEach(async () => {
@@ -126,7 +230,15 @@ describe("a manual cloud check", () => {
       TOKEN, PRIVATE, root, SLUG.trim(), Buffer.from(SLUG).toString("base64").slice(0, 48), "half finished", "Object.keys(slug)"
     ]
     const leaks = (text: string): string[] => secrets.filter((secret) => text.includes(secret))
-    return { args, home, id, leaks, peer, project, root, sealed }
+    /** What the person names to open voice access. */
+    const scope = [identityOf(peer.task(id)).repo, "builder", base]
+    /** A new ChatGPT conversation under the access that is open now. */
+    const dial = async () => {
+      const socket = connect(join(home, "run", VOICE_SOCKET))
+      cleanups.push(() => socket.destroy())
+      return speak(socket)
+    }
+    return { args, base, dial, home, id, leaks, peer, project, root, scope, sealed }
   }
 
   test("a preview lists the sealed files, not the checkout, and leaves nothing behind", async () => {
@@ -445,5 +557,286 @@ describe("a manual cloud check", () => {
       // Both changes were undone, so nothing else was wrong.
       await readable()
     }
+  }, LIMIT)
+
+  test("an open conversation learns a saved exit code only after the person shares exactly that result", async () => {
+    const { args, dial, home, id, leaks, peer, scope } = await desk()
+    const passed = await settled(args(), 0)
+    const failed = await settled(args({ attempt: "2" }), 123)
+    const row = structuredClone(peer.task(id))
+    const task = `${id}@1`
+
+    const opened = await cli(home, "voice-focus", ...scope, id, "1")
+    expect(opened).toMatchObject({ code: 0, err: "" })
+    const expiresAt = endOf(opened)
+    const chat = await dial()
+    const tools = await chat.ask("tools/list")
+    const plain = await chat.status()
+    expect(plain).toMatchObject({ task, phase: "review" })
+    expect(plain).not.toHaveProperty("manualCloud")
+    // The person looks at both results first. That alone shares nothing, and neither ticket fits the other result.
+    const first = await look(home, id, "1", passed, expiresAt)
+    const second = await look(home, id, "1", failed, expiresAt)
+    expect([first.code, second.code]).toEqual([0, 123])
+    expect(first.ticket).not.toBe(second.ticket)
+    expect(await share(home, id, "1", failed, expiresAt, first.ticket)).toBe("cloud_unavailable")
+    // ChatGPT cannot give itself the result, even if it knew both commands and every word of the person.
+    for (const words of [
+      ["preview-cloud", id, "1", passed, expiresAt], ["share-cloud", id, "1", passed, expiresAt, first.ticket]
+    ]) {
+      chat.socket.write(`${JSON.stringify(words)}\n`)
+    }
+    expect((await chat.tool("task__wait", { task })).tasks).toEqual([plain])
+    expect(await chat.status()).toEqual(plain)
+
+    const fetched = spyOn(globalThis, "fetch")
+    cleanups.push(() => fetched.mockRestore())
+    const { nextStep: usual, ...unshared } = plain
+    // The same connection sees each choice, and a new one replaces the one before.
+    for (const [confirmation, { code, ticket }] of [[passed, first], [failed, second], [passed, first]] as const) {
+      // The answer is the usual line, so it has no new field and access lasts no longer.
+      expect(await cli(home, "voice-share-cloud", id, "1", confirmation, expiresAt, ticket)).toEqual(opened)
+      const { manualCloud, nextStep, ...rest } = await chat.status()
+      expect(manualCloud).toEqual({ revision: 1, historical: true, code })
+      expect(rest).toEqual(unshared)
+      expect(nextStep).not.toBe(usual)
+      for (const limit of [/cloud/i, /count|how many|number|total/i, /approv/i]) expect(nextStep).toMatch(limit)
+      expect((await chat.status({ task })).manualCloud).toEqual(manualCloud)
+      expect((await chat.tool("task__wait", { task })).tasks).toEqual([plain])
+    }
+    expect(await cli(home, "voice-status")).toEqual(opened)
+    expect(JSON.parse((await cli(home, "voice-inspect")).out)).toEqual({ ...JSON.parse(opened.out), statusChecked: true })
+    expect(await chat.ask("tools/list")).toEqual(tools)
+    expect(peer.task(id)).toEqual(row)
+    expect(fetched).not.toHaveBeenCalled()
+    expect(readdirSync(join(home, "cloud-checks")).sort()).toEqual([passed, failed].sort())
+
+    // A new grant starts without it, and wider access can never have it.
+    await cli(home, "voice-close")
+    await chat.ended
+    expect(await cli(home, "voice-focus", ...scope, id, "1")).toMatchObject({ code: 0 })
+    const again = await dial()
+    expect(await again.status()).toEqual(plain)
+    await cli(home, "voice-close")
+    await again.ended
+    const wider = await cli(home, "voice-open", ...scope)
+    expect(wider).toMatchObject({ code: 0 })
+    const wide = await dial()
+    expect(await peek(home, id, "1", passed, endOf(wider))).toBe("cloud_unavailable")
+    expect(await share(home, id, "1", passed, endOf(wider), first.ticket)).toBe("cloud_unavailable")
+    expect(await wide.status()).toMatchObject({ task })
+    expect(await wide.status({ task })).not.toHaveProperty("manualCloud")
+    expect(wide.heard()).not.toContain("manualCloud")
+
+    const log = readFileSync(join(home, "logs/host.jsonl"), "utf8")
+    for (const text of [chat.heard(), again.heard(), wide.heard(), log]) {
+      for (const secret of [passed, failed, first.ticket, second.ticket, SANDBOX, TOKEN]) expect(text).not.toContain(secret)
+    }
+    // No ticket is kept beside the records either.
+    for (const { ticket } of [first, second]) expect(ledger(home)).not.toContain(ticket)
+    expect(leaks(chat.heard())).toEqual([])
+    expect(chat.heard()).not.toContain("cloud-checks")
+
+    // All that reading left the record intact, so the same confirmation is still not sent again.
+    const { calls, send } = sender(exited(0))
+    expect(await cloudCheck([...args({ attempt: "2" }), "--send", failed], TOKEN, send))
+      .toMatchObject({ exit: 1, result: { code: 123, source: "saved_report" } })
+    expect(calls).toEqual([])
+  }, LIMIT)
+
+  test("anything but a usable result of the focused revision gets one fixed refusal and shares nothing", async () => {
+    const { args, base, dial, home, id, peer, scope } = await desk()
+    const other = await peer.start(BROKEN, base)
+    await reviewed(peer, other, 1)
+    const saved = await settled(args(), 0)
+    const foreign = await settled(args({ task: other }), 0)
+    // A code above 123 can come from a time limit or a signal, and an unknown end has no code at all.
+    const killed = await settled(args({ attempt: "2" }), 124)
+    const input = await confirmed(args({ attempt: "3" }))
+    const lost = input.at(-1) ?? ""
+    await cloudCheck(input, TOKEN, sender(async () => ({ status: "unknown" })).send)
+    let ticket = NO_MATCH
+    /** A look and a share refuse the same things with the same answer. */
+    const refused = async (...words: Seen): Promise<void> =>
+      expect([words, await peek(home, ...words), await share(home, ...words, ticket)])
+        .toEqual([words, "cloud_unavailable", "cloud_unavailable"])
+
+    // Neither of them opens access by itself.
+    await refused(id, "1", saved, String(Date.now() + 60_000))
+    expect(await askVoice(home, "status")).toMatchObject({ active: false })
+
+    const expiresAt = await focus(home, ...scope, id, "1")
+    const chat = await dial()
+    const plain = await chat.status()
+    // The real ticket of the only result here that can be shared.
+    ticket = (await look(home, id, "1", saved, expiresAt)).ticket
+    const wrong: ReadonlyArray<readonly [task: string, revision: string, confirmation: string]> = [
+      // A real result of another task looks like one that does not exist.
+      [other, "1", foreign], [other, "1", saved], [id, "1", foreign], ["no-such-task", "1", saved], [id, "1", NO_MATCH],
+      [id, "1", killed], [id, "1", lost],
+      ...["", "0", "2", "01", "1.0", " 1", "-1"].map((revision) => [id, revision, saved] as const),
+      ...["", saved.slice(1), `${saved}0`, saved.toUpperCase(), ` ${saved}`, `${saved}\n`, `../${saved}`]
+        .map((confirmation) => [id, "1", confirmation] as const)
+    ]
+    // Each one names the right end, so only the part that is wrong here can be the reason.
+    for (const words of wrong) await refused(...words, expiresAt)
+    const named = [other, "1", foreign, expiresAt]
+    for (const words of [["voice-preview-cloud", ...named], ["voice-share-cloud", ...named, ticket]]) {
+      expect(await cli(home, ...words)).toEqual({ code: 1, out: "", err: `${VOICE_PROBLEMS.cloud_unavailable}\n` })
+    }
+    for (const words of [
+      [], [id], [id, "1"], [id, "1", saved], [id, "1", saved, expiresAt], [id, "1", saved, expiresAt, "now"],
+      [id, "1", saved, expiresAt, ticket, "now"]
+    ]) {
+      expect(await share(home, ...words)).not.toBe("shared")
+    }
+    // Everything else is right in these, so only the ticket can be the reason.
+    for (const bad of [
+      "", NO_MATCH, saved, ticket.slice(1), `${ticket}0`, ticket.toUpperCase(), ` ${ticket}`, `${ticket}\n`
+    ]) {
+      expect([bad, await share(home, id, "1", saved, expiresAt, bad)]).toEqual([bad, "cloud_unavailable"])
+    }
+    expect(await chat.status()).toEqual(plain)
+    expect(readdirSync(join(home, "cloud-checks")).sort()).toEqual([saved, foreign, killed, lost].sort())
+
+    // Only a valid share replaces the one before, so a refused one changes nothing.
+    expect(await share(home, id, "1", saved, expiresAt, ticket)).toBe("shared")
+    await refused(id, "1", foreign, expiresAt)
+    expect((await chat.status()).manualCloud).toEqual({ revision: 1, historical: true, code: 0 })
+    for (const secret of [other, saved, foreign, killed, lost, ticket]) expect(chat.heard()).not.toContain(secret)
+  }, LIMIT)
+
+  test("a share is for the access that the person saw, not for a later one on the same task and revision", async () => {
+    const { args, base, dial, home, id, scope } = await desk()
+    const saved = await settled(args(), 0)
+    /** The different lengths keep the two ends apart, however fast the commands are. */
+    const open = (minutes: number) =>
+      cli(home, "voice-focus", ...scope.slice(0, 2), `${base}+${minutes}m`, id, "1")
+    const seen = await open(15)
+    expect(seen).toMatchObject({ code: 0, err: "" })
+    const old = await look(home, id, "1", saved, endOf(seen))
+    expect(old.code).toBe(0)
+    // Another command replaces the access while the person still looks at the first one.
+    expect(await cli(home, "voice-close")).toMatchObject({ code: 0 })
+    const replaced = await open(30)
+    expect(replaced).toMatchObject({ code: 0, err: "" })
+    const end = endOf(replaced)
+    expect(end).toMatch(/^[1-9]\d*$/)
+    expect(end).not.toBe(endOf(seen))
+
+    const chat = await dial()
+    const plain = await chat.status()
+    expect(plain).not.toHaveProperty("manualCloud")
+    // The old end and the old ticket are worth nothing now, not even one of them beside a new one.
+    const { ticket } = await look(home, id, "1", saved, end)
+    expect(ticket).not.toBe(old.ticket)
+    for (const words of [
+      ["voice-preview-cloud", id, "1", saved, endOf(seen)],
+      ["voice-share-cloud", id, "1", saved, endOf(seen), old.ticket],
+      ["voice-share-cloud", id, "1", saved, endOf(seen), ticket],
+      ["voice-share-cloud", id, "1", saved, end, old.ticket]
+    ]) {
+      expect(await cli(home, ...words)).toEqual({ code: 1, out: "", err: `${VOICE_PROBLEMS.cloud_unavailable}\n` })
+    }
+    // Without an end or a ticket the command line sends nothing, and the host refuses such a request as well.
+    for (const words of [
+      ["voice-preview-cloud", id, "1", saved], ["voice-share-cloud", id, "1", saved],
+      ["voice-share-cloud", id, "1", saved, end]
+    ]) {
+      expect(await cli(home, ...words)).toMatchObject({ code: 2, out: "" })
+    }
+    for (const words of [[id, "1", saved], [id, "1", saved, end]]) {
+      expect(await share(home, ...words)).toBe("cloud_unavailable")
+    }
+    const wrong = [
+      "", "0", "null", `0${end}`, `+${end}`, `-${end}`, ` ${end}`, `${end}\n`, `${end}.0`, `${Number(end) / 1000}e3`,
+      String(Number(end) + 1)
+    ]
+    for (const other of wrong) {
+      expect([other, await peek(home, id, "1", saved, other), await share(home, id, "1", saved, other, ticket)])
+        .toEqual([other, "cloud_unavailable", "cloud_unavailable"])
+    }
+    expect(await chat.status()).toEqual(plain)
+    expect(await cli(home, "voice-status")).toEqual(replaced)
+
+    // With the end and the ticket of the access that is open now the same share works, so nothing else was wrong.
+    expect(await cli(home, "voice-share-cloud", id, "1", saved, end, ticket)).toEqual(replaced)
+    expect((await chat.status()).manualCloud).toEqual({ revision: 1, historical: true, code: 0 })
+  }, LIMIT)
+
+  test("a result counts only for the launch it is bound to, and a damaged binding hides what was shared", async () => {
+    const { args, dial, home, id, peer, project, scope } = await desk()
+    const confirmation = await settled(args(), 0)
+    const row = structuredClone(peer.task(id))
+    const { candidate } = row
+    if (candidate === null) throw new Error("the proposal has no change")
+    expect(savedCloudExit(home, row, confirmation)).toBe(0)
+    // A real tree of the same repository, but not the one that was sent.
+    const tree = git(project, "rev-parse", "HEAD^{tree}")
+    expect(tree).not.toBe(candidate.tree)
+    for (const changed of [
+      { ...row, id: "another-task" }, { ...row, revision: 2 }, { ...row, candidate: null },
+      { ...row, candidate: { ...candidate, digest: NO_MATCH } }, { ...row, candidate: { ...candidate, tree } }
+    ]) {
+      expect(savedCloudExit(home, changed, confirmation)).toBeNull()
+    }
+
+    const expiresAt = await focus(home, ...scope, id, "1")
+    const chat = await dial()
+    const plain = await chat.status()
+    const shared = { revision: 1, historical: true, code: 0 }
+    const seen = [id, "1", confirmation, expiresAt] as const
+    const { code, ticket } = await previewCloud(home, ...seen)
+    expect(code).toBe(0)
+    expect(await share(home, ...seen, ticket)).toBe("shared")
+    expect((await chat.status()).manualCloud).toEqual(shared)
+    // Every status reads the record again, so the damage shows at once.
+    flipBinding(home, confirmation)
+    expect(await chat.status()).toEqual(plain)
+    expect(await peek(home, ...seen)).toBe("cloud_unavailable")
+    expect(await share(home, ...seen, ticket)).toBe("cloud_unavailable")
+    // With the digest as it was the same share works, so nothing else was wrong.
+    flipBinding(home, confirmation)
+    expect(await share(home, ...seen, ticket)).toBe("shared")
+    expect((await chat.status()).manualCloud).toEqual(shared)
+  }, LIMIT)
+
+  test("a follow-up ends what was shared, and only a result of the new revision can be shared after it", async () => {
+    const { args, dial, home, id, peer, scope } = await desk()
+    const old = await settled(args(), 0)
+    // Access follows the task to its next revision, so its end stays the same throughout.
+    const expiresAt = await focus(home, ...scope, id, "1")
+    const chat = await dial()
+    const before = await previewCloud(home, id, "1", old, expiresAt)
+    expect(await share(home, id, "1", old, expiresAt, before.ticket)).toBe("shared")
+    expect((await chat.status()).manualCloud).toEqual({ revision: 1, historical: true, code: 0 })
+
+    await follow(peer, id, FIX)
+    const current = { task: `${id}@2` }
+    const hidden = async (named: object): Promise<void> => {
+      const found = await chat.status(named)
+      expect(found).toMatchObject(current)
+      expect(found).not.toHaveProperty("manualCloud")
+    }
+    for (const named of [{}, { task: `${id}@1` }, current]) await hidden(named)
+    for (const revision of ["1", "2"]) {
+      expect(await peek(home, id, revision, old, expiresAt)).toBe("cloud_unavailable")
+      expect(await share(home, id, revision, old, expiresAt, before.ticket)).toBe("cloud_unavailable")
+    }
+
+    const next = await settled(args({ revision: "2" }), 3)
+    const after = await previewCloud(home, id, "2", next, expiresAt)
+    expect(after.code).toBe(3)
+    // The earlier choice was for the earlier result, and a look is no choice. Neither covers this one.
+    await hidden({})
+    expect(await share(home, id, "1", next, expiresAt, after.ticket)).toBe("cloud_unavailable")
+    expect(await share(home, id, "2", next, expiresAt, before.ticket)).toBe("cloud_unavailable")
+    expect(await share(home, id, "2", next, expiresAt, after.ticket)).toBe("shared")
+    for (const named of [{}, current]) {
+      expect((await chat.status(named)).manualCloud).toEqual({ revision: 2, historical: true, code: 3 })
+    }
+    // This call still names the revision before.
+    await hidden({ task: `${id}@1` })
+    for (const secret of [old, next, before.ticket, after.ticket, SANDBOX]) expect(chat.heard()).not.toContain(secret)
   }, LIMIT)
 })

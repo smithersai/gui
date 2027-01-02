@@ -18,6 +18,14 @@
  *                ["focus", repository, model, base, task, revision]
  *                `base` may end in a time such as `+15m`, from 1 to 60 minutes. Without one it is the whole hour.
  *                ["inspect"] answers like ["status"] and adds `statusChecked` while access is open
+ *                ["preview-cloud", task, revision, confirmation, expiresAt] answers like ["status"] and adds
+ *                `preview`, which holds one saved Cloud exit code and a ticket for it. It shares nothing.
+ *                `expiresAt` is the end of the access that the person looked at, as text.
+ *                ["share-cloud", task, revision, confirmation, expiresAt, ticket] lets the open focus read that
+ *                exit code and answers like ["status"]. Two grants can end at the same millisecond, so
+ *                `expiresAt` alone does not name one. The ticket does. It is a digest of the grant, the change,
+ *                the confirmation and the code, so only what the person saw on this very access is shared.
+ *                Neither command opens, extends or widens access. See cloud-check.ts.
  * - `voice.sock` carries MCP for ChatGPT and nothing else. See attachment.ts.
  *
  * They are separate because ChatGPT chooses every byte that reaches `voice.sock`. No such byte can open,
@@ -27,10 +35,10 @@
  * `statusChecked` is true once this host answered a `task__status` call through the access that is open now. It
  * does not tell who called, whether the answer arrived or whether anybody is still connected.
  */
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { chmodSync, lstatSync, unlinkSync } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
-import { type AttachmentOptions, openAttachment, type Permission, scopedTasks } from "./attachment.ts"
+import { type AttachmentOptions, isCloudExit, openAttachment, type Permission, scopedTasks } from "./attachment.ts"
 import type { FrameClient } from "./catalog.ts"
 import { isCommand, type TaskRow } from "./domain.ts"
 import type { Monitor } from "./monitor.ts"
@@ -55,6 +63,7 @@ const MAY: readonly Permission[] = ["start", ...MAY_IN_FOCUS]
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const DECIMAL = /^[1-9][0-9]*$/
+const DIGEST = /^[0-9a-f]{64}$/
 /**
  * A commit and the minutes that the person chose. They share one word because a host from before this refuses such
  * a commit. It would never open a whole hour for somebody who asked for less.
@@ -74,6 +83,7 @@ export const VOICE_PROBLEMS = {
   unavailable: "Studio did not confirm this. Check voice-status before you try again.",
   unsupported: "The running host does not offer voice access. Stop it and start it again.",
   not_inspectable: "The running host is too old for voice-inspect. Use voice-status, or stop the host and start it again.",
+  cloud_unavailable: "That Cloud result cannot be shared. Nothing new was shared. It needs voice-focus open on exactly this task and its current revision, with the same expiresAt that you looked at, and a usable saved result of this exact change. Sharing also needs the ticket of a new voice-preview-cloud.",
   not_open: "Voice access is not open. Open it in Studio first.",
   ended: "Voice access has ended. Open it in Studio again."
 } as const
@@ -106,7 +116,15 @@ export type VoiceState =
     readonly active: false; readonly repository: null; readonly model: null; readonly base: null
     readonly focus?: undefined; readonly expiresAt: null; readonly statusChecked?: undefined
   }
-export type VoiceReply = { readonly ok: true; readonly state: VoiceState } | { readonly ok: false; readonly code: VoiceProblem }
+/** What the person sees before they share a Cloud result. Only `preview-cloud` answers with it, never an attachment. */
+export interface CloudPreview {
+  /** Shares exactly this code on exactly this access. Nothing stores it. */
+  readonly ticket: string
+  readonly code: number
+}
+export type VoiceReply =
+  | { readonly ok: true; readonly state: VoiceState; readonly preview?: CloudPreview }
+  | { readonly ok: false; readonly code: VoiceProblem }
 
 export interface VoiceOptions {
   /** Absolute paths in a folder that only this user can open. Nothing may exist there. */
@@ -127,6 +145,11 @@ export interface VoiceOptions {
   readonly priorChange?: AttachmentOptions["priorChange"]
   /** Also handed on as it is, for both kinds of access. It lets ChatGPT tell what became of a queued message. */
   readonly receipts?: AttachmentOptions["receipts"]
+  /**
+   * The saved exit code of a manual Cloud command if it belongs to exactly the change of this row, or null. Asked when the
+   * person previews or shares it and again for every status that shows it. Without it, nothing can be shared.
+   */
+  readonly cloudExit?: (row: TaskRow, confirmation: string) => number | null
   /** Tests use a shorter one and the product never does. */
   readonly lifetimeMs?: number
 }
@@ -138,6 +161,15 @@ export interface Voice {
   readonly close: () => Promise<void>
 }
 
+/** The one Cloud result that the person shares. It never enters a scope, and only its code ever leaves this host. */
+interface CloudShare {
+  readonly confirmation: string
+  /** From `sealOf`. The share holds for this exact change alone. */
+  readonly sealed: string
+  /** The code that the person saw in the preview. A status shows this one or none. */
+  readonly code: number
+}
+
 interface Session {
   readonly id: string
   readonly scope: VoiceScope
@@ -146,9 +178,36 @@ interface Session {
   readonly timer: ReturnType<typeof setTimeout>
   /** Belongs to this grant alone, so a late call on an old connection never marks a newer grant. */
   statusChecked: boolean
+  /** Null until the person shares one, and again for good once the change in focus is another one. */
+  cloud: CloudShare | null
+}
+
+/** One fresh read of a saved Cloud result on the grant that is open. The read alone shares nothing. */
+interface CloudLook {
+  readonly granted: Session
+  readonly cloud: CloudShare
+  readonly ticket: string
+  /** The usual answer, from after the read. */
+  readonly state: VoiceState
 }
 
 const refuse = (code: VoiceProblem): VoiceReply => ({ ok: false, code })
+
+/** Names the exact sealed change of a task, or null while there is none. */
+function sealOf(row: TaskRow | undefined): string | null {
+  if (row === undefined) return null
+  const { candidate, id, plan: { base, repo }, revision } = row
+  return candidate === null ? null : JSON.stringify([repo, id, revision, base, candidate.digest, candidate.tree])
+}
+
+/**
+ * Names one result on one grant. The end of a grant cannot do that, because two of them can end at the same millisecond.
+ * The id of a grant is random and no answer holds it, so only a preview on that grant tells its ticket.
+ */
+function ticketOf({ expiresAt, id }: Session, { code, confirmation, sealed }: CloudShare): string {
+  const named = JSON.stringify(["cloud-preview-v1", id, expiresAt, sealed, confirmation, code])
+  return createHash("sha256").update(named).digest("hex")
+}
 
 /** The words of a command, or none when the line is anything else. */
 function read(line: string): readonly string[] {
@@ -231,8 +290,28 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
   function current(): Session | null {
     if (session === null) return null
     const lapse = now() < session.expiresAt ? problem(session.scope) : "expired"
-    if (lapse !== null) end(lapse)
+    if (lapse !== null) {
+      end(lapse)
+      return null
+    }
+    // The same holds for a shared Cloud result once the task has another change, but access itself goes on.
+    const { cloud, scope } = session
+    if (cloud !== null && sealOf(focused(scope)) !== cloud.sealed) session.cloud = null
     return session
+  }
+
+  /**
+   * The saved exit code for exactly this change, or null. A result that cannot be read proves nothing. A preview asks
+   * quietly, because it leaves nothing in the log.
+   */
+  function cloudCode(row: TaskRow, confirmation: string, isQuiet = false): number | null {
+    try {
+      const code = options.cloudExit?.(row, confirmation)
+      return isCloudExit(code) ? code : null
+    } catch {
+      if (!isQuiet) monitor.fault("voice/cloud", "unreadable")
+      return null
+    }
   }
 
   function state(isInspected = false): VoiceState {
@@ -259,14 +338,62 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
     if (focus !== undefined && focused(scope)?.revision !== focus.revision) return refuse("task_changed")
     session = {
       id: `voice-${randomUUID()}`, scope, expiresAt: now() + lasts, revoked: new AbortController(),
-      timer: setTimeout(() => end("expired"), lasts), statusChecked: false
+      timer: setTimeout(() => end("expired"), lasts), statusChecked: false, cloud: null
     }
     monitor.record("voice.opened")
     return { ok: true, state: state() }
   }
 
+  /**
+   * Reads one saved Cloud exit code for the focus that is open now. Every doubt gives the same null, so no refusal tells
+   * anything about another task. Preview and share both use it, so they hold a result to the same checks.
+   */
+  function lookUpCloud(words: readonly string[], isQuiet: boolean): CloudLook | null {
+    const [task, revision, confirmation = "", expiresAt] = words
+    if (!DIGEST.test(confirmation)) return null
+    const granted = current()
+    const focus = granted?.scope.focus
+    if (granted === null || focus === undefined || focus.task !== task) return null
+    // Another command can have replaced the access that the person looked at, even for the same task and revision. Its
+    // end is one more check of the scope and no unique name. Compared as text, so any other spelling is refused.
+    if (String(granted.expiresAt) !== expiresAt) return null
+    const row = focused(granted.scope)
+    // Compared as text, so any other spelling of the number is refused.
+    if (row === undefined || String(row.revision) !== revision) return null
+    const sealed = sealOf(row)
+    if (sealed === null) return null
+    const code = cloudCode(row, confirmation, isQuiet)
+    if (code === null) return null
+    // Access can lapse and the task can change during the read, so both are looked at again.
+    const after = state()
+    if (session !== granted || sealOf(focused(granted.scope)) !== sealed) return null
+    const cloud: CloudShare = { confirmation, sealed, code }
+    return { granted, cloud, ticket: ticketOf(granted, cloud), state: after }
+  }
+
+  /** Shows the person one saved Cloud exit code and the ticket that shares it. It shares and logs nothing. */
+  function previewCloud(words: readonly string[]): VoiceReply {
+    const found = words.length === 4 ? lookUpCloud(words, true) : null
+    if (found === null) return refuse("cloud_unavailable")
+    return { ok: true, state: found.state, preview: { ticket: found.ticket, code: found.cloud.code } }
+  }
+
+  /**
+   * Shares one saved Cloud exit code with the focus that is open now, which keeps its task and its time. The result is read
+   * again, and its ticket must be the one from the preview. So the person saw this very code on this very access. An earlier
+   * share stays after a refusal for as long as it holds.
+   */
+  function shareCloud(words: readonly string[]): VoiceReply {
+    const found = words.length === 5 ? lookUpCloud(words, false) : null
+    if (found === null || found.ticket !== words[4]) return refuse("cloud_unavailable")
+    found.granted.cloud = found.cloud
+    return { ok: true, state: found.state }
+  }
+
   async function answer(peer: Socket, line: string): Promise<VoiceReply> {
     const [action, ...words] = read(line)
+    if (action === "preview-cloud") return previewCloud(words)
+    if (action === "share-cloud") return shareCloud(words)
     const [repository = "", model = "", commit = "", task = "", revision = ""] = words
     const { base, lasts } = timed(commit, lifetime)
     if (action === "open" && words.length === 3) return open(peer, { repository, model, base }, lasts)
@@ -319,6 +446,15 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
       tasks: () => (holds() ? tasks() : []), limits: options.limits, fileCounts: options.fileCounts,
       priorChange: options.priorChange, receipts: options.receipts, signal: revoked.signal, now,
       onFault: (where) => monitor.fault(where, "voice"),
+      cloudExit: (row) => {
+        // Looked up on every call, so a share also reaches a connection from before it and ends there at once.
+        const cloud = holds() ? granted.cloud : null
+        if (cloud === null || sealOf(row) !== cloud.sealed) return null
+        const code = cloudCode(row, cloud.confirmation)
+        // Access can lapse and the share can end during the read. `holds` looks at both again, and an old code stays here.
+        // So does any code but the one that the person saw.
+        return holds() && granted.cloud === cloud && code === cloud.code ? code : null
+      },
       onStatus: () => { granted.statusChecked = true }
     })
     monitor.record("voice.connected")

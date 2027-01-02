@@ -14,6 +14,7 @@
  * - With --status it only reads the saved result of an earlier confirmation. It sends and creates
  *   nothing, and it does not look at the current proposal.
  * - The result is independent evidence. It never reaches the Studio workspace, its checks or a branch.
+ *   Only `voice-share-cloud` lets ChatGPT read its exit code, and only for exactly the change that was sent.
  *
  * Exit codes: 0 for a preview or a command that exited with 0, 1 for another exit code, 2 otherwise.
  */
@@ -27,9 +28,9 @@ import {
   CLOUD_ORIGIN, TEST_ARGUMENTS, TEST_TIMEOUT, execute, prepare, readyToSend, type Outcome
 } from "./cloud-exec.ts"
 import { MovedError, requireHome, snapshot, stillCurrent } from "./cloud-snapshot.ts"
-import { isReport } from "./domain.ts"
+import { isReport, type TaskRow } from "./domain.ts"
 import { openFlows, type Enact, type FlowResult, type TerminalReport } from "./flows.ts"
-import { Operations } from "./operations.ts"
+import { digestInput, Operations } from "./operations.ts"
 import { MINIMUM_SQLITE } from "./store.ts"
 
 type Check = Extract<Parameters<Enact>[0], { flow: "check" }>
@@ -115,6 +116,12 @@ function parse(args: readonly string[]): Selection | null {
   return { home, task, revision, sandbox, attempt, files: files.sort(), confirm }
 }
 
+/** The one launch of a confirmation. The ledger keeps its digest, so a saved result can be held to every field. */
+const launchOf = (
+  confirmation: string,
+  sealed: Pick<Check, "base" | "candidate" | "repo" | "revision" | "task" | "tree">
+): Check => ({ flow: "check", run: confirmation, ...sealed, requirement: "cloud-bun", spec: confirmation })
+
 /** Derives the command, its manifest and the launch from the sealed candidate. It uses no network. */
 async function derive(selection: Selection) {
   const { attempt, sandbox } = selection
@@ -138,10 +145,7 @@ async function derive(selection: Selection) {
     warning: WARNING
   }
   const confirmation = sha256(JSON.stringify(manifest))
-  const launch: Check = {
-    flow: "check", run: confirmation, task, repo, revision, base, candidate, tree,
-    requirement: "cloud-bun", spec: confirmation
-  }
+  const launch = launchOf(confirmation, { task, repo, revision, base, candidate, tree })
   const current = (): boolean => {
     try {
       return stillCurrent(home, proposal)
@@ -282,8 +286,11 @@ function sqliteSupported(): boolean {
   }
 }
 
-/** Reads the outcome of an earlier launch. Only a report that such a launch could have saved counts. */
-function readSaved(home: string, run: string): Outcome {
+/**
+ * Reads the outcome of an earlier launch. Only a report that such a launch could have saved counts. With `expected`,
+ * the ledger must also hold exactly that launch.
+ */
+function readSaved(home: string, run: string, expected?: Check): Outcome {
   const root = join(requireHome(home), "cloud-checks")
   const directory = join(root, run)
   guard(root, "directory")
@@ -292,6 +299,10 @@ function readSaved(home: string, run: string): Outcome {
   try {
     const operation = new Operations(db).get(run)
     if (operation === null || operation.id !== run || operation.effect !== `check/${run}`) return UNKNOWN
+    if (expected !== undefined) {
+      if (operation.task !== expected.task || operation.revision !== expected.revision) return UNKNOWN
+      if (operation.inputDigest !== digestInput(expected)) return UNKNOWN
+    }
     if (operation.settledAt === null) return UNKNOWN
     const saved = db.query<{ report: string; receipt: string }, [string]>(
       "SELECT report, receipt FROM studio_flow_report WHERE run = ?"
@@ -301,12 +312,31 @@ function readSaved(home: string, run: string): Outcome {
     const report: unknown = JSON.parse(saved.report)
     if (!isReport(report) || (report.t !== "proved" && report.t !== "settled")) return UNKNOWN
     if (operation.state !== (report.t === "proved" ? "succeeded" : "failed")) return UNKNOWN
-    // The ledger keeps only a digest of the launch, so the candidate comes from the report itself.
-    const launch = { task: operation.task, run, candidate: report.t === "proved" ? report.candidate : "" }
+    // The ledger keeps only a digest of the launch, so without `expected` the candidate comes from the report itself.
+    const launch: Launched = expected ??
+      { task: operation.task, run, candidate: report.t === "proved" ? report.candidate : "" }
     const outcome = toOutcome(launch, { kind: "reported", report, receipt: saved.receipt })
     return outcome.status === "exited" && outcome.code > MAX_EXIT ? UNKNOWN : outcome
   } finally {
     db.close()
+  }
+}
+
+/**
+ * The exit code that an earlier confirmation saved for exactly the sealed change of this row, or null. It only reads the
+ * private ledger of that confirmation. It needs no token, sends nothing and starts nothing. Any doubt counts as null.
+ */
+export function savedCloudExit(home: string, row: TaskRow, confirmation: string): number | null {
+  const { candidate, id: task, plan: { base, repo }, revision } = row
+  if (candidate === null || !isDigest(confirmation) || !sqliteSupported()) return null
+  const { digest, tree } = candidate
+  try {
+    const expected = launchOf(confirmation, { task, repo, revision, base, candidate: digest, tree })
+    const outcome = readSaved(home, confirmation, expected)
+    return outcome.status === "exited" ? outcome.code : null
+  } catch {
+    // A record that is missing, busy or damaged is no evidence.
+    return null
   }
 }
 

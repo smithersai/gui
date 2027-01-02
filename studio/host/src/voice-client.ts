@@ -4,8 +4,15 @@
  *   const state = await askVoice(home, "open", repository, model, base)
  *   const state = await askVoice(home, "focus", repository, model, base, task, revision)
  *   const { statusChecked } = await askVoice(home, "inspect")
+ *   const { code, ticket } = await previewCloud(home, task, revision, confirmation, String(expiresAt))
+ *   const state = await askVoice(home, "share-cloud", task, revision, confirmation, String(expiresAt), ticket)
  *   await bridgeVoice(home)
  *   const command = registration(process.execPath, entry, home)
+ *
+ * The `expiresAt` of a preview and of a share comes from the state that the person looked at. A caller must not read a
+ * newer one for it, because the host could then not tell that the access was replaced in the meantime. A replacement can
+ * end at the same millisecond, so a share also needs the ticket of its preview. The ticket fits only that code on that
+ * access. A caller shows the code to the person first and never replaces a refused ticket on its own.
  *
  * `home` must be the canonical path. A link such as /tmp on macOS can be longer than the folder it names, and
  * the system limits a socket path to about 100 bytes.
@@ -13,7 +20,8 @@
 import { connect } from "node:net"
 import { join } from "node:path"
 import {
-  CONTROL_MS, MAX_CONTROL_BYTES, VOICE_CONTROL, VOICE_SOCKET, VoiceError, type VoiceProblem, type VoiceReply, type VoiceState
+  type CloudPreview, CONTROL_MS, MAX_CONTROL_BYTES, VOICE_CONTROL, VOICE_SOCKET, VoiceError, type VoiceProblem,
+  type VoiceReply, type VoiceState
 } from "./voice-session.ts"
 
 const quoted = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
@@ -28,10 +36,11 @@ export const registration = (bun: string, entry: string, home: string): string =
   bun, "--cwd=/", "--no-env-file", "--no-install", entry, "voice-mcp", "--home", home
 ].map(quoted).join(" ")
 
-/** Sends one command and returns the state after it. Every refusal is a VoiceError with a fixed sentence. */
-export async function askVoice(home: string, ...words: readonly string[]): Promise<VoiceState> {
+/** Sends one command and returns the whole answer. Every refusal is a VoiceError with a fixed sentence. */
+async function ask(home: string, words: readonly string[]): Promise<Extract<VoiceReply, { readonly ok: true }>> {
   const request = `${JSON.stringify(words)}\n`
-  if (Buffer.byteLength(request) > MAX_CONTROL_BYTES) throw new VoiceError("invalid")
+  const isCloud = words[0] === "preview-cloud" || words[0] === "share-cloud"
+  if (Buffer.byteLength(request) > MAX_CONTROL_BYTES) throw new VoiceError(isCloud ? "cloud_unavailable" : "invalid")
   const { promise, reject, resolve } = Promise.withResolvers<string>()
   // A host from before an update answers on its other sockets and does not have this one.
   let problem: VoiceProblem = "unsupported"
@@ -53,15 +62,34 @@ export async function askVoice(home: string, ...words: readonly string[]): Promi
   try {
     const reply = JSON.parse(await promise) as VoiceReply
     if (!reply.ok) {
+      // Only a host from before these two commands calls one invalid, and the words for that speak of something else.
+      if (isCloud && reply.code === "invalid") throw new VoiceError("cloud_unavailable")
       // `inspect` alone is always valid, so only a host from before it can call it invalid.
       const isOlder = reply.code === "invalid" && words.length === 1 && words[0] === "inspect"
       throw new VoiceError(isOlder ? "not_inspectable" : reply.code)
     }
-    return reply.state
+    return reply
   } finally {
     clearTimeout(timer)
     socket.destroy()
   }
+}
+
+/** Sends one command and returns the state after it. Every refusal is a VoiceError with a fixed sentence. */
+export async function askVoice(home: string, ...words: readonly string[]): Promise<VoiceState> {
+  return (await ask(home, words)).state
+}
+
+/**
+ * Reads one saved Cloud exit code and the ticket that shares exactly this code on the access that is open now. It shares
+ * nothing. The host gives the same refusal for every reason.
+ */
+export async function previewCloud(
+  home: string, task: string, revision: string, confirmation: string, expiresAt: string
+): Promise<CloudPreview> {
+  const { preview } = await ask(home, ["preview-cloud", task, revision, confirmation, expiresAt])
+  if (preview === undefined) throw new VoiceError("cloud_unavailable")
+  return preview
 }
 
 /**

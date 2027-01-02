@@ -47,6 +47,8 @@
  *   modifies and deletes compared with the base, and never which ones. No permission brings it.
  * - While the current revision has no change, a `focus` can bring `priorChange` instead. It holds the revision of the
  *   earlier change that new work starts from and the same counts for it. It is a record and no result of this revision.
+ * - `manualCloud` is no permission. Only `task__status` in a `focus` can hold it, after the person shared the exit code of
+ *   one manual Cloud command for exactly the current change. It changes no count, and no other tool ever shows it.
  * - `receipts` is no permission either. A host that passes them lets the harness follow its queued message. An accepted
  *   `task__queue` then returns the `ticket` of that message, and a status can hold `lastQueue`, the last message that left
  *   the queue and how. `advanced` says that it made the next revision and not that a model received it.
@@ -90,6 +92,11 @@ export const PAGE_SIZE = 20;
 export const WAIT_MS = 25_000;
 /** How often a wait looks at its task. */
 const POLL_MS = 100;
+/** A higher exit code can come from a time limit, the shell or a signal, so it is no evidence. See cloud-check.ts. */
+const MAX_CLOUD_EXIT = 123;
+/** True for an exit code of a manual Cloud command that may be shared. */
+export const isCloudExit = (code: unknown): code is number =>
+  typeof code === "number" && Number.isInteger(code) && code >= 0 && code <= MAX_CLOUD_EXIT;
 /** What a person may allow in addition to reading status. Settings offer exactly these, so `suggest_view` stays out. */
 export const PERMISSIONS = [
   "text", "start", "revise", "followup", "queue", "unqueue", "stop", "recheck", "propose",
@@ -151,6 +158,12 @@ export interface AttachmentOptions {
    * neither. A receipt that is missing, does not fit the task or throws leaves out its field and changes nothing else.
    */
   readonly receipts?: QueueReceipts;
+  /**
+   * The exit code of a manual Cloud command that the person shared for exactly this row, or null. Only `task__status` asks
+   * it, for the task in `focus` at its current revision while that has a candidate. A wait never does. Without it, or when
+   * it gives no usable code or throws, the answer does not speak of one.
+   */
+  readonly cloudExit?: (row: TaskRow) => number | null;
   /** Aborting it revokes the grant. */
   readonly signal: AbortSignal;
   readonly now?: () => number;
@@ -595,6 +608,14 @@ function weakerPass(limits: CheckLimits | null): string {
   return `${WEAKER.start}${reasons.join(" and ") || WEAKER.either}${WEAKER.end}`;
 }
 
+/** Stands in for SCAN_ONLY beside a shared Cloud exit code, which is no required check. */
+const SCAN_REQUIRED = " The only required check looked for merge markers. Say so when you report the result.";
+/** Follows every next step that comes with `manualCloud`. */
+const MANUAL_CLOUD = " manualCloud is a historical result. It is the exit code of one command that the person ran by hand on " +
+  "Smithers Cloud, with only the files that they selected from this revision. 0 means only that the command ended without " +
+  "an error, and any other code does not name a cause. How many tests ran is unknown. It is not a Studio check and not a " +
+  "Studio approval, the numbers in checks do not include it, and it says nothing about a later revision. Say so when you " +
+  "report it.";
 const SCAN_ONLY = " The only check looked for merge markers, and Studio did not run project tests. Say so when you report " +
   "the result.";
 
@@ -755,9 +776,12 @@ type LimitsOf = (row: TaskRow) => CheckLimits | null;
 /**
  * Says what can happen now, because a phase such as "review" does not tell a model whose turn it is. `prior` is the
  * revision of a confirmed earlier change, or null when none is confirmed. Then nothing here speaks of one, except after
- * `reference_incomplete`, because the host gives that problem only when it has read the earlier change.
+ * `reference_incomplete`, because the host gives that problem only when it has read the earlier change. `hasCloudExit`
+ * is true when the same answer holds `manualCloud`.
  */
-function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): string {
+function nextStep(
+  row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null, hasCloudExit: boolean,
+): string {
   const { applied, candidate, evidence, phase, problem, proofs, queued, seed } = row;
   const isWeaker = evidence.consistent > 0;
   /**
@@ -766,7 +790,8 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
    */
   const caution = (canApprove: boolean): string => {
     if (isWeaker) return `${weakerPass(limitsOf(row))}${canApprove ? " before they approve a branch" : ""}.`;
-    return isScanOnly(row) ? SCAN_ONLY : "";
+    if (!isScanOnly(row)) return "";
+    return hasCloudExit ? SCAN_REQUIRED : SCAN_ONLY;
   };
   // The host refuses every other change while a message is queued, so this replaces the advice to make one.
   const queue = queued === undefined ? null : queueStep(queued, may);
@@ -868,12 +893,14 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
  * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
  * queued message stay with the person.
  */
-const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null): JsonObject => {
+const summary = (
+  row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, prior: number | null, hasCloudExit: boolean,
+): JsonObject => {
   const { applied, blocked, candidate, evidence, id, phase, problem, queued, revision } = row;
   return {
     task: nameOf(id, revision),
     phase,
-    nextStep: nextStep(row, may, limitsOf, prior),
+    nextStep: `${nextStep(row, may, limitsOf, prior, hasCloudExit)}${hasCloudExit ? MANUAL_CLOUD : ""}`,
     blocked,
     problem,
     candidate: candidate?.digest ?? null,
@@ -939,6 +966,15 @@ export function openAttachment(options: AttachmentOptions): Attachment {
     });
   }
 
+  /** The Cloud exit code that the person shared for this exact change. Anything but a plain code is left out. */
+  function cloudExitOf(row: TaskRow): number | null {
+    if (row.id !== focus || row.candidate === null) return null;
+    return evidenceOf(() => {
+      const code = options.cloudExit?.(row);
+      return isCloudExit(code) ? code : null;
+    });
+  }
+
   /** The earlier change behind a revision that has none of its own. A revision that is not earlier is left out as a whole. */
   function priorOf(row: TaskRow): { revision: number; changedFiles: JsonObject } | null {
     if (row.id !== focus || row.candidate !== null || row.seed === null) return null;
@@ -983,17 +1019,20 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   /**
    * `isCurrent` is false when the call named another revision than the one that the answer is about. Like `queued`, the
    * last departure belongs to the task and not to one revision, so it is there in both cases.
+   * `showsCloud` is true only for `task__status` itself, so no other tool ever asks for a shared Cloud exit code.
    */
-  function describe(row: TaskRow, isCurrent = true): JsonObject {
+  function describe(row: TaskRow, isCurrent = true, showsCloud = false): JsonObject {
     const lastQueue = departureOf(row);
     // Only one of the two is ever asked, because the first needs a candidate and the second needs none.
     const changedFiles = isCurrent ? countsOf(row) : null;
     const priorChange = isCurrent ? priorOf(row) : null;
+    const cloudExit = isCurrent && showsCloud ? cloudExitOf(row) : null;
     return {
-      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null),
+      ...summary(row, grant.may, limitsOf, priorChange?.revision ?? null, cloudExit !== null),
       ...(lastQueue === null ? {} : { lastQueue }),
       ...(changedFiles === null ? {} : { changedFiles }),
       ...(priorChange === null ? {} : { priorChange }),
+      ...(cloudExit === null ? {} : { manualCloud: { revision: row.revision, historical: true, code: cloudExit } }),
     };
   }
 
@@ -1005,13 +1044,13 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   }
 
   /** Pages follow the task id, so a change to one task never moves another between pages. */
-  function status({ after = "", task = "" }: Arguments): Answer {
+  function status({ after = "", task = "" }: Arguments, showsCloud = false): Answer {
     if (after !== "" && task !== "") return refuse("status", "invalid_payload", "Pass task or after, not both.");
     if (task !== "") {
       const found = locate(task);
       if (found === null) return missing("status");
       const { expect, row } = found;
-      return succeed({ repo, base, route, tasks: [describe(row, expect.revision === row.revision)], next: null });
+      return succeed({ repo, base, route, tasks: [describe(row, expect.revision === row.revision, showsCloud)], next: null });
     }
     const rows = visible()
       // Without its one task, a focus would look as if there had never been any work.
@@ -1019,7 +1058,7 @@ export function openAttachment(options: AttachmentOptions): Attachment {
       .sort((left, right) => (left.id < right.id ? -1 : 1));
     const page = rows.slice(0, PAGE_SIZE);
     const next = rows.length > page.length ? page.at(-1)?.id ?? null : null;
-    return succeed({ repo, base, route, tasks: page.map((row) => describe(row)), next });
+    return succeed({ repo, base, route, tasks: page.map((row) => describe(row, true, showsCloud)), next });
   }
 
   /** Answers when the task needs somebody, once `quit` is aborted or after `waitMs`, with the state at that time. */
@@ -1125,7 +1164,8 @@ export function openAttachment(options: AttachmentOptions): Attachment {
 
   async function run({ name }: Tool, args: Arguments, quit: AbortSignal): Promise<Answer> {
     try {
-      if (name === "status") return status(args);
+      // Only here. A wait also ends with a status, and that one never shows a shared Cloud exit code.
+      if (name === "status") return status(args, true);
       if (name === "wait") return await wait(args.task ?? "", quit);
       if (name !== "text") return await change(name, args);
       const found = locate(args.task ?? "");

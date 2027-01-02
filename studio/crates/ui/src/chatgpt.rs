@@ -1,5 +1,5 @@
 //! Local Codex access for ChatGPT Voice. The desktop client owns the conversation.
-//! Studio only issues and revokes a scoped grant on a person's explicit action.
+//! Studio changes access or shares a Cloud result only on a person's explicit action.
 
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
@@ -98,6 +98,37 @@ pub trait Access {
     fn desktop(&self) -> Option<&dyn Desktop> {
         None
     }
+
+    fn cloud(&self) -> Option<&dyn Cloud> {
+        None
+    }
+}
+
+/// The host's saved exit code and a private ticket bound to this specific grant.
+#[derive(Clone)]
+pub struct CloudPreview {
+    pub code: u8,
+    pub ticket: String,
+}
+
+/// Neither operation can run a check or change access.
+pub trait Cloud {
+    /// Match the receipt to the local record without sharing anything.
+    fn preview(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+    ) -> Pin<Box<dyn Future<Output = Option<CloudPreview>>>>;
+
+    /// True only if the host confirmed sharing under the same grant as preview.
+    fn share(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+        ticket: String,
+    ) -> Pin<Box<dyn Future<Output = bool>>>;
 }
 
 /// On an explicit click, open a new local ChatGPT chat with only the fixed,
@@ -105,6 +136,62 @@ pub trait Access {
 /// Success only means the system accepted the request to open the app.
 pub trait Desktop {
     fn open(&self) -> Pin<Box<dyn Future<Output = bool>>>;
+}
+
+fn cloud_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Accept one small JSON result from cloud-check --send or --status. Only the
+/// confirmation survives parsing. Even the exit code must come from the host.
+fn cloud_confirmation(item: &ClipboardItem) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Exit<'a> {
+        status: &'a str,
+        code: u8,
+        confirmation: &'a str,
+        #[serde(rename = "source")]
+        _source: Option<&'a str>,
+        #[serde(rename = "guidance")]
+        _guidance: Option<&'a str>,
+        #[serde(rename = "historical")]
+        _historical: Option<bool>,
+    }
+
+    let [gpui::ClipboardEntry::String(entry)] = item.entries() else {
+        return None;
+    };
+    let text = &entry.text;
+    if text.len() > 4096 || !text.trim_start().starts_with('{') {
+        return None;
+    }
+    let exit: Exit = serde_json::from_str(text).ok()?;
+    let id = exit.confirmation;
+    (exit.status == "exited" && exit.code <= 123 && cloud_id(id)).then(|| id.to_owned())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CloudScope {
+    subject: Subject,
+    candidate: studio_model::Candidate,
+    expires: SystemTime,
+}
+
+enum CloudState {
+    Invalid,
+    Checking(String),
+    Unavailable,
+    Preview(String, CloudPreview),
+    Sharing,
+    Shared,
+    Unconfirmed,
+}
+
+struct CloudResult {
+    scope: CloudScope,
+    state: CloudState,
+    _watch: gpui::Subscription,
 }
 
 #[derive(Default)]
@@ -172,6 +259,8 @@ pub(super) struct Panel {
     opening: Option<gpui::Task<()>>,
     open_failed: bool,
     timer: Option<gpui::Task<()>>,
+    cloud: Option<CloudResult>,
+    paste_sequence: u64,
 }
 
 fn epoch(model: &Model) -> Option<&str> {
@@ -249,6 +338,7 @@ impl Panel {
         self.ended = false;
         self.copied = false;
         self.timer = None;
+        self.cloud = None;
         self.reset_open();
     }
 
@@ -752,6 +842,236 @@ impl<P: Port> WorkingPage<P> {
         cx.notify();
     }
 
+    fn cloud_scope(&self, model: &Model) -> Option<CloudScope> {
+        let panel = &self.chatgpt;
+        let grant = panel.grant()?;
+        let task = self.current(model)?;
+        if !matches!(self.sheet, Some(Sheet::ChatGpt))
+            || grant.target.focus.as_ref()?.task != task.id
+            || self.local_draft.is_some()
+            || panel.grant_route.is_none()
+            || panel.epoch.as_deref() != epoch(model)
+            || !panel.active()
+            || panel.stale_grant(model)
+        {
+            return None;
+        }
+        self.port.borrow().chatgpt_voice()?.cloud()?;
+        // A focused grant follows later turns. Pin the current sealed revision,
+        // which can be newer than the revision at the time of the grant.
+        Some(CloudScope {
+            subject: task.binding(),
+            candidate: task.candidate.clone()?,
+            expires: grant.expires,
+        })
+    }
+
+    fn paste_cloud(&mut self, scope: &CloudScope, w: &Window, cx: &mut Cx<P>) {
+        if !w.is_window_active()
+            || !w.is_visible()
+            || self.chatgpt.inspection.is_some()
+            || self.cloud_scope(self.port.borrow().model()).as_ref() != Some(scope)
+            || matches!(
+                self.chatgpt.cloud.as_ref().map(|r| &r.state),
+                Some(CloudState::Sharing)
+            )
+        {
+            return;
+        }
+        let live = self.port.borrow();
+        let Some(cloud) = live.chatgpt_voice().and_then(Access::cloud) else {
+            return;
+        };
+        self.chatgpt.paste_sequence += 1;
+        let paste = self.chatgpt.paste_sequence;
+        let state = match cx
+            .read_from_clipboard()
+            .as_ref()
+            .and_then(cloud_confirmation)
+        {
+            None => CloudState::Invalid,
+            Some(id) => {
+                let reply = cloud.preview(scope.subject.clone(), scope.expires, id.clone());
+                cx.spawn(async move |page, cx| {
+                    let preview = reply.await;
+                    let _ = page.update(cx, |page, cx| {
+                        if let Some(result) = page.current_cloud_result(paste)
+                            && let CloudState::Checking(id) = &mut result.state
+                        {
+                            result.state = match preview {
+                                Some(p) if p.code <= 123 && cloud_id(&p.ticket) => {
+                                    CloudState::Preview(std::mem::take(id), p)
+                                }
+                                _ => CloudState::Unavailable,
+                            };
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                CloudState::Checking(id)
+            }
+        };
+        self.chatgpt.cloud = Some(CloudResult {
+            scope: scope.clone(),
+            state,
+            // Closing the sheet, changing tasks and grant expiry all notify
+            // the page. Observe only while there is something to discard.
+            _watch: cx.observe_self(|page, _| {
+                let current = page.cloud_scope(page.port.borrow().model());
+                if page.chatgpt.cloud.as_ref().map(|r| &r.scope) != current.as_ref() {
+                    page.chatgpt.cloud = None;
+                }
+            }),
+        });
+        cx.notify();
+    }
+
+    // A late answer must never adopt a later paste or a changed revision,
+    // even if the page has not observed that host update yet.
+    fn current_cloud_result(&mut self, paste: u64) -> Option<&mut CloudResult> {
+        if self.chatgpt.paste_sequence != paste {
+            return None;
+        }
+        let scope = self.cloud_scope(self.port.borrow().model())?;
+        self.chatgpt.cloud.as_mut().filter(|r| r.scope == scope)
+    }
+
+    fn share_cloud(&mut self, paste: u64, w: &Window, cx: &mut Cx<P>) {
+        if !w.is_window_active()
+            || !w.is_visible()
+            || self.chatgpt.inspection.is_some()
+            || self.chatgpt.paste_sequence != paste
+        {
+            return;
+        }
+        let live = self.port.borrow();
+        let Some(scope) = self.cloud_scope(live.model()) else {
+            return;
+        };
+        let Some(result) = self.chatgpt.cloud.as_mut().filter(|r| r.scope == scope) else {
+            return;
+        };
+        let CloudState::Preview(id, preview) = &result.state else {
+            return;
+        };
+        let Some(cloud) = live.chatgpt_voice().and_then(Access::cloud) else {
+            return;
+        };
+        let reply = cloud.share(
+            scope.subject,
+            scope.expires,
+            id.clone(),
+            preview.ticket.clone(),
+        );
+        result.state = CloudState::Sharing;
+        cx.notify();
+        // Disconnect stays available, and a late answer can't replace a new
+        // preview or restore state discarded when the person left the sheet.
+        cx.spawn(async move |page, cx| {
+            let shared = reply.await;
+            let _ = page.update(cx, |page, cx| {
+                if let Some(result) = page.current_cloud_result(paste) {
+                    result.state = if shared {
+                        CloudState::Shared
+                    } else {
+                        CloudState::Unconfirmed
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cloud_result(&self, model: &Model, cx: &Cx<P>) -> Option<Div> {
+        let scope = self.cloud_scope(model)?;
+        let state = self
+            .chatgpt
+            .cloud
+            .as_ref()
+            .filter(|r| r.scope == scope)
+            .map(|r| &r.state);
+        let ready = self.chatgpt.inspection.is_none();
+        let paste = self.chatgpt.paste_sequence;
+        let revision = scope.subject.revision;
+        let (detail, color) = match state {
+            None => ("Paste the JSON from a manual Cloud check.".into(), DIM),
+            Some(CloudState::Invalid) => (
+                "Copy the full JSON result of a finished Cloud check.".into(),
+                RED,
+            ),
+            Some(CloudState::Checking(_)) => ("Checking the local record…".into(), DIM),
+            Some(CloudState::Unavailable) => (
+                "Studio couldn’t match this receipt to the current revision.".into(),
+                RED,
+            ),
+            Some(CloudState::Preview(id, preview)) => (
+                format!(
+                    "Receipt {}… · Exit code {} · Revision {revision}",
+                    &id[..8],
+                    preview.code
+                ),
+                INK,
+            ),
+            Some(CloudState::Sharing) => ("Sharing the exit code…".into(), DIM),
+            Some(CloudState::Shared) => (
+                "Exit code shared. Ask ChatGPT about the Cloud check.".into(),
+                GREEN,
+            ),
+            Some(CloudState::Unconfirmed) => (
+                "Sharing unconfirmed. Check the receipt and task revision.".into(),
+                RED,
+            ),
+        };
+        // Keep Paste first. A second click at the same point can never share.
+        let actions = row()
+            .id(("chatgpt-cloud", self.chatgpt.access_sequence))
+            .flex_wrap()
+            .child(
+                button(
+                    "chatgpt-cloud-paste",
+                    "Paste Cloud result",
+                    ready && !matches!(state, Some(CloudState::Sharing)),
+                    cx.listener(move |page, _, w, cx| page.paste_cloud(&scope, w, cx)),
+                )
+                .debug_selector(|| "chatgpt-cloud-paste".into())
+                .aria_description("Match the Cloud check JSON on the clipboard to a local record. Nothing is shared.")
+                .flex_none()
+                .border_color(rgb(EDGE)),
+            )
+            .when_some(state.and_then(|s| match s {
+                CloudState::Preview(_, preview) => Some(preview.code),
+                _ => None,
+            }), |s, code| {
+                s.child(
+                    button(
+                        ("chatgpt-cloud-share", paste),
+                        "Share exit code",
+                        ready,
+                        cx.listener(move |page, _, w, cx| page.share_cloud(paste, w, cx)),
+                    )
+                    .debug_selector(|| "chatgpt-cloud-share".into())
+                    .aria_description(format!(
+                        "Share exit code {code} for revision {revision} with local clients that have access."
+                    ))
+                    .flex_none()
+                    .border_color(rgb(EDGE)),
+                )
+            });
+        Some(
+            column()
+                .gap(px(5.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .pt(px(10.))
+                .child(words(format!("Smithers Cloud · Revision {revision}")))
+                .child(note("If you share, local clients can read only the past command’s exit code until this task changes or access ends. Disconnect ends sharing. Sharing doesn’t verify tests or change the project."))
+                .child(status_line("chatgpt-cloud-result", &detail, color))
+                .child(actions),
+        )
+    }
+
     fn registration(&self, cx: &Cx<P>) -> Div {
         let enabled = matches!(self.chatgpt.state, State::Known(_));
         let copy = button(
@@ -1229,7 +1549,9 @@ impl<P: Port> WorkingPage<P> {
                     ))),
             );
             if let Some(current) = grant.filter(|_| remaining.is_some() && epoch(model).is_some()) {
-                access = access.child(self.chatgpt_check(current, model, focused_task, cx));
+                access = access
+                    .child(self.chatgpt_check(current, model, focused_task, cx))
+                    .children(self.cloud_result(model, cx));
             }
             if grant.is_none() || remaining.is_some() {
                 let permissions = column().gap(px(5.)).when(grant.is_some(), |s| {

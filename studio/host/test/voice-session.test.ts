@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { execFileSync, spawn } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs"
@@ -1033,7 +1033,7 @@ test("nothing that ChatGPT sends can open, change or close access", async () => 
   await until(() => live.heard().split("Invalid request").length === 4)
   expect(await askVoice(f.home, "status")).toEqual(opened)
 
-  // The control socket takes exactly its five commands and never more than one line.
+  // The control socket takes only its own commands and never more than one line.
   for (const words of [
     null, "status", {}, { 0: "status" }, [], ["open"], ["status", "now"], ["inspect", "now"], ["close", 1], ["toString"],
     ["focus"], focus, [...focus, 1], [...focus, "1", "now"], ["open", ...focus.slice(1), "1"]
@@ -1147,24 +1147,31 @@ test("a model check that takes too long refuses only the access that needs it, a
 /** The two sockets alone, with a repository that is read only when the test says so. */
 async function bench(
   lifetimeMs?: number, view: VoiceOptions["view"] = () => ({ rows: [] }),
-  submit: FrameClient["submit"] = () => Promise.reject(new Error("not used"))
+  submit: FrameClient["submit"] = () => Promise.reject(new Error("not used")),
+  cloudExit?: VoiceOptions["cloudExit"], now: VoiceOptions["now"] = Date.now
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "studio-voice-")))
   cleanups.push(() => rmSync(home, { recursive: true, force: true }))
   mkdirSync(join(home, "run"), { mode: 0o700 })
   const gate = Promise.withResolvers<void>()
+  /** The id of the grant behind every connection. Only the host itself knows it. */
+  const grants: string[] = []
   let reads = 0
   const voice = await openVoice({
-    control: join(home, "run", VOICE_CONTROL), socket: join(home, "run", VOICE_SOCKET), now: Date.now,
+    control: join(home, "run", VOICE_CONTROL), socket: join(home, "run", VOICE_SOCKET), now,
     monitor: openMonitor(join(home, "logs")), lifetimeMs,
     refresh: () => {
       reads += 1
       return gate.promise
     },
-    problem: () => null, view, frame: () => ({ submit })
+    problem: () => null, view, cloudExit,
+    frame: (grant) => {
+      grants.push(grant)
+      return { submit }
+    }
   })
   cleanups.push(() => voice.close())
-  return { gate, home, reads: () => reads }
+  return { gate, grants, home, reads: () => reads }
 }
 const SCOPE = ["open", "orchard", "builder", "a".repeat(40)] as const
 /** A task in this scope that has no work and no change yet. */
@@ -1376,6 +1383,184 @@ test("only a focus can suggest a view, and only of its own task as it is now", a
   await until(live.isClosed)
   expect(sent).toHaveLength(before)
   expect(await askVoice(home, "status")).toEqual(CLOSED)
+})
+
+test("a shared cloud result is gone for good once its task has another change, even if the old one returns", async () => {
+  // A real row, so only the field that a case changes is different.
+  const f = await desk()
+  const studio = await f.open()
+  const id = await begins(studio, f.base)
+  const row = structuredClone(rowOf(studio, id)) as JsonObject
+  const candidate = row.candidate as JsonObject
+  const confirmation = "c".repeat(64)
+  let shown: JsonObject = row
+  let verify: () => number | null = () => 7
+  const { gate, home } = await bench(
+    undefined, () => ({ rows: [{ table: "task", id, rev: 1, row: shown }] }), undefined, () => verify()
+  )
+  gate.resolve()
+  const { expiresAt } = await askVoice(home, "focus", "orchard", "builder", f.base, id, "1")
+  const live = await attach(home)
+  const status = async () => (await live.tool("task__status")).tasks[0]
+  const seen = [id, "1", confirmation, String(expiresAt)]
+  const look = () => control(home, "preview-cloud", ...seen)
+  // One look is enough for every share here. Its ticket stands for this result on this access and not for a moment.
+  const { preview: { ticket } } = await look()
+  const share = () => control(home, "share-cloud", ...seen, ticket)
+  const refusal = { ok: false, code: "cloud_unavailable" }
+
+  // A record that cannot be verified is refused, and the reason stays here.
+  for (const failing of [() => null, () => { throw new Error("Private words") }]) {
+    verify = failing
+    expect([await look(), await share()]).toEqual([refusal, refusal])
+  }
+  verify = () => 7
+  expect(await status()).not.toHaveProperty("manualCloud")
+
+  const others: JsonObject[] = [
+    { ...row, revision: 2 },
+    { ...row, candidate: { ...candidate, digest: "d".repeat(64) } },
+    { ...row, candidate: { ...candidate, tree: "e".repeat(40) } }
+  ]
+  for (const other of others) {
+    expect(await share()).toEqual(await control(home, "status"))
+    expect((await status()).manualCloud).toEqual({ revision: 1, historical: true, code: 7 })
+    shown = other
+    expect(await status()).not.toHaveProperty("manualCloud")
+    // The verifier would accept it again, but the person has not.
+    shown = row
+    expect(await status()).not.toHaveProperty("manualCloud")
+  }
+
+  // The task can also change during the read. The code then belongs to the change before, so it goes nowhere.
+  const during = (next: JsonObject) => (): number => {
+    shown = next
+    return 7
+  }
+  const [moved = row] = others
+  verify = during(moved)
+  for (const ask of [look, share]) {
+    expect(await ask()).toEqual(refusal)
+    expect(shown).toBe(moved)
+    shown = row
+  }
+  expect(await status()).not.toHaveProperty("manualCloud")
+  verify = () => 7
+  expect(await share()).toMatchObject({ ok: true })
+  verify = during(moved)
+  expect(await status()).not.toHaveProperty("manualCloud")
+  expect(shown).toBe(moved)
+  shown = row
+  verify = () => 7
+  expect(await status()).not.toHaveProperty("manualCloud")
+
+  // The record is asked on every status, so a result that is lost later is not told from memory.
+  expect(await share()).toMatchObject({ ok: true })
+  verify = () => null
+  expect(await status()).not.toHaveProperty("manualCloud")
+  expect(live.isClosed()).toBe(false)
+
+  // Access that ends during the read is no success either.
+  verify = during({ ...row, plan: { ...(row.plan as JsonObject), repo: "elsewhere" } })
+  expect(await share()).toEqual({ ok: false, code: "cloud_unavailable" })
+  expect(await control(home, "status")).toEqual({ ok: true, state: CLOSED })
+  for (const text of [live.heard(), readFileSync(join(home, "logs/host.jsonl"), "utf8")]) {
+    for (const secret of [confirmation, ticket, "Private words"]) expect(text).not.toContain(secret)
+  }
+})
+
+test("a ticket stands for one cloud result on one grant, even if the next grant ends at the very same moment", async () => {
+  const f = await desk()
+  const studio = await f.open()
+  const id = await begins(studio, f.base)
+  const row = structuredClone(rowOf(studio, id)) as JsonObject
+  const { digest, tree } = row.candidate as JsonObject
+  const confirmation = "c".repeat(64)
+  let shown: JsonObject = row
+  let verify: () => number | null = () => 7
+  // This clock stands still, so every grant of an hour ends at the same millisecond.
+  const at = Date.now()
+  const { gate, grants, home } = await bench(
+    undefined, () => ({ rows: [{ table: "task", id, rev: 1, row: shown }] }), undefined, () => verify(), () => at
+  )
+  gate.resolve()
+  const focus = () => askVoice(home, "focus", "orchard", "builder", f.base, id, "1")
+  const opened = await focus()
+  const seen = [id, "1", confirmation, String(opened.expiresAt)]
+  const look = () => control(home, "preview-cloud", ...seen)
+  const share = (ticket: string) => control(home, "share-cloud", ...seen, ticket)
+  /** Made as the host makes it for the newest connection, so a case can also name a ticket that no look gives out. */
+  const ticketOf = (code: number): string => createHash("sha256").update(JSON.stringify([
+    "cloud-preview-v1", grants.at(-1), opened.expiresAt,
+    JSON.stringify(["orchard", id, 1, f.base, digest, tree]), confirmation, code
+  ])).digest("hex")
+  /** What a status tells of the cloud result, or undefined. */
+  const told = async ({ tool }: Awaited<ReturnType<typeof attach>>): Promise<unknown> =>
+    (await tool("task__status")).tasks[0].manualCloud
+  const log = (): string => readFileSync(join(home, "logs/host.jsonl"), "utf8")
+  const shared = { ok: true, state: opened }
+  const refusal = { ok: false, code: "cloud_unavailable" }
+  const first = await attach(home)
+
+  // A look answers with the usual state and two more values. It leaves no line in the log and counts as no status.
+  const before = log()
+  const ticket = ticketOf(7)
+  for (let repeat = 0; repeat < 2; repeat++) expect(await look()).toEqual({ ...shared, preview: { ticket, code: 7 } })
+  expect(await control(home, "inspect")).toEqual({ ok: true, state: { ...opened, statusChecked: false } })
+  expect(log()).toBe(before)
+  expect(await told(first)).toBeUndefined()
+  for (const words of [
+    ["preview-cloud"], ["preview-cloud", ...seen.slice(0, -1)], ["preview-cloud", ...seen, ticket],
+    // The first one is the share from before there were tickets.
+    ["share-cloud", ...seen], ["share-cloud", ...seen, ticket, ticket]
+  ]) {
+    expect([words, await control(home, ...words)]).toEqual([words, refusal])
+  }
+
+  expect(await share(ticket)).toEqual(shared)
+  expect(await told(first)).toEqual({ revision: 1, historical: true, code: 7 })
+  // The record reads another code now. The person has not seen that one, so ChatGPT learns neither.
+  verify = () => 8
+  expect(await told(first)).toBeUndefined()
+  expect(await share(ticket)).toEqual(refusal)
+  const changed = ticketOf(8)
+  expect(await look()).toEqual({ ...shared, preview: { ticket: changed, code: 8 } })
+  expect(await told(first)).toBeUndefined()
+  expect(await share(changed)).toEqual(shared)
+  expect(await told(first)).toEqual({ revision: 1, historical: true, code: 8 })
+
+  // These are no exit codes of a finished command, so not even their exact tickets share them.
+  for (const code of [124, 255, -1]) {
+    verify = () => code
+    expect([code, await look(), await share(ticketOf(code))]).toEqual([code, refusal, refusal])
+  }
+  expect(await told(first)).toBeUndefined()
+
+  // Another command replaces the access. Nothing that the person can see differs, and only the ticket tells them apart.
+  verify = () => 7
+  await askVoice(home, "close")
+  await until(first.isClosed)
+  expect(await focus()).toEqual(opened)
+  expect(await share(ticket)).toEqual(refusal)
+  const second = await attach(home)
+  expect(await told(second)).toBeUndefined()
+  const renewed = ticketOf(7)
+  expect(renewed).not.toBe(ticket)
+  expect(await look()).toEqual({ ...shared, preview: { ticket: renewed, code: 7 } })
+  expect(await share(renewed)).toEqual(shared)
+  expect(await told(second)).toEqual({ revision: 1, historical: true, code: 7 })
+
+  // Access that ends during the read shows nothing to the person either.
+  verify = () => {
+    shown = { ...row, plan: { ...(row.plan as JsonObject), repo: "elsewhere" } }
+    return 7
+  }
+  expect(await look()).toEqual(refusal)
+  expect(await control(home, "status")).toEqual({ ok: true, state: CLOSED })
+  expect(grants).toHaveLength(2)
+  for (const text of [first.heard(), second.heard(), log()]) {
+    for (const secret of [confirmation, ticket, changed, renewed, ...grants]) expect(text).not.toContain(secret)
+  }
 })
 
 test("access whose host keeps no tickets answers as before and takes none from the message that waits", async () => {
