@@ -69,7 +69,9 @@ enum Summary {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Checks {
     issue: Option<review::CheckIssue>,
-    default_pair: bool,
+    paired_scan: Option<&'static str>,
+    review: Option<review::ModelReview>,
+    inspect: bool,
     markers_only: bool,
     total: usize,
     passed: usize,
@@ -83,13 +85,19 @@ impl Checks {
     fn for_task(task: &Task) -> Self {
         let mut counts = Self {
             issue: review::CheckIssue::of(task),
-            default_pair: review::default_pair_passed(task),
+            paired_scan: review::marker_review(task).map(|(scan, _)| scan),
+            review: review::model_review(task),
+            inspect: matches!(
+                task.blocked.as_deref(),
+                Some("proof_failed" | "proof_missing")
+            ),
             markers_only: review::markers_only(task),
             ..Self::default()
         };
         for proof in &task.proofs {
             if proof.kind != ProofKind::Check {
-                counts.failed_review |= proof.verdict == Some(Verdict::Failed);
+                counts.failed_review |=
+                    proof.id != "model-review" && proof.verdict == Some(Verdict::Failed);
                 continue;
             }
             counts.total += 1;
@@ -107,8 +115,19 @@ impl Checks {
     }
 
     fn sentence(self) -> String {
-        if self.default_pair {
-            return " No new merge markers. Model review passed.".into();
+        let mut words = self.checks();
+        if let Some(review) = self.review {
+            words.push_str(&format!(" {} {}.", review.kind, review.result));
+            if self.inspect {
+                words.push_str(" Open Evidence to inspect the results.");
+            }
+        }
+        words
+    }
+
+    fn checks(self) -> String {
+        if let Some(scan) = self.paired_scan {
+            return format!(" {scan}. The host ran no project tests.");
         }
         if self.markers_only {
             return match (self.passed, self.failed) {
@@ -225,7 +244,9 @@ impl Summary {
                 ..
             } => {
                 let follow_up = match held {
-                    Some(true) => " A follow-up is on hold. It won’t run automatically.",
+                    Some(true) => {
+                        " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it."
+                    }
                     Some(false) => " A follow-up is queued.",
                     None => "",
                 };

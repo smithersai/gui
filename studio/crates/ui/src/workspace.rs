@@ -879,14 +879,24 @@ impl<P: Port> WorkingPage<P> {
                 .filter(|v| *v == Some(Verdict::Passed))
                 .count();
             let total = task.proofs.len();
-            let pair = review::default_pair_passed(task);
+            let pair = review::marker_review(task);
             let markers = review::markers_only(task);
-            let named = pair || markers;
+            let named = pair.is_some() || markers;
             let show_result = failed > 0 || !review::pinned_coverage(task);
             let (status, tint) = if task.phase == Phase::Unknown {
                 ("Outcome unknown".to_owned(), RED)
             } else if total == 0 {
                 ("No checks required".to_owned(), DIM)
+            } else if let Some((scan, review)) = pair {
+                let scope = if self.proposal_named(task) {
+                    ""
+                } else {
+                    " · Host ran no tests"
+                };
+                (
+                    format!("{scan} · {} {}{scope}", review.kind, review.result),
+                    if failed > 0 { RED } else { DIM },
+                )
             } else if markers && failed > 0 {
                 ("Merge markers found".to_owned(), RED)
             } else if failed > 0 {
@@ -901,8 +911,6 @@ impl<P: Port> WorkingPage<P> {
                 ("No new merge markers · Host ran no tests".to_owned(), DIM)
             } else if markers {
                 ("Merge marker check · No result yet".to_owned(), DIM)
-            } else if pair {
-                ("No new merge markers · Model review passed".to_owned(), DIM)
             } else if passed == total && wide {
                 let checks = task.evidence.passed;
                 let reviews = task.evidence.reviews;
@@ -1159,7 +1167,10 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn results(&self, task: &Task, model: &Model, cx: &Cx<P>) -> Div {
-        let mut body = column().gap(px(12.)).child(label(phase(task)));
+        let mut body = column()
+            .gap(px(12.))
+            .child(label(phase(task)))
+            .children(review::requested_reviewers(task, false));
         if let Some(issue) = review::CheckIssue::of(task) {
             body = body.child(note(issue.advice()).text_color(rgb(RED)));
         }

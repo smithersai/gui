@@ -109,6 +109,33 @@ fn review_stopped(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext, 
 }
 
 #[gpui::test]
+fn correction_names_the_current_review_plan_without_promising_the_next_one(
+    cx: &mut TestAppContext,
+) {
+    let mut row = independent_pair();
+    row.row.insert("phase".into(), "stopped".into());
+    row.row.insert("stopRequested".into(), true.into());
+    let (f, cx) = Fixture::mount(cx, queue_model(row.clone(), CapabilityState::Proven));
+    cx.simulate_resize(gpui::size(px(390.), px(544.)));
+    f.page
+        .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
+    cx.simulate_input(" Keep both aliases.");
+    cx.run_until_parked();
+    press(cx, "cmd-enter");
+    let tree = accessible(cx);
+    assert!(tree.contains("Send correction"));
+    assert!(tree.contains("Requested reviewer for r1 · google / neon"));
+    assert!(tree.contains("If review runs, Studio shares the request, any attached context and the diff with each reviewer."));
+    assert!(tree.contains("The next revision may use a different reviewer."));
+    assert!(!tree.contains("Requested reviewer for r2"));
+    row.row.get_mut("plan").unwrap()["requirements"][1]["route"]["id"] = "alternate".into();
+    f.port.borrow_mut().model = queue_model(row, CapabilityState::Proven);
+    let tree = accessible(cx);
+    assert!(tree.contains("Review the correction again") && !tree.contains("Send correction"));
+    assert!(f.port.borrow().actions.is_empty());
+}
+
+#[gpui::test]
 fn a_review_cannot_follow_a_new_payer_or_a_changed_task(cx: &mut TestAppContext) {
     let mut revised = task("a", "review");
     revised.row.insert("decision".into(), Json::Null);

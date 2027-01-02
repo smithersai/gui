@@ -13,6 +13,8 @@ import { join } from "node:path"
 import { openStudio, type Studio } from "../src/app.ts"
 import { PERMISSIONS } from "../src/attachment.ts"
 import type { TaskRow } from "../src/domain.ts"
+import { NEON_ROUTE } from "../src/neon.ts"
+import type { Settings } from "../src/settings.ts"
 import { workspaceFile } from "../src/store.ts"
 import { askVoice } from "../src/voice-client.ts"
 import { VOICE_SOCKET } from "../src/voice-session.ts"
@@ -35,13 +37,26 @@ const line = (name: string): string => `append src/slug.ts export const ${name} 
 const accepted = (task: string, more: object = {}) => ({ outcome: "accepted", task, ...more })
 const left = (id: string, outcome: "advanced" | "discarded" | "replaced", revision: number) => ({ id, outcome, revision })
 
+/** The person chose Gemini Neon as the independent reviewer. The usual one stays in settings, so a fallback to it would show. */
+const withNeon = (usual: Settings): Settings => ({
+  ...usual,
+  reviewer: "neon",
+  models: usual.models.flatMap((model) => (model.route.id !== "second" ? [model] : [model, {
+    ...model, name: "Neon", role: "review",
+    client: { kind: "gemini-neon", program: "/unused/agy", login: "person@example.com" },
+    route: {
+      ...model.route, ...NEON_ROUTE, id: "neon", account: "Personal Google", model: "gemini-4-neon-xhigh", effort: "xhigh"
+    }
+  } as const]))
+})
+
 /** A whole host in this process. It has two models that build and an agent with every permission from settings. */
-function desk() {
+function desk(choose: (usual: Settings) => Settings = (usual) => usual) {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const home = join(root, "home")
   const agent = { id: "helper", name: "Helper", repository: "orchard", model: "builder", may: [...PERMISSIONS] }
-  const usual = makeSettings(project, { agents: [agent] })
+  const usual = choose(makeSettings(project, { agents: [agent] }))
   const settings = {
     ...usual,
     models: usual.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
@@ -55,7 +70,7 @@ function desk() {
     const studio = await openStudio({
       home, settings, assets: new Map([["/index.html", "<!doctype html>"]]),
       connect: ({ route }) => {
-        const known = models.get(route.id) ?? scripted(route, route.id === "second" ? judge : build)
+        const known = models.get(route.id) ?? scripted(route, route.id === "second" || route.id === "neon" ? judge : build)
         models.set(route.id, known)
         return known
       }
@@ -463,6 +478,99 @@ test("a commit that the store takes back leaves no ticket and no departure behin
   expect(await voice.tool("task__unqueue", { key: "voice-key-2", task, ticket })).toEqual(accepted(task))
   expect(await told(voice)).toEqual({ [task]: [null, left(ticket, "discarded", 1)] })
   expect(f.model("builder").prompts).toHaveLength(1)
+  f.isQuiet()
+})
+
+test("a failed independent review holds the queued message, and a restart neither starts it nor reviews again", async () => {
+  const f = desk(withNeon)
+  const studio = await f.open()
+  const [builder, neon] = [f.model("builder"), f.model("neon")]
+  const turns = pace(builder)
+  neon.reply = async (prompt) => `Line 1 of src/slug.ts is wrong.\n${/^verdict failed .+$/m.exec(prompt)?.[0] ?? ""}`
+  const voice = await f.dial("open")
+  const { task } = await voice.tool("task__start", { key: "voice-key-1", text: line("one") })
+  await turns.started("one")
+  const { ticket } = await voice.tool("task__queue", { key: "voice-key-2", task, text: line("two") })
+
+  const waited = voice.tool("task__wait", { task })
+  turns.finish("one")
+  const { tasks: [refused] } = await waited
+  expect(refused.task).toBe(task)
+  expect(refused.queued).toEqual({ id: ticket, held: true })
+  expect(refused).not.toHaveProperty("lastQueue")
+  expect(refused.reviews).toMatchObject({
+    passed: 0, failed: { total: 1, independent: 1 }, report: "One required review by another provider failed."
+  })
+  expect(refused.reviews).not.toHaveProperty("noResult")
+
+  // The next host has only the journal. It knows the verdict and asks no model again.
+  await studio.idle()
+  expect(await studio.close()).toBe(true)
+  await f.open()
+  const back = await f.dial("open")
+  expect(await read(back)).toEqual(refused)
+  expect([builder, neon, f.model("second")].map(({ prompts }) => prompts.length)).toEqual([1, 1, 0])
+  f.isQuiet()
+})
+
+test("a missing independent review is no failure, and one that passes starts the queued message exactly once", async () => {
+  const f = desk(withNeon)
+  const studio = await f.open()
+  const [builder, neon] = [f.model("builder"), f.model("neon")]
+  const turns = pace(builder)
+  const { reply } = neon
+  // An answer without a verdict says nothing about the change.
+  neon.reply = async () => "Nothing can be said about src/slug.ts."
+  const voice = await f.dial("open")
+  const { task } = await voice.tool("task__start", { key: "voice-key-1", text: line("one") })
+  const [id = ""] = String(task).split("@")
+  const at = (revision: number): string => `${id}@${revision}`
+  await turns.started("one")
+  turns.finish("one")
+  const { tasks: [unproved] } = await voice.tool("task__wait", { task: at(1) })
+  expect(unproved.reviews).toMatchObject({
+    passed: 0, noResult: { total: 1, independent: 1 },
+    report: "One required review by another provider has no result, which is neither a pass nor a failure."
+  })
+  expect(unproved.reviews).not.toHaveProperty("failed")
+
+  neon.reply = reply
+  const reviews = pace(neon)
+  expect(await voice.tool("task__followup", { key: "voice-key-2", task: at(1), text: line("two") })).toEqual(accepted(at(2)))
+  await turns.started("two")
+  const message = { key: "voice-key-3", task: at(2), text: line("three") }
+  const sent = await voice.tool("task__queue", message)
+  const ticket = ticketOf(studio, id)
+  expect(sent).toEqual(accepted(at(2), { ticket }))
+
+  // The change is there, but the message waits for the verdict on it.
+  const waited = voice.tool("task__wait", { task: at(2) })
+  turns.finish("two")
+  await reviews.started("two")
+  const pending = await read(voice)
+  expect(pending).toMatchObject({ task: at(2), phase: "checking" })
+  expect(pending.queued).toEqual({ id: ticket, held: false })
+  expect(pending.reviews.report).toBe("One required review by another provider has no result yet.")
+  expect(builder.prompts).toHaveLength(2)
+
+  reviews.finish("two")
+  await turns.started("three")
+  turns.finish("three")
+  await reviews.started("three")
+  reviews.finish("three")
+  const { tasks: [done] } = await waited
+  expect(done).toMatchObject({ task: at(3), phase: "review" })
+  expect(done.reviews).toEqual({ passed: 1, independent: 1 })
+  expect(done).not.toHaveProperty("queued")
+  expect(done.lastQueue).toEqual(left(ticket, "advanced", 2))
+
+  // A repeat of the call names the same message and starts nothing.
+  expect(await voice.tool("task__queue", message)).toEqual(sent)
+  await studio.idle()
+  expect(await read(voice)).toEqual(done)
+  expect(rowOf(studio, id).text).toBe(["one", "two", "three"].map(line).join(TURN))
+  expect(builder.prompts).toHaveLength(3)
+  expect(f.model("second").prompts).toHaveLength(0)
   f.isQuiet()
 })
 

@@ -42,6 +42,21 @@
  *
  * This permits only that upload. No model can read or change such a file because of it.
  *
+ * A gemini-neon client can only review, and only when "reviewer" names it:
+ *
+ *   {
+ *     "id": "neon", "name": "Gemini Neon", "role": "review", "family": "neon",
+ *     "model": "gemini-4-neon-xhigh", "effort": "xhigh", "account": "Personal Google",
+ *     "client": { "kind": "gemini-neon", "program": "/Users/ada/.local/bin/agy", "login": "ada@example.com" },
+ *     "confirmed": ["account-names-login", "plan-covers-use", "extra-usage-off", "trusted-review-only"]
+ *   }
+ *
+ * Its model is the full id of the newest Neon at xhigh that the client lists. An alias is refused.
+ *
+ * With "trusted-review-only" the person approves this personal client for reviews and nothing else, and agrees
+ * that every request, attachment and diff under review, from all listed repositories, is sent to Google. The
+ * client can keep its own history of them.
+ *
  * Every problem names the field and says what it must hold, so a person can fix the file without
  * reading this code. Unknown fields are refused, because a typo must not silently drop a limit.
  */
@@ -51,7 +66,8 @@ import { PERMISSIONS, type Permission } from "./attachment.ts"
 import { isFolder, isSourcePath } from "./changes.ts"
 import type { CheckCommand } from "./checks.ts"
 import { type CheckInput, collide, INPUT_NAMES, isDigest, isDirect, isInputPath, MAX_INPUTS } from "./inputs.ts"
-import { CLAUDE_MAX_ROUTE, sharesBoundary, type WorkerRoute } from "./worker.ts"
+import { NEON_ROUTE } from "./neon.ts"
+import { ADDRESS, CLAUDE_MAX_ROUTE, sharesBoundary, type WorkerRoute } from "./worker.ts"
 
 export const MAX_SETTINGS_BYTES = 256 * 1024
 const MAX_ENTRIES = 32
@@ -70,19 +86,24 @@ const PLAIN_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/
 /** A listed file is one exact name. These would look like a pattern or an option. */
 const NOT_EXACT = /[*?[\]{}!]|^-/
 
+/** The full id of a Gemini Neon model at xhigh, in the form that its worker accepts. */
+const NEON_MODEL = /^gemini-[1-9]\d{0,2}(?:\.(?:0|[1-9]\d{0,2}))?-neon-xhigh$/
+
 /** What the operator confirms about each client, because no program can prove it. */
 export const CONFIRMATIONS = {
   "claude-max": ["account-names-login", "plan-covers-use", "extra-usage-off", "single-profile"],
   "codex-chatgpt": [
     "account-names-login", "plan-covers-use", "extra-usage-off", "profile-locked", "no-local-extensions",
     "no-auto-update"
-  ]
+  ],
+  "gemini-neon": ["account-names-login", "plan-covers-use", "extra-usage-off", "trusted-review-only"]
 } as const
 export type ClientKind = keyof typeof CONFIRMATIONS
 
 export type ClientSettings =
   | { readonly kind: "claude-max"; readonly program: string; readonly login: string; readonly profile?: string }
   | { readonly kind: "codex-chatgpt"; readonly program: string; readonly profile: string }
+  | { readonly kind: "gemini-neon"; readonly program: string; readonly login: string }
 
 export interface RepositorySettings {
   readonly id: string
@@ -308,8 +329,31 @@ function client(value: unknown, at: string): ClientSettings {
       ...(profile === undefined ? {} : { profile: path(profile, `${at}.profile`) })
     }
   }
+  if (kind === "gemini-neon") {
+    const { login, program } = fields(value, at, ["kind", "program", "login"])
+    return { kind, program: path(program, `${at}.program`), login: text(login, `${at}.login`) }
+  }
   const { profile, program } = fields(value, at, ["kind", "program", "profile"])
   return { kind, program: path(program, `${at}.program`), profile: path(profile, `${at}.profile`) }
+}
+
+/**
+ * Refuses every use of a gemini-neon client except a review by Gemini Neon at xhigh. The host asks again before it
+ * connects. Only the worker can tell whether the model is the newest one, because it reads the live catalog.
+ */
+export function requireNeonReview({ alternates, client: run, role, route }: ModelSettings, at: string): void {
+  if (role !== "review") refuse(`${at}.role`, "must be review for a gemini-neon client")
+  if (alternates.length > 0) refuse(`${at}.alternates`, "is not available for a gemini-neon client")
+  for (const field of ["provider", "family", "payer", "destination"] as const) {
+    if (route[field] !== NEON_ROUTE[field]) refuse(`${at}.${field}`, `must be ${NEON_ROUTE[field]} for a gemini-neon client`)
+  }
+  if (run.kind === "gemini-neon" && !ADDRESS.test(run.login)) {
+    refuse(`${at}.client.login`, "must be one email address for a gemini-neon client")
+  }
+  if (route.effort !== "xhigh") refuse(`${at}.effort`, "must be xhigh for a gemini-neon client")
+  if (!NEON_MODEL.test(route.model)) {
+    refuse(`${at}.model`, "must name a Gemini Neon model by its full id, such as gemini-4-neon-xhigh")
+  }
 }
 
 function model(value: unknown, at: string): ModelSettings {
@@ -327,8 +371,10 @@ function model(value: unknown, at: string): ModelSettings {
     choice(entry, `${at}.confirmed[${index}]`, needed))
   const service = run.kind === "claude-max"
     ? { provider: CLAUDE_MAX_ROUTE.provider, payer: CLAUDE_MAX_ROUTE.payer, destination: CLAUDE_MAX_ROUTE.destination }
+    : run.kind === "gemini-neon"
+    ? { provider: NEON_ROUTE.provider, payer: NEON_ROUTE.payer, destination: NEON_ROUTE.destination }
     : { provider: "openai", payer: "chatgpt-subscription", destination: "openai" }
-  return {
+  const found: ModelSettings = {
     name: text(item.name, `${at}.name`),
     role, alternates,
     client: run,
@@ -342,6 +388,8 @@ function model(value: unknown, at: string): ModelSettings {
       effort: text(item.effort, `${at}.effort`, 40)
     }
   }
+  if (run.kind === "gemini-neon") requireNeonReview(found, at)
+  return found
 }
 
 function agent(value: unknown, at: string, settings: Pick<Settings, "models" | "repositories">): AgentSettings {

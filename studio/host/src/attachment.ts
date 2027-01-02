@@ -231,7 +231,11 @@ const INSTRUCTIONS = [
   "A recorded request never runs twice.",
 ].join("\n");
 /** A count looks the same for every kind of check, so each tool that returns counts says what they leave open. */
-const COUNTS = "The numbers in checks do not by themselves prove that project tests ran.";
+const COUNTS = "The numbers in checks do not by themselves prove that project tests ran. In reviews, independent counts " +
+  "the passed reviews by another provider than the coding agent. failed and noResult describe the other required reviews " +
+  "of the current candidate. Each holds a total and how many of them are independent, and is missing when there are none. " +
+  "When report is there, tell the person what it says. A review without a result can still be pending while phase is " +
+  "checking. Never say that it failed or never ran, and never guess a cause or a provider.";
 /** Added to the two tools that read a status, and only in a focus. */
 const FILE_COUNTS = "changedFiles counts the files that the whole change adds, modifies and deletes compared with the base, " +
   "across all revisions and not only the last one. It does not say that the change is correct. It is missing without a " +
@@ -295,13 +299,14 @@ const REPLACE_RULES = " ticket is only for replacing the queued message, and onl
 const queueTool = (replaces: boolean): Tool => ({
   name: "queue",
   title: "Queue a message for later",
-  description: "Keeps one message until the running work of a task is done, and then continues the task with it. Use " +
+  description: "Keeps one message that can continue a task after its running work is done. Use " +
     "it when the person says after that, next or once this is done. To correct the running work now, use " +
     "task__followup instead if you have it. Send only the new message. Nothing that runs now is changed, and the " +
-    "answer repeats the current task name. The message starts by itself once this work ends and every required " +
-    "check has passed. It then builds on the finished change, and the task gets its next revision. After anything " +
-    "else, such as a failure, a stop, a weaker pass, a new commit in the repository or an outcome that nobody can " +
-    "prove, it is held and never starts by itself. A task holds one queued message, so " +
+    "answer repeats the current task name. The message starts automatically only if this work finishes with a " +
+    "change, every required check and review fully passes and the task is still eligible. It then builds on that " +
+    "change, and the task gets its next revision. After anything else, such as a failure, a stop, a weaker pass, a " +
+    "new commit in the repository or an outcome that nobody can prove, it is held and never starts by itself. A " +
+    "task holds one queued message, so " +
     (replaces
       ? "a second without ticket is refused as queue_pending. "
       : "a second is refused as queue_pending and the first one stays. Tell the person, who can discard it in Studio. ") +
@@ -658,8 +663,9 @@ function queueStep({ held }: NonNullable<TaskRow["queued"]>, may: readonly Permi
   const discards = may.includes("unqueue");
   const call = "call task__unqueue with queued.id as ticket";
   if (!held) {
-    return "One message is queued. It starts by itself once this work ends and every required check has passed. Nothing " +
-      `else can be added before that. ${discards ? `To discard it, ${call}.` : "The person can discard it in Studio."}`;
+    return "One message is queued. It starts automatically only if this work finishes with a change, every required " +
+      "check and review fully passes and the task is still eligible. Nothing else can be added while it waits. " +
+      (discards ? `To discard it, ${call}.` : "The person can discard it in Studio.");
   }
   return "The queued message is held. It never starts by itself, and nothing else can be added while it is there. " +
     "To keep its text, the person can choose Copy in Studio before it is removed. " +
@@ -864,6 +870,41 @@ function nextStep(row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, 
   }
 }
 
+/** Starts a sentence about some required reviews. `isMore` keeps them apart from those in the sentence before. */
+function reviewsBy({ independent, total }: { independent: number; total: number }, isMore: boolean): string {
+  const more = isMore ? "more " : "";
+  if (total > 1) {
+    return `${total} ${more}required reviews, ${independent === 0 ? "none" : independent} of them by another provider,`;
+  }
+  return `One ${more}required review by ${independent === 1 ? "another provider" : "the same provider as the coding agent"}`;
+}
+
+/**
+ * Counts the required reviews of the current candidate that failed or have no result, and reports them in words that can
+ * be read aloud. It is empty when there are none. It gives numbers only and never an id, a provider name or a finding.
+ */
+function openReviews({ candidate, phase, proofs }: TaskRow): JsonObject {
+  if (candidate === null) return {};
+  const count = (wanted: "failed" | null) => {
+    const found = proofs.filter(({ kind, verdict }) => kind === "review" && verdict === wanted);
+    return { total: found.length, independent: found.filter(({ independent }) => independent).length };
+  };
+  const failed = count("failed");
+  const noResult = count(null);
+  const facts: string[] = [];
+  if (failed.total > 0) facts.push(`${reviewsBy(failed, false)} failed.`);
+  if (noResult.total > 0) {
+    // While checks run, a missing result can still come. Later it stays open why there is none.
+    const state = phase === "checking" ? " yet" : ", which is neither a pass nor a failure";
+    facts.push(`${reviewsBy(noResult, failed.total > 0)} ${noResult.total === 1 ? "has" : "have"} no result${state}.`);
+  }
+  return {
+    ...(failed.total === 0 ? {} : { failed }),
+    ...(noResult.total === 0 ? {} : { noResult }),
+    ...(facts.length === 0 ? {} : { report: facts.join(" ") }),
+  };
+}
+
 /**
  * Evidence stays in separate counts, because no single word may call a whole task verified. The words of a
  * queued message stay with the person.
@@ -878,7 +919,7 @@ const summary = (row: TaskRow, may: readonly Permission[], limitsOf: LimitsOf, p
     problem,
     candidate: candidate?.digest ?? null,
     checks: { required: evidence.checks, passed: evidence.passed, definitionsChanged: evidence.consistent },
-    reviews: { passed: evidence.reviews, independent: evidence.independent },
+    reviews: { passed: evidence.reviews, independent: evidence.independent, ...openReviews(row) },
     failures: evidence.failures,
     created: applied === null ? null : { branch: applied.branch, commit: applied.commit },
     ...(queued === undefined ? {} : { queued: { id: queued.id, held: queued.held } }),

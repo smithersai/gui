@@ -7,7 +7,7 @@ use gpui::{
     ClickEvent, ClipboardItem, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent,
     KeyboardButton, MouseButton, MouseDownEvent, Role as Aria, Stateful, StyledText, div, px, rgb,
 };
-use studio_model::{Flow, Proof, ProofKind, Repo, RunStatus, SentTray, Verdict};
+use studio_model::{Flow, Proof, ProofKind, Repo, Requirement, RunStatus, SentTray, Verdict};
 
 /// Every character of code stays apart: the ligatures of Geist Mono join `--` and move it. They are
 /// `liga`, so GPUI's own switch, `calt`, leaves them on.
@@ -40,24 +40,49 @@ fn bracket() -> Div {
         .border_color(rgb(INK))
 }
 
-/// These are the two built-in results, not a project test run. Name only the
-/// known pair. Never insert an arbitrary proof id into the spoken summary.
-pub(super) fn default_pair_passed(task: &Task) -> bool {
-    let e = task.evidence;
-    (e.checks, e.passed, e.consistent, e.reviews) == (1, 1, 0, 1)
-        && task.proofs.len() == 2
-        && task
-            .proofs
-            .iter()
-            .all(|p| p.verdict == Some(Verdict::Passed))
-        && task
-            .proofs
-            .iter()
-            .any(|p| p.kind == ProofKind::Check && p.id == "merge-markers")
-        && task
-            .proofs
-            .iter()
-            .any(|p| p.kind == ProofKind::Review && p.id == "model-review")
+/// Only fixed phrases may be read aloud. The host can request a model review with or without checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ModelReview {
+    pub kind: &'static str,
+    pub result: &'static str,
+}
+
+pub(super) fn model_review(task: &Task) -> Option<ModelReview> {
+    let review = task
+        .proofs
+        .iter()
+        .find(|p| p.kind == ProofKind::Review && p.id == "model-review")?;
+    Some(ModelReview {
+        kind: proof_kind(review),
+        result: match review.verdict {
+            Some(Verdict::Passed)
+                if task.evidence.reviews > 0
+                    && (!review.independent || task.evidence.independent > 0) =>
+            {
+                "passed"
+            }
+            Some(Verdict::Failed) => "failed",
+            _ => "has no verdict",
+        },
+    })
+}
+
+/// A marker scan and a model review alone tell us nothing about project tests.
+pub(super) fn marker_review(task: &Task) -> Option<(&'static str, ModelReview)> {
+    if task.proofs.len() != 2 || task.evidence.checks != 1 || task.evidence.consistent != 0 {
+        return None;
+    }
+    let check = task
+        .proofs
+        .iter()
+        .find(|p| p.kind == ProofKind::Check && p.id == "merge-markers")?;
+    let scan = match check.verdict {
+        Some(Verdict::Passed) if task.evidence.passed == 1 => "No new merge markers",
+        Some(Verdict::Failed) => "Merge markers were found",
+        Some(Verdict::Consistent) => return None,
+        _ => "The merge marker check has no result",
+    };
+    Some((scan, model_review(task)?))
 }
 
 /// No user-supplied identifiers or command output enter these messages.
@@ -223,7 +248,7 @@ pub(super) fn marker_scope(no_tests_pinned: bool) -> &'static str {
 
 pub(super) fn summary_with_caption(task: &Task, no_tests_pinned: bool) -> String {
     let e = task.evidence;
-    let mut parts = vec![if markers_only(task) {
+    let mut parts = vec![if markers_only(task) || marker_review(task).is_some() {
         marker_scope(no_tests_pinned).to_owned()
     } else if e.checks == 0 {
         "No required checks".to_owned()
@@ -256,6 +281,39 @@ pub(super) fn summary_with_caption(task: &Task, no_tests_pinned: bool) -> String
     parts.join(" · ")
 }
 
+/// The catalog can include unused reviewers. Only this revision's plan names the requested ones.
+pub(super) fn requested_reviewers(task: &Task, correcting: bool) -> Option<Div> {
+    let routes = task
+        .plan
+        .requirements
+        .iter()
+        .filter_map(|requirement| match requirement {
+            Requirement::Review { route, .. } => Some(format!("{} / {}", route.provider, route.id)),
+            Requirement::Check { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    let who = match routes.len() {
+        0 => return None,
+        1 => "Requested reviewer",
+        _ => "Requested reviewers",
+    };
+    let mut body = column()
+        .w_full()
+        .gap(px(4.))
+        .child(
+            note(format!("{who} for r{} · {}", task.revision, routes.join(" · ")))
+                .w_full()
+                .whitespace_normal(),
+        )
+        .child(note(
+            "If review runs, Studio shares the request, any attached context and the diff with each reviewer.",
+        ));
+    if correcting {
+        body = body.child(note("The next revision may use a different reviewer."));
+    }
+    Some(body)
+}
+
 /// Pure projection views. They can be used without the port or the working page.
 pub fn evidence(task: &Task) -> Div {
     evidence_with_caption(task, false)
@@ -273,7 +331,9 @@ fn evidence_with_caption(task: &Task, no_tests_named: bool) -> Div {
             )
             .child(note(summary_with_caption(task, no_tests_named))),
     );
-    body = body.children(coverage_note(task));
+    body = body
+        .children(coverage_note(task))
+        .children(requested_reviewers(task, false));
     for (index, proof) in task.proofs.iter().enumerate() {
         let kind = proof_kind(proof);
         let (label, color) = proof_status(task, proof);
@@ -661,7 +721,10 @@ fn correction_details(open: &Confirmation, draft: &Draft, carried: Option<Statef
         );
     }
     // What goes along comes before the words, because comparing the words cannot show it.
-    body = body.child(facts).children(carried);
+    body = body
+        .child(facts)
+        .children(requested_reviewers(task, true))
+        .children(carried);
     // Show literal text, including source references and every earlier turn.
     // One scrolling sheet keeps the keyboard and pointer on the same reading path.
     for (label, revision, text) in [

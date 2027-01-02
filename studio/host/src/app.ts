@@ -65,10 +65,11 @@ import { openHistory } from "./history.ts"
 import { LAYOUT_CAPABILITY } from "./layout.ts"
 import { TRAY_CAPABILITY } from "./tray.ts"
 import { type Monitor, openMonitor } from "./monitor.ts"
+import { createNeonReviewer } from "./neon.ts"
 import { type Hold, holdOf } from "./proposal-hold.ts"
 import { openQueueReceipts } from "./queue-receipts.ts"
 import { StudioServer, type Transport } from "./server.ts"
-import type { ModelSettings, RepositorySettings, Settings } from "./settings.ts"
+import { type ModelSettings, type RepositorySettings, requireNeonReview, type Settings, SettingsError } from "./settings.ts"
 import { openSource } from "./source.ts"
 import { checkMarker, keepMarker, type MarkerProblem } from "./state-reader.ts"
 import { StateStore } from "./store.ts"
@@ -205,12 +206,24 @@ function clearSocket(path: string): string {
 }
 
 /** Connects the client that the settings name. Its missing confirmations keep it closed. */
-export function connectClient({ client, route }: ModelSettings, stateDir: string): TextWorker {
+export function connectClient(model: ModelSettings, stateDir: string): TextWorker {
+  const { client, route } = model
   if (client.kind === "claude-max") {
     return createClaudeMaxWorker({
       program: client.program, stateDir, login: client.login, route,
       ...(client.profile === undefined ? {} : { profile: client.profile }),
       attest: { aliasNamesLogin: true, planCoversUse: true, extraUsageOff: true, singleProfile: true }
+    })
+  }
+  if (client.kind === "gemini-neon") {
+    // The attestation below is only true for a confirmed review, so no caller can skip these checks.
+    requireNeonReview(model, "model")
+    if (model.unconfirmed.length > 0) {
+      throw new SettingsError("model.confirmed must hold every confirmation of a gemini-neon client")
+    }
+    return createNeonReviewer({
+      program: client.program, stateDir, login: client.login, route,
+      attest: { aliasNamesLogin: true, planCoversUse: true, extraUsageOff: true, privateReviewOnly: true }
     })
   }
   return createCodexWorker({
@@ -239,6 +252,12 @@ const MODEL_REASONS: Readonly<Record<string, string>> = {
   model_missing: "The account does not offer this model.",
   effort_unsupported: "The model does not offer this effort.",
   timeout: "The client did not answer in time."
+}
+/** What these codes mean when a Gemini Neon client is inspected, which is always before a prompt is sent. */
+const NEON_REASONS: Readonly<Record<string, string>> = {
+  unsafe_program: "The client program is not the signed version that Studio supports, or another user can change it.",
+  payer_mismatch: "The client did not report the Gemini Neon limits of this account, so the plan may not cover it.",
+  service_failed: "A Gemini Neon limit of this account is used up. Check again after it resets."
 }
 const COPY = "Make an ordinary clone with git clone --no-local and use that one here."
 /**
@@ -639,7 +658,8 @@ async function assemble(
         const code = codeOf(error)
         monitor.fault(`model/${seat.model.route.id}`, code)
         // The person reads the client's own reason. Only the code that a run would act on can promise an alternate.
-        Object.assign(seat, { reason: MODEL_REASONS[code] ?? "This account could not be checked.", code: clientCode(error) })
+        const own = seat.model.client.kind === "gemini-neon" ? NEON_REASONS[code] : undefined
+        Object.assign(seat, { reason: own ?? MODEL_REASONS[code] ?? "This account could not be checked.", code: clientCode(error) })
       } finally {
         seat.checked.resolve()
       }

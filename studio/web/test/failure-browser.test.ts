@@ -153,7 +153,8 @@ test("a real merge-marker failure becomes a draft, and only the approved correct
     const firstPrompts = place.prompts();
     await tab.shows("Evidence failed");
     const summary = 'document.querySelector(".status .proof-summary")';
-    expect(await tab.read(`${summary}.innerText`)).toBe("1 check failed");
+    expect(await tab.read(`${summary}.innerText`))
+      .toBe("Merge marker check failed · Host ran no project tests · Independent review passed");
     expect(await tab.read('document.querySelector(".next .primary").disabled')).toBe(true);
     await tab.click("Focus evidence");
     expect(await tab.read(`Boolean(${add})`)).toBe(false);
@@ -204,7 +205,8 @@ test("a real merge-marker failure becomes a draft, and only the approved correct
       document.querySelector(".next .primary")?.disabled === false
     `);
     expect(await commands()).toEqual(["task.start", "task.revise"]);
-    expect(await tab.read(`${summary}.innerText`)).toBe("No new merge markers · Review passed");
+    expect(await tab.read(`${summary}.innerText`))
+      .toBe("No new merge markers · Host ran no project tests · Independent review passed");
     await tab.click("Focus evidence");
     await openLog(tab);
     await tab.shows("0 with a marker");

@@ -1345,8 +1345,9 @@ test("a wait goes on until replaced work has ended, because the queued message s
   expect(found).toMatchObject({
     task: steered, blocked: "busy", checks: { required: 1, passed: 1 }, failures: 0, queued: { held: false },
     nextStep: "The change is finished, and older work that it replaced is still ending. Call task__wait. One message is " +
-      "queued. It starts by itself once this work ends and every required check has passed. Nothing else can be added " +
-      "before that. To discard it, call task__unqueue with queued.id as ticket.",
+      "queued. It starts automatically only if this work finishes with a change, every required check and review " +
+      "fully passes and the task is still eligible. Nothing else can be added while it waits. To discard it, call " +
+      "task__unqueue with queued.id as ticket.",
   });
   // The status offers no replacement here, because the host takes none once the work itself has ended.
   expect(await link.call("task__queue", { key: "queue-0002", task: steered, text: "Document it", ticket: found.queued.id }))
@@ -1446,8 +1447,8 @@ test("the next step offers the queue only where the host takes a message and onl
   expect(await nextStep(["followup", "queue"])).toBe(`${working} ${both}`);
 
   const queued = { id: "ticket-1", text: "Private words", held: false };
-  const waits = "One message is queued. It starts by itself once this work ends and every required check has passed. " +
-    "Nothing else can be added before that.";
+  const waits = "One message is queued. It starts automatically only if this work finishes with a change, every " +
+    "required check and review fully passes and the task is still eligible. Nothing else can be added while it waits.";
   const discard = "To discard it, call task__unqueue with queued.id as ticket.";
   // A replacement takes both permissions of the queue. Each one alone says nothing about it.
   for (const may of [[...PERMISSIONS], ["queue", "unqueue"]] satisfies Array<Grant["may"]>) {
@@ -2017,6 +2018,140 @@ test("a failure, a missing result, a check and a review are never mistaken for e
     const link = await attach(app, { may }, { tasks });
     expect((await link.call("task__status")).tasks[0].nextStep).toBe(`${MISSING} ${then}`);
   }
+});
+
+/** A required review by the provider of the coding agent, which is anthropic here, or by another one. */
+const reviewBy = (provider: "anthropic" | "openai", id: string): Requirement =>
+  ({ kind: "review", id, spec: hex("f"), route: { id: "other", provider } });
+
+test("open reviews are counted by provider, and the report tells a failure from a missing result", async () => {
+  const app = await open();
+  await app.person("start", "task.start", { text: "Private words", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH });
+  const [task] = app.tasks();
+  if (task === undefined) throw new Error("expected a task");
+  const shared = "required review by the same provider as the coding agent";
+  const other = "required review by another provider";
+  const missing = "no result, which is neither a pass nor a failure.";
+  const pending = "no result yet.";
+  const nothing = { passed: 0, independent: 0 };
+  const one = (independent: number): JsonObject => ({ total: 1, independent });
+  /** A held message changes nothing about the reviews. */
+  const queues: ReadonlyArray<Partial<Task>> = [{}, { queued: { id: "ticket-1", text: "Private words", held: true } }];
+
+  /** `failures` stands only where it differs from the current verdict. */
+  type Judged = readonly [source: "check" | "anthropic" | "openai", verdict: Proof["verdict"], failures?: number];
+  type Case = readonly [phase: Phase, judged: readonly Judged[], reviews: JsonObject];
+  const cases: readonly Case[] = [
+    // No review is open, also when a check is
+    ["review", [["check", "passed"], ["anthropic", "passed"], ["openai", "passed"]], { passed: 2, independent: 1 }],
+    ["review", [["check", "failed"], ["check", null], ["anthropic", "passed"]], { passed: 1, independent: 0 }],
+    // One review by either provider
+    ["review", [["anthropic", "failed"]], { ...nothing, failed: one(0), report: `One ${shared} failed.` }],
+    ["review", [["openai", "failed"]], { ...nothing, failed: one(1), report: `One ${other} failed.` }],
+    ["review", [["anthropic", null]], { ...nothing, noResult: one(0), report: `One ${shared} has ${missing}` }],
+    ["review", [["openai", null]], { ...nothing, noResult: one(1), report: `One ${other} has ${missing}` }],
+    // A missing result can still come only while checks run
+    ["checking", [["anthropic", null]], { ...nothing, noResult: one(0), report: `One ${shared} has ${pending}` }],
+    ["checking", [["openai", null]], { ...nothing, noResult: one(1), report: `One ${other} has ${pending}` }],
+    ["stopped", [["openai", null]], { ...nothing, noResult: one(1), report: `One ${other} has ${missing}` }],
+    // Both at once, where a review that failed repeatedly still counts once
+    ["review", [["check", "failed", 2], ["anthropic", "failed", 3], ["openai", "failed"], ["openai", null, 2]], {
+      ...nothing, failed: { total: 2, independent: 1 }, noResult: one(1),
+      report: `2 required reviews, 1 of them by another provider, failed. One more ${other} has ${missing}`,
+    }],
+    ["checking", [["anthropic", "failed"], ["anthropic", "failed"], ["anthropic", null], ["openai", null], ["openai", "passed"]], {
+      passed: 1, independent: 1, failed: { total: 2, independent: 0 }, noResult: { total: 2, independent: 1 },
+      report: "2 required reviews, none of them by another provider, failed. " +
+        `2 more required reviews, 1 of them by another provider, have ${pending}`,
+    }],
+  ];
+  for (const [phase, judged, reviews] of cases) {
+    const runs: Task["runs"] = phase !== "checking" ? [] : [{
+      id: "run-1", flow: "review", revision: 1, candidate: CANDIDATE.digest,
+      ref: `secret-${judged.findIndex(([, verdict]) => verdict === null)}`, status: "requested", withdrawn: false, at: NOW,
+    }];
+    for (const queue of queues) {
+      // An impossible task is dropped before it is read and fails the test.
+      const row = taskRow({
+        ...task,
+        plan: {
+          ...task.plan,
+          requirements: judged.map(([source], index) =>
+            source === "check" ? check(`secret-${index}`) : reviewBy(source, `secret-${index}`)),
+        },
+        candidate: CANDIDATE,
+        proofs: judged.map(([source, verdict, failures = verdict === "failed" ? 1 : 0], index): Proof => ({
+          id: `secret-${index}`, kind: source === "check" ? "check" : "review", independent: source === "openai", verdict,
+          log: verdict === null ? null : hex("e"), failures,
+        })),
+        runs,
+        stopRequested: phase === "stopped",
+        ...queue,
+      });
+      const tasks = scopedTasks(() => ({ rows: [{ table: "task", row }] }), GRANT);
+      const link = await attach(app, { may: [...PERMISSIONS] }, { tasks, waitMs: 50 });
+      const answer = await link.call("task__status", { task: `${task.id}@1` });
+      expect(answer.tasks).toMatchObject([{ phase, failures: row.evidence.failures }]);
+      expect(answer.tasks[0].reviews).toEqual(reviews);
+      expect(await link.call("task__wait", { task: `${task.id}@1` })).toEqual(answer);
+      // No id, no provider, no digest of a finding and no words of the person
+      for (const secret of ["secret-", "anthropic", "openai", "Private words", hex("e"), hex("f")]) {
+        expect(JSON.stringify(answer)).not.toContain(secret);
+      }
+    }
+  }
+});
+
+test("open reviews belong to the current candidate and never outlive it", async () => {
+  const [shared, independent] = [reviewBy("anthropic", "shared"), reviewBy("openai", "independent")];
+  const next: Candidate = { ...CANDIDATE, digest: hex("9") };
+  /** One review of the first change fails and the other breaks off. The next change passes both. */
+  let isFirst = true;
+  const { enact, finish } = paced(async (launch, ...rest) => {
+    const { run, task } = launch;
+    if (launch.flow === "attempt" && !isFirst) {
+      return { t: "candidate", task, revision: launch.revision, run, candidate: next };
+    }
+    if (launch.flow === "review" && isFirst && launch.requirement === independent.id) {
+      return { t: "settled", task, run, outcome: "ended", code: "worker_failed" };
+    }
+    return work((requirement) => isFirst && requirement === shared.id ? "failed" : "passed")(launch, ...rest);
+  });
+  const app = await open(enact, [check("unit"), shared, independent]);
+  app.start();
+  const link = await attach(app, { may: ["start", "followup"] }, { waitMs: 50 });
+  const isWorking = (): boolean => app.tasks()[0]?.phase === "working";
+  /** Status and wait give the same answer in every state. */
+  const expectReviews = async (candidate: string | null, reviews: JsonObject): Promise<void> => {
+    const { tasks } = await link.call("task__status");
+    expect(tasks).toMatchObject([{ candidate }]);
+    expect(tasks[0].reviews).toEqual(reviews);
+    expect((await link.call("task__wait", { task: tasks[0].task })).tasks).toEqual(tasks);
+  };
+  const nothing = { passed: 0, independent: 0 };
+
+  // Required reviews are not missing before there is a change to review.
+  const { task } = await link.call("task__start", { key: "start-0001", text: "Rename the slug helper" });
+  await until(isWorking);
+  await expectReviews(null, nothing);
+
+  finish();
+  await app.idle();
+  await expectReviews(CANDIDATE.digest, {
+    ...nothing, failed: { total: 1, independent: 0 }, noResult: { total: 1, independent: 1 },
+    report: "One required review by the same provider as the coding agent failed. One more required review by another " +
+      "provider has no result, which is neither a pass nor a failure.",
+  });
+
+  // The next revision starts without them, and its own change is judged anew.
+  isFirst = false;
+  expect(await link.call("task__followup", { key: "follow-001", task, text: "Correct it" })).toMatchObject({ outcome: "accepted" });
+  await until(isWorking);
+  await expectReviews(null, nothing);
+
+  finish();
+  await app.idle();
+  await expectReviews(next.digest, { passed: 2, independent: 1 });
 });
 
 test("a stored failure stays certain next to a check that broke off, and a repeated check without a result takes it back", async () => {
@@ -3342,6 +3477,7 @@ test("only the approved tools exist", async () => {
   for (const rule of [
     "when the person says after that", "To correct the running work now, use task__followup instead",
     "Nothing that runs now is changed", "held and never starts by itself", "queue_pending", "nothing_running",
+    "starts automatically only if this work finishes with a change, every required check and review fully passes",
   ]) expect(queueRules).toContain(rule);
 
   const starter = await attach(app, { may: ["start"] });
