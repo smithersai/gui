@@ -834,7 +834,7 @@ impl<P: Port> WorkingPage<P> {
                 "Say “Queue this for after the current work” and give the next instruction."
             }
             Phase::Starting | Phase::Working | Phase::Checking => {
-                "Ask “Wait for this task and tell me what needs attention.”"
+                "Ask “How’s this task going?” for a quick update."
             }
             Phase::Review if model.allows_follow_up(task) => {
                 "Ask “What did Studio check?” or give a follow-up on this task."
@@ -951,9 +951,9 @@ impl<P: Port> WorkingPage<P> {
         }
         if !desktop || self.chatgpt.open_failed {
             check = check.child(words(if checked {
-                "Need to start over? In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.”"
+                "Need to start over? In a new local chat, ask “Check task status in Smithers Studio once now. Check again for each status question. Change nothing.”"
             } else {
-                "In a new local chat, ask “Use Smithers Studio to check task status. Change nothing.” Then switch back to Studio."
+                "In a new local chat, ask “Check task status in Smithers Studio once now. Check again for each status question. Change nothing.” Then switch back to Studio."
             }));
         }
         if !checked {

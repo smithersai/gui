@@ -95,6 +95,9 @@ const EDIT_WAITS = "That edit is possible only once the queued message is gone."
 const FINISHED = "The change is finished, but no branch is possible while a message is queued.";
 const UNEXPLAINED = "The queued message did not start although no required check failed, for example because the repository " +
   "or its settings changed.";
+/** What a conversation is told in place of the advice to wait. */
+const ON_REQUEST = "Call task__wait only while the person explicitly wants you to wait or what they asked for needs the " +
+  "result. Otherwise answer now.";
 /** It speaks of the creation alone, because the branch can change in Git without Studio. */
 const CREATED = "Studio created a local branch. Its name and commit are in created. Its current Git state is unknown.";
 /** Every permission from before follow-ups existed. It stays this way, because old grants must gain nothing. */
@@ -3366,6 +3369,222 @@ test("only a passed built-in scan without any other check is called one", async 
     expect(found.phase).toBe(phase);
     expect(found.nextStep).not.toMatch(/merge marker|project tests/i);
   }
+});
+
+/** What a voice session may do. */
+const TALK: Grant["may"] = ["start", "followup", "queue", "unqueue", "stop"];
+
+/** Said once in every tool description in a conversation. Only how to repeat an action comes after it. */
+const SPOKEN_ADVICE = "Answer in one or two short plain sentences without Markdown. Wait only if explicitly asked. " +
+  "Leave out task names, ids, keys, tickets and digests unless asked, but never a failure or warning.";
+/** What a conversation is told about waiting while work goes on. */
+const WAIT_IF_ASKED = "Call task__wait only if the person explicitly asked you to wait and still wants it. " +
+  "Otherwise answer now.";
+/** What it is told instead while the person decides. */
+const DECIDE_NOW = "Tell the person to decide in Studio and give the turn back now, even if they asked you to wait " +
+  "before. Wait for the decision only if they ask for that afterwards.";
+
+/** A host whose only task has ended with this verdict of its check. */
+const worked = async (verdict: Verdict): Promise<App> => {
+  const app = await open(work(() => verdict));
+  app.start();
+  await app.person("start", "task.start", {
+    text: "Make slugs unique", repo: "orchard", base: BASE, route: "opus", branch: AUTO_BRANCH,
+  });
+  await app.idle();
+  return app;
+};
+
+/** The only task as a usual harness and as a conversation see it. `change` shows it in another state. */
+const bothTold = async (app: App, change: Partial<TaskRow> = {}) => {
+  const tasks = (): TaskRow[] => app.tasks().map((row) => ({ ...row, ...change }));
+  const args = { task: `${app.tasks()[0]?.id}@1` };
+  const [usual, live] = await Promise.all([false, true].map(async (isConversation) => {
+    const link = await attach(app, { may: TALK }, { isConversation, tasks, waitMs: 20 });
+    const { tasks: [found] } = await link.call("task__status", args);
+    // A wait that ends gives the same advice as a status.
+    expect((await link.call("task__wait", args)).tasks).toEqual([found]);
+    return found;
+  }));
+  return { usual, live };
+};
+
+test("only the host makes a connection a conversation, which changes advice and never what is allowed", async () => {
+  const app = await open();
+  /** Everything that a client reads before its first call. */
+  const told = async (name: string, changes: Partial<Grant> = {}, options: Partial<AttachmentOptions> = {}) => {
+    const link = connect(app, { may: TALK, ...changes }, options);
+    const clientInfo = { name, version: "1" };
+    const greeting = await link.send({ ...INITIALIZE, params: { ...INITIALIZE.params, clientInfo } });
+    await link.send(INITIALIZED);
+    const list = await link.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    const instructions: string = greeting?.result.instructions;
+    const tools: Array<{ name: string; description: string }> = list?.result.tools;
+    return { instructions, tools };
+  };
+  type Told = Awaited<ReturnType<typeof told>>;
+  const described = ({ tools }: Told, tool: string): string => tools.find(({ name }) => name === tool)?.description ?? "";
+
+  // No name that a client or a grant carries turns it on.
+  const usual = await told("test");
+  const posing: Array<Parameters<typeof told>> = [
+    ["ChatGPT"], ["ChatGPT", { id: "voice-1", caller: "chatgpt" }], ["ChatGPT", {}, { isConversation: false }],
+  ];
+  for (const args of posing) expect(await told(...args)).toEqual(usual);
+
+  const talk = await told("test", {}, { isConversation: true });
+  for (const words of [
+    "Outcome accepted means that the request is recorded, not that the work is done. Call task__wait to follow it.",
+    "The nextStep of a task says what can happen now. Follow it.",
+  ]) {
+    expect(usual.instructions).toContain(words);
+    expect(talk.instructions).not.toContain(words);
+  }
+  for (const words of [
+    "Outcome accepted means that the request is recorded, not that the work runs or is done. Say briefly what was " +
+      "recorded and give the turn back, unless the person explicitly asked you to wait.",
+    "For a question about progress or a result, call task__status once and answer now with what is known.",
+    "Call task__wait only when the person explicitly asks you to wait, also in words like tell me when it is done. " +
+      "Starting, queueing, correcting or stopping work is no such request, and neither is a question about progress " +
+      "or a result.",
+    "When the person has to decide about a branch, tell them to do it in Studio and give the turn back, also after " +
+      "a wait. Wait for the decision only if they ask for that afterwards.",
+    "Nothing tells you when work ends, so never promise to report back on your own.",
+    "It offers choices and is no permission",
+    "Never change something with another tool instead unless they explicitly agree to exactly that.",
+    SPOKEN_ADVICE,
+  ]) {
+    expect(talk.instructions).toContain(words);
+    expect(usual.instructions).not.toContain(words);
+  }
+
+  // The same tools with the same arguments. Each says once how to speak, and only three differ apart from that.
+  const plain = ({ tools }: Told): object[] => tools.map(({ description: _description, ...tool }) => tool);
+  expect(plain(talk)).toEqual(plain(usual));
+  const reads = ["task__status", "task__wait", "task__text"];
+  const replay = " Choose a new key for each new action. After a lost reply or an unknown outcome, " +
+    "send the same arguments, also the old task name, with the same key. A recorded call then gives its first answer " +
+    "and never runs twice. A used key with other arguments is refused. Keys last until access ends, also after a " +
+    "reconnect. Under new access, read the status before you repeat anything.";
+  for (const { description, name } of talk.tools) {
+    // An action still ends with how to repeat it, word for word as usual.
+    const ending = reads.includes(name) ? "" : replay;
+    const parts = description.split(` ${SPOKEN_ADVICE}`);
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toBe(ending);
+    expect(described(usual, name)).toEndWith(ending);
+  }
+  for (const { description } of usual.tools) expect(description).not.toContain(SPOKEN_ADVICE);
+  const changed = talk.tools.filter(({ description, name }) =>
+    description.replace(` ${SPOKEN_ADVICE}`, "") !== described(usual, name));
+  expect(changed.map(({ name }) => name).sort()).toEqual(["task__queue", "task__status", "task__wait"]);
+  expect(described(usual, "task__wait")).toContain("returns its status. Call it again while nextStep says so. Use it and " +
+    "never poll task__status. If a queued message starts in the meantime, the wait goes on with it");
+  expect(described(talk, "task__wait")).not.toContain("Call it again while nextStep says so.");
+  const voiceOnly: Array<[tool: string, words: string]> = [
+    [
+      "task__wait",
+      "Call it only when the person explicitly asks you to wait, also in words like tell me when it is done. " +
+        "Never call it just because work was started, queued or corrected, or for a question about progress or a result.",
+    ],
+    ["task__wait", "Once the person has to decide in Studio, tell them and give the turn back instead."],
+    [
+      "task__status",
+      "For a question about progress or a result, call it once and answer now with what is known, without leaving out " +
+        "a failure, a missing result or what report says. Never repeat it to follow the work.",
+    ],
+    [
+      "task__queue",
+      "Never send the message with task__followup instead, which can replace running work, unless they explicitly " +
+        "agree to exactly that.",
+    ],
+  ];
+  for (const [tool, words] of voiceOnly) {
+    expect(described(talk, tool)).toContain(words);
+    expect(described(usual, tool)).not.toContain(words);
+  }
+});
+
+test("while work goes on, a conversation hears the same news and is told to wait only on request", async () => {
+  const app = await worked("passed");
+  const states: Array<[state: Partial<TaskRow>, opening: string, advice?: string, spoken?: string]> = [
+    [{ phase: "starting" }, "The model is working."],
+    [{ phase: "working" }, "The model is working."],
+    [{ phase: "checking" }, "The change is being checked."],
+    [{ phase: "applying" }, "Studio is creating the branch."],
+    [{ phase: "stopping" }, "The work is stopping."],
+    [{ phase: "review", blocked: "busy" }, "The change is finished, and older work that it replaced is still ending."],
+    [
+      { phase: "deciding" }, "The person decides about the branch in Studio. You cannot.",
+      "Call task__wait only if you need the decision.", DECIDE_NOW,
+    ],
+  ];
+  for (const [state, opening, advice = "Call task__wait.", spoken = WAIT_IF_ASKED] of states) {
+    const { live, usual } = await bothTold(app, state);
+    expect(usual.nextStep).toStartWith(opening);
+    expect(usual.nextStep).toContain(` ${advice}`);
+    for (const words of [ON_REQUEST, WAIT_IF_ASKED, DECIDE_NOW]) expect(usual.nextStep).not.toContain(words);
+    expect(live).toEqual({ ...usual, nextStep: usual.nextStep.replace(advice, spoken) });
+    // A wait would hold up the person who decides, so there a conversation does not hear of it at all.
+    expect(live.nextStep.includes("task__wait")).toBe(state.phase !== "deciding");
+  }
+});
+
+test("while a change is checked, only a conversation hears that the scan for merge markers was the only check", async () => {
+  const app = await worked("passed");
+  const [row] = app.tasks();
+  const [proof] = row?.proofs ?? [];
+  if (row === undefined || proof === undefined) throw new Error("the work has no proof");
+  const passed = (id: string) => ({ ...proof, id, verdict: "passed" as const });
+  const cases: Array<[requirements: Requirement[], proofs: TaskRow["proofs"], isTold: boolean]> = [
+    [[SCAN], [passed(SCAN.id)], true],
+    // The approved rule decides, and an id is only a label.
+    [[check("renamed", MERGE_MARKERS.spec)], [passed("renamed")], true],
+    [[check(SCAN.id)], [passed(SCAN.id)], false],
+    // Another check is still open.
+    [[SCAN, check("tests")], [passed(SCAN.id)], false],
+    // The scan itself has not passed.
+    [[SCAN], [], false],
+    [[SCAN], [{ ...passed(SCAN.id), verdict: "failed" }], false],
+  ];
+  for (const [requirements, proofs, isTold] of cases) {
+    const { live, usual } = await bothTold(app, { phase: "checking", plan: { ...row.plan, requirements }, proofs });
+    expect(usual.nextStep).toContain(" Call task__wait.");
+    expect(usual.nextStep).not.toContain(SCAN_ONLY);
+    const advice = isTold ? `${SCAN_ONLY} ${WAIT_IF_ASKED}` : WAIT_IF_ASKED;
+    expect(live).toEqual({ ...usual, nextStep: usual.nextStep.replace("Call task__wait.", advice) });
+  }
+});
+
+test("a conversation never loses a failure, and once the work has ended it hears the same as every harness", async () => {
+  const app = await worked("failed");
+  const ended = await bothTold(app);
+  expect(ended.usual.phase).toBe("review");
+  expect(ended.usual.nextStep).toContain(FAILED);
+  expect(ended.live).toEqual(ended.usual);
+
+  // The failure is already known while another check still runs, and it stands before the advice.
+  const { live, usual } = await bothTold(app, { phase: "checking" });
+  expect(usual.nextStep).not.toContain("The change is being checked. Call task__wait.");
+  expect(live).toEqual({ ...usual, nextStep: usual.nextStep.replace("Call task__wait.", WAIT_IF_ASKED) });
+});
+
+test("a wait that the person wants goes on through a queued message, and other calls are still answered", async () => {
+  const { answer, asked, finish, id, order, say, task } = await converse(() => ({ isConversation: true }));
+  say(toolCall(3, "task__wait", { task }), toolCall(4, "task__queue", { key: "queue-0001", task, text: "Add a test" }));
+  expect(await answer(4)).toEqual({ outcome: "accepted", task });
+  say(toolCall(5, "task__status", { task }));
+  const { tasks: [working] } = await answer(5);
+  expect(working).toMatchObject({ task, queued: { held: false } });
+  expect(working.nextStep).toStartWith(`The model is working. ${WAIT_IF_ASKED}`);
+  // The ticket is still offered only for a replacement that the person asks for.
+  expect(working.nextStep).toContain(REPLACE);
+
+  finish();
+  await until(() => asked.length === 2);
+  expect(order()).not.toContain(3);
+  finish();
+  expect(await answer(3)).toMatchObject({ tasks: [{ task: `${id}@2`, phase: "review" }] });
 });
 
 test("nothing runs before the handshake, from a notification or from malformed input", async () => {

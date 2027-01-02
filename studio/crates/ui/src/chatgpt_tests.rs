@@ -127,6 +127,7 @@ fn show_task_rechecks_the_grant_and_host_on_release(cx: &mut TestAppContext) {
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMAND: &str = "registration command from the native adapter";
+const MANUAL_PROMPT: &str = "Check task status in Smithers Studio once now. Check again for each status question. Change nothing.";
 const PATCH: &str = "diff --git a/find b/find\n--- a/find\n+++ b/find\n@@ -1 +1 @@\n-old\n+new\n";
 const PATCH_DIGEST: &str = "5c1eede666746e3d46a75d3c4f55b1dfa25f9d4fca9758a5c5d115bf54861598";
 const WITHOUT_FOLLOW_UP: &[&str] = &["task.layout", "task.queue"];
@@ -1043,6 +1044,7 @@ fn separate_clicks_check_copy_allow_and_disconnect(cx: &mut TestAppContext) {
     click(cx, "open-chatgpt");
     let failure = tree(cx);
     assert!(failure.contains("Applications") && failure.contains("Disconnect"));
+    assert!(failure.contains(MANUAL_PROMPT));
     f.port.borrow_mut().fail = false;
     click(cx, "open-chatgpt");
     let opened = tree(cx);
@@ -1628,6 +1630,7 @@ fn reopening_inspects_again_and_older_hosts_never_imply_no_check(cx: &mut TestAp
     let checked = tree(cx);
     assert!(checked.contains("handled a status check") && checked.contains("One task only · t1"));
     assert!(checked.contains("In a new local chat") && !checked.contains("Open ChatGPT"));
+    assert!(checked.contains(MANUAL_PROMPT));
 
     f.port.borrow().checked.set(None);
     f.page.update_in(cx, |p, w, cx| {
@@ -2080,7 +2083,14 @@ fn voice_guidance_respects_queue_capacity_and_held_message_recovery() {
     });
     assert!(next(&task).contains("Queue this"));
     let older = catalog(Door::Person, "Personal");
-    assert!(WorkingPage::<Fake>::voice_next_step(&older, &task).contains("Wait for this task"));
+    for phase in [Phase::Starting, Phase::Working, Phase::Checking] {
+        task.phase = phase;
+        assert_eq!(
+            WorkingPage::<Fake>::voice_next_step(&older, &task),
+            "Ask “How’s this task going?” for a quick update."
+        );
+    }
+    task.phase = Phase::Working;
     task.text = "x".repeat(MAX_TEXT_BYTES - FOLLOW_UP_SEPARATOR.len());
     assert!(next(&task).contains("request is full"));
 

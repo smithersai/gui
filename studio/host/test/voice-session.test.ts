@@ -93,23 +93,27 @@ function speak(input: Writable, output: Readable) {
     const answer = await ask("tools/call", { name, arguments: args })
     return answer.structuredContent ?? answer
   }
-  const greet = async (): Promise<void> => {
-    await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })
+  /** Returns the instructions of the host. */
+  const greet = async (name = "test"): Promise<string> => {
+    const { instructions } = await ask("initialize", {
+      protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name, version: "1" }
+    })
     send({ method: "notifications/initialized" })
+    return instructions
   }
   return { ask, greet, heard: () => heard, send, tool }
 }
 
 /** A greeted client on the real socket, without a process between them. Another agent has a socket of its own. */
-async function attach(home: string, path = join(home, "run", VOICE_SOCKET)) {
+async function attach(home: string, path = join(home, "run", VOICE_SOCKET), name?: string) {
   const socket = connect(path)
   cleanups.push(() => socket.destroy())
   let closed = false
   socket.on("error", () => {})
   socket.on("close", () => { closed = true })
   const client = speak(socket, socket)
-  await client.greet()
-  return { ...client, socket, isClosed: () => closed }
+  const instructions = await client.greet(name)
+  return { ...client, instructions, socket, isClosed: () => closed }
 }
 
 /** Sends these bytes and returns everything that came back until the host hung up. */
@@ -640,6 +644,67 @@ test("ChatGPT replaces the next step in one call through both kinds of access, a
   const told = [wide.heard(), focused.heard(), readFileSync(join(f.home, "logs/host.jsonl"), "utf8")]
   for (const text of [...told, ...builder.prompts, source]) expect(text).not.toMatch(/const (?:dropped|swapped|extra) = 1/)
   for (const text of told) expect(text).not.toContain("const chosen")
+})
+
+test("both kinds of voice access wait only on request, and an agent that calls itself ChatGPT is told what it always was", async () => {
+  const agent = { id: "helper", name: "ChatGPT", repository: "orchard", model: "builder", may: ["start", "followup"] }
+  const f = await desk("home", Date.now, [agent])
+  const studio = await f.open()
+  const builder = f.model("builder")
+  const gate = Promise.withResolvers<void>()
+  builder.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  const scope = ["orchard", "builder", f.base]
+  const dial = (path?: string) => attach(f.home, path, "ChatGPT")
+  await askVoice(f.home, "open", ...scope)
+  const wide = await dial()
+  const { task } = await wide.tool("task__start", { key: "voice-key-1", text: REQUEST })
+  await until(() => builder.prompts.length === 1)
+
+  const spoken = "Answer in one or two short plain sentences without Markdown. Wait only if explicitly asked. " +
+    "Leave out task names, ids, keys, tickets and digests unless asked, but never a failure or warning."
+  const onRequest = [
+    spoken,
+    "Call task__wait only when the person explicitly asks you to wait, also in words like tell me when it is done.",
+    "For a question about progress or a result, call task__status once and answer now with what is known.",
+    "Never change something with another tool instead unless they explicitly agree to exactly that.",
+    "For a question about progress or a result, call it once and answer now with what is known",
+    "Call it only when the person explicitly asks you to wait, also in words like tell me when it is done.",
+    "The model is working. Call task__wait only if the person explicitly asked you to wait and still wants it. " +
+      "Otherwise answer now."
+  ]
+  const always = [
+    "not that the work is done. Call task__wait to follow it.",
+    "The nextStep of a task says what can happen now. Follow it.",
+    "Call it again while nextStep says so.",
+    "The model is working. Call task__wait."
+  ]
+  /** The instructions, both reading tools and the live status have to agree. */
+  const hears = async (client: typeof wide, told: readonly string[], untold: readonly string[]): Promise<void> => {
+    const tools: Array<{ name: string; description: string }> = (await client.ask("tools/list")).tools
+    // Every voice tool says once how to speak. An action also explains how to repeat it safely.
+    for (const { description } of tools) expect(description.split(spoken)).toHaveLength(told.includes(spoken) ? 2 : 1)
+    const readers = tools.filter(({ name }) => name === "task__status" || name === "task__wait")
+    const { tasks: [shown] } = await client.tool("task__status", { task })
+    const text = [client.instructions, ...readers.map(({ description }) => description), shown.nextStep].join("\n")
+    for (const words of told) expect(text).toContain(words)
+    for (const words of untold) expect(text).not.toContain(words)
+  }
+  await hears(wide, onRequest, always)
+  await hears(await dial(studio.agents.get("helper")), always, onRequest)
+  await askVoice(f.home, "close")
+  await until(wide.isClosed)
+
+  const [id = ""] = String(task).split("@")
+  await askVoice(f.home, "focus", ...scope, id, "1")
+  const focused = await dial()
+  await hears(focused, onRequest, always)
+  // A wait that the person does want still brings the result.
+  const waiting = focused.tool("task__wait", { task })
+  gate.resolve()
+  expect(await waiting).toMatchObject({ tasks: [{ task, phase: "review" }] })
 })
 
 test("a focus tells how many files the whole change touches, after a restart too, and wider access never does", async () => {
@@ -1253,11 +1318,12 @@ test("an empty list is a status too, and a call that finds its access gone marks
   await focus()
   const second = await attach(home)
   expect(await second.ask("ping")).toEqual({})
+  const heardBefore = second.heard()
   // The task leaves the scope and nobody has told the session yet. Only the read of this call finds out.
   route = "backup"
   second.send({ id: "late", method: "tools/call", params: { name: "task__status", arguments: {} } })
   await until(second.isClosed)
-  expect(second.heard()).not.toContain("late")
+  expect(second.heard()).toBe(heardBefore)
   expect(await inspect()).toEqual(CLOSED)
   route = SCOPE[2]
   const renewed = await focus()

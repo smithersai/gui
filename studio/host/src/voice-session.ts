@@ -318,6 +318,8 @@ export async function openVoice(options: VoiceOptions): Promise<Voice> {
       },
       tasks: () => (holds() ? tasks() : []), limits: options.limits, fileCounts: options.fileCounts,
       priorChange: options.priorChange, receipts: options.receipts, signal: revoked.signal, now,
+      // The person waits for every answer, so ChatGPT waits for work only when they ask for that.
+      isConversation: true,
       onFault: (where) => monitor.fault(where, "voice"),
       onStatus: () => { granted.statusChecked = true }
     })
