@@ -44,11 +44,19 @@ You can also use the browser pairing command printed by the host. Keep its pairi
 
 ## If a connection drops
 
-- **Scheduling failed** means no local agent started for the affected jobs. Check the connection and the task in Studio before submitting another request.
-- **No start confirmation** means no agent ran for that job. Inspect the connection before asking again. A failed connection may have left a wait in the sandbox.
-- **Cloud paused** means a result is saved here. Type `RETRY` and press Return in the hosting terminal to retry all pending confirmations. Input stays hidden. No model runs again for that result. Stop the waiting job in Studio to discard it.
-- **Restart** the host with the same `cloud-serve` command and enter a fresh token if needed. Studio reopens saved receipts with the original sandbox. It refuses a plain local start or a different sandbox for this folder.
-- **Keep the sandbox** until all results are settled. It stores a database per job under `/tmp/studio-dispatch-<digest>`. Deletion, eviction or a lost database can prevent further confirmation. An empty replacement cannot confirm an earlier run. A sandbox controlled by another process cannot be trusted. Retire this dedicated sandbox only when you no longer need it.
+**Cloud paused** can mean either that jobs are waiting for a scheduling decision or that Studio has saved a result and needs confirmation. Check the connection and the private sandbox. Keep the existing task. A second request can create duplicate work.
+
+| What happened | What Studio does |
+|---|---|
+| No scheduling decision | Keeps the jobs in the local queue. New jobs also wait. Already running jobs can finish. |
+| No start confirmation after a job was chosen | Ends that job without running the local agent. A wait may remain in the sandbox. Check the task before asking again. |
+| No result confirmation | Keeps the result here until the sandbox confirms it or you stop the task. |
+
+To resume, type `RETRY` and press Return in the terminal that runs the host. Input stays hidden. This retries **all** pending scheduling decisions and confirmations for this workspace. It can start queued jobs. It never runs an agent again for a saved result. To withdraw work, use **Stop** in Studio before retrying. Stopping a task discards any result still waiting for confirmation.
+
+To restart, use the same `cloud-serve` command and enter a fresh token if needed. Studio offers queued jobs again and reopens saved receipts with the original sandbox. It refuses a plain local start or a different sandbox for this folder.
+
+**Keep the sandbox** until all results are settled. It stores a database per job under `/tmp/studio-dispatch-<digest>`. Deletion, eviction or a lost database can prevent further confirmation. An empty replacement cannot confirm an earlier run. A sandbox controlled by another process cannot be trusted. Retire this dedicated sandbox only when you no longer need it.
 
 Studio records its local work in the [host log](MONITORING.md). A confirmed receipt establishes that this flow accepted a digest. Check **Evidence** to see what actually passed.
 

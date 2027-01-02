@@ -861,9 +861,7 @@ fn cloud_coordination_is_a_live_host_label_and_never_a_proposal_test(cx: &mut Te
 }
 
 #[gpui::test]
-fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
-    cx: &mut TestAppContext,
-) {
+fn cloud_paused_explains_both_reasons_to_retry_while_connected(cx: &mut TestAppContext) {
     let at = |location| recap_at(marker_only_review(), location);
     let (desk, cx) = Desk::with(cx, at("This Mac · Cloud flows"));
     let evidence = line(cx);
@@ -886,14 +884,15 @@ fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
     let shown = accessible(cx);
     for words in [
         "This Mac · Cloud paused",
-        "A result for this repository is saved on the Mac",
-        "Retry Cloud confirmation in the terminal running Studio",
-        "Retrying won’t repeat the work",
-        "To discard the result, choose Stop on the waiting job",
+        "Work is waiting for Smithers Cloud to schedule a job or confirm a saved result",
+        "In the terminal running Studio, type RETRY and press Return",
+        "This can start queued jobs without repeating finished work",
+        "“Stop work” cancels the job and discards any pending result",
+        "Cloud proposal tests need separate upload approval",
     ] {
         assert!(shown.contains(words), "{words}");
     }
-    assert!(!shown.contains("Smithers Cloud picks") && !shown.contains("upload approval"));
+    assert!(!shown.contains("A result for this repository is saved"));
     assert!(cx.debug_bounds("copy-cloud-flow").is_none());
     assert_eq!(line(cx), evidence);
 
@@ -901,6 +900,7 @@ fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
     desk.event(cx, Event::Updated);
     let offline = accessible(cx);
     assert!(offline.contains("Offline") && !offline.contains("Cloud paused"));
+    assert!(!offline.contains("type RETRY"));
     for location in [
         "This Mac · Cloud paused ",
         "Cloud paused",
@@ -909,7 +909,7 @@ fn cloud_paused_describes_a_saved_repository_result_while_the_host_is_connected(
         desk.port.borrow_mut().model = at(location);
         desk.event(cx, Event::Updated);
         let shown = accessible(cx);
-        assert!(!shown.contains("Cloud paused") && !shown.contains("Retry Cloud confirmation"));
+        assert!(!shown.contains("Cloud paused") && !shown.contains("type RETRY"));
         assert_eq!(
             shown.contains("This Mac · Cloud flows"),
             location == "This Mac · Cloud flows"

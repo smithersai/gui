@@ -41,6 +41,9 @@
  *   unknown, also after a restart, and its task creates no branch.
  * - Work that a sandbox has to confirm can end here before that confirmation arrives. Its result then waits, also
  *   after a restart. Only a person sends the receipt again or stops the task, and the work itself never runs twice.
+ * - A sandbox that does not choose what can run next pauses every attempt, check and review that has not begun, also
+ *   one that arrives later. Work that already runs and Git go on. The host asks again after a person's retry, after a
+ *   restart or once every paused task was stopped. Until then none of it begins, and each job still begins only once.
  */
 import { Principal } from "@smthrs/app-core"
 import { Database } from "bun:sqlite"
@@ -82,7 +85,7 @@ import { StateStore } from "./store.ts"
 import { openVoice, VOICE_ACTOR, VOICE_CONTROL, VOICE_SOCKET } from "./voice-session.ts"
 import type { Row } from "./wire.ts"
 import { createClaudeMaxWorker, type TextWorker } from "./worker.ts"
-import { openWorkspace, type Workspace } from "./workspace.ts"
+import { openWorkspace, SCHEDULE_PENDING, type Workspace } from "./workspace.ts"
 
 export { GIT } from "./git-program.ts"
 export const SESSION_FILE = "session.json"
@@ -90,7 +93,7 @@ const OWNER = "owner"
 const PERSON_ACTOR = "you"
 const THIS_COMPUTER = "This Mac"
 const CLOUD_FLOWS = "This Mac · Cloud flows"
-/** Shown while finished work of that repository still waits for the sandbox to confirm it. */
+/** Shown while work of that repository waits for the sandbox to confirm its result or to choose what can run next. */
 const CLOUD_PAUSED = "This Mac · Cloud paused"
 const NO_COMMIT = "0".repeat(40)
 /** A commit and its checkout touch several files, so one refresh waits for all of them. */
@@ -122,8 +125,9 @@ export interface StudioOptions {
   /** Delegates every attempt, check and review through a durable flow. A folder keeps the choice it started with. */
   readonly delegation?: Delegation
   /**
-   * Called when work finished here but the sandbox has not confirmed it, and again when a retry failed. It carries no
-   * cause. The work then waits for `retryReceipts` or for a stop.
+   * Called when work waits for the sandbox, and again when a retry failed. Either the sandbox has not confirmed a
+   * finished result, or it did not choose what can run next and the work has not begun. It carries no cause. The work
+   * then waits for `retryReceipts` or for a stop.
    */
   readonly onReceiptPending?: () => void
 }
@@ -139,8 +143,9 @@ export interface Studio {
   /** Reads repositories and models again. It also runs by itself when a repository moves. */
   readonly refresh: () => Promise<void>
   /**
-   * Asks the sandbox again about every result that it has not confirmed. Only a person starts this, and it repeats no
-   * local work. Returns how many receipts were offered again.
+   * Asks the sandbox again about every result that it has not confirmed and about all work that it did not choose. Only
+   * a person starts this. It repeats no local work, and work that has not begun can start now. Returns how many results
+   * and waiting jobs were offered again.
    */
   readonly retryReceipts: () => number
   /** Resolves when no command, launch, inspection or refresh is in progress. */
@@ -321,6 +326,9 @@ const CHECKING = "Checking this account."
 const codeOf = (error: unknown): string =>
   typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "unexpected"
 
+/** True for work that waits for the sandbox. Only a person sets it going again, so nothing here may retry it by itself. */
+const isCloudPause = (code: unknown): boolean => code === RECEIPT_PENDING || code === SCHEDULE_PENDING
+
 /** Names the workspace of one exact permission. */
 export const workspaceIdOf = (grant: Grant): string => `studio-${envelopeOf(grant).slice(0, 32)}`
 
@@ -489,7 +497,7 @@ async function assemble(
   const places: Place[] = settings.repositories.map((item) =>
     ({ settings: item, head: null, branch: null, excluded: 0, reason: "Reading this repository." }))
 
-  // Finished work that the sandbox has not confirmed, by repository and by run. In memory, so `rows` reads no state.
+  // Work that waits for the sandbox, by repository and by run. In memory, so `rows` reads no state.
   let paused: ReadonlySet<string> = new Set()
   let parkedRuns: ReadonlySet<string> = new Set()
   /** The same work by exact task revision. Only a host that is bound to Smithers Cloud ever fills it. */
@@ -608,7 +616,7 @@ async function assemble(
     onFault: (where, code) => {
       monitor.fault(where, code)
       if (where !== "unresolved") return
-      if (code === RECEIPT_PENDING) {
+      if (isCloudPause(code)) {
         isParked = true
         queueReceipts()
       } else investigate()
@@ -637,8 +645,8 @@ async function assemble(
     settings.repositories.some(({ checks, id }) => id === launch.repo && checks.some((item) => item.id === launch.requirement))
   /** What a look at this computer can settle. A failed delivery is only offered again, so it always counts. */
   const inspectable = () => workspace.unresolved().filter(({ code, launch, reconcilable }) =>
-    // Only the sandbox can confirm a receipt, and only a person asks it again.
-    code !== RECEIPT_PENDING && (!reconcilable || !isElsewhere(launch)))
+    // Only the sandbox can confirm a receipt or choose the next work, and only a person asks it again.
+    !isCloudPause(code) && (!reconcilable || !isElsewhere(launch)))
 
   async function inspectUnknown(): Promise<void> {
     const open = inspectable()
@@ -683,13 +691,13 @@ async function assemble(
     }, looks === 0 ? SETTLE_MS : INSPECT_MS)
   }
 
-  // Finished work that the sandbox has not confirmed
+  // Work that waits for the sandbox, for a confirmation or for a choice
 
-  const unconfirmed = () => workspace.unresolved().filter(({ code }) => code === RECEIPT_PENDING)
+  const waitingForCloud = () => workspace.unresolved().filter(({ code }) => isCloudPause(code))
 
   function readReceipts(): void {
     if (closed) return
-    const open = unconfirmed()
+    const open = waitingForCloud()
     const isNew = isParked || open.some(({ run: id }) => !parkedRuns.has(id))
     const repos = new Set(open.map(({ launch }) => launch.repo))
     const isChanged = repos.size !== paused.size || [...repos].some((id) => !paused.has(id))
@@ -720,13 +728,20 @@ async function assemble(
   function retryReceipts(): number {
     if (closed) return 0
     let offered = 0
-    for (const { run: id } of unconfirmed()) {
+    for (const { code, run: id } of waitingForCloud()) {
+      // This retry is for a saved result alone. Work that has not begun goes back as one batch below.
+      if (code !== RECEIPT_PENDING) continue
       try {
         workspace.retry(id)
         offered += 1
       } catch (error) {
         monitor.fault("receipts", codeOf(error))
       }
+    }
+    try {
+      offered += workspace.retrySchedule()
+    } catch (error) {
+      monitor.fault("schedule", codeOf(error))
     }
     queueReceipts()
     return offered

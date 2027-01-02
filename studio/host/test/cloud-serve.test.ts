@@ -151,8 +151,11 @@ describe("the consent", () => {
     const terms = [
       "Smithers Cloud picks the next batch of jobs from your local queue",
       "start a flow before every attempt, check and review, then confirm its result",
-      "If scheduling fails, no model starts for that batch",
       "waits for confirmation before accepting a result",
+      "If scheduling fails, jobs stay queued until you retry or stop them.",
+      "If confirmation fails, Studio keeps the result here.",
+      "To retry either step, type RETRY in this terminal and press Return",
+      "This can start queued jobs without repeating finished work",
       "fixed programs, a random ID per round, anonymous queue positions grouped by task",
       "running job counts per task, free slots, job types and hashes of runs and receipts",
       "no names, source code, prompts, model answers or model credentials",
@@ -355,6 +358,8 @@ describe("the command line", () => {
       expect(stderr).toContain("cloud-serve SANDBOX --home PATH")
       expect(stderr).toContain("pick the next jobs from the local queue")
       expect(stderr).toContain("Agent clients and Git run on this computer")
+      expect(stderr).toContain("type RETRY here and press Return to retry scheduling or confirmation")
+      expect(stderr).toContain("This can start queued jobs without repeating finished work")
     }, COMMAND_MS)
   }
 

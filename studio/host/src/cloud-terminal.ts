@@ -52,8 +52,10 @@ const BAD_TOKEN = "The token must not contain a space or a control character. No
 /** What the person accepts with CONNECT. */
 const DELEGATION = [
   "Smithers Cloud picks the next batch of jobs from your local queue. The sandbox must start a flow before " +
-    "every attempt, check and review, then confirm its result. If scheduling fails, no model starts for that batch. " +
-    "Studio waits for confirmation before accepting a result.",
+    "every attempt, check and review, then confirm its result. Studio waits for confirmation before accepting a result.",
+  "If scheduling fails, jobs stay queued until you retry or stop them. If confirmation fails, Studio keeps the result here. " +
+    "To retry either step, type RETRY in this terminal and press Return. This can start queued jobs without " +
+    "repeating finished work.",
   "The sandbox gets fixed programs, a random ID per round, anonymous queue positions grouped by task, running job " +
     "counts per task, free slots, job types and hashes of runs and receipts. Scheduling and confirmation send no " +
     "names, source code, prompts, model answers or model credentials. Cloud proposal tests require separate approval " +

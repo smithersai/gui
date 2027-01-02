@@ -68,8 +68,7 @@ enum Summary {
     },
 }
 
-// The host marks repositories, not individual tasks or runs. The same saved
-// result can be visible from several tasks and calls for just one retry.
+// One pause can appear on several tasks in the same repository.
 pub(super) fn paused_repos(model: &Model) -> usize {
     model
         .repos()
@@ -84,17 +83,13 @@ fn repo_paused(model: &Model, task: &Task) -> bool {
         .is_some_and(|repo| controls::cloud_paused(model, repo))
 }
 
-const RETRY: &str = "In the terminal running Studio, type RETRY in all caps, then press Return.";
+const RETRY: &str = "Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
 
 pub(super) fn cloud_notice(paused_repos: usize) -> String {
     match paused_repos {
         0 => String::new(),
-        1 => format!(
-            "Cloud confirmation is paused for one repository. A result is saved on this Mac. {RETRY}"
-        ),
-        n => format!(
-            "Cloud confirmation is paused for {n} repositories. Results are saved on this Mac. {RETRY}"
-        ),
+        1 => format!("Cloud is paused for one repository. {RETRY}"),
+        n => format!("Cloud is paused for {n} repositories. {RETRY}"),
     }
 }
 
@@ -244,11 +239,13 @@ impl Summary {
         for task in model.tasks() {
             // A task can keep running while its suggested view awaits review.
             waiting += usize::from(attention.needs_you(task));
-            // Attempts, checks and reviews can remain in these phases after
-            // finishing locally. We don't know which one awaits confirmation.
+            // The host marks the repository. We don't know which attempts,
+            // checks or reviews are waiting for scheduling or confirmation.
             let running = match task.phase {
-                Phase::Working | Phase::Checking => paused_repos == 0 || !repo_paused(model, task),
-                Phase::Starting | Phase::Applying | Phase::Stopping => true,
+                Phase::Starting | Phase::Working | Phase::Checking => {
+                    paused_repos == 0 || !repo_paused(model, task)
+                }
+                Phase::Applying | Phase::Stopping => true,
                 _ => false,
             };
             if running {
@@ -298,9 +295,7 @@ impl Summary {
                 ..
             } => {
                 let mut status = if repo_paused {
-                    format!(
-                        "Cloud confirmation is paused for this repository. A result is saved on this Mac. {RETRY}"
-                    )
+                    format!("Cloud is paused for this repository. {RETRY}")
                 } else {
                     String::new()
                 };
@@ -317,7 +312,7 @@ impl Summary {
                     return status;
                 }
                 let state = match phase {
-                    Phase::Working | Phase::Checking if repo_paused => "",
+                    Phase::Starting | Phase::Working | Phase::Checking if repo_paused => "",
                     Phase::Starting => "This task is starting.",
                     Phase::Working => "This task is in progress.",
                     Phase::Checking => "Checking the changes.",

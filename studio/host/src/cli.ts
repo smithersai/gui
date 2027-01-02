@@ -74,8 +74,9 @@ Smithers Cloud scheduling for a separate Studio folder
                      let your scratch sandbox pick the next jobs from the local queue,
                      start a flow for each attempt, check and review, and confirm each result.
                      Agent clients and Git run on this computer. Type CONNECT and enter a hidden
-                     token to test the connection and start the host. Type RETRY here later
-                     to retry pending confirmations.`
+                     token to test the connection and start the host. If Cloud pauses,
+                     type RETRY here and press Return to retry scheduling or confirmation.
+                     This can start queued jobs without repeating finished work.`
 /** How many words a command takes, including its own name. Every other one stands alone. */
 const WORDS: Readonly<Record<string, number>> = {
   mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6,
@@ -133,9 +134,10 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
 
 const RETRY = "RETRY"
 /** Fixed words without a cause, because a cause could repeat something private. */
-const PENDING = "Work finished on this computer, but the sandbox has not confirmed it. Studio keeps the result safe " +
-  "and does not repeat the work.\nCheck the sandbox and your connection. Then type RETRY here and press Return to ask " +
-  "again, or choose Stop in Studio to discard the result. What you type here stays hidden."
+const PENDING = "Cloud paused. Work is waiting for the sandbox to schedule a job or confirm a saved result.\n" +
+  "Check the sandbox and your connection. Then type RETRY here and press Return. This can start queued jobs " +
+  "without repeating finished work. “Stop work” in Studio cancels the job and discards any pending result. " +
+  "What you type here stays hidden."
 
 /**
  * Lets the person ask the sandbox again with RETRY and Return. What they type could be a secret, so it is never shown
@@ -151,8 +153,8 @@ function listenForRetry(studio: Studio, stop: () => void): () => void {
     if (line === "") return
     if (line !== RETRY) return tell("That was not RETRY, so nothing was sent.")
     tell(studio.retryReceipts() === 0
-      ? "No result is waiting for a confirmation."
-      : "Studio asks the sandbox again now. If that fails, this terminal says so.")
+      ? "No jobs or results are waiting for a retry."
+      : "Studio is retrying pending Cloud requests. If a retry fails, this terminal will let you know.")
   }
   const read = (chunk: Buffer): void => {
     for (const key of chunk.toString("latin1")) {

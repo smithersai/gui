@@ -57,6 +57,9 @@ test("Models keeps the new request and its selection, and asks again when the ac
       })
       window.modelsDemo = {
         dispose, offline() { publish({ ...view, status: "offline" }) }, online() { publish(view) },
+        cloud(where, routes = view.routes) {
+          publish({ ...view, repos: [{ ...view.repos[0], where }], routes })
+        },
         unconfirmed() {
           const prompt = 'Add to "confirmed" in settings.json what is true, then restart the host: account-names-login, plan-covers-use, extra-usage-off, '
           publish({ ...view, routes: [
@@ -93,15 +96,31 @@ test("Models keeps the new request and its selection, and asks again when the ac
 
     await tab.click("Models");
     await tab.shows("Selected · Ready");
-    await tab.click("How Studio uses models");
     const scheduling = "Smithers Cloud picks the next jobs from the Mac’s queue";
+    const upload = "Cloud proposal tests need separate upload approval.";
+    const retry = "In the terminal running Studio, type RETRY and press Return.";
     await tab.shows(scheduling);
+    await tab.shows(upload);
     expect(await tab.read(`${dialog}.innerText`)).toContain("The Mac runs agent clients and Git");
     expect(await tab.read(`${dialog}.innerText`)).toContain("anonymous queue data, job types and hashes");
     expect(await tab.read(`${dialog}.scrollWidth <= ${dialog}.clientWidth`)).toBe(true);
+    // A repository-only update must reach the open picker without clearing the draft destination.
+    await tab.read('modelsDemo.cloud("This Mac · Cloud paused")');
+    await tab.shows(retry);
+    await tab.shows(upload);
+    const paused = await tab.read<string>(`${dialog}.innerText`);
+    expect(paused).toContain("schedule a job or confirm a saved result");
+    expect(paused).toContain("This can start queued jobs without repeating finished work");
+    expect(paused).toContain("“Stop work” cancels the job and discards any pending result");
+    expect(paused).not.toContain(scheduling);
+    expect(await selection()).toEqual(["ui", false]);
+    await tab.read("modelsDemo.online()");
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(retry);
+    await tab.click("How Studio uses models");
     await tab.read("modelsDemo.offline()");
     await tab.shows("Reconnect to check model availability.");
     expect(await tab.read(`${dialog}.textContent`)).not.toContain(scheduling);
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(upload);
     expect(await tab.read(`${dialog}.innerText`)).not.toContain("Selected · Ready");
     await tab.read("modelsDemo.online()");
     await tab.shows(scheduling);
@@ -133,6 +152,23 @@ test("Models keeps the new request and its selection, and asks again when the ac
       await tab.click("Done");
       expect(await tab.read(dialog)).toBeNull();
     }
+    await tab.read('modelsDemo.cloud("This Mac · Cloud flows", [])');
+    await tab.click("Models · Set up");
+    await tab.shows("Set up a coding model on the host.");
+    await tab.shows(scheduling);
+    await tab.shows(upload);
+    await tab.read('modelsDemo.cloud("This Mac · Cloud paused", [])');
+    await tab.shows(retry);
+    await tab.shows(upload);
+    expect(await tab.read(`${dialog}.scrollWidth <= ${dialog}.clientWidth`)).toBe(true);
+    await tab.read("modelsDemo.offline()");
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(retry);
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(upload);
+    await tab.read('modelsDemo.cloud("This Mac · Cloud paused ", [])');
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(retry);
+    expect(await tab.read(`${dialog}.textContent`)).not.toContain(upload);
+    expect(await tab.read('document.querySelector(\'select[aria-label="Repository"]\').value')).toBe("");
+    expect(await draft(tab)).toEqual(before);
     await tab.read("modelsDemo.dispose()");
     expect(tab.problems).toEqual([]);
   } finally {

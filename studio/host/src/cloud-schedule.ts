@@ -186,6 +186,8 @@ export function scheduleCommand(sandbox: string, nonce: string, round: Round): s
     // Only the new path from mktemp is ever removed, and only once, because the first call also ends the trap.
     'cleanup() { trap - EXIT; cd /; rm -rf -- "$root"; }',
     "trap cleanup EXIT",
+    // A signal to stop ends the shell with a failure before the marker, and that exit still runs the cleanup.
+    'trap "exit 1" HUP INT TERM',
     'mkdir "$root/state" "$root/workspace" "$root/temp"',
     'cd "$root"',
     // Node reads the program from stdin. The engine puts its native helper into the temporary folder.

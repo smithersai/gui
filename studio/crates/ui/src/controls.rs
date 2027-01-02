@@ -302,7 +302,7 @@ fn coordination(location: &str) -> Option<Coordination> {
         }),
         CLOUD_PAUSED => Some(Coordination {
             label: "Cloud paused",
-            help: "A result for this repository is saved on the Mac. Retry Cloud confirmation in the terminal running Studio. Retrying won’t repeat the work. To discard the result, choose Stop on the waiting job.",
+            help: "Work is waiting for Smithers Cloud to schedule a job or confirm a saved result. In the terminal running Studio, type RETRY and press Return. This can start queued jobs without repeating finished work. “Stop work” cancels the job and discards any pending result. Cloud proposal tests need separate upload approval.",
             color: GOLD,
         }),
         _ => None,

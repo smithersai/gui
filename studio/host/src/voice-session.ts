@@ -145,7 +145,7 @@ export interface VoiceOptions {
   readonly priorChange?: AttachmentOptions["priorChange"]
   /** Also handed on as it is, for both kinds of access. It lets ChatGPT tell what became of a queued message. */
   readonly receipts?: AttachmentOptions["receipts"]
-  /** Handed on in the same way. It lets ChatGPT tell the person that a saved result waits for them. */
+  /** Handed on in the same way. It lets ChatGPT tell the person that a task is paused and waits for their retry. */
   readonly cloudPaused?: AttachmentOptions["cloudPaused"]
   /**
    * The saved exit code of a manual Cloud command if it belongs to exactly the change of this row, or null. Asked when the

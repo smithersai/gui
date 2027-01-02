@@ -11,7 +11,7 @@ import { Operations } from "../src/operations.ts";
 import type { PressCommand, SubmitCommand } from "../src/server.ts";
 import { StateStore } from "../src/store.ts";
 import type { JsonObject, Row } from "../src/wire.ts";
-import { openWorkspace, type WorkspaceEnact, type WorkspaceOptions } from "../src/workspace.ts";
+import { openWorkspace, SCHEDULE_PENDING, type WorkspaceEnact, type WorkspaceOptions } from "../src/workspace.ts";
 
 setDefaultTimeout(60_000);
 
@@ -950,7 +950,16 @@ test("closing ends the round and the next host asks again about the same job", a
   }
 });
 
-test("a cloud without a usable choice starts nothing and is asked only once", async () => {
+const UNSCHEDULED = { code: SCHEDULE_PENDING, reconcilable: false };
+/** What the host logs once for each group that starts to wait. */
+const STALLED = `unresolved/${SCHEDULE_PENDING}`;
+/** The runs that the outbox still holds, oldest first. */
+const queued = (app: App): string[] => app.store.outbox().items.map(({ id }) => id);
+/** The attempts that were enacted, sorted because jobs of one round may start in any order. */
+const attempts = (app: App): string[] =>
+  app.calls.filter(({ flow }) => flow === "attempt").map(({ run }) => run).sort();
+
+test("without a usable choice nothing starts or is reported and the sandbox is asked only once", async () => {
   const replies: Array<() => unknown> = [
     () => null,
     () => {
@@ -963,64 +972,288 @@ test("a cloud without a usable choice starts nothing and is asked only once", as
   const silent = {
     ...bare, delegation: { ...bare.delegation, location: "cloud" as const }, rounds: [] as Round[],
   };
-  const failed = { phase: "failed", problem: "cloud_not_started", candidate: null, runs: [] };
   for (const { asks, delegation, rounds } of [silent, ...replies.map((reply) => choosing(reply))]) {
     const app = await open(scratch(), happy, { concurrency: 2, delegation });
     await app.service.submit(start("r1"));
     await app.service.submit(start("r2"));
+    const shown = app.service.view();
+    const waiting = queued(app);
+    expect(waiting).toHaveLength(2);
     app.start();
     await app.idle();
-    expect(tasks(app)).toMatchObject([failed, failed]);
+    expect(app.unresolved()).toMatchObject(waiting.map((run) => ({ run, flow: "attempt", ...UNSCHEDULED })));
+    expect(queued(app)).toEqual(waiting);
+    expect(app.service.view()).toEqual(shown);
     expect(rounds).toStrictEqual(
       delegation === silent.delegation ? [] : [{ slots: 2, busy: [0, 0], queue: [0, 1] }],
     );
     expect(asks).toEqual([]);
     expect(app.calls).toEqual([]);
-    expect(app.unresolved()).toEqual([]);
-    expect(app.store.outbox().items).toEqual([]);
-    expect(app.faults).toEqual([]);
+    expect(app.faults).toEqual([STALLED]);
+    // Nothing was admitted, so there is nothing that an inspection could close.
+    const ledger = new Operations(app.store.db);
+    for (const run of waiting) {
+      expect(ledger.get(run)).toBeNull();
+      expect(() => app.reconcile(run, { commit: null, evidence: "process-group-empty" })).toThrow("not_found");
+    }
     await app.shut();
   }
 });
 
-test("a failed round ends only its own jobs and newer work goes on", async () => {
+test("work that arrives during or after a refused round waits and is offered again as one group", async () => {
   const answer = Promise.withResolvers<null>();
-  const remote = choosing((turn) => (turn === 1 ? answer.promise : undefined));
+  const remote = choosing((turn) => {
+    if (turn === 1) return answer.promise;
+    return turn < 4 ? null : undefined;
+  });
   const app = await open(scratch(), happy, { delegation: remote.delegation });
   app.start();
   await app.service.submit(start("r1"));
   await app.service.submit(start("r2"));
   answer.resolve(null);
   await app.idle();
-  expect(phases(app)).toEqual(["failed", "review"]);
+  await app.service.submit(start("r3"));
+  await app.idle();
+  const waiting = queued(app);
+  const shown = app.service.view();
+  const expectWaiting = (rounds: number): void => {
+    expect(remote.rounds).toHaveLength(rounds);
+    expect(app.unresolved()).toMatchObject(waiting.map((run) => ({ run, ...UNSCHEDULED })));
+    expect(queued(app)).toEqual(waiting);
+  };
+  expectWaiting(1);
+
+  // Every retry makes one round about all of the work, even when it names a single job.
+  expect(app.retrySchedule()).toBe(3);
+  await app.idle();
+  expectWaiting(2);
+  const last = waiting[2] ?? "";
+  app.retry(last);
+  // That round is still open, so nothing is left to offer.
+  expect(app.retrySchedule()).toBe(0);
+  expect(() => app.retry(last)).toThrow("not_found");
+  await app.idle();
+  expectWaiting(3);
+  expect(app.service.view()).toEqual(shown);
+  expect(app.calls).toEqual([]);
+  expect(remote.asks).toEqual([]);
+  expect(app.faults).toEqual([STALLED, STALLED, STALLED, STALLED]);
+
+  // Once the sandbox answers, each waiting run starts exactly once.
+  expect(app.retrySchedule()).toBe(3);
+  await app.idle();
+  const group: Round = { slots: 3, busy: [0, 0, 0], queue: [0, 1, 2] };
+  expect(remote.rounds.slice(0, 4)).toStrictEqual([ATTEMPT, group, group, group]);
+  expect(attempts(app)).toEqual([...waiting].sort());
+  expect(phases(app)).toEqual(["review", "review", "review"]);
+  expect(app.calls).toHaveLength(6);
+  expect(remote.asks).toHaveLength(12);
+  expect(app.unresolved()).toEqual([]);
+  expect(queued(app)).toEqual([]);
+  expect(app.retrySchedule()).toBe(0);
+});
+
+test("the pause ends by itself once all of its work was stopped", async () => {
+  const remote = choosing((turn) => (turn === 1 ? null : undefined));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  await app.service.submit(start("r1"));
+  await app.idle();
+  await app.service.submit(start("r2"));
+  await app.service.submit(stop("r3", taskAt(app)));
+  await app.idle();
+  // The second job joined the pause, so it still holds back the third one.
+  await app.service.submit(start("r4"));
+  await app.idle();
+  expect(taskAt(app).phase).toBe("stopped");
+  expect(app.unresolved()).toMatchObject([
+    { task: taskAt(app, 1).id, ...UNSCHEDULED }, { task: taskAt(app, 2).id, ...UNSCHEDULED },
+  ]);
+  expect(remote.rounds).toHaveLength(1);
+
+  await app.service.submit(stop("r5", taskAt(app, 1)));
+  await app.service.submit(stop("r6", taskAt(app, 2)));
+  await app.idle();
+  expect(phases(app)).toEqual(["stopped", "stopped", "stopped"]);
+  expect(app.unresolved()).toEqual([]);
+  expect(queued(app)).toEqual([]);
+  expect(app.retrySchedule()).toBe(0);
+  expect(app.calls).toEqual([]);
+  expect(remote.asks).toEqual([]);
+  expect(remote.rounds).toHaveLength(1);
+
+  // Nobody has to retry for work that arrives after that.
+  await app.service.submit(start("r7"));
+  await app.idle();
+  expect(taskAt(app, 3).phase).toBe("review");
   expect(app.calls).toHaveLength(2);
   expect(remote.rounds).toStrictEqual([ATTEMPT, ATTEMPT, CHECK]);
 });
 
-test("the next host releases a job whose refusal was already told", async () => {
+test("each new host asks once about the same waiting runs until a usable choice drains them", async () => {
   const base = scratch();
-  const remote = choosing(() => null);
+  const remote = choosing((turn) => (turn < 3 ? null : undefined));
   const options = { delegation: remote.delegation };
-  const app = await open(base, happy, options);
-  app.store.acknowledge = () => {
-    throw new Error("disk full");
-  };
+  const first = await open(base, happy, options);
+  await first.service.submit(start("r1"));
+  await first.service.submit(start("r2"));
+  const waiting = queued(first);
+  await first.shut();
+
+  for (const turn of [1, 2]) {
+    const refused = await open(base, happy, options);
+    refused.start();
+    await refused.idle();
+    expect(remote.rounds).toHaveLength(turn);
+    expect(refused.unresolved()).toMatchObject(waiting.map((run) => ({ run, ...UNSCHEDULED })));
+    expect(queued(refused)).toEqual(waiting);
+    expect(refused.calls).toEqual([]);
+    await refused.shut();
+  }
+  expect(remote.asks).toEqual([]);
+
+  const last = await open(base, happy, options);
+  last.start();
+  await last.idle();
+  const pair: Round = { slots: 3, busy: [0, 0], queue: [0, 1] };
+  expect(remote.rounds.slice(0, 3)).toStrictEqual([pair, pair, pair]);
+  expect(attempts(last)).toEqual([...waiting].sort());
+  expect(phases(last)).toEqual(["review", "review"]);
+  expect(last.calls).toHaveLength(4);
+  expect(remote.asks).toHaveLength(8);
+  expect(last.unresolved()).toEqual([]);
+  expect(queued(last)).toEqual([]);
+});
+
+test("work that a lost host only prepared is scheduled like new work and a stop still ends it", async () => {
+  const remote = choosing((turn) => (turn === 1 ? null : undefined));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  await app.service.submit(start("r1"));
+  await app.service.submit(start("r2"));
+  // This is the durable state that a crash right before the grant leaves behind.
+  const ledger = new Operations(app.store.db);
+  for (const { input } of app.store.outbox().items) {
+    const launch: unknown = input;
+    if (!isLaunch(launch)) throw new Error("expected a launch");
+    const { revision, run, task } = launch;
+    ledger.prepare({ id: run, task, revision, effect: `attempt/${run}`, input: launch });
+  }
+  const waiting = queued(app);
+  app.start();
+  await app.idle();
+  expect(app.unresolved()).toMatchObject(waiting.map((run) => ({ run, ...UNSCHEDULED })));
+  for (const run of waiting) expect(ledger.get(run)?.state).toBe("prepared");
+
+  await app.service.submit(stop("r3", taskAt(app)));
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+  expect(queued(app)).toEqual(waiting.slice(1));
+  expect(app.calls).toEqual([]);
+  expect(remote.asks).toEqual([]);
+
+  expect(app.retrySchedule()).toBe(1);
+  await app.idle();
+  expect(phases(app)).toEqual(["stopped", "review"]);
+  expect(attempts(app)).toEqual(waiting.slice(1));
+  expect(app.calls).toHaveLength(2);
+  expect(app.unresolved()).toEqual([]);
+  expect(queued(app)).toEqual([]);
+});
+
+test("a choice made before a new task arrived gives way to it once and never twice in a row", async () => {
+  const gate = () => ({ asked: Promise.withResolvers<void>(), answer: Promise.withResolvers<unknown>() });
+  const unaware = gate();
+  const informed = gate();
+  const gates = new Map([[3, unaware], [4, informed]]);
+  const remote = choosing((turn) => {
+    const held = gates.get(turn);
+    held?.asked.resolve();
+    return held?.answer.promise;
+  });
+  const checks = Promise.withResolvers<void>();
+  const app = await open(scratch(), async (launch, ...rest) => {
+    if (launch.flow === "check") await checks.promise;
+    return happy(launch, ...rest);
+  }, { concurrency: 2, delegation: remote.delegation, resolve: planWith("one", "two") });
   app.start();
   await app.service.submit(start("r1"));
-  await app.idle();
-  expect(app.unresolved()).toMatchObject([{ code: "unexpected", reconcilable: false }]);
-  expect(taskAt(app)).toMatchObject({ phase: "failed", problem: "cloud_not_started" });
-  const final = tasks(app);
-  await app.shut();
+  await unaware.asked.promise;
+  await app.called(2);
 
-  const again = await open(base, happy, options);
-  again.start();
-  await again.idle();
-  expect(tasks(again)).toEqual(final);
-  expect(again.unresolved()).toEqual([]);
-  expect(again.store.outbox().items).toEqual([]);
-  expect([...app.calls, ...again.calls]).toEqual([]);
-  expect(remote.rounds).toHaveLength(1);
+  // The first task already runs a check. Its second one must not take the last slot from the new task unseen.
+  await app.service.submit(start("r2"));
+  unaware.answer.resolve([0]);
+  await informed.asked.promise;
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check"]);
+
+  // Now the sandbox has seen the second task and still prefers the check. A third task cannot undo that.
+  await app.service.submit(start("r3"));
+  informed.answer.resolve([0]);
+  await app.called(3);
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check", "check"]);
+  const alone: Round = { slots: 1, busy: [1], queue: [0] };
+  expect(remote.rounds).toStrictEqual([
+    { slots: 2, busy: [0], queue: [0] }, alone, alone, { slots: 1, busy: [1, 0], queue: [0, 1] },
+  ]);
+
+  checks.resolve();
+  await app.idle();
+  expect(phases(app)).toEqual(["review", "review", "review"]);
+  expect(app.calls).toHaveLength(9);
+  expect(app.faults).toEqual([]);
+});
+
+test("a choice waits when an approval took its slot during the round", async () => {
+  const answer = Promise.withResolvers<void>();
+  const remote = choosing((turn) => (turn === 3 ? answer.promise : undefined));
+  const branch = Promise.withResolvers<void>();
+  let running = 0;
+  let peak = 0;
+  const app = await open(scratch(), async (launch, ...rest) => {
+    peak = Math.max(peak, ++running);
+    try {
+      if (launch.flow === "apply") await branch.promise;
+      return await happy(launch, ...rest);
+    } finally {
+      running--;
+    }
+  }, { concurrency: 1, delegation: remote.delegation });
+  app.start();
+  const press = await decide(app);
+  await app.service.submit(start("r4"));
+  expect(remote.rounds).toHaveLength(3);
+  expect(await app.service.press(press)).toMatchObject({ ok: true });
+  await app.called(3);
+  answer.resolve();
+  await app.service.submit(start("r5"));
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check", "apply"]);
+
+  branch.resolve();
+  await app.idle();
+  expect(peak).toBe(1);
+  expect(phases(app)).toEqual(["applied", "review", "review"]);
+  expect(app.calls).toHaveLength(7);
+  expect(app.unresolved()).toEqual([]);
+  expect(queued(app)).toEqual([]);
+});
+
+test("an approved branch is applied while new work waits for the scheduler", async () => {
+  const remote = choosing((turn) => (turn === 3 ? null : undefined));
+  const app = await open(scratch(), happy, { delegation: remote.delegation });
+  app.start();
+  const press = await decide(app);
+  await app.service.submit(start("r4"));
+  await app.idle();
+  const waiting = [{ task: taskAt(app, 1).id, ...UNSCHEDULED }];
+  expect(app.unresolved()).toMatchObject(waiting);
+
+  expect(await app.service.press(press)).toMatchObject({ ok: true });
+  await app.idle();
+  expect(taskAt(app)).toMatchObject({ phase: "applied", applied: { commit: COMMIT } });
+  expect(app.calls.map(({ flow }) => flow)).toEqual(["attempt", "check", "apply"]);
+  // The approval neither ends the pause nor asks the sandbox.
+  expect(app.unresolved()).toMatchObject(waiting);
+  expect(remote.rounds).toStrictEqual([ATTEMPT, CHECK, ATTEMPT]);
 });
 
 test("a pending receipt and an apply go on without a round", async () => {

@@ -49,9 +49,10 @@
  *   earlier change that new work starts from and the same counts for it. It is a record and no result of this revision.
  * - `manualCloud` is no permission. Only `task__status` in a `focus` can hold it, after the person shared the exit code of
  *   one manual Cloud command for exactly the current change. It changes no count, and no other tool ever shows it.
- * - `cloudPaused` is no permission. A status or a wait holds it, always as true, while a finished result of the current
- *   revision is saved here and Smithers Cloud has not confirmed it. It names no cause. Only the person can send the
- *   confirmation again, so a wait ends at once and `nextStep` says what to ask of them.
+ * - `cloudPaused` is no permission. A status or a wait holds it, always as true, while work of the current revision waits
+ *   for Smithers Cloud. Either the work has not begun because Smithers Cloud did not choose it, or its result is saved here
+ *   and not confirmed. The harness never learns which one. Only the person can let the task go on, so a wait ends at once
+ *   and `nextStep` says what to ask of them.
  * - `receipts` is no permission either. A host that passes them lets the harness follow its queued message. An accepted
  *   `task__queue` then returns the `ticket` of that message, and a status can hold `lastQueue`, the last message that left
  *   the queue and how. `advanced` says that it made the next revision and not that a model received it.
@@ -168,9 +169,9 @@ export interface AttachmentOptions {
    */
   readonly cloudExit?: (row: TaskRow) => number | null;
   /**
-   * True while a finished result of exactly this revision is saved here and waits for a person, because Smithers Cloud did
-   * not confirm it. It is asked only for a task in reach whose work still goes on, also again and again during a wait, so it
-   * must answer from memory. Without it, or when it gives anything but true or throws, no answer speaks of a pause.
+   * True while work of exactly this revision waits for a person, because Smithers Cloud did not choose it to run or did not
+   * confirm its saved result. Both give the same answer. It is asked only for a task in reach whose work still goes on, also
+   * again and again during a wait, so it must answer from memory. Without it, or when it gives anything but true or throws, no answer speaks of a pause.
    */
   readonly cloudPaused?: (row: TaskRow) => boolean;
   /**
@@ -654,8 +655,8 @@ const nameOf = (task: string, revision: number): string => `${task}@${revision}`
 
 /** Phases that end without the harness. */
 const MOVING: ReadonlySet<Phase> = new Set(["starting", "working", "checking", "applying", "stopping"]);
-/** Those whose result Smithers Cloud can have to confirm. It never confirms a branch, and a stop needs no result. */
-const CONFIRMABLE: ReadonlySet<Phase> = new Set(["starting", "working", "checking"]);
+/** Those in which work can wait for Smithers Cloud. It has no part in a branch, and a stop ends the pause of its task. */
+const PAUSABLE: ReadonlySet<Phase> = new Set(["starting", "working", "checking"]);
 
 /** True when no required check or review failed or is open. One that proves less has passed as well. */
 const hasPassed = ({ proofs }: TaskRow): boolean =>
@@ -858,10 +859,15 @@ const WAIT_ON_REQUEST = "Call task__wait only if the person explicitly asked you
 const DECIDE_FIRST = "Tell the person to decide in Studio and give the turn back now, even if they asked you to wait " +
   "before. Wait for the decision only if they ask for that afterwards.";
 
-/** Stands in for every other advice while only the person can go on. It does not say how the saved result turned out. */
-const CLOUD_PAUSE = "A result is saved locally, but Smithers Cloud confirmation is paused. Ask the person to check the " +
-  "connection, then type RETRY and press Return in the terminal running Studio. Do not keep waiting, and do not add or " +
-  "repeat any work for this. Until it is confirmed, do not report the result as done.";
+/**
+ * Stands in for every other advice while only the person can go on. It is the same for work that has not begun and for a
+ * result that is not confirmed, so it names both and claims neither. It also says that a retry can start work.
+ */
+const CLOUD_PAUSE = "This task is paused because Studio could not get what it needs from Smithers Cloud. Its next work may " +
+  "not have begun, or a finished result may still need confirmation. You cannot tell which, so do not guess. Ask the " +
+  "person to check the connection, then type RETRY and press Return in the terminal running Studio. RETRY can start work " +
+  "that has not begun and never repeats finished work. Do not keep waiting, and do not add or repeat any work for this. " +
+  "Until the task goes on, do not report its work as done.";
 
 type LimitsOf = (row: TaskRow) => CheckLimits | null;
 
@@ -1114,11 +1120,11 @@ export function openAttachment(options: AttachmentOptions): Attachment {
   }
 
   /**
-   * True while a saved result of this exact revision waits for a person. An open wait asks this at every look, so a host
-   * that cannot tell counts as no pause and leaves no fault.
+   * True while work of this exact revision waits for a person because of Smithers Cloud. An open wait asks this at every
+   * look, so a host that cannot tell counts as no pause and leaves no fault.
    */
   function isCloudPaused(row: TaskRow): boolean {
-    if (!CONFIRMABLE.has(row.phase)) return false;
+    if (!PAUSABLE.has(row.phase)) return false;
     try {
       return options.cloudPaused?.(row) === true;
     } catch {

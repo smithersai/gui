@@ -32,7 +32,8 @@
  *
  * A host whose local attempts, checks and reviews are scheduled and confirmed in the person's Smithers Cloud sandbox.
  * After CONNECT and a hidden token, it tests scheduling, starting a flow and confirming its result before running
- * like `serve`. It refuses the usual folder, so it always needs `--home`.
+ * like `serve`. It refuses the usual folder, so it always needs `--home`. If Cloud pauses, type RETRY and press
+ * Return in that terminal to retry scheduling or confirmation. Queued jobs may start. Finished work won't run again.
  *
  *   bun src/main.ts cloud-serve SANDBOX --home PATH
  *                                                   runs that host until it is stopped

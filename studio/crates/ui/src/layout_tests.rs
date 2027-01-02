@@ -92,7 +92,7 @@ fn ask_attention(f: &Fixture, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn attention_shows_cloud_confirmation_once_alongside_pending_decisions(cx: &mut TestAppContext) {
+fn attention_shows_cloud_pause_once_alongside_pending_decisions(cx: &mut TestAppContext) {
     let model = |location, decision| {
         let work = task("a", "working");
         let repo = repo_at(&work, location);

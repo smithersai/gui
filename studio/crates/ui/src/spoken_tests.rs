@@ -1186,8 +1186,8 @@ fn repo_at(row: &Row, location: &str) -> Row {
 
 const PAUSED: &str = "This Mac · Cloud paused";
 const FLOWS: &str = "This Mac · Cloud flows";
-const PAUSED_HERE: &str = "Cloud confirmation is paused for this repository. A result is saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return.";
-const PAUSED_ONE: &str = "Cloud confirmation is paused for one repository. A result is saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return.";
+const PAUSED_HERE: &str = "Cloud is paused for this repository. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
+const PAUSED_ONE: &str = "Cloud is paused for one repository. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
 
 #[test]
 fn cloud_status_counts_repositories_and_preserves_independent_task_information() {
@@ -1200,10 +1200,12 @@ fn cloud_status_counts_repositories_and_preserves_independent_task_information()
         work,
         task("c", "checking"),
         task("d", "review"),
+        task("e", "starting"),
         other.clone(),
     ];
     let mut model = live(rows.clone());
     assert_eq!(Summary::read(&model, Some("a")).words(), PAUSED_HERE);
+    assert_eq!(Summary::read(&model, Some("e")).words(), PAUSED_HERE);
     assert_eq!(
         Summary::read(&model, Some("b")).words(),
         "This task is in progress."
@@ -1225,7 +1227,7 @@ fn cloud_status_counts_repositories_and_preserves_independent_task_information()
     both.push(repo_at(&other, PAUSED));
     assert_eq!(
         Summary::read(&live(both), None).words(),
-        "Cloud confirmation is paused for 2 repositories. Results are saved on this Mac. In the terminal running Studio, type RETRY in all caps, then press Return. One task needs your attention."
+        "Cloud is paused for 2 repositories. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work. One task needs your attention."
     );
 
     model

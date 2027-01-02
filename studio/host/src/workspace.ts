@@ -25,16 +25,21 @@
  * - Each task gets a fair share of the slots. Withdrawn launches have their own slots, so a stop never
  *   waits for running work.
  * - With a cloud delegation, or any delegation that has a scheduler, the sandbox chooses which new work
- *   starts. It sees slots, counts and positions. One request is in flight at a time. Without a usable answer
- *   the work it was asked about ends as "cloud_not_started". An apply, a stop and work that was already
- *   admitted never wait for it.
+ *   starts. It sees slots, counts and positions. One request is in flight at a time. An apply, a stop and
+ *   work that was already admitted never wait for it.
+ * - A choice is checked again right before it is used. Only work that is still wanted starts. A busy task gets
+ *   no slot that is needed by a task which became idle during the wait. New jobs alone can set a choice aside
+ *   once and never twice in a row, so a steady stream of them cannot hold up the queue.
+ * - Without a usable answer all new work is parked as "cloud_schedule_pending", and so is new work that arrives
+ *   later. Nothing is admitted or reported and the outbox keeps all of it. Only `retrySchedule`, a `retry` of
+ *   that work or the next host asks again. The pause ends by itself once all of that work was stopped.
  * - Work with an unknown outcome is reported once and then parked. It stays in the outbox and in
  *   `unresolved()` across restarts. Inspect the outside world and call `reconcile` to close it.
  * - With a delegation, a finished result can still wait for its cloud receipt. It is parked without a
  *   claim and nothing is reported. `retry` and the next host ask for the receipt again and never repeat
  *   the work. A stop closes it here as failed, so a sandbox that is gone cannot hold a stopped task.
  * - Nothing polls. The pump wakes after a commit, after a delivery, after a scheduling round and on `start`,
- *   `retry` and `reconcile`.
+ *   `retry`, `retrySchedule` and `reconcile`.
  *
  * If `close` returns false, some work ignored its abort. Wait again, or exit without closing the store.
  * The next host then reports that work as unknown.
@@ -57,6 +62,9 @@ import { canonical, decodeHost, encodeHost, type Row } from "./wire.ts";
 export const DEFAULT_CONCURRENCY = 3;
 export const MAX_CONCURRENCY = 32;
 export const CLOSE_LIMIT_MS = 10_000;
+
+/** The code of new work that waits because the sandbox gave no usable choice. Nothing of it has started. */
+export const SCHEDULE_PENDING = "cloud_schedule_pending";
 
 /** Change this when the same journal position starts to produce different rows. */
 const PROJECTION_VERSION = 3;
@@ -120,7 +128,8 @@ export interface Unresolved {
   readonly code: string;
   /**
    * False when delivery failed on the host side. Use `retry` once the cause is gone. It is also false for
-   * "cloud_receipt_pending", where the result is safe. Retry that one only when the person asks for it.
+   * "cloud_receipt_pending", where the result is safe, and for "cloud_schedule_pending", where nothing has
+   * started. Retry those two only when the person asks for it.
    */
   readonly reconcilable: boolean;
 }
@@ -147,21 +156,30 @@ export interface Workspace {
   readonly configure: (rows: readonly Row[]) => void;
   readonly unresolved: () => Unresolved[];
   readonly reconcile: (run: string, inspection: Inspection) => void;
-  /** Offers a parked launch again. This never repeats an effect. A pending cloud receipt is asked for once. */
+  /**
+   * Offers a parked launch again. This never repeats an effect. A pending cloud receipt is asked for once. Work
+   * that waits for the scheduler is only offered as a group, so for any of it this equals `retrySchedule`.
+   */
   readonly retry: (run: string) => void;
+  /**
+   * Queues all work that waits for the scheduler and asks the sandbox once. Without a usable answer all of it is
+   * parked again. Returns how many launches were waiting, and 0 after `close`.
+   */
+  readonly retrySchedule: () => number;
   /** Refuses new commands and aborts work. True means that everything ended within the limit. */
   readonly close: (limitMs?: number) => Promise<boolean>;
 }
 
 interface Entry {
   readonly launch: Launch;
-  /** "refusing" means that the sandbox did not schedule it and its end is being recorded. */
-  state: "queued" | "working" | "withdrawing" | "refusing" | "parked";
+  state: "queued" | "working" | "withdrawing" | "parked";
   controller: AbortController;
   code: string;
   claim: Claim | null;
   /** This host has seen the result wait for its cloud receipt. Never true for an apply. */
   staged: boolean;
+  /** Nothing was ever admitted for it. Null until the ledger is asked, and again after each start. */
+  fresh: boolean | null;
 }
 
 type Check = (value: unknown) => boolean;
@@ -210,6 +228,9 @@ const answerOf = (reply: Reply): Answer =>
 
 const ended = ({ run, task }: Launch, code: string): TerminalReport =>
   ({ t: "settled", task, run, outcome: "ended", code });
+
+/** True for new work that waits because the sandbox gave no usable choice. */
+const isPaused = ({ code, state }: Entry): boolean => state === "parked" && code === SCHEDULE_PENDING;
 
 /** Builds the report for a launch that was closed by an inspection. */
 function reconciledReport(launch: Launch, { receipt, state }: Operation): TerminalReport {
@@ -363,18 +384,23 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   };
 
   /**
-   * Commits the final report and only then releases the outbox record. Work that was never scheduled uses its
-   * own request name. After a crash in between, the next host finds that run ended and offers it as withdrawn,
-   * and a different report under the same name would be a conflict.
+   * Parks new work as a group. Nothing is admitted, reported or released. The pause has no flag of its own. It
+   * lasts while one of these entries is parked and still wanted. One fault stands for the whole group.
    */
-  const finish = async (
-    entry: Entry,
-    report: TerminalReport,
-    request: "result" | "unscheduled" = "result",
-  ): Promise<void> => {
+  const pause = (waiting: readonly Entry[]): void => {
+    if (waiting.length === 0) return;
+    for (const entry of waiting) {
+      entry.state = "parked";
+      entry.code = SCHEDULE_PENDING;
+    }
+    fault("unresolved", SCHEDULE_PENDING);
+  };
+
+  /** Commits the final report and only then releases the outbox record. */
+  const finish = async (entry: Entry, report: TerminalReport): Promise<void> => {
     const { launch } = entry;
     const { run } = launch;
-    let outcome = await tell(`${run}:${request}`, report);
+    let outcome = await tell(`${run}:result`, report);
     if (!outcome.ok && UNUSABLE.has(outcome.code)) {
       // The flow archive keeps the refused report. The code is fixed, so a repeat after a crash matches.
       fault("refused_result", outcome.code);
@@ -460,59 +486,98 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
   const begin = (entry: Entry, state: "working" | "withdrawing"): void => {
     entry.state = state;
     entry.claim = null;
+    entry.fresh = null;
     entry.controller = new AbortController();
     void track(deliver(entry).catch((error: unknown) => park(entry, codeOf(error))).finally(pump));
   };
 
   /**
    * True for new work that may start now. An apply stays on this host. Work that was admitted before only needs
-   * its result released or its outcome settled, so it is never scheduled again.
+   * its result released or its outcome settled, so it is never scheduled again. The ledger of a queued entry
+   * changes only through `begin`, so it is read once and not in every round.
    */
   const isReady = (entry: Entry, live: ReadonlySet<string>): boolean => {
     const { flow, run } = entry.launch;
-    if (closed || flow === "apply" || entry.state !== "queued") return false;
-    if (entries.get(run) !== entry || !live.has(run)) return false;
-    const operation = operations.get(run);
-    return operation === null || operation.state === "prepared";
+    if (flow === "apply" || entry.state !== "queued" || !live.has(run)) return false;
+    if (entry.fresh === null) {
+      const operation = operations.get(run);
+      entry.fresh = operation === null || operation.state === "prepared";
+    }
+    return entry.fresh;
   };
+  const readyWork = (live: ReadonlySet<string>): Entry[] =>
+    [...entries.values()].filter((entry) => isReady(entry, live));
+
+  /** The running work of each task and the slots that are free beside it. An idle task is not listed. */
+  const capacity = (): { readonly shares: Map<string, number>; readonly slots: number } => {
+    const shares = new Map<string, number>();
+    let slots = limit;
+    for (const { launch, state } of entries.values()) {
+      if (state !== "working") continue;
+      slots--;
+      shares.set(launch.task, (shares.get(launch.task) ?? 0) + 1);
+    }
+    return { shares, slots };
+  };
+
+  /** The tasks behind these entries that have no running work. */
+  const idleAmong = (queue: readonly Entry[], shares: ReadonlyMap<string, number>): Set<string> =>
+    new Set(queue.map(({ launch }) => launch.task).filter((task) => !shares.has(task)));
 
   /**
-   * Asks the sandbox once and acts on its answer. The host kept working during the wait, so every chosen entry
-   * and the free slots are checked again. What no longer fits stays queued for the next round. Without a usable
-   * answer everything that was asked about ends, so a failing sandbox never causes a loop.
+   * Asks the sandbox once and acts on its answer. The host kept working during the wait, so the choice is
+   * checked against the jobs and slots of this moment. What does not fit stays queued for the next round.
+   *
+   * The first job of an idle task fits while any slot is free. A further job fits only when a slot remains for
+   * every task that became idle unseen. The next round shows those tasks as idle. Only a stop or a change of the
+   * slots can alter that, so new jobs alone never leave two rounds in a row without a start.
+   *
+   * Without a usable answer all new work is parked, so a failing sandbox never causes a loop. `before` holds
+   * the running work of each task when the sandbox was asked.
    */
-  const decide = async (asked: Snapshot<Entry>, signal: AbortSignal): Promise<void> => {
-    let reply: unknown = null;
+  const decide = async (
+    asked: Snapshot<Entry>,
+    before: ReadonlyMap<string, number>,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    let chosen: readonly Entry[] | null = null;
     try {
-      reply = await delegation?.schedule?.(asked.round, signal);
+      chosen = chosenFrom(asked, await delegation?.schedule?.(asked.round, signal));
     } catch {
-      // The error may hold private text. It counts as a missing answer.
+      // The error may hold private text, so it is never read. It counts as a missing answer.
     }
-    // Nothing was admitted, so the outbox offers all of it to the next host.
-    if (closed) return;
-    const chosen = chosenFrom(asked, reply);
-    if (chosen !== null) {
-      const live = liveRuns();
-      const working = [...entries.values()].filter(({ state }) => state === "working").length;
-      const ready = chosen.filter((entry) => isReady(entry, live)).slice(0, limit - working);
-      for (const entry of ready) begin(entry, "working");
-      return;
-    }
-    // One at a time, because the end of one run can withdraw others of its task.
-    for (const entry of asked.queue) {
-      if (!isReady(entry, liveRuns())) continue;
-      entry.state = "refusing";
-      await finish(entry, ended(entry.launch, "cloud_not_started"), "unscheduled")
-        .catch((error: unknown) => park(entry, codeOf(error)));
+    // The host gave up on this round itself, so the answer says nothing. Nothing was admitted.
+    if (closed || signal.aborted) return;
+    const live = liveRuns();
+    const ready = readyWork(live);
+    if (chosen === null) return pause(ready);
+
+    const { shares, slots } = capacity();
+    const picked = chosen.filter((entry) => isReady(entry, live));
+    const first = idleAmong(picked, shares);
+    const known = idleAmong(asked.queue, before);
+    const unseen = [...idleAmong(snapshotOf(ready, shares, slots).queue, shares)]
+      .filter((task) => !known.has(task) && !first.has(task));
+    let free = slots;
+    let spare = slots - first.size - unseen.length;
+    for (const entry of picked) {
+      if (free <= 0) break;
+      if (!first.delete(entry.launch.task) && spare-- <= 0) continue;
+      free--;
+      begin(entry, "working");
     }
   };
 
-  const ask = (asked: Snapshot<Entry>): void => {
+  const ask = (asked: Snapshot<Entry>, shares: ReadonlyMap<string, number>): void => {
     const controller = new AbortController();
     round = { asked, controller };
     void track(
-      decide(asked, controller.signal)
-        .catch((error: unknown) => fault("schedule", codeOf(error)))
+      decide(asked, shares, controller.signal)
+        .catch((error: unknown) => {
+          // Only the local store can fail here. The pause keeps that from asking again in a loop.
+          fault("schedule", codeOf(error));
+          pause(asked.queue.filter(({ state }) => state === "queued"));
+        })
         .finally(() => {
           round = null;
           pump();
@@ -530,6 +595,7 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
         if (isLaunch(launch) && launch.run === item.id) {
           entries.set(item.id, {
             launch, state: "queued", controller: new AbortController(), code: "", claim: null, staged: false,
+            fresh: null,
           });
         } else {
           fault("outbox", "invalid_launch");
@@ -547,31 +613,32 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       const live = liveRuns();
       // When everything it asks about was stopped, a round only delays newer work.
       if (round?.asked.queue.every(({ launch }) => !live.has(launch.run))) round.controller.abort();
-      const shares = new Map<string, number>();
-      let working = 0;
+      const { shares, slots } = capacity();
+      let free = slots;
       let withdrawing = 0;
-      for (const { controller, launch, state } of entries.values()) {
-        if (state === "withdrawing") withdrawing++;
-        if (state !== "working") continue;
-        if (!live.has(launch.run)) controller.abort();
-        working++;
-        shares.set(launch.task, (shares.get(launch.task) ?? 0) + 1);
+      let paused = false;
+      for (const entry of entries.values()) {
+        const wanted = live.has(entry.launch.run);
+        if (entry.state === "withdrawing") withdrawing++;
+        if (entry.state === "working" && !wanted) entry.controller.abort();
+        // Stopped work does not hold the pause, even while it still waits for its own end.
+        if (wanted && isPaused(entry)) paused = true;
       }
       // Admission refuses these, so they can never be enacted. They only need their end recorded.
       for (const entry of entries.values()) {
         if (withdrawing >= limit) break;
-        // A stop also frees a result that waits for its receipt. Any other parked launch stays parked.
-        const waits = entry.staged && entry.state === "parked" && entry.code === RECEIPT_PENDING;
+        // A stop also frees work that waits for the scheduler and a result that waits for its receipt. Neither
+        // asks the sandbox. Any other parked launch stays parked.
+        const waits = isPaused(entry) ||
+          (entry.staged && entry.state === "parked" && entry.code === RECEIPT_PENDING);
         if ((entry.state !== "queued" && !waits) || live.has(entry.launch.run)) continue;
         withdrawing++;
         begin(entry, "withdrawing");
       }
       // The sandbox chooses among these. Everything else that is queued starts here without it.
-      const undecided = new Set<Entry>(
-        scheduled && working < limit ? [...entries.values()].filter((entry) => isReady(entry, live)) : [],
-      );
+      const undecided = new Set<Entry>(scheduled ? readyWork(live) : []);
       // The task with the least running work goes first, then the oldest launch.
-      while (working < limit) {
+      while (free > 0) {
         let next: Entry | undefined;
         let least = Infinity;
         for (const entry of entries.values()) {
@@ -582,13 +649,14 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
           least = share;
         }
         if (next === undefined) break;
-        working++;
+        free--;
         shares.set(next.launch.task, least + 1);
         begin(next, "working");
       }
-      if (round === null && working < limit && undecided.size > 0) {
-        ask(snapshotOf([...undecided], shares, limit - working));
-      }
+      if (undecided.size === 0) return;
+      // New work joins a pause, so the sandbox is not asked again before a retry.
+      if (paused) return pause([...undecided]);
+      if (round === null && free > 0) ask(snapshotOf([...undecided], shares, free), shares);
     } catch (error) {
       fault("pump", codeOf(error));
     }
@@ -658,6 +726,14 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     entry.state = "queued";
     pump();
   };
+  /** Queues the whole group before the pump runs, so the sandbox sees all of it in one round. */
+  const retrySchedule = (): number => {
+    if (closed) return 0;
+    const waiting = [...entries.values()].filter(isPaused);
+    for (const entry of waiting) entry.state = "queued";
+    if (waiting.length > 0) pump();
+    return waiting.length;
+  };
 
   let drained: Promise<boolean> | undefined;
 
@@ -705,7 +781,13 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       operations.reconcile(entry.claim, finding);
       requeue(entry);
     },
-    retry: (run) => requeue(parked(run)),
+    retry: (run) => {
+      const entry = parked(run);
+      // One job alone would leave the rest of the pause in place, so the group is offered together.
+      if (isPaused(entry)) retrySchedule();
+      else requeue(entry);
+    },
+    retrySchedule,
     close: async (limitMs = CLOSE_LIMIT_MS) => {
       closed = true;
       round?.controller.abort();
