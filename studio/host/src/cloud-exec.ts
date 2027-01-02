@@ -1,5 +1,6 @@
 import { posix } from "node:path"
 import { isSourcePath } from "./changes.ts"
+import { flowLines } from "./cloud-flow.ts"
 import type { Snapshot } from "./cloud-snapshot.ts"
 
 export const CLOUD_ORIGIN = "https://smithers.sh"
@@ -17,6 +18,7 @@ const SANDBOX = /^sb-[0-9a-z]{8}$/
 const TOKEN = /^[!-~]+$/
 const JSON_TYPE = /^application\/json\s*(?:;|$)/i
 const SIMPLE_PATH = /^[A-Za-z0-9_./-]+$/
+const FLOW_RUN = /^[0-9a-f]{64}$/
 const TEST_FILE = /[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/
 const MAX_FILES = 32
 const MAX_SOURCE_BYTES = 48 * 1024
@@ -35,9 +37,11 @@ const PROXY_SETTINGS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", 
 /**
  * Builds the exact command for one sandbox. The same files always give the same text.
  * The text holds private source, so callers show its digest and never the text.
+ * With `flowRun` the sandbox runs the tests as an action of its own Smithers Flow. Everything else stays the same.
  */
-export function prepare(sandbox: string, files: Snapshot["files"]): string {
+export function prepare(sandbox: string, files: Snapshot["files"], flowRun?: string): string {
   if (!SANDBOX.test(sandbox)) throw new Error("The sandbox id is not valid.")
+  if (flowRun !== undefined && !FLOW_RUN.test(flowRun)) throw new Error("The flow run is not valid.")
   if (files.length === 0 || files.length > MAX_FILES) throw new Error("The cloud check needs 1 to 32 files.")
   if (!files.every(({ path }) => SIMPLE_PATH.test(path) && isSourcePath(path))) {
     throw new Error("A file path is not allowed in the cloud check.")
@@ -47,10 +51,24 @@ export function prepare(sandbox: string, files: Snapshot["files"]): string {
     throw new Error("The files are too large for the cloud check.")
   }
   const ordered = [...files].sort((a, b) => (a.path < b.path ? -1 : 1))
-  const tests = ordered.filter(({ path }) => isTestFile(path)).map(({ path }) => `"./${path}"`)
+  const tests = ordered.filter(({ path }) => isTestFile(path)).map(({ path }) => `./${path}`)
   if (tests.length === 0) throw new Error("The cloud check needs a test file.")
 
-  // Only base64, simple paths and the sandbox id are inserted, so no value can end a quote.
+  // Both forms only set `code` to the exit code of the tests. A flow that cannot confirm it exits before the marker.
+  const check =
+    flowRun === undefined
+      ? [
+          "code=0",
+          `env -i PATH=${REMOTE_PATH} HOME="$root/home" TMPDIR="$root/tmp" ` +
+            `timeout --kill-after=5s ${TEST_TIMEOUT} ${REMOTE_BUN} ${TEST_ARGUMENTS} ` +
+            `${tests.map((test) => `"${test}"`).join(" ")} ` +
+            "</dev/null >/dev/null 2>&1 || code=$?",
+        ]
+      : flowLines(tests, flowRun)
+  // The whole script is one single-quoted argument.
+  if (check.some((line) => line.includes("'"))) throw new Error("The cloud check cannot be quoted.")
+
+  // Only base64, simple paths, the sandbox id and the flow run are inserted, so no value can end a quote.
   // The marker comes last. A failed setup, timeout or cleanup exits without it.
   const script = [
     "exec 2>/dev/null",
@@ -69,10 +87,7 @@ export function prepare(sandbox: string, files: Snapshot["files"]): string {
       `mkdir -p "./${posix.dirname(path)}"`,
       `printf %s "${content.toString("base64")}" | base64 -d >"./${path}"`,
     ]),
-    "code=0",
-    `env -i PATH=${REMOTE_PATH} HOME="$root/home" TMPDIR="$root/tmp" ` +
-      `timeout --kill-after=5s ${TEST_TIMEOUT} ${REMOTE_BUN} ${TEST_ARGUMENTS} ${tests.join(" ")} ` +
-      "</dev/null >/dev/null 2>&1 || code=$?",
+    ...check,
     `[ "$code" -lt ${FIRST_RESERVED_CODE} ]`,
     "cleanup",
     "trap - EXIT",

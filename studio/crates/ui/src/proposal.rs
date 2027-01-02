@@ -617,10 +617,11 @@ impl<P: Port> WorkingPage<P> {
         } else if self.port.borrow().tests_proposals()
             && matches!(task.phase, Phase::Review | Phase::Deciding)
         {
-            let title = if evidence.is_some() {
-                "Test proposal again…"
-            } else {
-                "Test proposal…"
+            let title = match (full, evidence.is_some()) {
+                (true, true) => "Test proposal locally again…",
+                (true, false) => "Test proposal locally…",
+                (false, true) => "Test proposal again…",
+                (false, false) => "Test proposal…",
             };
             line = line.child(
                 button(

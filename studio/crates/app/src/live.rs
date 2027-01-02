@@ -3,15 +3,15 @@
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, unbounded};
 use studio_link::{Local, Lost, Observation, Reason, SendError, Session, Ticket};
-use studio_model::{Command, Found, Lookup, Model, Status};
-use studio_ui::proposal::{Evidence, Identity};
+use studio_model::{Command, Found, Lookup, Model, Phase, Status};
+use studio_ui::proposal::{Evidence, Identity, excluded};
 use studio_ui::{Draft, Event, Microphone, Port, Speech};
 use studio_wire::{Door, Token};
 
@@ -368,6 +368,26 @@ fn said(error: SendError) -> String {
     error.to_string()
 }
 
+/// One literal word for Terminal. Never substitute a lossy path or let the shell and the
+/// host disagree about a path through a link followed by "..".
+fn terminal_path(path: &Path) -> Option<String> {
+    let word = path.to_str()?;
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}')
+            || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    if word
+        .strip_prefix('/')?
+        .split('/')
+        .any(|part| matches!(part, "" | "." | ".."))
+        || word.chars().any(hidden)
+    {
+        return None;
+    }
+    Some(format!("'{}'", word.replace('\'', r"'\''")))
+}
+
 impl Port for Live {
     type Ticket = Ticket;
 
@@ -500,6 +520,47 @@ impl Port for Live {
         self.proposals.available()
     }
 
+    fn cloud_flow_command(&self, identity: &Identity) -> Option<String> {
+        let model = self.model();
+        if !model.is_live() || model.door() != Some(Door::Person) {
+            return None;
+        }
+        let task = model.task(&identity.task)?;
+        let repo = model.repo(&identity.repo)?;
+        if !repo.ready
+            || !matches!(task.phase, Phase::Review | Phase::Deciding)
+            || Identity::of(task).as_ref() != Some(identity)
+            || identity.base.len() != identity.tree.len()
+            || [&repo.id, &repo.name, &repo.location]
+                .into_iter()
+                .any(|name| excluded(name))
+        {
+            return None;
+        }
+
+        // Use the app's entry point, including its SQLite loader. No settings file,
+        // checkout or shell environment is needed to prepare this command.
+        let program = self.host.program.as_ref()?;
+        let bun = terminal_path(&program.bun)?;
+        // env treats a word containing '=' here as another environment assignment.
+        if bun.contains('=') {
+            return None;
+        }
+        let entry = terminal_path(&program.entry)?;
+        let home = terminal_path(&self.host.home)?;
+        // The matching rows restrict these words to wire IDs, a revision and lowercase hex.
+        Some(format!(
+            "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin {bun} --cwd=/ --no-env-file --no-install \
+             {entry} cloud-flow '{}' '{}' '{}' '{}' '{}' '{}' --home {home}",
+            identity.task,
+            identity.revision,
+            identity.repo,
+            identity.base,
+            identity.candidate,
+            identity.tree
+        ))
+    }
+
     fn proposal_evidence(&self, identity: &Identity) -> Option<Evidence> {
         self.proposals.evidence(identity)
     }
@@ -602,6 +663,188 @@ mod tests {
         port.borrow_mut().close();
     }
 
+    fn proposal_row() -> serde_json::Value {
+        let example = include_str!("../../../protocol/TASKS.md");
+        let row = example.split_once("```row\n").unwrap().1;
+        let row: serde_json::Value = row.lines().next().unwrap().parse().unwrap();
+        json!({ "table": "task", "id": "t1", "rev": 5, "row": row })
+    }
+
+    fn join(live: &mut Live, rows: &[serde_json::Value]) {
+        let (transport, port) = Transport::pair("proposalconnect1").unwrap();
+        let (mut events, _) = live.session.connect(transport);
+        for frame in [
+            json!({
+                "t": "welcome", "proto": 1, "epoch": "e1", "door": "person", "capabilities": []
+            }),
+            json!({
+                "t": "snapshot", "epoch": "e1", "cursor": "c1", "part": 0, "parts": 1,
+                "rows": rows
+            }),
+        ] {
+            let frame = decode_host(canonical(&frame).unwrap()).unwrap();
+            port.events.try_send(frame).unwrap();
+            let mut next = pin!(events.recv());
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(event)) = next.as_mut().poll(&mut context) else {
+                panic!("the frame did not arrive");
+            };
+            live.receive(event);
+        }
+
+        assert!(live.model().is_live());
+    }
+
+    fn cloud_rows() -> [serde_json::Value; 2] {
+        let task = proposal_row();
+        let repo = json!({
+            "table": "repo", "id": "orchard", "rev": 1,
+            "row": {
+                "id": "orchard", "name": "Orchard", "base": task["row"]["plan"]["base"],
+                "branch": null, "excluded": 0, "where": "This Mac", "ready": true, "reason": null
+            }
+        });
+        [task, repo]
+    }
+
+    #[test]
+    fn cloud_flow_passes_only_the_sealed_proposal_to_the_bundled_program() {
+        let folder = Folder::new();
+        let bun = folder.program(
+            "Ada's Studio $(echo injected) !",
+            r#"printf '%s\n' "$PATH" "$SMITHERS_TOKEN" "$BUN_OPTIONS" "$@""#,
+        );
+        let entry = "/Ada's Studio.app/Contents/Resources/$name; echo extra/main.js";
+        let home = "/Studio's private folder/日本語 & $HOME";
+        let host = Host {
+            home: home.into(),
+            program: Some(Program {
+                bun,
+                entry: entry.into(),
+            }),
+        };
+        let (mut live, _) = Live::open(host, folder.0.join("app"), None, Limits::HELPER).unwrap();
+        join(&mut live, &cloud_rows());
+        let identity = Identity::of(live.model().task("t1").unwrap()).unwrap();
+        let command = live.cloud_flow_command(&identity).unwrap();
+        assert!(!command.contains(char::is_control));
+        assert!(command.starts_with("/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin '"));
+        assert!(command.contains(" cloud-flow 't1' '1' 'orchard' "));
+        let expected = format!(
+            "/usr/bin:/bin:/usr/sbin:/sbin\n\n\n--cwd=/\n--no-env-file\n--no-install\n{entry}\n\
+             cloud-flow\nt1\n1\norchard\n{}\n{}\n{}\n--home\n{home}\n",
+            identity.base, identity.candidate, identity.tree
+        );
+        for shell in [
+            "/bin/sh",
+            #[cfg(target_os = "macos")]
+            "/bin/zsh",
+        ] {
+            let output = std::process::Command::new(shell)
+                .env_clear()
+                .env("SMITHERS_TOKEN", "not-for-preview")
+                .env("BUN_OPTIONS", "not-for-preview")
+                .args(["-f", "-c", &command])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell}: {output:?}");
+            assert_eq!(output.stdout, expected.as_bytes(), "{shell}");
+            assert!(output.stderr.is_empty());
+        }
+        assert!(live.active_proposal().is_none());
+        live.close();
+    }
+
+    #[test]
+    fn cloud_flow_requires_the_current_review_and_a_usable_installation() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let folder = Folder::new();
+        let host = Host {
+            home: folder.0.clone(),
+            program: Some(Program {
+                bun: "/bin/bun".into(),
+                entry: "/src/main.ts".into(),
+            }),
+        };
+        let (mut live, _) =
+            Live::open(host.clone(), folder.0.join("app"), None, Limits::HELPER).unwrap();
+        let mut rows = cloud_rows();
+        rows[0]["row"]["phase"] = json!("review");
+        rows[0]["row"]["decision"] = json!(null);
+        join(&mut live, &rows);
+        let identity = Identity::of(live.model().task("t1").unwrap()).unwrap();
+        assert!(live.cloud_flow_command(&identity).is_some());
+        for (field, value) in [
+            ("task", json!("t2")),
+            ("revision", json!(2)),
+            ("repo", json!("other")),
+            ("base", json!("b".repeat(40))),
+            ("candidate", json!("c".repeat(64))),
+            ("tree", json!("d".repeat(40))),
+        ] {
+            let mut stale = serde_json::to_value(&identity).unwrap();
+            stale[field] = value;
+            assert_eq!(
+                live.cloud_flow_command(&serde_json::from_value(stale).unwrap()),
+                None,
+                "{field}"
+            );
+        }
+
+        for path in [
+            "relative",
+            "/",
+            "/studio/../other",
+            "/studio/./bin",
+            "/studio//bin",
+            "/line\nbreak",
+            "/line\rbreak",
+            "/nul\0",
+            "/escape\x1b",
+            "/bidi\u{202e}",
+            "/separator\u{2028}",
+        ] {
+            assert!(terminal_path(Path::new(path)).is_none(), "{path:?}");
+        }
+        assert!(terminal_path(Path::new(std::ffi::OsStr::from_bytes(b"/\xff"))).is_none());
+        live.host.home = "relative".into();
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        live.host = host.clone();
+        live.host.program.as_mut().unwrap().entry = "/bad\nentry".into();
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        live.host = host.clone();
+        live.host.program.as_mut().unwrap().bun = "/Ada=Studio/bun".into();
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        live.host.program = None;
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        live.host = host;
+
+        let _ = live.session.disconnect();
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        join(&mut live, &rows[..1]);
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        rows[1]["row"]["ready"] = json!(false);
+        join(&mut live, &rows);
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        rows[1]["row"]["ready"] = json!(true);
+        join(&mut live, &rows);
+        assert!(live.cloud_flow_command(&identity).is_some());
+        rows[1]["row"]["name"] = json!("ElizaOS");
+        join(&mut live, &rows);
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        rows[1]["row"]["name"] = json!("Orchard");
+        rows[0]["row"]["phase"] = json!("applying");
+        join(&mut live, &rows);
+        assert_eq!(live.cloud_flow_command(&identity), None);
+        rows[0]["row"]["phase"] = json!("review");
+        rows[0]["row"]["candidate"]["tree"] = json!("d".repeat(64));
+        join(&mut live, &rows);
+        let mixed = Identity::of(live.model().task("t1").unwrap()).unwrap();
+        assert_eq!(live.cloud_flow_command(&mixed), None);
+        live.close();
+    }
+
     #[test]
     fn the_port_itself_refuses_a_branch_from_a_failed_proposal() {
         let folder = Folder::new();
@@ -623,29 +866,8 @@ printf ',"status":"failed","summary":"1 failed"}\n'"#;
         let (mut live, inbox) =
             Live::open(host, folder.0.join("app"), None, Limits::HELPER).unwrap();
 
-        let example = include_str!("../../../protocol/TASKS.md");
-        let row = example.split_once("```row\n").unwrap().1;
-        let row: serde_json::Value = row.lines().next().unwrap().parse().unwrap();
-        let (transport, port) = Transport::pair("proposalconnect1").unwrap();
-        let (mut events, _) = live.session.connect(transport);
-        for frame in [
-            json!({
-                "t": "welcome", "proto": 1, "epoch": "e1", "door": "person", "capabilities": []
-            }),
-            json!({
-                "t": "snapshot", "epoch": "e1", "cursor": "c1", "part": 0, "parts": 1,
-                "rows": [{ "table": "task", "id": "t1", "rev": 5, "row": row }]
-            }),
-        ] {
-            let frame = decode_host(canonical(&frame).unwrap()).unwrap();
-            port.events.try_send(frame).unwrap();
-            let mut next = pin!(events.recv());
-            let mut context = Context::from_waker(Waker::noop());
-            let Poll::Ready(Some(event)) = next.as_mut().poll(&mut context) else {
-                panic!("the frame did not arrive");
-            };
-            live.receive(event);
-        }
+        let row = proposal_row();
+        join(&mut live, &[row]);
 
         let task = live.model().task("t1").unwrap();
         let (expect, identity) = (task.binding(), Identity::of(task).unwrap());

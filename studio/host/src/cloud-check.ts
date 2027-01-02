@@ -2,7 +2,7 @@
  * A manual check of one live Studio proposal in the user's own scratch sandbox on Smithers Cloud.
  *
  *   bun --no-env-file --no-install src/cloud-check.ts \
- *     HOME TASK REVISION SANDBOX ATTEMPT FILE [FILE...] [--send SHA256]
+ *     HOME TASK REVISION SANDBOX ATTEMPT [--flow] FILE [FILE...] [--send SHA256]
  *   bun --no-env-file --no-install src/cloud-check.ts HOME --status SHA256
  *
  * - Without --send it only prints what would be sent, and the confirmation of exactly that.
@@ -11,6 +11,10 @@
  *   ledger is intact, the same confirmation does not send again.
  * - Changed bytes or a new ATTEMPT give a new confirmation, which can send. A new ATTEMPT can run
  *   the same bytes again.
+ * - With --flow the sandbox runs the tests as one action of its own Smithers Flow. A second process there opens the
+ *   same ledger and must return the same exit code without running the tests again. That ledger is deleted before
+ *   the command ends, so only the ledger in HOME/cloud-checks lasts. The confirmation covers the flow, so a
+ *   confirmation from a preview without --flow does not send one.
  * - With --status it only reads the saved result of an earlier confirmation. It sends and creates
  *   nothing, and it does not look at the current proposal.
  * - The result is independent evidence. It never reaches the Studio workspace, its checks or a branch.
@@ -27,6 +31,7 @@ import { isDeepStrictEqual } from "node:util"
 import {
   CLOUD_ORIGIN, TEST_ARGUMENTS, TEST_TIMEOUT, execute, prepare, readyToSend, type Outcome
 } from "./cloud-exec.ts"
+import { CLOUD_FLOW } from "./cloud-flow.ts"
 import { MovedError, requireHome, snapshot, stillCurrent } from "./cloud-snapshot.ts"
 import { isReport, type TaskRow } from "./domain.ts"
 import { openFlows, type Enact, type FlowResult, type TerminalReport } from "./flows.ts"
@@ -43,6 +48,8 @@ interface Selection {
   readonly revision: number
   readonly sandbox: string
   readonly attempt: number
+  /** Runs the tests inside a Smithers Flow in the sandbox, and not directly. */
+  readonly flow: boolean
   readonly files: readonly string[]
   readonly confirm: string | undefined
 }
@@ -61,6 +68,14 @@ const WARNING = "Sending copies these files into an existing scratch sandbox. Us
   "empty one. Studio does not verify this. Code there can use the network. The only result is the exit " +
   "status of the test command. It is not a Studio approval and not a count of project tests."
 
+/** The Smithers release in the sandbox image that the remote flow is written for. */
+const FLOW_ENGINE = "1.0.0-rc.31"
+/** Follows `WARNING` in a manifest with a flow. */
+const FLOW_WARNING = "With --flow the sandbox runs the test command as one action of a Smithers Flow with its " +
+  "own ledger. The remote run verifies replay by opening that ledger twice. The second process must return " +
+  "the same exit status without running the tests again, or the result is unknown. The ledger is deleted with " +
+  "the files, and no remote state is kept after the command ends. This does not host Studio or an agent there."
+
 const LOST_REPLY = " If an earlier reply was lost, use HOME --status with its confirmation."
 
 /** For --status, which never describes the current proposal. */
@@ -72,7 +87,7 @@ const HISTORICAL = {
 } as const
 
 const GUIDANCE = {
-  invalid: "The arguments must be HOME TASK REVISION SANDBOX ATTEMPT FILE [FILE...] [--send SHA256] " +
+  invalid: "The arguments must be HOME TASK REVISION SANDBOX ATTEMPT [--flow] FILE [FILE...] [--send SHA256] " +
     "or HOME --status SHA256",
   sqlite_unsupported: "SQLite is older than the minimum version or could not be checked. This call sent " +
     "nothing. Run this command with the SQLite from the Studio app bundle.",
@@ -105,15 +120,19 @@ const positive = (text = ""): number =>
 
 function parse(args: readonly string[]): Selection | null {
   const sending = args.at(-2) === "--send"
-  const [home, task, revisionText, sandbox, attemptText, ...files] = sending ? args.slice(0, -2) : args
+  const [home, task, revisionText, sandbox, attemptText, ...rest] = sending ? args.slice(0, -2) : args
   const confirm = sending ? args.at(-1) : undefined
+  // --flow has one place, right after ATTEMPT. A second one counts as a file and is refused below.
+  const flow = rest[0] === "--flow"
+  const files = flow ? rest.slice(1) : rest
   const revision = positive(revisionText)
   const attempt = positive(attemptText)
   if (!home || !task || !sandbox || revision === 0 || attempt === 0 || files.length === 0) return null
+  if ([home, task, sandbox].includes("--flow")) return null
   // A leading dash is refused, so a misplaced option is never taken for a file.
   if (new Set(files).size !== files.length || files.some((file) => file === "" || file.startsWith("-"))) return null
   if (confirm !== undefined && !isDigest(confirm)) return null
-  return { home, task, revision, sandbox, attempt, files: files.sort(), confirm }
+  return { home, task, revision, sandbox, attempt, flow, files: files.sort(), confirm }
 }
 
 /** The one launch of a confirmation. The ledger keeps its digest, so a saved result can be held to every field. */
@@ -124,12 +143,18 @@ const launchOf = (
 
 /** Derives the command, its manifest and the launch from the sealed candidate. It uses no network. */
 async function derive(selection: Selection) {
-  const { attempt, sandbox } = selection
+  const { attempt, flow, sandbox } = selection
   const home = realpathSync(selection.home)
   const { files, proposal } = await snapshot(home, selection.task, selection.revision, selection.files)
   const { task, repo, revision, base, candidate, tree } = proposal
   if (task !== selection.task || revision !== selection.revision) throw new Error("wrong_proposal")
-  const command = prepare(sandbox, files)
+  const sealed = { task, repo, revision, base, candidate, tree }
+  const digests = files.map(({ content, path }) => ({ path, bytes: content.byteLength, sha256: sha256(content) }))
+  // Ties the remote flow to exactly this proposal, sandbox, attempt and these files.
+  const run = flow
+    ? sha256(JSON.stringify({ flow: CLOUD_FLOW, proposal: sealed, sandbox, attempt, files: digests }))
+    : undefined
+  const command = prepare(sandbox, files, run)
   const manifest = {
     version: 1,
     origin: CLOUD_ORIGIN,
@@ -137,15 +162,17 @@ async function derive(selection: Selection) {
     homeSha256: sha256(home),
     sandbox,
     attempt,
-    proposal: { task, repo, revision, base, candidate, tree },
-    files: files.map(({ content, path }) => ({ path, bytes: content.byteLength, sha256: sha256(content) })),
+    proposal: sealed,
+    files: digests,
     test: TEST,
     timeout: TEST_TIMEOUT,
     commandSha256: sha256(command),
-    warning: WARNING
+    // Without --flow the manifest has no such key, so its text and its confirmation stay as they always were.
+    ...(run === undefined ? {} : { flow: { name: CLOUD_FLOW, run, engine: FLOW_ENGINE, replay: true } }),
+    warning: run === undefined ? WARNING : `${WARNING} ${FLOW_WARNING}`
   }
   const confirmation = sha256(JSON.stringify(manifest))
-  const launch = launchOf(confirmation, { task, repo, revision, base, candidate, tree })
+  const launch = launchOf(confirmation, sealed)
   const current = (): boolean => {
     try {
       return stillCurrent(home, proposal)

@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { execute, prepare, readyToSend } from "../src/cloud-exec.ts"
+import { CLOUD_FLOW, flowLines } from "../src/cloud-flow.ts"
 
 // Every reply here is made up. These tests show what is sent and how replies are read, not that a hosted run works.
 
@@ -38,6 +39,7 @@ const FILES = [
 ]
 const COMMAND = prepare(SANDBOX, FILES)
 const MARKER = `studio-cloud-check ${SANDBOX} exited`
+const RUN = "0123456789abcdef".repeat(4)
 const JSON_HEADERS = { "content-type": "application/json" }
 const LIMIT = 128 * 1024
 
@@ -288,6 +290,161 @@ test("the command is stable and holds source only as base64", () => {
     expect(command).toContain(`printf %s "${content.toString("base64")}" | base64 -d >"./a.test.ts"`)
     expect(command.split("'")).toHaveLength(3)
   }
+})
+
+test("the direct command keeps its exact text", () => {
+  const [source, check] = FILES.map(({ content }) => content.toString("base64"))
+  const text = [
+    "/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /bin/bash --noprofile --norc -c 'exec 2>/dev/null",
+    "set -euo pipefail",
+    "umask 077",
+    "[ -x /usr/local/bin/bun ]",
+    "root=$(mktemp -d /tmp/studio-check.XXXXXXXXXX)",
+    'cleanup() { cd / && { find "$root" -type d ! -perm -700 -exec chmod u+rwX {} ";" || true; } && rm -rf -- "$root"; }',
+    "trap cleanup EXIT",
+    'trap "exit 1" HUP INT TERM',
+    'mkdir "$root/home" "$root/tmp" "$root/work"',
+    'cd "$root/work"',
+    'mkdir -p "./src"',
+    `printf %s "${check}" | base64 -d >"./src/sum.test.ts"`,
+    'mkdir -p "./src"',
+    `printf %s "${source}" | base64 -d >"./src/sum.ts"`,
+    "code=0",
+    'env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$root/home" TMPDIR="$root/tmp" ' +
+      "timeout --kill-after=5s 45s /usr/local/bin/bun test --no-env-file --no-install " +
+      '"./src/sum.test.ts" </dev/null >/dev/null 2>&1 || code=$?',
+    '[ "$code" -lt 124 ]',
+    "cleanup",
+    "trap - EXIT",
+    `echo "${MARKER} $code"`,
+    `exit "$code"'`,
+  ].join("\n")
+  expect(COMMAND).toBe(text)
+  expect(prepare(SANDBOX, FILES, undefined)).toBe(text)
+})
+
+test("a flow run replaces only the lines that run the tests", async () => {
+  const command = prepare(SANDBOX, FILES, RUN)
+  const lines = COMMAND.split("\n")
+  const start = lines.indexOf("code=0")
+  const flow = flowLines(["./src/sum.test.ts"], RUN)
+  expect(command.split("\n")).toEqual([...lines.slice(0, start), ...flow, ...lines.slice(start + 2)])
+  expect(prepare(SANDBOX, [...FILES].reverse(), RUN)).toBe(command)
+  expect(prepare(SANDBOX, FILES, RUN.replace("0", "1"))).not.toBe(command)
+  // Only the two quotes around the script, so nothing inside can end it.
+  expect(command.split("'")).toHaveLength(3)
+  expect(command).not.toContain("private")
+
+  // Only the first process gets the test command, and it is the one of the direct check.
+  const [direct = ""] = (lines[start + 1] ?? "").split(" </dev/null")
+  const engine = (mode: string, limit: string) =>
+    'env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$root/engine" TMPDIR="$root/engine" ' +
+    `timeout --kill-after=3s ${limit} /usr/local/bin/node "$root/engine/flow.cjs" ${mode} ${RUN} ` +
+    '/usr/local/lib/node_modules/smthrs/package.json "$root"'
+  expect(flow.filter((line) => /^(?:fresh|replay)=/.test(line))).toEqual([
+    `fresh=$(${engine("fresh", "54s")} ${direct} </dev/null)`,
+    `replay=$(${engine("replay", "9s")} </dev/null)`,
+  ])
+  expect(command.split("/usr/local/bin/bun test ")).toHaveLength(2)
+
+  // The remote program is valid JavaScript for this flow and engine. It prints the report that the shell compares,
+  // and its direct imports are all part of Node.
+  const encoded = /printf %s "([^"]+)" \| base64 -d >"\$root\/engine\/flow\.cjs"/.exec(flow.join("\n"))?.[1] ?? ""
+  const program = Buffer.from(encoded, "base64").toString()
+  expect(() => new Bun.Transpiler({ loader: "js" }).transformSync(program)).not.toThrow()
+  for (const part of [
+    `Flow.make("${CLOUD_FLOW}"`,
+    'version === "1.0.0-rc.31"',
+    '["studio-cloud-flow", mode, run, "exited", code].join(" ")',
+  ]) {
+    expect(program).toContain(part)
+  }
+  const imports = Array.from(program.matchAll(/\brequire\("([^"]+)"\)/g), ([, name = ""]) => name)
+  expect(imports).toContain("node:module")
+  expect(imports.filter((name) => !name.startsWith("node:"))).toEqual([])
+
+  expect((await run([session, box, () => done(7)], { command })).outcome).toEqual({ status: "exited", code: 7 })
+  const silent = () => Response.json({ exitCode: 1, output: "", durationMs: 12 })
+  expect((await run([session, box, silent], { command })).outcome).toEqual({ status: "unknown" })
+})
+
+test("the flow time limits leave room for the engine and the cleanup", async () => {
+  // The limits come from the real command, in its order. `most` includes the kill delay.
+  const command = prepare(SANDBOX, FILES, RUN)
+  const limits = Array.from(
+    command.matchAll(/\btimeout --kill-after=(\d+)s (\d+)s (\S+)/g),
+    ([, kill, limit, program]) => ({ program, limit: Number(limit), most: Number(limit) + Number(kill) }),
+  )
+  expect(limits.map(({ program }) => program)).toEqual([
+    "/usr/local/bin/node",
+    "/usr/local/bin/bun",
+    "/usr/local/bin/node",
+  ])
+  const [fresh, tests, replay] = limits
+  if (!fresh || !tests || !replay) throw new Error("A time limit is missing.")
+
+  // The tests end, even when they must be killed, before the engine around them is stopped.
+  expect(fresh.limit - tests.most).toBeGreaterThanOrEqual(4)
+  // Both processes end, even when they must be killed, well before the time that the service is asked to wait.
+  const { calls } = await run(GOOD, { command })
+  const { timeoutMs } = JSON.parse(String(calls[2]?.init.body)) as { timeoutMs: number }
+  expect(timeoutMs / 1000 - (fresh.most + replay.most)).toBeGreaterThanOrEqual(6)
+})
+
+test("refuses a flow run that is not a digest and keeps the size limit", () => {
+  for (const bad of ["", RUN.slice(1), `${RUN}0`, RUN.toUpperCase(), `${RUN}\n`, `${RUN.slice(1)}'`, `${RUN.slice(1)}"`]) {
+    expect(() => prepare(SANDBOX, FILES, bad)).toThrow("The flow run is not valid.")
+    expect(() => flowLines(["./a.test.ts"], bad)).toThrow("The cloud flow run is not valid.")
+  }
+  const sized = (size: number) => prepare(SANDBOX, [{ path: "a.test.ts", content: Buffer.alloc(size, "a") }], RUN)
+  expect(Buffer.byteLength(sized(48 * 1024))).toBeLessThanOrEqual(100_000)
+  expect(() => sized(48 * 1024 + 1)).toThrow("The files are too large for the cloud check.")
+})
+
+test("only two equal reports of an ordinary exit code give a code", () => {
+  // These lines come from the real command. Only `env`, which starts both engine processes, is made up.
+  const lines = flowLines(["./a.test.ts"], RUN)
+  const turns = lines.slice(lines.findIndex((line) => line.startsWith("fresh=$(")))
+  const read = (first: string, second: string) => {
+    const engine = [
+      'env() { case "$*" in',
+      `*" fresh ${RUN} "*) ${first} ;;`,
+      `*" replay ${RUN} "*) ${second} ;;`,
+      "*) false ;; esac; }",
+    ]
+    const script = ["set -euo pipefail", "root=/made-up", ...engine, ...turns, 'echo "$code"'].join("\n")
+    const child = Bun.spawnSync(["/bin/bash", "--noprofile", "--norc", "-c", script], {
+      env: { PATH: "/usr/bin:/bin" },
+    })
+    return child.exitCode === 0 ? child.stdout.toString() : null
+  }
+  const report = (mode: string, code: string, id = RUN) => `echo "studio-cloud-flow ${mode} ${id} exited ${code}"`
+  const both = (code: string) => read(report("fresh", code), report("replay", code))
+  for (const code of ["0", "7", "42", "99", "100", "119", "123"]) expect(both(code)).toBe(`${code}\n`)
+  for (const code of ["", "-1", "00", "01", "1 ", "124", "137", "200", "1000", "null", "unknown"]) {
+    expect([code, both(code)]).toEqual([code, null])
+  }
+
+  const fresh = report("fresh", "0")
+  const replay = report("replay", "0")
+  const other = RUN.replace("0", "1")
+  const wrong: readonly (readonly [first: string, second: string])[] = [
+    // The codes differ, or a report names another run or the other process.
+    [fresh, report("replay", "1")],
+    [report("fresh", "0", other), replay],
+    [fresh, report("replay", "0", other)],
+    [replay, replay],
+    [fresh, fresh],
+    // There is more output than the report, or none.
+    [`echo; ${fresh}`, replay],
+    [fresh, `${replay}; echo more`],
+    ["true", replay],
+    [fresh, "true"],
+    // A process fails, even after its report.
+    [`${fresh}; false`, replay],
+    [fresh, `${replay}; false`],
+  ]
+  for (const [first, second] of wrong) expect([first, second, read(first, second)]).toEqual([first, second, null])
 })
 
 test("cleanup removes locked directories and changes nothing outside its root", () => {

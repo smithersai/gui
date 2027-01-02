@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url"
 import { AppError, connectClient, GIT, openStudio, SESSION_FILE } from "./app.ts"
 import { type Arguments, HOME } from "./arguments.ts"
 import { loadBrowser } from "./assets.ts"
+import { cloudCheck } from "./cloud-check.ts"
+import { cloudTerminal } from "./cloud-terminal.ts"
 import { ProposalTestError, serveProposalTest } from "./proposal-test.ts"
 import { LOOPBACK } from "./server.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
@@ -56,10 +58,19 @@ ChatGPT voice, explained in CHATGPT.md
                      let ChatGPT read the exit code that voice-preview-cloud showed you,
                      TICKET comes from that preview and fits only that code on that same access
   voice-close        end that access and drop its connections
-  voice-mcp          connect ChatGPT over standard input and output while access is open`
+  voice-mcp          connect ChatGPT over standard input and output while access is open
+
+Smithers Cloud, for the tests of one proposal in your own scratch sandbox
+  cloud-flow TASK REVISION REPO BASE CANDIDATE TREE
+                     ask for the sandbox and files, preview a run through a flow in that sandbox,
+                     and send it only after you type SEND and a hidden token in this terminal,
+                     Evidence in Smithers Studio copies this command for the proposal it shows
+  cloud-status CONFIRMATION
+                     print the saved result of an earlier send, and send nothing`
 /** How many words a command takes, including its own name. Every other one stands alone. */
 const WORDS: Readonly<Record<string, number>> = {
-  mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6
+  mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6,
+  "cloud-flow": 7, "cloud-status": 2
 }
 const GPUI_PAGE = "/gpui/index.html"
 const GPUI_SERVED = "HTTP/1.1 200 "
@@ -191,6 +202,13 @@ async function voicePreview(home: string, words: readonly string[]): Promise<voi
   say(JSON.stringify({ code, ticket }))
 }
 
+/** Prints one line with the saved result of an earlier Cloud send. It needs no token and no terminal, and sends nothing. */
+async function cloudStatus(home: string, confirmation: string): Promise<number> {
+  const { exit, result } = await cloudCheck([home, "--status", confirmation], undefined)
+  say(JSON.stringify(result))
+  return exit
+}
+
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
 function find(name: string): string | null {
   for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
@@ -313,6 +331,8 @@ export async function main(asked: Arguments | null): Promise<number> {
       case "voice-share-cloud": await voice(home, "share-cloud", ...words.slice(1)); break
       case "voice-close": await voice(home, "close"); break
       case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
+      case "cloud-flow": return await cloudTerminal(home, words.slice(1))
+      case "cloud-status": return await cloudStatus(home, name ?? "")
       default:
         process.stderr.write(`${USAGE}\n`)
         return 2

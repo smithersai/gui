@@ -177,6 +177,12 @@ pub trait Port: 'static {
 
     /// Ask the test of this change to stop. Repeated calls are harmless.
     fn stop_proposal_test(&mut self, _identity: &proposal::Identity) {}
+
+    /// A credential-free Terminal command to preview a Cloud flow for this sealed change.
+    /// Called on draw and again on copy. Neither call starts a flow or sends any data.
+    fn cloud_flow_command(&self, _identity: &proposal::Identity) -> Option<String> {
+        None
+    }
 }
 
 /// Restorable instruction or follow-up. Offsets are ordered UTF-16 code unit offsets.
