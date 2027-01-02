@@ -2140,13 +2140,21 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       const task = tasks.get(current.id)
       return task ? spoken.taskStatus(task, pausedRepos.has(task.plan.repo)) : { kind: "missing" }
     }
+    return spokenOverview()
+  }
+
+  function spokenOverview(onAttention) {
     let attention = 0
-    let active = 0
+    let unfinished = 0
     for (const task of view.tasks) {
-      if (requiresAttention(task, sessions.get(keyFor(task.id)))) attention++
-      if (task.runs.length && !(running(task) && pausedRepos.has(task.plan.repo))) active++
+      // A repository pause doesn't tell us which tasks are waiting or still running.
+      if (running(task) || task.phase === "applying" || task.phase === "stopping") unfinished++
+      const state = sessions.get(keyFor(task.id))
+      if (!requiresAttention(task, state)) continue
+      attention++
+      onAttention?.(task, state)
     }
-    return { kind: "overview", total: view.tasks.length, attention, running: active, pausedRepos: pausedRepos.size }
+    return { kind: "overview", total: view.tasks.length, attention, running: unfinished, pausedRepos: pausedRepos.size }
   }
 
   function micBusy() {
@@ -2335,27 +2343,21 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (view.status !== "online") return [spoken.spokenStatus({ kind: view.status })]
     const lines = []
     const suggestions = []
-    let count = 0
-    for (const task of view.tasks) {
-      const state = sessions.get(keyFor(task.id))
-      if (!requiresAttention(task, state)) continue
-      count++
-      if (lines.length === 3) continue
+    const summary = spokenOverview((task, state) => {
+      if (lines.length === 3) return
       const why = task.decision ? `Branch decision ${task.decision.id}` :
         task.queued?.held ? "Follow-up held" :
         state?.suggestions.length ? suggestionTitle(state.suggestions[0]) :
-        needsAttention(task) ? phaseName(task) :
+        needsAttention(task) ? (running(task) && pausedRepos.has(task.plan.repo) ? "Unfinished" : phaseName(task)) :
         dirty(state) ? state.followup ? "Unsent follow-up" : "Unsent correction" : null
       // A view suggestion alone never displaces a decision, problem or draft.
       const group = why ? lines : suggestions
       if (group.length < 3) group.push(`${task.plan.repo} / ${task.branch} · r${task.revision} · ${why || viewSuggestion}`)
-    }
+    })
+    const count = summary.attention
     lines.push(...suggestions.slice(0, 3 - lines.length))
     if (count > lines.length) lines.push(`See ${count - lines.length} more in Needs you.`)
-    if (pausedRepos.size) {
-      const summary = { kind: "overview", total: view.tasks.length, attention: count, running: 0, pausedRepos: pausedRepos.size }
-      return [spoken.spokenStatus(summary), lines.join("\n")]
-    }
+    if (pausedRepos.size) return [spoken.spokenStatus(summary), lines.join("\n")]
     return [count === 0 ? "No tasks need you." : count === 1 ? "1 task needs you." : `${count} tasks need you.`,
       lines.join("\n")]
   }
@@ -2742,10 +2744,12 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     if (previous?.routes !== view.routes) routes = new Map(view.routes.map(r => [r.id, r]))
     if (!current) current = session(null)
     resumeTask()
-    if (speaker?.active && (micBusy() || previous?.status !== view.status ||
-        (current.id == null ? workChanged || pauseChanged : previousTask?.rev !== tasks.get(current.id)?.rev ||
-          earlierPauses.has(current.repo) !== pausedRepos.has(current.repo))))
-      speaker.stop()
+    if (speaker?.active) {
+      const task = tasks.get(current.id)
+      const outdated = current.id == null ? workChanged || pauseChanged : previousTask?.rev !== task?.rev ||
+        earlierPauses.has(previousTask?.plan.repo ?? current.repo) !== pausedRepos.has(task?.plan.repo ?? current.repo)
+      if (micBusy() || previous?.status !== view.status || outdated) speaker.stop()
+    }
     if (view.status === "online" && previous?.status !== "online") {
       // The visible editor waits for composition or dictation to finish in draw().
       for (const state of sessions.values()) if (state !== current) restoreDraft(state)

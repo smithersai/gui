@@ -1186,8 +1186,8 @@ fn repo_at(row: &Row, location: &str) -> Row {
 
 const PAUSED: &str = "This Mac · Cloud paused";
 const FLOWS: &str = "This Mac · Cloud flows";
-const PAUSED_HERE: &str = "Cloud is paused for this repository. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
-const PAUSED_ONE: &str = "Cloud is paused for one repository. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
+const PAUSED_HERE: &str = "Cloud scheduling or result confirmation is paused for this repository. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
+const PAUSED_ONE: &str = "Cloud scheduling or result confirmation is paused for one repository. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
 
 #[test]
 fn cloud_status_counts_repositories_and_preserves_independent_task_information() {
@@ -1204,15 +1204,19 @@ fn cloud_status_counts_repositories_and_preserves_independent_task_information()
         other.clone(),
     ];
     let mut model = live(rows.clone());
-    assert_eq!(Summary::read(&model, Some("a")).words(), PAUSED_HERE);
-    assert_eq!(Summary::read(&model, Some("e")).words(), PAUSED_HERE);
+    for id in ["a", "e"] {
+        assert_eq!(
+            Summary::read(&model, Some(id)).words(),
+            format!("{PAUSED_HERE} This task is unfinished.")
+        );
+    }
     assert_eq!(
         Summary::read(&model, Some("b")).words(),
         "This task is in progress."
     );
     assert_eq!(
         Summary::read(&model, Some("c")).words(),
-        format!("{PAUSED_HERE} One required check passed.")
+        format!("{PAUSED_HERE} This task is unfinished. One required check passed.")
     );
     assert_eq!(
         Summary::read(&model, Some("d")).words(),
@@ -1220,14 +1224,14 @@ fn cloud_status_counts_repositories_and_preserves_independent_task_information()
     );
     assert_eq!(
         Summary::read(&model, None).words(),
-        format!("{PAUSED_ONE} One task needs your attention. One task is in progress.")
+        format!("{PAUSED_ONE} One task needs your attention. 4 tasks are unfinished.")
     );
     assert_eq!(Summary::read(&live(vec![repo]), None).words(), PAUSED_ONE);
     let mut both = rows;
     both.push(repo_at(&other, PAUSED));
     assert_eq!(
         Summary::read(&live(both), None).words(),
-        "Cloud is paused for 2 repositories. Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work. One task needs your attention."
+        "Cloud scheduling or result confirmation is paused for 2 repositories. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work. One task needs your attention. 4 tasks are unfinished."
     );
 
     model
@@ -1291,9 +1295,13 @@ fn repo_only_updates_silence_obsolete_status_without_starting_another(cx: &mut T
         (
             1,
             "No tasks need your attention. One task is in progress.",
-            PAUSED_ONE,
+            format!("{PAUSED_ONE} One task is unfinished."),
         ),
-        (3, "This task is in progress.", PAUSED_HERE),
+        (
+            3,
+            "This task is in progress.",
+            format!("{PAUSED_HERE} This task is unfinished."),
+        ),
     ] {
         if cursor == 3 {
             f.page
@@ -1314,7 +1322,7 @@ fn repo_only_updates_silence_obsolete_status_without_starting_another(cx: &mut T
             [
                 Action::Read(first, normal.into()),
                 Action::Silence,
-                Action::Read(second, paused.into()),
+                Action::Read(second, paused),
                 Action::Silence,
             ]
         );
@@ -1327,7 +1335,10 @@ fn repo_only_updates_silence_obsolete_status_without_starting_another(cx: &mut T
     assert_eq!(f.playing(cx), None);
     assert_eq!(
         f.port.borrow().actions,
-        [Action::Read(last, PAUSED_HERE.into()), Action::Silence]
+        [
+            Action::Read(last, format!("{PAUSED_HERE} This task is unfinished.")),
+            Action::Silence
+        ]
     );
 }
 

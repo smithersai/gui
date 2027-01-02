@@ -53,7 +53,7 @@ enum Summary {
     Empty,
     Overview {
         waiting: usize,
-        active: usize,
+        unfinished: usize,
         paused_repos: usize,
     },
     Current {
@@ -68,8 +68,8 @@ enum Summary {
     },
 }
 
-// One pause can appear on several tasks in the same repository.
-pub(super) fn paused_repos(model: &Model) -> usize {
+// Only the repository is marked. A sibling task can still be running.
+fn paused_repos(model: &Model) -> usize {
     model
         .repos()
         .iter()
@@ -83,13 +83,25 @@ fn repo_paused(model: &Model, task: &Task) -> bool {
         .is_some_and(|repo| controls::cloud_paused(model, repo))
 }
 
-const RETRY: &str = "Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work.";
+pub(super) fn attention_phase(model: &Model, task: &Task) -> &'static str {
+    match task.phase {
+        Phase::Starting | Phase::Working | Phase::Checking if repo_paused(model, task) => {
+            "Unfinished"
+        }
+        _ => controls::phase(task),
+    }
+}
 
-pub(super) fn cloud_notice(paused_repos: usize) -> String {
-    match paused_repos {
+fn cloud_notice(scope: &str) -> String {
+    format!(
+        "Cloud scheduling or result confirmation is paused for {scope}. In the terminal running Studio, type RETRY in all caps, then press Return. This can start queued jobs without repeating finished work."
+    )
+}
+
+pub(super) fn paused_overview(model: &Model) -> String {
+    match paused_repos(model) {
         0 => String::new(),
-        1 => format!("Cloud is paused for one repository. {RETRY}"),
-        n => format!("Cloud is paused for {n} repositories. {RETRY}"),
+        count => Summary::overview(model, count).words(),
     }
 }
 
@@ -230,31 +242,32 @@ impl Summary {
                 held: task.queued.as_ref().map(|queued| queued.held),
             };
         }
-        let paused_repos = paused_repos(model);
+        Self::overview(model, paused_repos(model))
+    }
+
+    fn overview(model: &Model, paused_repos: usize) -> Self {
         if model.tasks().is_empty() && paused_repos == 0 {
             return Self::Empty;
         }
-        let (mut waiting, mut active) = (0, 0);
+        let (mut waiting, mut unfinished) = (0, 0);
         let attention = controls::Attention::new(model);
         for task in model.tasks() {
             // A task can keep running while its suggested view awaits review.
             waiting += usize::from(attention.needs_you(task));
-            // The host marks the repository. We don't know which attempts,
-            // checks or reviews are waiting for scheduling or confirmation.
-            let running = match task.phase {
-                Phase::Starting | Phase::Working | Phase::Checking => {
-                    paused_repos == 0 || !repo_paused(model, task)
-                }
-                Phase::Applying | Phase::Stopping => true,
-                _ => false,
-            };
-            if running {
-                active += 1;
+            if matches!(
+                task.phase,
+                Phase::Starting
+                    | Phase::Working
+                    | Phase::Checking
+                    | Phase::Applying
+                    | Phase::Stopping
+            ) {
+                unfinished += 1;
             }
         }
         Self::Overview {
             waiting,
-            active,
+            unfinished,
             paused_repos,
         }
     }
@@ -269,20 +282,29 @@ impl Summary {
             Self::Empty => "No tasks yet.".into(),
             Self::Overview {
                 waiting,
-                active,
+                unfinished,
                 paused_repos,
             } => {
-                let mut status = cloud_notice(paused_repos);
+                let mut status = match paused_repos {
+                    0 => String::new(),
+                    1 => cloud_notice("one repository"),
+                    n => cloud_notice(&format!("{n} repositories")),
+                };
                 match waiting {
                     0 if paused_repos > 0 => {}
                     0 => status.push_str("No tasks need your attention."),
                     1 => add_sentence(&mut status, "One task needs your attention."),
                     n => add_sentence(&mut status, &format!("{n} tasks need your attention.")),
                 }
-                match active {
+                let state = if paused_repos == 0 {
+                    "in progress"
+                } else {
+                    "unfinished"
+                };
+                match unfinished {
                     0 => {}
-                    1 => status.push_str(" One task is in progress."),
-                    n => status.push_str(&format!(" {n} tasks are in progress.")),
+                    1 => status.push_str(&format!(" One task is {state}.")),
+                    n => status.push_str(&format!(" {n} tasks are {state}.")),
                 }
                 status
             }
@@ -295,7 +317,7 @@ impl Summary {
                 ..
             } => {
                 let mut status = if repo_paused {
-                    format!("Cloud is paused for this repository. {RETRY}")
+                    cloud_notice("this repository")
                 } else {
                     String::new()
                 };
@@ -312,7 +334,9 @@ impl Summary {
                     return status;
                 }
                 let state = match phase {
-                    Phase::Starting | Phase::Working | Phase::Checking if repo_paused => "",
+                    Phase::Starting | Phase::Working | Phase::Checking if repo_paused => {
+                        "This task is unfinished."
+                    }
                     Phase::Starting => "This task is starting.",
                     Phase::Working => "This task is in progress.",
                     Phase::Checking => "Checking the changes.",

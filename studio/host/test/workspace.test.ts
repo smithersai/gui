@@ -804,8 +804,49 @@ test("the next host ends a stopped result while its sandbox is away and replays 
     expect(again.calls).toEqual([]);
     expect(again.unresolved()).toEqual([]);
     expect(again.store.outbox().items).toEqual([]);
-    // Without a recorded stop, a new host may ask once to learn that the result still waits.
-    expect(remote.asks.length).toBeLessThanOrEqual(recorded ? 2 : 3);
+    // The first host parked the job and asked for its receipt once. The stop adds nothing to that.
+    expect(remote.asks).toHaveLength(2);
+  }
+});
+
+test("a stop before the next host starts sends nothing for that run while other receipts are recovered", async () => {
+  const gone = (): boolean => {
+    throw new Error("offline");
+  };
+  for (const healthy of [true, false]) {
+    const base = scratch();
+    let later = (): boolean => false;
+    const remote = cloud((said, { receipt }) => said && (receipt === undefined || later()));
+    /** How often the sandbox was asked about each run. */
+    const counts = (): number[] =>
+      [...new Set(remote.asks.map(({ run }) => run))]
+        .map((run) => remote.asks.filter((ask) => ask.run === run).length)
+        .sort();
+    const options = { delegation: remote.delegation };
+    const app = await open(base, happy, options);
+    app.start();
+    await app.service.submit(start("r1"));
+    await app.service.submit(start("r2"));
+    await app.idle();
+    expect(app.unresolved()).toMatchObject([PENDING, PENDING]);
+    expect(counts()).toEqual([2, 2]);
+    await app.shut();
+
+    later = healthy ? () => true : gone;
+    const again = await open(base, happy, options);
+    await again.service.submit(stop("r3", taskAt(again)));
+    again.start();
+    await again.idle();
+    expect(taskAt(again)).toMatchObject({ phase: "stopped", candidate: null, runs: [] });
+    expect(new Operations(again.store.db).page("failed").items).toMatchObject([
+      { state: "failed", evidence: "withdrawn" },
+    ]);
+    // Only the other attempt is asked about a third time. Its check follows once the receipt is confirmed.
+    expect(counts()).toEqual(healthy ? [2, 2, 3] : [2, 3]);
+    expect(again.calls.map(({ flow }) => flow)).toEqual(healthy ? ["check"] : []);
+    expect(taskAt(again, 1).candidate === null).toBe(!healthy);
+    expect(again.unresolved()).toMatchObject(healthy ? [] : [{ task: taskAt(again, 1).id, ...PENDING }]);
+    expect(again.store.outbox().items).toHaveLength(healthy ? 0 : 1);
   }
 });
 
@@ -1088,6 +1129,35 @@ test("the pause ends by itself once all of its work was stopped", async () => {
   expect(taskAt(app, 3).phase).toBe("review");
   expect(app.calls).toHaveLength(2);
   expect(remote.rounds).toStrictEqual([ATTEMPT, ATTEMPT, CHECK]);
+});
+
+test("stopped work beyond the withdrawal limit needs no retry and ends without the sandbox", async () => {
+  const unconfirmed = cloud((said, { receipt }) => said && receipt === undefined);
+  // Each case lists the local calls, the requests about a run and the rounds that were made before the stops.
+  const cases = [
+    { remote: choosing(() => null), expected: UNSCHEDULED, made: [0, 0, 1] },
+    { remote: choosing(undefined, unconfirmed), expected: PENDING, made: [3, 6, 3] },
+  ];
+  for (const { expected, made, remote } of cases) {
+    const app = await open(scratch(), happy, { concurrency: 1, delegation: remote.delegation });
+    const counts = (): number[] => [app.calls.length, remote.asks.length, remote.rounds.length];
+    for (const req of ["r1", "r2", "r3"]) await app.service.submit(start(req));
+    app.start();
+    await app.idle();
+    expect(app.unresolved()).toMatchObject([expected, expected, expected]);
+    expect(counts()).toEqual(made);
+
+    // The single slot ends these one after another. None of them still waits for a person.
+    const stops = tasks(app).map((task, index) => app.service.submit(stop(`s${index}`, task)));
+    for (const answer of await Promise.all(stops)) expect(answer).toMatchObject({ ok: true });
+    expect(app.unresolved()).toEqual([]);
+    expect(app.retrySchedule()).toBe(0);
+    await app.idle();
+    expect(phases(app)).toEqual(["stopped", "stopped", "stopped"]);
+    expect(app.unresolved()).toEqual([]);
+    expect(queued(app)).toEqual([]);
+    expect(counts()).toEqual(made);
+  }
 });
 
 test("each new host asks once about the same waiting runs until a usable choice drains them", async () => {

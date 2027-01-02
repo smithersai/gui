@@ -79,7 +79,8 @@ function spokenResults({ results = [], phase }: TaskStatus): string {
 
 const UNAVAILABLE = "Current status is unavailable.";
 const NO_RECAP = "No change summary is ready.";
-const RETRY = "Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, " +
+const cloudNotice = (scope: string) =>
+  `Cloud scheduling or result confirmation is paused for ${scope}. In the terminal running Studio, type RETRY in all caps, ` +
   "then press Return. This can start queued jobs without repeating finished work.";
 
 export function spokenStatus(status: Status): string {
@@ -108,16 +109,17 @@ export function spokenStatus(status: Status): string {
       const parts: string[] = [];
       if (pausedRepos) {
         const scope = pausedRepos === 1 ? "one repository" : `${pausedRepos} repositories`;
-        parts.push(`Cloud is paused for ${scope}. ${RETRY}`);
+        parts.push(cloudNotice(scope));
       }
       if (!pausedRepos || attention) parts.push(`${needs} your attention.`);
-      if (running) parts.push(running === 1 ? "One task is in progress." : `${running} tasks are in progress.`);
+      const state = pausedRepos ? "unfinished" : "in progress";
+      if (running) parts.push(running === 1 ? `One task is ${state}.` : `${running} tasks are ${state}.`);
       return parts.join(" ");
     }
     case "task": {
       const state = spokenTask(status);
       if (state === UNAVAILABLE) return state;
-      const message = status.repoPaused ? `Cloud is paused for this repository. ${RETRY} ${state}`.trimEnd() : state;
+      const message = status.repoPaused ? `${cloudNotice("this repository")} ${state}` : state;
       if (status.queue === "held") return message +
         " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it.";
       return status.queue === "queued" ? message + " A follow-up is queued." : message;
@@ -128,10 +130,8 @@ export function spokenStatus(status: Status): string {
 
 function spokenTask(status: TaskStatus): string {
   const { phase, blocked, queue } = status;
-  if (status.repoPaused) {
-    if (phase === "starting" || phase === "working") return "";
-    if (phase === "checking") return spokenResults(status);
-  }
+  if (status.repoPaused && (phase === "starting" || phase === "working" || phase === "checking"))
+    return ["This task is unfinished.", spokenResults(status)].join(" ").trimEnd();
   switch (phase) {
     case "starting": return "This task is starting.";
     case "working": return "This task is in progress.";

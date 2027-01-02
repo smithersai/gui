@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::controls::{
-    Attention, DIM, INK, VIEW_SUGGESTION, WASH, button, phase, queue_suffix, row, small, waits,
+    Attention, DIM, INK, VIEW_SUGGESTION, WASH, button, queue_suffix, row, small, waits,
 };
 use gpui::{Div, Role as Aria, px, rgb};
 use studio_model::{Status, spoken::Intent as Voice};
@@ -210,12 +210,12 @@ fn attention(model: &Model) -> String {
         .filter(|t| !waits(t) && attention.suggested(t))
         .map(|t| (t, true));
     let mut waiting = required.chain(optional);
-    let mut text = spoken::cloud_notice(spoken::paused_repos(model));
+    let mut text = spoken::paused_overview(model);
     for (task, suggested) in waiting.by_ref().take(3) {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(phase(task));
+        text.push_str(spoken::attention_phase(model, task));
         text.push_str(queue_suffix(task));
         if suggested {
             text.push_str(" · ");

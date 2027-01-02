@@ -133,10 +133,13 @@ const voiceLines = (home: string): Array<Record<string, unknown>> => readFileSyn
   .filter(({ event }) => String(event).startsWith("voice."))
   .map(({ at: _at, ...line }) => line)
 
-/** A whole host in this process. Its builder has an approved alternate that is always ready. */
+/**
+ * A whole host in this process. Its builder has an approved alternate that is always ready. The project at `grove`
+ * becomes a second repository, and work of both can then run at the same time.
+ */
 async function desk(
   name = "home", now: () => number = Date.now, agents: readonly object[] = [], delegation?: Delegation,
-  onReceiptPending?: () => void
+  onReceiptPending?: () => void, grove?: string
 ) {
   const { base, project, root } = makeProject()
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -144,6 +147,8 @@ async function desk(
   const usual = makeSettings(project, { agents })
   const settings = {
     ...usual,
+    repositories: usual.repositories.flatMap((item) =>
+      (grove === undefined ? [item] : [item, { ...item, id: "grove", name: "Grove", path: grove }])),
     models: usual.models.flatMap((model) => (model.route.id !== "builder" ? [model] : [
       { ...model, alternates: ["backup"] },
       { ...model, name: "Backup", route: { ...model.route, id: "backup", model: "backup-1" } }
@@ -156,6 +161,7 @@ async function desk(
       home, settings, assets: PAGE, now,
       ...(delegation === undefined ? {} : { delegation }),
       ...(onReceiptPending === undefined ? {} : { onReceiptPending }),
+      ...(grove === undefined ? {} : { concurrency: 3 }),
       connect: ({ route }) => {
         const known = models.get(route.id) ?? scripted(route, route.id === "second" ? judge : build)
         models.set(route.id, known)
@@ -174,14 +180,19 @@ async function desk(
   return { base, home, model, open, project, root }
 }
 
-/** Sends a command from the person's own window, waits until the work has ended and returns the task. */
-async function act(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
+/** Sends a command from the person's own window and returns the task. Its work may still go on. */
+async function submit(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
   const answer = await studio.workspace.service.submit({
     via: "web", client: "window", req: randomUUID(), tag: `task.${name}`, payload, expect: seen
   })
   if (!answer.ok) throw new Error(answer.code)
-  await studio.idle()
   return answer.run
+}
+/** The same, and waits until the work has ended. */
+async function act(studio: Studio, name: string, payload: JsonObject, seen?: Subject): Promise<string> {
+  const task = await submit(studio, name, payload, seen)
+  await studio.idle()
+  return task
 }
 const begins = (studio: Studio, base: string, route = "builder", text = REQUEST): Promise<string> =>
   act(studio, "start", { text, repo: "orchard", base, route, branch: "smithers/auto" })
@@ -1903,6 +1914,90 @@ test("work that the cloud did not choose never begins before a retry, and one re
     expect(live.heard()).not.toContain(secret)
   }
   expect(log()).not.toContain("Private words")
+})
+
+test("a cloud that chooses nothing pauses every repository, and a result it has not confirmed pauses only its own", async () => {
+  let isDown = false
+  let isLost = false
+  const delegation: Delegation = {
+    sandbox: "sb-0a1b2c3d", location: "cloud",
+    schedule: async ({ busy, queue, slots }) => {
+      if (isDown) throw new Error("Private words")
+      return fair(queue, slots, (task) => busy[task] ?? 0)
+    },
+    dispatch: async (kind, _run, receipt) => kind !== "attempt" || receipt === undefined || !isLost
+  }
+  const grove = makeProject()
+  cleanups.push(() => rmSync(grove.root, { recursive: true, force: true }))
+  const f = await desk("home", Date.now, [], delegation, undefined, grove.project)
+  const studio = await f.open()
+  const [builder, backup] = [f.model("builder"), f.model("backup")]
+  const usual = "This Mac · Cloud flows"
+  const paused = "This Mac · Cloud paused"
+  const whereOf = (repo: string): unknown =>
+    studio.workspace.service.view().rows.find(({ id, table }) => table === "repo" && id === repo)?.row?.where
+  /** Waits until both repositories show exactly this. */
+  const shows = (inOrchard: string, inGrove: string): Promise<void> =>
+    until(() => whereOf("orchard") === inOrchard && whereOf("grove") === inGrove)
+  const start = (repo: string, base: string, route: string): Promise<string> =>
+    submit(studio, "start", { text: REQUEST, repo, base, route, branch: "smithers/auto" })
+  /** The only task that voice sees with access to this repository and model. */
+  const look = async (repo: string, base: string, model: string): Promise<Record<string, any>> => {
+    await askVoice(f.home, "open", repo, model, base)
+    const { tasks } = await (await attach(f.home)).tool("task__status")
+    await askVoice(f.home, "close")
+    expect(tasks).toHaveLength(1)
+    return tasks[0]
+  }
+  await shows(usual, usual)
+
+  // Work in the second repository began before the sandbox went away, and it goes on during the whole test.
+  const gate = Promise.withResolvers<void>()
+  backup.reply = async (prompt) => {
+    await gate.promise
+    return build(prompt)
+  }
+  const running = await start("grove", grove.base, "backup")
+  await until(() => backup.prompts.length === 1)
+
+  // Only the first repository has a job that waits. New work could begin in neither, so both say so.
+  isDown = true
+  const parked = await start("orchard", f.base, "builder")
+  await shows(paused, paused)
+  // The task at work is not the one that waits, so voice hears of no pause there.
+  const busy = await look("grove", grove.base, "backup")
+  expect(busy).toMatchObject({ task: `${running}@1`, candidate: null })
+  expect(busy).not.toHaveProperty("cloudPaused")
+  expect(busy.nextStep).toContain("The model is working")
+  expect(await look("orchard", f.base, "builder")).toMatchObject({ task: `${parked}@1`, cloudPaused: true })
+  expect(builder.prompts).toHaveLength(0)
+
+  // The sandbox chooses again and then loses a confirmation, which concerns the first repository alone.
+  isDown = false
+  isLost = true
+  expect(studio.retryReceipts()).toBe(1)
+  await shows(paused, usual)
+  expect(builder.prompts).toHaveLength(1)
+
+  // With both causes every repository pauses again. Stopping the job that waits leaves only the lost confirmation.
+  isDown = true
+  const dropped = await start("orchard", f.base, "builder")
+  await shows(paused, paused)
+  await askVoice(f.home, "open", "orchard", "builder", f.base)
+  const live = await attach(f.home)
+  expect(await live.tool("task__stop", { key: "voice-key-1", task: `${dropped}@1` })).toMatchObject({ outcome: "accepted" })
+  await shows(paused, usual)
+
+  isDown = false
+  isLost = false
+  await until(() => studio.retryReceipts() > 0)
+  await shows(usual, usual)
+  gate.resolve()
+  await until(() => [parked, running].every((task) => rowOf(studio, task)?.phase === "review"))
+  await shows(usual, usual)
+  expect(rowOf(studio, dropped)).toMatchObject({ phase: "stopped" })
+  // Each task that began was built once, and the one that was stopped never began.
+  expect([builder.prompts.length, backup.prompts.length]).toEqual([1, 1])
 })
 
 test("only a plain yes for a task at work, exactly as it is now, tells of a cloud pause", async () => {

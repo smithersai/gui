@@ -70,18 +70,21 @@ test("only fixed phrases and counts reach speech, including stale or unavailable
 });
 
 test("a Cloud pause explains both retry paths without guessing which jobs started", () => {
-  const retry = "Work is waiting for scheduling or confirmation. In the terminal running Studio, type RETRY in all caps, " +
+  const retry = "In the terminal running Studio, type RETRY in all caps, " +
     "then press Return. This can start queued jobs without repeating finished work.";
-  const here = `Cloud is paused for this repository. ${retry}`;
+  const here = `Cloud scheduling or result confirmation is paused for this repository. ${retry}`;
   const task = published([marker]);
   for (const phase of ["starting", "working"] as const)
-    expect(spokenStatus(taskStatus({ ...task, phase }, true))).toBe(here);
-  expect(spokenStatus(taskStatus({ ...task, phase: "checking" }, true))).toBe(here + coverage);
+    expect(spokenStatus(taskStatus({ ...task, phase }, true))).toBe(here + " This task is unfinished.");
+  expect(spokenStatus(taskStatus({ ...task, phase: "checking" }, true))).toBe(here + " This task is unfinished." + coverage);
+  expect(spokenStatus(taskStatus({ ...task, phase: "applying" }, true))).toBe(here + " Creating a local branch.");
   expect(spokenStatus(taskStatus(task, true))).toBe(here + " This task needs review." + coverage);
   expect(spokenStatus({ ...overview, total: 0, attention: 0, running: 0, pausedRepos: 1 }))
-    .toBe(`Cloud is paused for one repository. ${retry}`);
+    .toBe(`Cloud scheduling or result confirmation is paused for one repository. ${retry}`);
+  expect(spokenStatus({ ...overview, pausedRepos: 1, attention: 0, running: 3 }))
+    .toBe(`Cloud scheduling or result confirmation is paused for one repository. ${retry} 3 tasks are unfinished.`);
   expect(spokenStatus({ ...overview, pausedRepos: 2 }))
-    .toBe(`Cloud is paused for 2 repositories. ${retry} 2 tasks need your attention. One task is in progress.`);
+    .toBe(`Cloud scheduling or result confirmation is paused for 2 repositories. ${retry} 2 tasks need your attention. One task is unfinished.`);
   for (const pausedRepos of [-1, 0.5, NaN, Infinity])
     expect(spokenStatus({ ...overview, pausedRepos })).toBe("Current status is unavailable.");
 });

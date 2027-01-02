@@ -38,6 +38,7 @@
  * - With a delegation, a finished result can still wait for its cloud receipt. It is parked without a
  *   claim and nothing is reported. `retry` and the next host ask for the receipt again and never repeat
  *   the work. A stop closes it here as failed, so a sandbox that is gone cannot hold a stopped task.
+ *   No later host asks for the receipt of a stopped run either.
  * - Nothing polls. The pump wakes after a commit, after a delivery, after a scheduling round and on `start`,
  *   `retry`, `retrySchedule` and `reconcile`.
  *
@@ -464,6 +465,10 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
     // A stopped result that waits for its receipt ends here, and the sandbox is not asked again.
     const stopped = entry.state === "withdrawing" && entry.staged && recorded?.settledAt === null;
     if (retired || stopped) return retire(entry);
+    // After a restart only the flow store knows that a stopped run left a staged result. An aborted offer checks
+    // that stage and sends nothing. Work that was never admitted still needs an open offer to reach its end.
+    const admitted = recorded !== null && recorded.state !== "prepared";
+    if (entry.state === "withdrawing" && admitted) entry.controller.abort();
     const result = await flows.run(launch, entry.controller.signal);
     switch (result.kind) {
       case "reported":
@@ -626,12 +631,14 @@ export async function openWorkspace(options: WorkspaceOptions): Promise<Workspac
       }
       // Admission refuses these, so they can never be enacted. They only need their end recorded.
       for (const entry of entries.values()) {
-        if (withdrawing >= limit) break;
         // A stop also frees work that waits for the scheduler and a result that waits for its receipt. Neither
         // asks the sandbox. Any other parked launch stays parked.
         const waits = isPaused(entry) ||
           (entry.staged && entry.state === "parked" && entry.code === RECEIPT_PENDING);
         if ((entry.state !== "queued" && !waits) || live.has(entry.launch.run)) continue;
+        // Beyond the limit a stopped run is queued for its end, so it is never listed or counted for a retry.
+        entry.state = "queued";
+        if (withdrawing >= limit) continue;
         withdrawing++;
         begin(entry, "withdrawing");
       }

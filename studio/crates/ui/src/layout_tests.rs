@@ -112,12 +112,27 @@ fn attention_shows_cloud_pause_once_alongside_pending_decisions(cx: &mut TestApp
             .to_owned()
     };
     let notice = format!("“Smithers, what needs me?”   {PAUSED_ONE}");
-    assert_eq!(answer(cx), notice);
+    assert_eq!(answer(cx), format!("{notice} 2 tasks are unfinished."));
+    let suggested = task("a", "working");
+    f.port.borrow_mut().model = with_layout(vec![
+        repo_at(&suggested, PAUSED),
+        suggested,
+        layout(1, "", None, Some("activity")),
+    ]);
+    f.event(cx, Event::Updated);
+    assert_eq!(
+        answer(cx),
+        format!(
+            "{notice} One task needs your attention. One task is unfinished.\nUnfinished · View suggestion · smithers/private-branch · r1"
+        )
+    );
     f.port.borrow_mut().model = model(PAUSED, true);
     f.event(cx, Event::Updated);
     assert_eq!(
         answer(cx),
-        format!("{notice}\nDecision needed · smithers/private-branch · r1")
+        format!(
+            "{notice} One task needs your attention. One task is unfinished.\nDecision needed · smithers/private-branch · r1"
+        )
     );
     f.port.borrow_mut().model = model(FLOWS, false);
     f.event(cx, Event::Updated);

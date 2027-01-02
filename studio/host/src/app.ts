@@ -93,7 +93,10 @@ const OWNER = "owner"
 const PERSON_ACTOR = "you"
 const THIS_COMPUTER = "This Mac"
 const CLOUD_FLOWS = "This Mac · Cloud flows"
-/** Shown while work of that repository waits for the sandbox to confirm its result or to choose what can run next. */
+/**
+ * Shown while the sandbox has not confirmed a result of that repository. While it does not choose what can run next,
+ * no repository of the workspace can begin work, so every one of them shows it.
+ */
 const CLOUD_PAUSED = "This Mac · Cloud paused"
 const NO_COMMIT = "0".repeat(40)
 /** A commit and its checkout touch several files, so one refresh waits for all of them. */
@@ -497,7 +500,7 @@ async function assemble(
   const places: Place[] = settings.repositories.map((item) =>
     ({ settings: item, head: null, branch: null, excluded: 0, reason: "Reading this repository." }))
 
-  // Work that waits for the sandbox, by repository and by run. In memory, so `rows` reads no state.
+  // The repositories that show a pause and the runs that wait for the sandbox. In memory, so `rows` reads no state.
   let paused: ReadonlySet<string> = new Set()
   let parkedRuns: ReadonlySet<string> = new Set()
   /** The same work by exact task revision. Only a host that is bound to Smithers Cloud ever fills it. */
@@ -699,11 +702,15 @@ async function assemble(
     if (closed) return
     const open = waitingForCloud()
     const isNew = isParked || open.some(({ run: id }) => !parkedRuns.has(id))
-    const repos = new Set(open.map(({ launch }) => launch.repo))
+    const isCloud = options.delegation?.location === "cloud"
+    // Without a choice nothing can begin in any repository. A missing confirmation concerns its own repository alone.
+    const isHalted = isCloud && open.some(({ code }) => code === SCHEDULE_PENDING)
+    const repos = new Set(isHalted ? places.map(({ settings: { id } }) => id) : open.map(({ launch }) => launch.repo))
     const isChanged = repos.size !== paused.size || [...repos].some((id) => !paused.has(id))
     isParked = false
     parkedRuns = new Set(open.map(({ run: id }) => id))
-    const inCloud = options.delegation?.location === "cloud" ? open : []
+    // Always the exact tasks that wait, also while every repository shows the pause.
+    const inCloud = isCloud ? open : []
     pausedRevisions = new Set(inCloud.map(({ launch }) => revisionKey(launch.task, launch.revision)))
     paused = repos
     // Its own commit leads here once more and then finds no change.

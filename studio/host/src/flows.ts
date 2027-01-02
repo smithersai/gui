@@ -45,6 +45,7 @@
  *   repeats that command, which is idempotent, and never the work.
  * - The sandbox learns the kind of the launch and two digests. Everything else stays on this host.
  * - `dispatch` returns soon after an abort, like `enact`.
+ * - An offer with an aborted signal still checks a staged result and never asks the sandbox about it.
  *
  * What the host guarantees
  * - `directory` is private and lies outside every worktree. Use the one StateStore accepted.
