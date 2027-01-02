@@ -21,6 +21,7 @@ mod fixture;
 mod app {
     use std::cell::RefCell;
     use std::env;
+    use std::ffi::OsString;
     use std::fs::{DirBuilder, File, OpenOptions};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -126,13 +127,51 @@ mod app {
     }
 
     fn home() -> Option<PathBuf> {
-        let mut words = env::args_os().skip(1);
+        choose(
+            env::args_os().skip(1),
+            usual_home(),
+            cfg!(feature = "development-bundle"),
+        )
+    }
+
+    /// Finder and the Dock pass no words, so a development bundle has its own folder beside the usual
+    /// one. The command line does not know that folder and needs `--home` to reach it.
+    fn choose(
+        mut words: impl Iterator<Item = OsString>,
+        usual: Option<PathBuf>,
+        development: bool,
+    ) -> Option<PathBuf> {
         let home = match (words.next(), words.next(), words.next()) {
-            (None, ..) => usual_home()?,
+            (None, ..) if development => usual?.with_file_name("Smithers Studio Development"),
+            (None, ..) => usual?,
             (Some(name), Some(path), None) if name == "--home" => PathBuf::from(path),
             _ => return None,
         };
         home.is_absolute().then_some(home)
+    }
+
+    #[test]
+    fn only_the_default_folder_depends_on_the_development_bundle() {
+        for (development, default) in [
+            (false, "/data/Smithers Studio"),
+            (true, "/data/Smithers Studio Development"),
+        ] {
+            let pick = |words: &[&str]| {
+                let words = words.iter().map(OsString::from);
+                choose(words, Some("/data/Smithers Studio".into()), development)
+            };
+            assert_eq!(pick(&[]), Some(PathBuf::from(default)));
+            let named = pick(&["--home", "/data/own"]);
+            assert_eq!(named, Some(PathBuf::from("/data/own")));
+            for wrong in [
+                &["--home"][..],
+                &["--home", "own"],
+                &["--other", "/data/own"],
+                &["--home", "/data/own", "more"],
+            ] {
+                assert_eq!(pick(wrong), None);
+            }
+        }
     }
 
     /// The host and the dictation helper. A bundle carries its own, and a development build uses the
