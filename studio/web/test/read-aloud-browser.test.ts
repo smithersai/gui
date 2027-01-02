@@ -134,7 +134,8 @@ test("only explicit gestures read a local status, interrupted by dictation, navi
     await tab.click("Read status");
     expect(await phrases()).toEqual([
       "No tasks yet.", "No tasks yet.", "No tasks yet.", "No tasks yet.",
-      "This task needs review.", "One task needs your attention.",
+      "This task needs review. No new merge markers. The host ran no project tests. One independent review passed.",
+      "One task needs your attention.",
     ]);
     await tab.read(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))`);
     expect(await stopped()).toBe(6);

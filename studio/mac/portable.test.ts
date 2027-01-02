@@ -208,6 +208,103 @@ test("an interrupted build leaves no folder and no compiler behind", async () =>
   expect(() => process.kill(Number(readFileSync(started, "utf8")), 0)).toThrow()
 })
 
+/** Keeps its arguments and, like the real Cargo, writes only the program of the profile it was asked for. */
+const CARGO = `printf '%s\\n' "$@" >> "$ASKED"
+profile=debug
+for word; do if [[ "$word" == --release ]]; then profile=release; fi; done
+mkdir -p "$CARGO_TARGET_DIR/$profile"
+echo "$profile" > "$CARGO_TARGET_DIR/$profile/smithers-studio"`
+
+/** The stand-in tools, with an old program of the other profile already in the target folder. */
+function stale(root: string, other: string, cargo: string) {
+  const { env, signed } = toolchain(root, { cargo, codesign: `echo "$*" >> "$ASKED-codesign"` })
+  const asked = join(root, "asked")
+  mkdirSync(join(env.CARGO_TARGET_DIR, other), { recursive: true })
+  writeFileSync(join(env.CARGO_TARGET_DIR, other, "smithers-studio"), "stale\n")
+  return { asked, env: { ...env, ASKED: asked }, signed }
+}
+
+// The profile, the other one, the options of bundle.sh and what only this profile passes to Cargo.
+const PROFILES: ReadonlyArray<readonly [string, string, readonly string[], readonly string[]]> = [
+  ["release", "debug", [], ["--release"]],
+  ["debug", "release", ["--development"], ["--features", "development-bundle"]]
+]
+test.each(PROFILES)("bundle.sh packs the new %s program beside a stale %s one", (profile, other, options, flags) => {
+  const root = scratch()
+  const output = join(root, "out")
+  const { asked, env } = stale(root, other, CARGO)
+  const title = profile === "debug" ? "Smithers Studio Development" : "Smithers Studio"
+  const app = join(output, title + ".app")
+  expect(run("/bin/bash", [BUNDLE, output, ...options], root, env)).toMatchObject({ code: 0, out: `${app}\n` })
+  const id = profile === "debug" ? "sh.smithers.studio.development" : "sh.smithers.studio"
+  for (const [key, value] of [["CFBundleName", title], ["CFBundleDisplayName", title], ["CFBundleIdentifier", id]] as const) {
+    const info = join(app, "Contents/Info.plist")
+    expect(run("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", info], root)).toEqual({
+      code: 0, out: value + "\n", err: ""
+    })
+  }
+  // Every argument of every call, so a second build or an extra feature would show.
+  expect(readFileSync(asked, "utf8").trimEnd().split("\n")).toEqual([
+    "build", "--locked", ...flags, "-p", "studio-app", "--target-dir", env.CARGO_TARGET_DIR
+  ])
+  // Bun, the dictation helper and the app each get an ad hoc signature.
+  const seals = readFileSync(`${asked}-codesign`, "utf8").split("\n").filter((call) => call.includes("--sign "))
+  expect(seals.map((call) => call.split(" ", 3).join(" "))).toEqual(Array(3).fill("--force --sign -"))
+  expect(readFileSync(join(app, "Contents/MacOS/smithers-studio"), "utf8")).toBe(`${profile}\n`)
+})
+
+test.each(PROFILES)("bundle.sh stops when the %s program is missing and never takes the %s one", (profile, other, options) => {
+  const root = scratch()
+  const output = join(root, "out")
+  const { env } = stale(root, other, ":")
+  const { code, err, out } = run("/bin/bash", [BUNDLE, output, ...options], root, env)
+  expect(code).toBeGreaterThan(0)
+  expect(out).toBe("")
+  expect(err).toContain(`${profile}/smithers-studio`)
+  expect(readdirSync(output)).toEqual([])
+})
+
+test("bundle.sh takes --development before or after --sqlite", () => {
+  const root = scratch()
+  const output = join(root, "out")
+  const library = join(root, "text.dylib")
+  writeFileSync(library, "not a library")
+  chmodSync(library, 0o644)
+  const { asked, env } = stale(root, "release", CARGO)
+  for (const options of [["--development", "--sqlite", library], ["--sqlite", library, "--development"]]) {
+    const { code, err } = run("/bin/bash", [BUNDLE, output, ...options], root, env)
+    expect(code).toBe(1)
+    // The script looks inside the library only after it accepted every option.
+    expect(err).toContain("libstudio-sqlite3.dylib has no code for Apple silicon.")
+  }
+  expect(existsSync(asked)).toBe(false)
+  expect(readdirSync(output)).toEqual([])
+})
+
+test("bundle.sh refuses a repeated, misplaced or conflicting --development before any work", () => {
+  const root = scratch()
+  const output = join(root, "out")
+  const library = join(root, "text.dylib")
+  writeFileSync(library, "not a library")
+  chmodSync(library, 0o644)
+  const { asked, env, signed } = stale(root, "release", CARGO)
+  for (const args of [
+    ["--development"], ["--development", output], [output, "--development", "yes"],
+    [output, "--sqlite", "--development"], [output, "--sign", "--development"],
+    [output, "--development", "--development"], [output, "--development", "--sqlite", library, "--development"],
+    [output, "--development", "--sign", "-"], [output, "--sign", "-", "--development"],
+    [output, "--development", "--sign", "me"], [output, "--sign", "me", "--development"],
+    [output, "--sign", "-", "--sqlite", library, "--development"]
+  ]) {
+    const { code, err, out } = run("/bin/bash", [BUNDLE, ...args], root, env)
+    expect(code).toBeGreaterThan(0)
+    expect(out).toBe("")
+    // The usage line and any message of its own both name the option. An error of Bash itself does not.
+    expect(err).toContain("--development")
+  }
+  expect([output, asked, signed].map((path) => existsSync(path))).toEqual([false, false, false])
+})
+
 const TAKEN: ReadonlyArray<readonly [string, (path: string) => void]> = [
   ["an empty folder", (path) => mkdirSync(path)],
   ["a file", (path) => writeFileSync(path, "mine")],

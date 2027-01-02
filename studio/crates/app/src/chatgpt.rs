@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer};
-use studio_ui::chatgpt::{Access, Grant, Life, Reply, Request, Status, Target};
+use studio_ui::chatgpt::{
+    Access, Cloud, CloudPreview, Grant, Life, Reply, Request, Status, Target,
+};
 use studio_wire::Subject;
 
 use crate::Host;
@@ -18,8 +20,8 @@ use crate::Host;
 /// Status with its fallback, close, and opening the desktop app.
 const LIMIT: Duration = Duration::from_secs(10);
 /// Longer than the host's 20 second control deadline, because Bun has to start first.
-/// Ending earlier could hide a grant that the host is about to confirm.
-const OPEN_LIMIT: Duration = Duration::from_secs(25);
+/// Ending earlier could hide a grant or share that the host is about to confirm.
+const CONTROL_LIMIT: Duration = Duration::from_secs(25);
 const MAX_BYTES: u64 = 32 * 1024;
 
 impl Access for Host {
@@ -28,9 +30,56 @@ impl Access for Host {
         background(move || run(&host, &request, limit(&request)))
     }
 
+    fn cloud(&self) -> Option<&dyn Cloud> {
+        Some(self)
+    }
+
     #[cfg(target_os = "macos")]
     fn desktop(&self) -> Option<&dyn studio_ui::chatgpt::Desktop> {
         Some(self)
+    }
+}
+
+impl Cloud for Host {
+    fn preview(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+    ) -> Pin<Box<dyn Future<Output = Option<CloudPreview>>>> {
+        let host = self.clone();
+        background(move || {
+            let bytes = run_cloud(
+                &host,
+                &subject,
+                expires,
+                &confirmation,
+                CloudAction::Preview,
+            )?;
+            decode_preview(&bytes, expires, SystemTime::now())
+        })
+    }
+
+    fn share(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+        ticket: String,
+    ) -> Pin<Box<dyn Future<Output = bool>>> {
+        let host = self.clone();
+        background(move || {
+            run_cloud(
+                &host,
+                &subject,
+                expires,
+                &confirmation,
+                CloudAction::Share(&ticket),
+            )
+            .is_some_and(|bytes| {
+                share_confirmed(&host, &subject, expires, &bytes, SystemTime::now())
+            })
+        })
     }
 }
 
@@ -53,14 +102,14 @@ fn desktop_command() -> Command {
     command.args([
         "-b",
         "com.openai.codex",
-        "codex://threads/new?prompt=Use%20only%20Smithers%20Studio%20to%20check%20task%20status.%20In%2030%20words%20or%20fewer,%20name%20the%20project%20and%20what%20needs%20attention.%20Skip%20IDs.%20Change%20nothing.",
+        "codex://threads/new?prompt=Check%20task%20status%20in%20Smithers%20Studio%20once%20now.%20For%20every%20follow-up%20about%20current%20status,%20check%20Studio%20once%20again.%20Use%20only%20that%20fresh%20result.%20In%2030%20words%20or%20fewer,%20name%20the%20project%20and%20say%20what%20needs%20attention.%20Skip%20IDs.%20Change%20nothing.%20Do%20not%20wait%20or%20promise%20updates.",
     ]);
     command
 }
 
 fn limit(request: &Request) -> Duration {
     match request {
-        Request::Open(..) => OPEN_LIMIT,
+        Request::Open(..) => CONTROL_LIMIT,
         Request::Status | Request::Close => LIMIT,
     }
 }
@@ -100,7 +149,7 @@ fn timed(base: &str, life: Life) -> String {
     }
 }
 
-fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Command> {
+fn voice_program(host: &Host) -> Option<Command> {
     let program = host.program.as_ref()?;
     if !program.bun.is_absolute() || !program.entry.is_absolute() || !host.home.is_absolute() {
         return None;
@@ -109,6 +158,11 @@ fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Comman
     command
         .args(["--cwd=/", "--no-env-file", "--no-install"])
         .arg(&program.entry);
+    Some(command)
+}
+
+fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Command> {
+    let mut command = voice_program(host)?;
     match request {
         Request::Status if inspect => command.arg("voice-inspect"),
         Request::Status => command.arg("voice-status"),
@@ -132,6 +186,111 @@ fn voice_command(host: &Host, request: &Request, inspect: bool) -> Option<Comman
     };
     command.arg("--home").arg(&host.home);
     Some(command)
+}
+
+// Return the exact millisecond the host granted. Rounding could select another grant.
+fn grant_expiry(expires: SystemTime, now: SystemTime, life: Life) -> Option<u64> {
+    let left = expires.duration_since(now).ok()?;
+    let elapsed = expires.duration_since(UNIX_EPOCH).ok()?;
+    let ms = u64::try_from(elapsed.as_millis()).ok()?;
+    (!left.is_zero()
+        && left <= Duration::from_secs(life.minutes() * 60)
+        && (1..=studio_wire::MAX_INTEGER).contains(&ms)
+        && Duration::from_millis(ms) == elapsed)
+        .then_some(ms)
+}
+
+// A ticket binds the reviewed preview to one host session, even if two grants
+// would have the same task and expiry. Never retry a refused share with a fresh ticket.
+enum CloudAction<'a> {
+    Preview,
+    Share(&'a str),
+}
+
+fn cloud_digest(word: &str) -> bool {
+    word.len() == 64 && lower_hex(word)
+}
+
+fn cloud_command(
+    host: &Host,
+    subject: &Subject,
+    expires: SystemTime,
+    confirmation: &str,
+    action: CloudAction<'_>,
+    now: SystemTime,
+) -> Option<Command> {
+    if !valid_focus(subject) || !cloud_digest(confirmation) {
+        return None;
+    }
+    let name = match action {
+        CloudAction::Preview => "voice-preview-cloud",
+        CloudAction::Share(ticket) if cloud_digest(ticket) => "voice-share-cloud",
+        CloudAction::Share(_) => return None,
+    };
+    let ms = grant_expiry(expires, now, Life::Hour)?;
+    let mut command = voice_program(host)?;
+    command
+        .arg(name)
+        .arg(&subject.task)
+        .arg(subject.revision.to_string())
+        .arg(confirmation)
+        .arg(ms.to_string());
+    if let CloudAction::Share(ticket) = action {
+        command.arg(ticket);
+    }
+    command.arg("--home").arg(&host.home);
+    Some(command)
+}
+
+fn run_cloud(
+    host: &Host,
+    subject: &Subject,
+    expires: SystemTime,
+    confirmation: &str,
+    action: CloudAction<'_>,
+) -> Option<Vec<u8>> {
+    let command = cloud_command(
+        host,
+        subject,
+        expires,
+        confirmation,
+        action,
+        SystemTime::now(),
+    )?;
+    execute(command, Instant::now() + CONTROL_LIMIT)?.success()
+}
+
+fn decode_preview(bytes: &[u8], expires: SystemTime, now: SystemTime) -> Option<CloudPreview> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Preview {
+        code: u8,
+        ticket: String,
+    }
+
+    grant_expiry(expires, now, Life::Hour)?;
+    // Reject positional arrays as well as extra fields and additional replies.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let Preview { code, ticket } = serde_json::from_slice(bytes).ok()?;
+    (code <= 123 && cloud_digest(&ticket)).then_some(CloudPreview { code, ticket })
+}
+
+// Only the host checks the exact live revision. Its reply carries the original
+// grant, whose focus follows this task from the revision at which it opened.
+fn share_confirmed(
+    host: &Host,
+    subject: &Subject,
+    expires: SystemTime,
+    bytes: &[u8],
+    now: SystemTime,
+) -> bool {
+    decode(host, &Request::Status, false, bytes, now)
+        .and_then(|status| status.grant)
+        .filter(|grant| grant.expires == expires)
+        .and_then(|grant| grant.target.focus)
+        .is_some_and(|focus| focus.task == subject.task && focus.revision <= subject.revision)
 }
 
 /// What a program printed before it exited. There is none after a timeout or too much output.
@@ -276,7 +435,6 @@ fn decode(
         }
         (true, Some(repository), Some(route), Some(base), Some(ms)) => {
             let expires = UNIX_EPOCH.checked_add(Duration::from_millis(ms))?;
-            let left = expires.duration_since(now).ok()?;
             let target = Target {
                 repository,
                 route,
@@ -288,14 +446,13 @@ fn decode(
                 Request::Open(_, life) => *life,
                 Request::Status | Request::Close => Life::Hour,
             };
-            if left.is_zero()
-                || left > Duration::from_secs(most.minutes() * 60)
-                || matches!(request, Request::Close)
+            grant_expiry(expires, now, most)?;
+            if matches!(request, Request::Close)
                 || matches!(request, Request::Open(expected, _) if expected != &target)
-                || !id(&target.repository)
-                || !id(&target.route)
+                || !scope_id(&target.repository)
+                || !scope_id(&target.route)
                 || !matches!(target.base.len(), 40 | 64)
-                || !target.base.bytes().all(|b| b.is_ascii_hexdigit())
+                || !lower_hex(&target.base)
             {
                 return None;
             }
@@ -311,6 +468,19 @@ fn decode(
         grant,
         connect: row.connect,
     })
+}
+
+fn lower_hex(word: &str) -> bool {
+    word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// Repository and model names in voice-session.ts are narrower than wire task IDs.
+fn scope_id(word: &str) -> bool {
+    (1..=40).contains(&word.len())
+        && !word.starts_with('-')
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn id(word: &str) -> bool {

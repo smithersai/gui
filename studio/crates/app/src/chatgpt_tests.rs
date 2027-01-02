@@ -165,6 +165,187 @@ fn focused_access_requires_the_exact_task_and_opening_revision() {
     }
 }
 
+fn invalid_cloud_digests() -> [String; 9] {
+    [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "F".repeat(64),
+        format!("{}g", "a".repeat(63)),
+        format!("{}\n", "a".repeat(63)),
+        format!("{}é", "a".repeat(62)),
+        format!("{}\0", "a".repeat(63)),
+        "--home".into(),
+    ]
+}
+
+#[test]
+fn cloud_commands_require_a_wire_subject_lowercase_digests_and_absolute_paths() {
+    let subject = focused().focus.unwrap();
+    let digest = "0123456789abcdef".repeat(4);
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    let expires = now + Duration::from_secs(3600);
+    let command = |host: &Host, subject: &Subject, digest: &str| {
+        cloud_command(host, subject, expires, digest, CloudAction::Preview, now)
+    };
+    assert!(command(&host(), &subject, &digest).is_some());
+    for invalid in invalid_cloud_digests() {
+        assert!(command(&host(), &subject, &invalid).is_none());
+        let share = CloudAction::Share(&invalid);
+        assert!(cloud_command(&host(), &subject, expires, &digest, share, now).is_none());
+    }
+    for task in ["", "--home", "a/b", "constructor", "prototype"] {
+        let mut invalid = subject.clone();
+        invalid.task = task.into();
+        assert!(command(&host(), &invalid, &digest).is_none());
+    }
+    for revision in [0, studio_wire::MAX_INTEGER + 1] {
+        let mut invalid = subject.clone();
+        invalid.revision = revision;
+        assert!(command(&host(), &invalid, &digest).is_none());
+    }
+    let mut invalid = host();
+    invalid.home = "home".into();
+    assert!(command(&invalid, &subject, &digest).is_none());
+    let mut invalid = host();
+    invalid.program.as_mut().unwrap().entry = "main.js".into();
+    assert!(command(&invalid, &subject, &digest).is_none());
+    let mut invalid = host();
+    invalid.program.as_mut().unwrap().bun = "bun".into();
+    assert!(command(&invalid, &subject, &digest).is_none());
+    invalid.program = None;
+    assert!(command(&invalid, &subject, &digest).is_none());
+}
+
+#[test]
+fn cloud_preview_accepts_only_one_exit_and_a_valid_ticket() {
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    let expires = now + Duration::from_secs(900);
+    let parse = |row: Value| decode_preview(&serde_json::to_vec(&row).unwrap(), expires, now);
+    let ticket = "0123456789abcdef".repeat(4);
+    for code in [0, 1, 123] {
+        let preview = parse(json!({"code":code, "ticket":ticket})).unwrap();
+        assert_eq!(preview.code, code);
+        assert_eq!(preview.ticket, ticket);
+    }
+    for code in [
+        json!(-1),
+        json!(124),
+        json!(256),
+        json!(0.5),
+        json!("0"),
+        json!(true),
+        Value::Null,
+    ] {
+        assert!(parse(json!({"code":code, "ticket":ticket})).is_none());
+    }
+    for invalid in invalid_cloud_digests() {
+        assert!(parse(json!({"code":0, "ticket":invalid})).is_none());
+    }
+    for invalid in [
+        json!([0, ticket]),
+        json!({"code":0}),
+        json!({"ticket":ticket}),
+        json!({"code":0, "ticket":null}),
+        json!({"code":0, "ticket":ticket, "extra":true}),
+    ] {
+        assert!(parse(invalid).is_none());
+    }
+    let valid = json!({"code":0, "ticket":ticket}).to_string();
+    for invalid in [
+        format!("{valid}\n{valid}"),
+        valid.replacen('{', r#"{"code":0,"#, 1),
+        valid.replacen('{', r#"{"ticket":"bad","#, 1),
+    ] {
+        assert!(decode_preview(invalid.as_bytes(), expires, now).is_none());
+    }
+    assert!(decode_preview(valid.as_bytes(), expires, expires).is_none());
+}
+
+#[test]
+fn cloud_commands_never_round_or_send_a_lapsed_grant() {
+    let subject = focused().focus.unwrap();
+    let digest = "0123456789abcdef".repeat(4);
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    for expires in [
+        now - Duration::from_millis(1),
+        now,
+        now + Duration::from_micros(1500),
+        now + Duration::from_millis(3_600_001),
+    ] {
+        for action in [CloudAction::Preview, CloudAction::Share(&digest)] {
+            assert!(cloud_command(&host(), &subject, expires, &digest, action, now).is_none());
+        }
+    }
+    let mut row = on();
+    row["focus"] = json!({"task":"task-7", "revision":1});
+    let bytes = serde_json::to_vec(&row).unwrap();
+    let expires = now + Duration::from_secs(3600);
+    // Still valid when dispatched, expired just as the answer arrived.
+    let action = CloudAction::Share(&digest);
+    assert!(cloud_command(&host(), &subject, expires, &digest, action, now).is_some());
+    assert!(!share_confirmed(
+        &host(),
+        &subject,
+        expires,
+        &bytes,
+        expires
+    ));
+}
+
+#[test]
+fn cloud_share_requires_a_live_trusted_grant_on_the_same_task() {
+    let subject = focused().focus.unwrap();
+    let now = UNIX_EPOCH + Duration::from_millis(NOW);
+    let expires = now + Duration::from_secs(3600);
+    let confirmed = |row: &Value| {
+        let bytes = serde_json::to_vec(row).unwrap();
+        share_confirmed(&host(), &subject, expires, &bytes, now)
+    };
+    assert!(!confirmed(&off()));
+    assert!(!confirmed(&on()));
+    let mut row = on();
+    for revision in [1, 3] {
+        row["focus"] = json!({"task":"task-7", "revision":revision});
+        assert!(confirmed(&row));
+    }
+    for (key, value) in [
+        ("active", json!(false)),
+        ("focus", Value::Null),
+        ("focus", json!({"task":"task-8", "revision":3})),
+        ("focus", json!({"task":"task-7", "revision":4})),
+        ("focus", json!({"task":"task-7", "revision":0})),
+        (
+            "connect",
+            json!(COMMAND.replace("/Studio home", "/Elsewhere")),
+        ),
+        ("repository", json!("other.repo")),
+        ("model", json!("a".repeat(41))),
+        ("base", json!(BASE.to_uppercase())),
+        ("expiresAt", json!(NOW)),
+        ("expiresAt", json!(NOW + 3_600_001)),
+        ("statusChecked", json!(false)),
+        ("manualCloud", json!({"code":0})),
+    ] {
+        let mut invalid = row.clone();
+        invalid[key] = value;
+        assert!(!confirmed(&invalid), "{key}");
+    }
+    for key in [
+        "active",
+        "repository",
+        "model",
+        "base",
+        "connect",
+        "expiresAt",
+        "focus",
+    ] {
+        let mut missing = row.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(!confirmed(&missing), "{key}");
+    }
+}
+
 #[test]
 fn no_ambiguous_status_or_untrusted_clipboard_text() {
     for command in [
@@ -228,13 +409,15 @@ fn only_an_inspection_of_active_access_reports_a_status_check() {
     assert!(decode(&host(), &Request::Status, true, twice.as_bytes(), now).is_none());
 }
 
-#[test]
-fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files() {
-    let folder = Folder::new();
+fn voice_fixture(folder: &Folder) -> (Host, String) {
     let body = r#"
         [ "$PWD" = "/" ] || exit 2
         for home in "$@"; do :; done
         printf '%s\n' "$@" > "$home/words"
+        printf '%s\n' "$5" >> "$home/calls"
+        if [ "$5" = voice-share-cloud ]; then
+            [ "${10}" = "$(/bin/cat "$home/ticket")" ] || exit 1
+        fi
         /bin/cat "$home/reply"
         if [ -e "$home/fail" ]; then exit 1; fi
     "#;
@@ -248,11 +431,109 @@ fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files()
             entry: "/Studio App/main.js".into(),
         }),
     };
-    let mut row = off();
-    row["connect"] = format!(
+    let connect = format!(
         "codex mcp add smithers-studio -- '{}' --cwd=/ --no-env-file --no-install '/Studio App/main.js' voice-mcp --home '{}'",
-        bun.display(), home.display()
-    ).into();
+        bun.display(),
+        home.display()
+    );
+    (host, connect)
+}
+
+fn cloud_reply<T>(mut reply: Pin<Box<dyn Future<Output = T>>>) -> T {
+    use std::task::{Context, Poll, Waker};
+
+    let mut result = None;
+    crate::testing::until("the Cloud reply", || {
+        if let Poll::Ready(value) = reply.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            result = Some(value);
+        }
+        result.is_some()
+    });
+    result.unwrap()
+}
+
+#[test]
+fn cloud_share_uses_only_the_reviewed_ticket_and_never_retries_a_replacement_grant() {
+    let folder = Folder::new();
+    let (host, connect) = voice_fixture(&folder);
+    let home = &host.home;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ms = now.as_millis() as u64 + 900_000;
+    let expires = UNIX_EPOCH + Duration::from_millis(ms);
+    let subject = focused().focus.unwrap();
+    let digest = "0123456789abcdef".repeat(4);
+    let ticket = "cd".repeat(32);
+    let cloud = host.cloud().unwrap();
+    let preview = || cloud_reply(cloud.preview(subject.clone(), expires, digest.clone()));
+    let output = json!({"code":11, "ticket":ticket});
+    fs::write(home.join("reply"), output.to_string()).unwrap();
+    fs::write(home.join("fail"), "").unwrap();
+    assert!(preview().is_none());
+    fs::remove_file(home.join("fail")).unwrap();
+    let reviewed = preview().unwrap();
+    assert_eq!(reviewed.code, 11);
+    assert_eq!(reviewed.ticket, ticket);
+    assert_eq!(
+        fs::read_to_string(home.join("words")).unwrap(),
+        format!(
+            "--cwd=/\n--no-env-file\n--no-install\n/Studio App/main.js\nvoice-preview-cloud\ntask-7\n3\n{digest}\n{ms}\n--home\n{}\n",
+            home.display()
+        ),
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "voice-preview-cloud\nvoice-preview-cloud\n"
+    );
+
+    let mut row = on();
+    row["connect"] = connect.into();
+    row["focus"] = json!({"task":"task-7", "revision":1});
+    row["expiresAt"] = ms.into();
+    fs::write(home.join("reply"), row.to_string()).unwrap();
+    fs::write(home.join("ticket"), &ticket).unwrap();
+    let share = || {
+        cloud_reply(cloud.share(
+            subject.clone(),
+            expires,
+            digest.clone(),
+            reviewed.ticket.clone(),
+        ))
+    };
+    assert!(share());
+    assert_eq!(
+        fs::read_to_string(home.join("words")).unwrap(),
+        format!(
+            "--cwd=/\n--no-env-file\n--no-install\n/Studio App/main.js\nvoice-share-cloud\ntask-7\n3\n{digest}\n{ms}\n{ticket}\n--home\n{}\n",
+            home.display()
+        ),
+    );
+    fs::write(home.join("fail"), "").unwrap();
+    assert!(!share());
+    fs::remove_file(home.join("fail")).unwrap();
+    // Same task, revision, and expiry, but another session now holds access.
+    fs::write(home.join("ticket"), "ef".repeat(32)).unwrap();
+    fs::write(home.join("calls"), "").unwrap();
+    assert!(!share());
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "voice-share-cloud\n"
+    );
+
+    fs::write(home.join("ticket"), &ticket).unwrap();
+    for replacement in [ms - 1, ms + 1] {
+        row["expiresAt"] = replacement.into();
+        fs::write(home.join("reply"), row.to_string()).unwrap();
+        assert!(!share());
+    }
+}
+
+#[test]
+fn uses_the_trusted_program_from_root_without_shell_interpolation_or_env_files() {
+    let folder = Folder::new();
+    let (host, connect) = voice_fixture(&folder);
+    let home = &host.home;
+    let mut row = off();
+    row["connect"] = connect.into();
     fs::write(home.join("reply"), row.to_string()).unwrap();
     for (request, name) in [
         (Request::Status, "voice-inspect"),
@@ -390,8 +671,9 @@ fn falls_back_to_plain_status_only_when_inspection_is_unsupported() {
 }
 
 #[test]
-fn only_opening_access_outlasts_the_host_control_deadline() {
+fn opening_access_and_sharing_outlast_the_host_control_deadline() {
     let control = Duration::from_secs(20);
+    assert!(CONTROL_LIMIT > control);
     for target in [target(), focused()] {
         assert!(limit(&allow_an_hour(target)) > control);
     }
@@ -486,7 +768,7 @@ fn opening_chatgpt_only_passes_the_fixed_draft_to_the_desktop_bundle() {
     // Inspect the invocation without starting Launch Services or opening a real app.
     let command = desktop_command();
     assert_eq!(command.get_program().to_str(), Some("/usr/bin/open"));
-    let draft = "Use only Smithers Studio to check task status. In 30 words or fewer, name the project and what needs attention. Skip IDs. Change nothing.";
+    let draft = "Check task status in Smithers Studio once now. For every follow-up about current status, check Studio once again. Use only that fresh result. In 30 words or fewer, name the project and say what needs attention. Skip IDs. Change nothing. Do not wait or promise updates.";
     let link = format!("codex://threads/new?prompt={}", draft.replace(' ', "%20"));
     assert_eq!(
         command

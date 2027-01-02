@@ -133,7 +133,9 @@ A check can pass and still prove less than usual. `nextStep` in `task__status` a
 
 ## A short conversation
 
-The words are an example. The answers show the fields that Studio returns.
+This example uses an agent from `settings.json`. The answers show the fields that Studio returns.
+
+[ChatGPT access](CHATGPT.md#what-chatgpt-can-do) uses the same wait mechanism. Its instructions ask for a quick acknowledgement after a request and a single status read for a progress question. A person can still ask ChatGPT to wait for a result. These instructions guide the client. They give it no new permissions.
 
 > **You:** In my app, make project slugs unique.
 

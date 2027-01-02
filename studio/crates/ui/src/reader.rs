@@ -28,6 +28,86 @@ fn counts(file: &File) -> Div {
         )
 }
 
+fn file_parts(path: &str) -> (&str, &str) {
+    path.rsplit_once('/')
+        .filter(|(_, name)| !name.is_empty())
+        .unwrap_or(("", path))
+}
+
+fn file_row(
+    file: &File,
+    i: usize,
+    outside: bool,
+    scroll: &UniformListScrollHandle,
+) -> Stateful<Div> {
+    // A uniform list measures each row as a separate root. Constrain it to the list
+    // viewport so a long filename yields space to the counts even on the first row.
+    let width = scroll.0.borrow().last_item_size.map(|s| s.item.width);
+    let path = visible(&file.path);
+    let (folder, name) = file_parts(&path);
+    let label = format!(
+        "{path}, {} added, {} removed{}",
+        file.added,
+        file.removed,
+        if outside {
+            ", outside declared edit set"
+        } else {
+            ""
+        }
+    );
+    let detail = match (outside, folder) {
+        (true, "") => "outside edit set".to_owned(),
+        (true, _) => format!("outside edit set · {folder}"),
+        (false, _) => folder.to_owned(),
+    };
+    row()
+        .id(("file", i))
+        .role(Aria::ListItem)
+        .aria_label(label.clone())
+        .tooltip(tip(label))
+        .when_some(width, |s, width| s.w(width))
+        .px(px(9.))
+        .h(px(32.))
+        .text_size(px(13.))
+        .gap(px(6.))
+        .child(
+            column()
+                .flex_1()
+                .gap_0()
+                .child(
+                    div()
+                        .debug_selector(|| format!("file-name-{i}"))
+                        .w_full()
+                        .line_height(px(16.))
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .child(name.to_owned()),
+                )
+                .when(!detail.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(rgb(if outside { GOLD } else { DIM }))
+                            .truncate()
+                            .when(!outside, |s| s.text_ellipsis_middle())
+                            .child(detail),
+                    )
+                }),
+        )
+        .child(
+            counts(file)
+                .debug_selector(|| format!("file-counts-{i}"))
+                .line_height(px(15.))
+                .whitespace_nowrap()
+                // Keep exact totals, including their signs, even for generated files.
+                .when(file.added >= 10_000 || file.removed >= 10_000, |s| {
+                    s.flex_col().items_end().gap_0()
+                }),
+        )
+}
+
 fn number(n: u32) -> String {
     if n == 0 {
         "    ".into()
@@ -317,31 +397,14 @@ impl<P: Port> WorkingPage<P> {
                                         let active = i == p.here.reader.file;
                                         let focused =
                                             active && p.workspace.file_focus.is_focused(w);
-                                        let path = visible(&file.path);
                                         let digest = d.digest.clone();
                                         // Only a badge. Review state never changes here.
                                         let outside = p.working_outside(&file.path);
                                         Some(
-                                            row()
-                                                .id(("file", i))
-                                                .role(Aria::ListItem)
-                                                .aria_label(format!(
-                                                    "{path}, {} added, {} removed{}",
-                                                    file.added,
-                                                    file.removed,
-                                                    if outside {
-                                                        ", outside declared edit set"
-                                                    } else {
-                                                        ""
-                                                    }
-                                                ))
+                                            file_row(file, i, outside, &p.here.reader.files)
                                                 .aria_selected(active)
                                                 .aria_position_in_set(i + 1)
                                                 .aria_size_of_set(count)
-                                                .px(px(9.))
-                                                .h(px(32.))
-                                                .text_size(px(13.))
-                                                .gap(px(6.))
                                                 .cursor_pointer()
                                                 .when(active, |s| {
                                                     s.bg(rgb(WASH))
@@ -351,19 +414,6 @@ impl<P: Port> WorkingPage<P> {
                                                     s.aria_active_descendant().bg(rgb(FOCUS))
                                                 })
                                                 .hover(|s| s.bg(rgb(WASH)))
-                                                .child(
-                                                    div().flex_1().min_w_0().truncate().child(path),
-                                                )
-                                                .when(outside, |s| {
-                                                    s.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(GOLD))
-                                                            .child("outside edit set"),
-                                                    )
-                                                })
-                                                .child(counts(file))
                                                 .on_click(cx.listener(move |p, _, w, cx| {
                                                     if p.here.reader.digest.as_ref()
                                                         == Some(&digest)
@@ -797,6 +847,84 @@ impl<P: Port> WorkingPage<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, debug_assertions))]
+    use gpui::TestAppContext;
+
+    #[test]
+    fn changed_file_names_keep_the_basename_and_extension() {
+        for (path, folder, name) in [
+            (
+                "scripts/check-bundle.test.mjs",
+                "scripts",
+                "check-bundle.test.mjs",
+            ),
+            ("src/深い/🌱.rs", "src/深い", "🌱.rs"),
+            (".gitignore", "", ".gitignore"),
+            ("unexpected/", "", "unexpected/"),
+        ] {
+            assert_eq!(file_parts(path), (folder, name));
+        }
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    #[gpui::test]
+    fn changed_file_rows_keep_both_counts_inside_the_list(cx: &mut TestAppContext) {
+        struct Files(Diff, UniformListScrollHandle);
+        impl Render for Files {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                uniform_list(
+                    "file-rows",
+                    self.0.files.len(),
+                    cx.processor(|list, rows: Range<usize>, _, _| {
+                        rows.map(|i| {
+                            file_row(&list.0.files[i], i, i == 1, &list.1)
+                                .when(i == 0, |s| s.font_weight(FontWeight::SEMIBOLD))
+                        })
+                        .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.1)
+                .size_full()
+            }
+        }
+        let paths = [
+            "scripts/check-bundle.test.mjs",
+            "deeply/nested/directory/a-very-long-name-with-a-suffix.test.mjs",
+        ];
+        let mut diff = Diff::new(
+            String::new(),
+            paths.map(|p| format!("diff --git a/{p} b/{p}\n")).concat(),
+        );
+        diff.files[0].added = 17;
+        diff.files[0].removed = 1;
+        diff.files[1].added = u32::MAX;
+        diff.files[1].removed = u32::MAX;
+        let (_view, cx) = cx.add_window_view(|_, _| Files(diff, UniformListScrollHandle::new()));
+        cx.simulate_accessibility_activation();
+        // The side list has a 1 px border. The stacked list uses the full panel width.
+        for width in [209., 390., 209.] {
+            cx.simulate_resize(gpui::size(px(width), px(100.)));
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+            let tree = cx.update(|w, _| w.debug_a11y_tree_json()).unwrap();
+            assert!(tree.contains("scripts/check-bundle.test.mjs, 17 added, 1 removed"));
+            assert!(tree.contains(&format!(
+                "{}, 4294967295 added, 4294967295 removed, outside declared edit set",
+                paths[1]
+            )));
+            for (name, counts, height) in [
+                ("file-name-0", "file-counts-0", 15.),
+                ("file-name-1", "file-counts-1", 30.),
+            ] {
+                let name = cx.debug_bounds(name).unwrap();
+                let counts = cx.debug_bounds(counts).unwrap();
+                assert!(name.size.width > px(0.) && name.right() + px(6.) <= counts.left());
+                assert_eq!(counts.right(), px(width - 9.));
+                assert_eq!(counts.size.height, px(height));
+            }
+        }
+    }
 
     #[test]
     fn failure_paragraph_respects_existing_text_and_exact_utf8_budget() {

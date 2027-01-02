@@ -9,10 +9,10 @@ import {
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
-import { type LoginReport, VERIFIED } from "../acceptance/check-login.ts"
+import { type LoginClient, type LoginReport, VERIFIED } from "../acceptance/check-login.ts"
 import { HOME } from "../src/arguments.ts"
 import { CODEX_VERSION } from "../src/codex.ts"
-import type { ClientKind } from "../src/settings.ts"
+import { CONFIRMATIONS } from "../src/settings.ts"
 import { writeProgram } from "./support/program.ts"
 
 setDefaultTimeout(60_000)
@@ -22,6 +22,7 @@ const LOGIN = "person@example.test"
 const SECRET = "nobody-may-read-or-print-this"
 const OPUS = "claude-opus-5-10"
 const ASTRA = "gpt-6.3-astra"
+const NEON = "gemini-4-neon-xhigh"
 const EFFORT = "xhigh"
 const INITIALIZE = '{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}\n'
 const CREDENTIALS = [".credentials.json", "auth.json"]
@@ -82,7 +83,7 @@ const astra = (...slugs: readonly string[]): Reply => {
   return { out: JSON.stringify({ models }), cache: { client_version: CODEX_VERSION, models } }
 }
 
-const READY: Readonly<Record<ClientKind, { readonly model: string; readonly replies: Replies; readonly starts: ReadonlyArray<readonly [string, string]> }>> = {
+const READY: Readonly<Record<LoginClient, { readonly model: string; readonly replies: Replies; readonly starts: ReadonlyArray<readonly [string, string]> }>> = {
   "claude-max": {
     model: OPUS, replies: { auth: status(), "-p": opus([OPUS, "high", EFFORT]) },
     starts: [["auth status --json", ""], [
@@ -98,14 +99,14 @@ const READY: Readonly<Record<ClientKind, { readonly model: string; readonly repl
     starts: [["--version", ""], ["login status", ""], ["debug models", ""]]
   }
 }
-const CLIENTS = Object.keys(READY) as ClientKind[]
+const CLIENTS = Object.keys(READY) as LoginClient[]
 
 const folders: string[] = []
 afterEach(() => {
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true })
 })
 
-function desk(client: ClientKind, change: Replies = {}) {
+function desk(client: LoginClient, change: Replies = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "check-login-test-")))
   folders.push(root)
   const at = (...names: string[]): string => join(root, ...names)
@@ -160,7 +161,7 @@ function desk(client: ClientKind, change: Replies = {}) {
 }
 
 /** The whole output. Comparing all of it proves that nothing private is in it. */
-const printed = (code: string, client: ClientKind, model: string | null, effort: string | null = EFFORT) => {
+const printed = (code: string, client: LoginClient, model: string | null, effort: string | null = EFFORT) => {
   const report: LoginReport = { code, client, model, effort }
   return { code: code === VERIFIED[client] ? 0 : 1, out: `${JSON.stringify(report)}\n`, err: "" }
 }
@@ -188,7 +189,7 @@ test("the default profile of Claude Code is used only when none is named", async
   expectNothingKept()
 })
 
-const refusals: ReadonlyArray<readonly [string, ClientKind, Replies, code: string, starts: number]> = [
+const refusals: ReadonlyArray<readonly [string, LoginClient, Replies, code: string, starts: number]> = [
   ["a signed out client", "claude-max", { auth: status({ loggedIn: false }) }, "login_unverified", 1],
   ["another login", "claude-max", { auth: status({ email: "other@example.test" }) }, "login_mismatch", 1],
   ["another plan", "claude-max", { auth: status({ subscriptionType: "pro" }) }, "payer_mismatch", 1],
@@ -242,6 +243,25 @@ test("an incomplete or unknown request explains the command, repeats nothing and
     for (const hidden of [SECRET, LOGIN]) expect(err).not.toContain(hidden)
   }
   for (const { expectNothingKept, starts } of [claude, codex]) {
+    expect(starts()).toEqual([])
+    expectNothingKept()
+  }
+})
+
+test("a client that can only review is unknown here, and its options never choose another client", async () => {
+  expect(Object.keys(VERIFIED)).toEqual(["claude-max", "codex-chatgpt"])
+  const others = Object.keys(CONFIRMATIONS).filter((kind) => !Object.hasOwn(VERIFIED, kind))
+  expect(others).toEqual(["gemini-neon"])
+  for (const client of CLIENTS) {
+    const { begin, expectNothingKept, starts, words } = desk(client)
+    for (const other of others) {
+      // The first is complete for the supported client. The last holds exactly what settings keep for a reviewer.
+      for (const change of [{ model: READY[client].model }, { model: NEON }, { model: NEON, login: LOGIN, profile: undefined }]) {
+        const { code, err, out } = await begin([other, ...words(change).slice(1)]).result
+        expect([code, out, err.startsWith("Usage: ")]).toEqual([2, "", true])
+        for (const hidden of [LOGIN, NEON, other]) expect(err).not.toContain(hidden)
+      }
+    }
     expect(starts()).toEqual([])
     expectNothingKept()
   }

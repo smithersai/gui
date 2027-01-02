@@ -1,7 +1,7 @@
 /** Ends whole hosts with SIGKILL and checks what the next one makes of the remains. */
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { openStudio, type ProcessList, type Studio } from "../src/app.ts"
 import { branches, type Host, launch as start, makePlace, type Place } from "./support/hosts.ts"
@@ -143,6 +143,44 @@ test("a host that closes during a hanging look leaves the task to the next host"
   const third = await reopen(made, ps.list)
   await third.page.until(() => third.page.task(made.id).phase === "failed", 45_000)
   expect([made.prompts(), second.sent, third.sent]).toEqual([["builder"], [], []])
+})
+
+const PS: ProcessList = { program: "/bin/ps", limitMs: 60_000 }
+
+// The Mac app starts a host again when its connection ends while session.json still exists.
+test("a killed host leaves session.json, and a host that is stopped removes it before any connection ends", async () => {
+  const made = await cutOff()
+  const session = join(made.home, "run/session.json")
+  expect(existsSync(session)).toBe(true)
+
+  const { studio } = await reopen(made, PS)
+  expect(JSON.parse(readFileSync(session, "utf8"))).toMatchObject({ pid: process.pid })
+  const closing = studio.close()
+  // Nothing was awaited since the call, so no client can have seen its connection end yet.
+  expect(existsSync(session)).toBe(false)
+  // The folder still belongs to the host that is stopping.
+  await expect(reopen(made, PS)).rejects.toMatchObject({ code: "already_running" })
+  expect(studio.close()).toBe(closing)
+  expect(await closing).toBe(true)
+  expect(existsSync(session)).toBe(false)
+})
+
+test("a host that cannot remove session.json still stops completely and reports the failure", async () => {
+  const made = place()
+  const session = join(made.home, "run/session.json")
+  const { studio } = await reopen(made, PS)
+  // A folder takes the place of the file, because unlink refuses a folder.
+  unlinkSync(session)
+  mkdirSync(session)
+  await expect(studio.close()).rejects.toMatchObject({ code: expect.stringMatching(/^(EPERM|EISDIR)$/) })
+  // The cleanup of this host would only meet the same rejection again.
+  cleanups.pop()
+  expect(existsSync(session)).toBe(true)
+
+  // This process can open the folder again only if the stopped host gave back its lease.
+  rmdirSync(session)
+  await reopen(made, PS)
+  expect(existsSync(session)).toBe(true)
 })
 
 test("a process of the dead host keeps its task unknown until that process ends", async () => {
