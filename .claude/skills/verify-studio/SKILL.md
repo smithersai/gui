@@ -25,7 +25,7 @@ Work from `studio/host` with its dependencies installed. Give every group a stat
 bun --no-install verification/run.ts --group web --run web-1 --state "$HOME/.studio-verification/web"
 ```
 
-`host` needs Google Chrome and macOS 27 and takes about 3 minutes. `rust` needs the crates from `cargo fetch --locked`. `formal` needs `elan` on `PATH`.
+`host` needs Google Chrome and macOS 27 and takes about 3 minutes. `rust` needs the crates from `cargo fetch --locked`. On macOS that is not enough, so first follow [Prepare Rust on macOS](../../../studio/host/verification/README.md#prepare-rust-on-macos). `formal` needs `elan` on `PATH`.
 
 ## Read the result
 

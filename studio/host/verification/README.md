@@ -7,6 +7,21 @@ This Smithers workflow proves one part of a Studio checkout with a fixed list of
 - `flow.test.ts` tests the workflow with the real engine and stand-ins for most external programs.
 - The [verify-studio skill](../../../.claude/skills/verify-studio/SKILL.md) tells an agent which groups a change needs and how to report them.
 
+## Prepare Rust on macOS
+
+Do this on macOS before you run the `rust` group. The build script of `gpui_platform_apple` runs `cargo metadata` in its published package directory and uses the `Cargo.lock` there to locate GPUI. That lockfile can pin other crate versions than the workspace, so `cargo fetch --locked` alone is not enough for a cold offline build.
+
+Start in `studio` with network access. The commands fetch the crates of the workspace and then the crates of the package lockfile. The last check proves that the package resolves offline. Continue only when each command succeeds. You end in `studio/host`, ready for the commands under [Run](#run).
+
+    cargo fetch --locked
+    manifest="$(cargo metadata --locked --offline --format-version 1 |bun -e 'const p=(await Bun.stdin.json()).packages.filter(p=>p.name==="gpui_platform_apple"); if (p.length!==1) throw Error("expected one gpui_platform_apple");console.log(p[0].manifest_path)')"
+    test -f "$manifest"
+    cargo fetch --locked --manifest-path "$manifest"
+    cargo metadata --locked --offline --format-version 1 --manifest-path "$manifest" > /dev/null
+    cd host
+
+The verification itself stays offline. If `rust-test` already failed because a crate was missing, complete these steps and start a new run with a new `--run` id.
+
 ## Run
 
 Work from `studio/host` with the host dependencies installed.
@@ -119,7 +134,7 @@ A log also marks its stage as started, so do not delete single files. When you n
 
 Programs receive an allowlist of variables. `PATH`, `HOME`, `TMPDIR` and the settings of Cargo, Rust, sccache, elan and the C toolchain pass through unchanged. That includes `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS` and `CARGO_NET_OFFLINE`. Names that suggest a credential are dropped. Color and quiet mode are fixed, because the proofs read plain text.
 
-Cargo stays offline and rustup installs nothing unless your environment says otherwise. Fetch dependencies beforehand with `cargo fetch --locked`.
+Cargo stays offline and rustup installs nothing unless your environment says otherwise. Fetch dependencies beforehand with `cargo fetch --locked`. On macOS, complete all steps in [Prepare Rust on macOS](#prepare-rust-on-macos) instead.
 
 ## Trust and limits
 
