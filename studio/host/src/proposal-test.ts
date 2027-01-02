@@ -213,24 +213,27 @@ export function parseRequest(text: string): ProposalRequest | null {
 
 // What is tested
 
-interface Current {
-  /** The repository of the request. */
+export interface Current {
+  /** The candidate that the task shows now. */
+  readonly proposal: ProposalRequest
+  /** The repository of that proposal. */
   readonly project: string
   /** An approved branch of this task is not finished yet, or nobody knows how it ended. */
   readonly isApplying: boolean
 }
 
 /**
- * Passes only if the host's journal shows exactly this proposal for its task now. The settings name the workspace, so
- * a permission that changed since the host started finds no journal.
+ * Reads the proposal that the host's journal shows for this task now, or null. The settings name the workspace, so a
+ * permission that changed since the host started finds no journal. A given `repo` must still be in the settings.
  */
-function requireCurrent(home: string, { base, candidate, repo, revision, task, tree }: ProposalRequest, reason: string): Current {
+export function readCurrent(home: string, task: string, repo?: string): Current | null {
   const settings = readSettings(join(home, "settings.json"))
   const workspace = workspaceIdOf(grantOf(settings))
   const path = join(home, "workspaces", workspace, "state", workspaceFile(workspace))
   const info = lstatSync(path, { throwIfNoEntry: false })
-  const project = settings.repositories.find(({ id }) => id === repo)?.path
-  if (project === undefined || info === undefined || !info.isFile() || !isOwn(info.uid)) throw new Unavailable(reason)
+  const projectOf = (name: string): string | undefined => settings.repositories.find(({ id }) => id === name)?.path
+  if (repo !== undefined && projectOf(repo) === undefined) return null
+  if (info === undefined || !info.isFile() || !isOwn(info.uid)) return null
   const db = new Database(path, { readonly: true })
   let body: string | null
   try {
@@ -242,17 +245,43 @@ function requireCurrent(home: string, { base, candidate, repo, revision, task, t
     db.close()
   }
   const held: unknown = body === null ? null : JSON.parse(body)
-  const isCurrent = isTask(held) && held.id === task && held.revision === revision && held.plan.repo === repo &&
-    held.plan.base === base && held.candidate?.digest === candidate && held.candidate.tree === tree
-  if (!isCurrent) throw new Unavailable(reason)
-  return { project, isApplying: held.runs.some(({ flow }) => flow === "apply") }
+  if (!isTask(held) || held.id !== task || !held.candidate) return null
+  const project = projectOf(held.plan.repo)
+  if (project === undefined) return null
+  return {
+    proposal: {
+      repo: held.plan.repo, task, revision: held.revision,
+      base: held.plan.base, candidate: held.candidate.digest, tree: held.candidate.tree
+    },
+    project,
+    isApplying: held.runs.some(({ flow }) => flow === "apply")
+  }
+}
+
+/** True when both name the same candidate of the same task. */
+export function isSameProposal(a: ProposalRequest, b: ProposalRequest): boolean {
+  return a.repo === b.repo && a.task === b.task && a.revision === b.revision &&
+    a.base === b.base && a.candidate === b.candidate && a.tree === b.tree
+}
+
+/** Passes only if the host's journal shows exactly this proposal for its task now. */
+function requireCurrent(home: string, request: ProposalRequest, reason: string): Current {
+  const current = readCurrent(home, request.task, request.repo)
+  if (current === null || !isSameProposal(current.proposal, request)) throw new Unavailable(reason)
+  return current
+}
+
+/** True when the project names software that Studio never runs. */
+export function isForbiddenProject(project: string, repo: string): boolean {
+  // The name of the person's own home folder says nothing about a project in it.
+  return EXCLUDED.test(relative(homedir(), project)) || EXCLUDED.test(repo)
 }
 
 const TEST_FILE = /[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/
 const ONLY = /\b(?:test|it|describe)(?:\.\w+)*\.only\b/
 
 /** The same names that Bun looks for. It enters no hidden folder and no `node_modules`. */
-function isTestFile(path: string): boolean {
+export function isTestFile(path: string): boolean {
   const folders = path.split("/")
   const leaf = folders.pop() ?? ""
   return TEST_FILE.test(leaf) && !folders.some((name) => name.startsWith(".") || name === "node_modules")
@@ -833,7 +862,7 @@ async function removeStale(): Promise<void> {
   }
 }
 
-function requirePrivate(folder: string): string {
+export function requirePrivate(folder: string): string {
   const info = lstatSync(folder)
   if (!info.isDirectory() || !isOwn(info.uid) || (info.mode & 0o077) !== 0) throw new Unavailable(REASONS.home)
   return folder
@@ -901,8 +930,7 @@ async function run(home: string, request: ProposalRequest, limits: Limits, signa
   const { isApplying, project } = requireCurrent(folder, request, REASONS.moved)
   // An approval after this line finds the record that the app saved, so this is asked once and not after the run.
   if (isApplying) throw new Unavailable(REASONS.applying)
-  // The name of the person's own home folder says nothing about a project in it.
-  if (EXCLUDED.test(relative(homedir(), project)) || EXCLUDED.test(request.repo)) throw new Unavailable(REASONS.excluded)
+  if (isForbiddenProject(project, request.repo)) throw new Unavailable(REASONS.excluded)
   requireProgram(SANDBOX, REASONS.sandbox)
   const bun = requireProgram(process.execPath, REASONS.start)
   requireAlone()
