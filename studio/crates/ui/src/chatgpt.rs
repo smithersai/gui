@@ -151,7 +151,6 @@ enum Inspection {
     Initial,
     Refresh,
     Composer,
-    ComposerStale,
     Discard,
     Reopen,
 }
@@ -165,6 +164,8 @@ pub(super) struct Panel {
     grant_route: Option<Route>,
     grant_inspected: bool,
     inspection: Option<Inspection>,
+    /// A foreground return can race both a Disconnect and the read it superseded.
+    recheck_composer: bool,
     access_sequence: u64,
     /// The host confirmed a Disconnect, and nothing else was asked since.
     ended: bool,
@@ -245,10 +246,10 @@ impl Panel {
     }
 
     pub(super) fn leave_foreground(&mut self) {
-        // A second trip away can change access again before the first read
-        // returns. Wait for its slot, then inspect the latest foreground.
+        // The next foreground needs its own snapshot. Keep the read slot
+        // occupied until the native command actually finishes.
         if self.inspection == Some(Inspection::Composer) {
-            self.inspection = Some(Inspection::ComposerStale);
+            self.inspection = Some(Inspection::Discard);
         }
     }
 
@@ -366,6 +367,7 @@ impl<P: Port> WorkingPage<P> {
         }
         self.show(Some(Sheet::ChatGpt), w, cx);
         if matches!(self.sheet, Some(Sheet::ChatGpt)) {
+            self.chatgpt.recheck_composer = false;
             self.chatgpt.choice = self.voice_choice(self.port.borrow().model());
             if matches!(self.chatgpt.state, State::Pending(_))
                 && self.chatgpt.inspection != Some(Inspection::Initial)
@@ -395,9 +397,18 @@ impl<P: Port> WorkingPage<P> {
     }
 
     pub(super) fn refresh_chatgpt_on_return(&mut self, w: &mut Window, cx: &mut Cx<P>) {
-        if self.chatgpt.inspection.is_some() {
+        if !w.is_window_active() || !w.is_visible() {
             return;
         }
+        if self.chatgpt.inspection.is_some() || matches!(self.chatgpt.state, State::Pending(_)) {
+            // Activation and visibility can describe the same foreground.
+            // An inspection started on this visit already covers both.
+            if self.sheet.is_none() && self.chatgpt.inspection != Some(Inspection::Composer) {
+                self.chatgpt.recheck_composer = true;
+            }
+            return;
+        }
+        self.chatgpt.recheck_composer = false;
         self.chatgpt.check_host(self.port.borrow().model());
         match self.sheet {
             Some(Sheet::ChatGpt) => {
@@ -413,12 +424,17 @@ impl<P: Port> WorkingPage<P> {
             None if self.local_draft.is_none()
                 && self.chatgpt.epoch.is_some()
                 && self.chatgpt.epoch.as_deref() == epoch(self.port.borrow().model())
-                && matches!(self.chatgpt.state, State::Known(_) | State::Unknown)
-                && (self.chatgpt.grant().is_none() || self.chatgpt.active()) =>
+                && matches!(self.chatgpt.state, State::Known(_) | State::Unknown) =>
             {
                 self.start_voice_access(Request::Status, w, cx);
             }
             _ => {}
+        }
+    }
+
+    fn resume_composer_check(&mut self, w: &mut Window, cx: &mut Cx<P>) {
+        if self.chatgpt.recheck_composer && self.sheet.is_none() {
+            self.refresh_chatgpt_on_return(w, cx);
         }
     }
 
@@ -482,6 +498,7 @@ impl<P: Port> WorkingPage<P> {
             self.chatgpt.inspection = Some(Inspection::Refresh);
         } else {
             self.chatgpt.inspection = if changing {
+                self.chatgpt.recheck_composer = false;
                 self.chatgpt.inspection.map(|_| Inspection::Discard)
             } else {
                 Some(Inspection::Initial)
@@ -503,35 +520,28 @@ impl<P: Port> WorkingPage<P> {
                 cx.notify();
                 if !changing {
                     match page.chatgpt.inspection.take() {
-                        Some(Inspection::Discard) | None => return,
-                        Some(Inspection::ComposerStale) => {
-                            page.refresh_chatgpt_on_return(w, cx);
+                        Some(Inspection::Discard) | None => {
+                            page.resume_composer_check(w, cx);
                             return;
-                        }
-                        Some(Inspection::Composer) if page.chatgpt.grant().is_none() => {
-                            // A confirmed off state can reveal a new grant.
-                            // Unknown access still needs explicit scope review.
-                            if matches!(page.chatgpt.state, State::Unknown)
-                                && answer.as_ref().is_some_and(|s| s.grant.is_some())
-                            {
-                                return;
-                            }
                         }
                         Some(Inspection::Initial | Inspection::Refresh | Inspection::Reopen)
                             if !matches!(page.sheet, Some(Sheet::ChatGpt)) =>
                         {
                             page.chatgpt.replace(State::Unknown);
+                            page.resume_composer_check(w, cx);
                             return;
                         }
                         Some(Inspection::Reopen) => {
                             page.inspect_chatgpt_on_entry(w, cx);
                             return;
                         }
-                        Some(Inspection::Refresh | Inspection::Composer) => {
+                        Some(read @ (Inspection::Refresh | Inspection::Composer)) => {
                             page.chatgpt.check_host(page.port.borrow().model());
-                            if !page.chatgpt.active() {
+                            if read == Inspection::Refresh && !page.chatgpt.active() {
                                 return;
                             }
+                            // An external grant, even after expiry or a known
+                            // off state, needs review before it can turn green.
                             if let Some(grant) = answer.as_ref().and_then(|s| s.grant.as_ref()) {
                                 page.chatgpt.update_check(grant);
                                 return;
@@ -565,6 +575,8 @@ impl<P: Port> WorkingPage<P> {
                         }
                     }));
                 }
+                drop(live);
+                page.resume_composer_check(w, cx);
             });
         })
         .detach();
@@ -598,35 +610,48 @@ impl<P: Port> WorkingPage<P> {
             .map(|g| countdown(g.expires, SystemTime::now()));
         let (tone, state, hint) = match (&panel.state, left) {
             (State::Pending(label), _) => (DIM, (*label).to_owned(), *label),
-            (State::Unknown, _) => (GOLD, String::new(), "Check ChatGPT access or disconnect."),
+            (State::Unknown, _) => (
+                GOLD,
+                "Review access".into(),
+                "Open to check ChatGPT access and its scope, or disconnect.",
+            ),
             (_, Some(Some((minutes, _)))) => (
                 GREEN,
                 format!("{minutes} min left"),
-                "Access active. Closing the chat doesn’t end it.",
+                "Access was active at last check. Closing the chat doesn’t end it.",
             ),
             (_, Some(None)) => (
                 INK,
                 "Access expired".into(),
-                "The time you allowed is over. Open to allow access again.",
+                "The last grant expired. Open to check access.",
             ),
             (State::Idle, _) => (
                 INK,
                 String::new(),
                 "Check access or set up experimental voice chat in the ChatGPT desktop app.",
             ),
-            (State::Known(_), None) => (INK, "Access off".into(), "Open to allow access."),
+            _ if panel.ended => (
+                INK,
+                "Access off at last check".into(),
+                "Studio confirmed your last disconnect. Open to check access.",
+            ),
             _ => (
                 INK,
                 String::new(),
-                "Set up experimental voice chat in the ChatGPT desktop app.",
+                "Open to check ChatGPT access or set up voice chat.",
             ),
         };
-        let hint = match panel.grant().and_then(|g| g.target.focus.as_ref()) {
+        let hint = match panel.grant().map(|g| &g.target) {
             _ if !enabled => "Finish dictating or editing first.".to_owned(),
-            Some(focus) if tone == GREEN => format!(
-                "Access to task {} only. Closing the chat doesn’t end it. Disconnect to change access.",
-                focus.task
-            ),
+            Some(target) if tone == GREEN => {
+                let scope = match &target.focus {
+                    Some(focus) => format!("task {} only", focus.task),
+                    None => format!("matching tasks in repository {}", target.repository),
+                };
+                format!(
+                    "At last check, ChatGPT had access to {scope}. Closing the chat doesn’t end it. Disconnect to change access."
+                )
+            }
             _ => hint.to_owned(),
         };
         let label = if state.is_empty() {

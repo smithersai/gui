@@ -1186,7 +1186,8 @@ fn access_stays_visible_beside_the_request_and_one_click_ends_it(cx: &mut TestAp
     }
     click(cx, "chatgpt-end");
     let off = tree(cx);
-    assert!(off.contains("ChatGPT Voice · Access off") && !off.contains("Disconnect ChatGPT"));
+    assert!(off.contains("ChatGPT Voice · Access off at last check"));
+    assert!(!off.contains("Disconnect ChatGPT"));
     assert!(f.port.borrow().active.borrow().is_none());
     f.page.update_in(cx, |p, w, cx| {
         assert!(p.sheet.is_none() && p.editor.focused(w, cx));
@@ -1215,7 +1216,7 @@ fn an_unconfirmed_disconnect_beside_the_request_can_be_repeated(cx: &mut TestApp
     assert!(!unknown.contains("min left"));
     f.port.borrow_mut().fail = false;
     click(cx, "chatgpt-end");
-    assert!(tree(cx).contains("ChatGPT Voice · Access off"));
+    assert!(tree(cx).contains("ChatGPT Voice · Access off at last check"));
     f.calls(&[
         Request::Status,
         allow_quarter(target()),
@@ -1578,6 +1579,23 @@ fn stale_voice_buttons_cannot_select_or_allow_a_replacement_payer(cx: &mut TestA
     assert_eq!(f.port.borrow().launches.get(), 0);
 }
 
+#[track_caller]
+fn neutral_composer(cx: &mut VisualTestContext) {
+    let shown = tree(cx);
+    assert!(shown.contains("ChatGPT Voice") && !shown.contains("ChatGPT Voice ·"));
+    assert!(!shown.contains("Access off") && !shown.contains("Disconnect ChatGPT"));
+}
+
+#[track_caller]
+fn review_composer(cx: &mut VisualTestContext) {
+    let shown = tree(cx);
+    assert!(
+        shown.contains("ChatGPT Voice · Review access") && shown.contains("Disconnect ChatGPT")
+    );
+    assert!(!shown.contains("min left") && !shown.contains("Access off"));
+    assert!(!shown.contains("Access expired") && !shown.contains("At last check, ChatGPT"));
+}
+
 #[gpui::test]
 fn returning_to_work_tracks_external_grants_only_after_the_first_check(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount_with(cx, with_task(2, "builder", false));
@@ -1591,32 +1609,44 @@ fn returning_to_work_tracks_external_grants_only_after_the_first_check(cx: &mut 
     f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
     cx.run_until_parked();
     cx.simulate_input("Still typing");
+    // There is no host notification for a terminal grant while frontmost.
+    // A previous "off" answer must not appear to be a live status.
+    f.port.borrow().active.replace(Some(focused()));
+    neutral_composer(cx);
     cx.deactivate_window();
     cx.simulate_visibility_change(WindowVisibility::Hidden);
-    f.port.borrow().active.replace(Some(focused()));
     cx.update(|w, _| w.activate_window());
     cx.run_until_parked();
     f.calls(&[Request::Status]);
     cx.simulate_visibility_change(WindowVisibility::Visible);
+    review_composer(cx);
+    f.calls(&[Request::Status, Request::Status]);
+
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("One task only · t1"));
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
     let active = tree(cx);
     assert!(
         active.contains("ChatGPT Voice · 60 min left") && active.contains("Disconnect ChatGPT")
     );
-    assert!(active.contains("Access to task t1 only"));
-    f.calls(&[Request::Status, Request::Status]);
+    assert!(active.contains("At last check, ChatGPT had access to task t1 only"));
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
 
     cx.deactivate_window();
     f.port.borrow().active.take();
     cx.update(|w, _| w.activate_window());
-    let ended = tree(cx);
-    assert!(ended.contains("ChatGPT Voice · Access off"));
-    assert!(!ended.contains("min left") && !ended.contains("Disconnect ChatGPT"));
+    neutral_composer(cx);
     f.page.update_in(cx, |p, w, cx| {
         assert!(p.sheet.is_none() && p.key.is_none() && p.editor.focused(w, cx));
         assert_eq!(p.editor.text(cx), "Still typing");
         assert!(p.chatgpt.timer.is_none());
     });
-    f.calls(&[Request::Status, Request::Status, Request::Status]);
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Status,
+        Request::Status,
+    ]);
     assert_eq!(f.port.borrow().launches.get(), 0);
 }
 
@@ -1634,9 +1664,93 @@ fn a_slow_composer_check_cannot_hide_a_later_revocation(cx: &mut TestAppContext)
     assert!(tree(cx).contains("Disconnect ChatGPT"));
     f.calls(&[Request::Status, Request::Status]);
     hold.release();
-    let off = tree(cx);
-    assert!(off.contains("ChatGPT Voice · Access off") && !off.contains("Disconnect ChatGPT"));
+    neutral_composer(cx);
     f.calls(&[Request::Status, Request::Status, Request::Status]);
+}
+
+#[gpui::test]
+fn a_return_during_a_discarded_check_waits_for_the_slot_after_disconnect(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    let hold = f.hold_return(cx);
+    assert!(
+        f.access(cx, Request::Close)
+            .contains("Access off at last check")
+    );
+    cx.deactivate_window();
+    f.port.borrow().active.replace(Some(target()));
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    f.calls(&[Request::Status, Request::Status, Request::Close]);
+    hold.release();
+    review_composer(cx);
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Close,
+        Request::Status,
+    ]);
+}
+
+#[gpui::test]
+fn composer_checks_handle_expiry_before_or_during_an_inspection(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    for during in [false, true] {
+        f.port.borrow().active.replace(Some(target()));
+        f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+        cx.run_until_parked();
+        f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+        assert!(
+            tree(cx).contains(
+                "At last check, ChatGPT had access to matching tasks in repository orchard"
+            )
+        );
+        let hold = during.then(|| {
+            f.port.borrow().active.take();
+            f.hold_return(cx)
+        });
+        f.page.update(cx, |p, _| {
+            let State::Known(status) = &mut p.chatgpt.state else {
+                panic!("missing grant")
+            };
+            status.grant.as_mut().unwrap().expires = SystemTime::UNIX_EPOCH;
+        });
+        assert!(tree(cx).contains("Access expired"));
+        if let Some(hold) = hold {
+            hold.release();
+            neutral_composer(cx);
+        } else {
+            // Same target, later expiry. Only an explicit review may show the new time.
+            cx.deactivate_window();
+            cx.update(|w, _| w.activate_window());
+            review_composer(cx);
+        }
+    }
+    f.calls(&[
+        Request::Status,
+        Request::Status,
+        Request::Status,
+        Request::Status,
+    ]);
+}
+
+#[gpui::test]
+fn a_composer_check_never_widens_the_last_reviewed_task(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount_with(cx, with_task(2, "builder", false));
+    f.port.borrow().active.replace(Some(focused()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("One task only · t1"));
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    cx.deactivate_window();
+    f.port.borrow().active.replace(Some(target()));
+    cx.update(|w, _| w.activate_window());
+    review_composer(cx);
+    f.page
+        .update(cx, |p, _| assert!(p.chatgpt.grant().is_none()));
+    f.calls(&[Request::Status, Request::Status]);
 }
 
 #[gpui::test]
@@ -1649,14 +1763,12 @@ fn a_failed_composer_check_keeps_disconnect_until_confirmed_off(cx: &mut TestApp
     f.port.borrow_mut().fail = true;
     cx.deactivate_window();
     cx.update(|w, _| w.activate_window());
-    let uncertain = tree(cx);
-    assert!(uncertain.contains("Disconnect ChatGPT"));
-    assert!(!uncertain.contains("min left") && !uncertain.contains("Access off"));
+    review_composer(cx);
     f.port.borrow_mut().fail = false;
     f.port.borrow().active.take();
     cx.deactivate_window();
     cx.update(|w, _| w.activate_window());
-    assert!(!tree(cx).contains("Disconnect ChatGPT"));
+    neutral_composer(cx);
     f.calls(&[Request::Status, Request::Status, Request::Status]);
 }
 
