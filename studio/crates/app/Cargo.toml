@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Only `mac/bundle.sh --development` uses this. The app compiles its Metal shaders when it runs, and it
+# keeps its data in a default folder of its own.
+development-bundle = ["gpui_platform/runtime_shaders"]
+
 [lib]
 name = "studio_app"
 
