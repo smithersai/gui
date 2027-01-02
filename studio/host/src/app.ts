@@ -15,6 +15,7 @@
  * - `logs/`           see monitor.ts
  * - `apps/`           optional views that the person installed, only read here. See apps.ts
  * - `app/`            written by the Mac app. Its test results of proposals are only read here. See proposal-hold.ts
+ * - `cloud-checks/`   written by cloud-check.ts. A result is only read here, and only when the person shares it with voice
  *
  * Permission and state
  * - A workspace belongs to one set of repositories, scopes, models, checks and author. Changing any of
@@ -53,6 +54,7 @@ import { openApps } from "./apps.ts"
 import { openAttachment, scopedTasks } from "./attachment.ts"
 import { FOLLOWUP_CAPABILITY, type FrameCredential, QUEUE_CAPABILITY } from "./catalog.ts"
 import { commandSpec } from "./checks.ts"
+import { savedCloudExit } from "./cloud-check.ts"
 import { CODEX_PROVIDER, createCodexWorker } from "./codex.ts"
 import type { Launch } from "./domain.ts"
 import {
@@ -805,7 +807,8 @@ async function assemble(
       return voiceSeat(model)?.reason === null ? null : "model_unavailable"
     },
     frame: (client) => workspace.frame(voiceFrame, client), view: () => service.view(),
-    limits, fileCounts, priorChange, receipts
+    limits, fileCounts, priorChange, receipts,
+    cloudExit: (row, confirmation) => savedCloudExit(home, row, confirmation)
   })
   undo.push(() => voice.close())
   // Also called when a repository or a model changes, so a connection that says nothing ends as well.

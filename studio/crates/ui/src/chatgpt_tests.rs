@@ -338,6 +338,58 @@ struct Fake {
     launches: Cell<usize>,
     hold_launch: bool,
     fail: bool,
+    cloud: Option<FakeCloud>,
+}
+
+#[derive(Default)]
+struct FakeCloud {
+    previews: RefCell<Vec<(Subject, SystemTime, String)>>,
+    hold_preview: RefCell<Option<Rc<HeldRead>>>,
+    answer: RefCell<Option<CloudPreview>>,
+    calls: RefCell<Vec<(Subject, SystemTime, String, String)>>,
+    hold: RefCell<Option<Rc<HeldRead>>>,
+    fail: Cell<bool>,
+}
+
+impl Cloud for FakeCloud {
+    fn preview(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+    ) -> Pin<Box<dyn Future<Output = Option<CloudPreview>>>> {
+        self.previews
+            .borrow_mut()
+            .push((subject, expires, confirmation));
+        let hold = self.hold_preview.take();
+        let answer = self.answer.borrow().clone();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
+            answer
+        })
+    }
+
+    fn share(
+        &self,
+        subject: Subject,
+        expires: SystemTime,
+        confirmation: String,
+        ticket: String,
+    ) -> Pin<Box<dyn Future<Output = bool>>> {
+        self.calls
+            .borrow_mut()
+            .push((subject, expires, confirmation, ticket));
+        let hold = self.hold.take();
+        let accepted = !self.fail.get();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
+            accepted
+        })
+    }
 }
 
 impl Access for Fake {
@@ -382,6 +434,10 @@ impl Access for Fake {
 
     fn desktop(&self) -> Option<&dyn Desktop> {
         self.desktop_available.then_some(self)
+    }
+
+    fn cloud(&self) -> Option<&dyn Cloud> {
+        self.cloud.as_ref().map(|cloud| cloud as &dyn Cloud)
     }
 }
 
@@ -459,6 +515,7 @@ impl Fixture {
             launches: Cell::default(),
             hold_launch: false,
             fail: false,
+            cloud: None,
         }));
         let (page, cx) = cx.add_window_view(|w, cx| WorkingPage::new(port.clone(), w, cx));
         cx.simulate_accessibility_activation();
@@ -2309,4 +2366,449 @@ fn voice_guidance_respects_queue_capacity_and_held_message_recovery() {
     assert!(next(&task).contains("failure in Studio"));
     task.problem = Some("reference_incomplete".into());
     assert!(next(&task).contains("source references"));
+}
+
+const CLOUD_ID: &str = "a1b2c3d4abcdef0123456789abcdef0123456789abcdef0123456789abcdef01";
+
+fn cloud_json() -> String {
+    format!(
+        r#"{{"status":"exited","code":123,"confirmation":"{CLOUD_ID}","source":"saved_report","historical":true,"guidance":"private text"}}"#
+    )
+}
+
+#[test]
+fn cloud_paste_accepts_only_one_small_exit_record() {
+    let parse = |text| cloud_confirmation(&ClipboardItem::new_string(text));
+    let json = cloud_json();
+    assert_eq!(parse(json.clone()).as_deref(), Some(CLOUD_ID));
+    let sent = format!(
+        r#"{{"status":"exited","code":0,"confirmation":"{CLOUD_ID}","source":"this_call"}}"#
+    );
+    assert_eq!(parse(format!(" {sent}\n")).as_deref(), Some(CLOUD_ID));
+    assert_eq!(parse(format!("{sent:4096}")).as_deref(), Some(CLOUD_ID));
+    for invalid in [
+        "pairing-token".into(),
+        CLOUD_ID.into(),
+        format!("{sent:4097}"),
+        format!("{sent}\n{sent}"),
+        format!(r#"["exited",0,"{CLOUD_ID}"]"#),
+        json.replace("exited", "preview"),
+        json.replace("exited", "unknown"),
+        json.replace(r#""code":123,"#, ""),
+        json.replace("123,", "-1,"),
+        json.replace("123,", "124,"),
+        json.replace("123,", "1.0,"),
+        json.replace("123,", r#""0","#),
+        json.replace("123,", r#"123,"code":0,"#),
+        json.replace(CLOUD_ID, "pairing-token"),
+        json.replace(CLOUD_ID, &CLOUD_ID.to_uppercase()),
+        json.replace(CLOUD_ID, &CLOUD_ID[1..]),
+        json.replace(CLOUD_ID, &format!("{CLOUD_ID}0")),
+        json.replace(CLOUD_ID, &"g".repeat(64)),
+        json.replace("guidance", "token"),
+        json.replace("confirmation", "missing"),
+    ] {
+        assert!(parse(invalid).is_none());
+    }
+    let multiple = ClipboardItem {
+        entries: vec![sent.into(), " ".to_owned().into()],
+    };
+    assert!(cloud_confirmation(&multiple).is_none());
+}
+
+#[cfg(debug_assertions)]
+impl Fixture {
+    fn cloud_sheet(&self, cx: &mut VisualTestContext) {
+        self.port.borrow_mut().cloud = Some(FakeCloud {
+            answer: RefCell::new(Some(CloudPreview {
+                code: 7,
+                ticket: "b".repeat(64),
+            })),
+            ..Default::default()
+        });
+        self.port.borrow().active.replace(Some(focused()));
+        self.show_task_voice(cx);
+        assert!(tree(cx).contains("Paste Cloud result"));
+        cx.write_to_clipboard(ClipboardItem::new_string(cloud_json()));
+    }
+
+    fn hold_cloud_preview(
+        &self,
+        cx: &mut VisualTestContext,
+        answer: Option<CloudPreview>,
+    ) -> Rc<HeldRead> {
+        let hold = Rc::new(HeldRead::default());
+        {
+            let port = self.port.borrow();
+            let cloud = port.cloud.as_ref().unwrap();
+            cloud.hold_preview.replace(Some(hold.clone()));
+            cloud.answer.replace(answer);
+        }
+        click(cx, "chatgpt-cloud-paste");
+        let checking = tree(cx);
+        assert!(checking.contains("Checking the local record"));
+        assert!(!checking.contains("Share exit code") && !checking.contains("Exit code 123"));
+        assert!(self.shares().is_empty());
+        hold
+    }
+
+    fn shares(&self) -> Vec<(Subject, SystemTime, String, String)> {
+        self.port
+            .borrow()
+            .cloud
+            .as_ref()
+            .unwrap()
+            .calls
+            .borrow()
+            .clone()
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_paste_previews_the_hosts_code_and_share_pins_the_displayed_turn(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    f.publish(cx, with_task(3, "builder", false));
+    let sheet = tree(cx);
+    assert!(sheet.contains("Smithers Cloud · Revision 3"));
+    assert!(sheet.contains("doesn’t verify tests or change the project"));
+    assert!(sheet.contains("until this task changes or access ends. Disconnect ends sharing."));
+    assert!(!sheet.contains("Share exit code") && !sheet.contains(&CLOUD_ID[..8]));
+    assert!(
+        f.port
+            .borrow()
+            .cloud
+            .as_ref()
+            .unwrap()
+            .previews
+            .borrow()
+            .is_empty()
+    );
+    click(cx, "chatgpt-cloud-paste");
+    let preview = tree(cx);
+    assert!(preview.contains("Receipt a1b2c3d4…") && preview.contains("Share exit code"));
+    assert!(preview.contains("Exit code 7 · Revision 3"));
+    assert!(!preview.contains(&"b".repeat(8)));
+    assert!(!preview.contains(CLOUD_ID) && !preview.contains("private text"));
+    assert!(
+        !preview.to_lowercase().contains("exit code 123") && !preview.contains("Exit code shared")
+    );
+    assert!(f.shares().is_empty());
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        cloud_json()
+    );
+    // The clipboard can change while the person reviews. Never read it again on Share.
+    cx.write_to_clipboard(ClipboardItem::new_string("private now".into()));
+    click(cx, "chatgpt-cloud-share");
+    let shared = tree(cx);
+    assert!(shared.contains("Exit code shared") && shared.contains("Access active"));
+    assert!(!shared.contains("Share exit code") && !shared.contains("private now"));
+    let port = f.port.borrow();
+    assert_eq!(
+        port.cloud.as_ref().unwrap().previews.borrow().as_slice(),
+        [(
+            port.model.task("t1").unwrap().binding(),
+            port.expires.get(),
+            CLOUD_ID.into()
+        )]
+    );
+    assert_eq!(
+        f.shares(),
+        [(
+            port.model.task("t1").unwrap().binding(),
+            port.expires.get(),
+            CLOUD_ID.into(),
+            "b".repeat(64)
+        )]
+    );
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        "private now"
+    );
+    assert_eq!(port.launches.get(), 0);
+    assert!(port.saved.is_empty());
+    f.calls(&[Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_paste_replaces_the_preview_and_a_refusal_never_changes_access(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    click(cx, "chatgpt-cloud-paste");
+    cx.write_to_clipboard(ClipboardItem::new_string("private token".into()));
+    click(cx, "chatgpt-cloud-paste");
+    let bad = tree(cx);
+    assert!(bad.contains("Copy the full JSON"));
+    assert!(!bad.contains("private token") && !bad.contains("Share exit code"));
+    assert!(!bad.contains(&CLOUD_ID[..8]) && f.shares().is_empty());
+    assert_eq!(
+        f.port
+            .borrow()
+            .cloud
+            .as_ref()
+            .unwrap()
+            .previews
+            .borrow()
+            .len(),
+        1
+    );
+    f.port.borrow().cloud.as_ref().unwrap().fail.set(true);
+    cx.write_to_clipboard(ClipboardItem::new_string(cloud_json()));
+    click(cx, "chatgpt-cloud-paste");
+    click(cx, "chatgpt-cloud-share");
+    let refused = tree(cx);
+    assert!(refused.contains("Sharing unconfirmed") && refused.contains("Access active"));
+    assert!(!refused.contains("Exit code shared") && !refused.contains(&CLOUD_ID[..8]));
+    assert_eq!(f.shares().len(), 1);
+    f.calls(&[Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_failed_or_malformed_previews_cannot_offer_sharing(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    for answer in [
+        None,
+        Some(CloudPreview {
+            code: 124,
+            ticket: "a".repeat(64),
+        }),
+        Some(CloudPreview {
+            code: 0,
+            ticket: "a".repeat(63),
+        }),
+        Some(CloudPreview {
+            code: 0,
+            ticket: "B".repeat(64),
+        }),
+        Some(CloudPreview {
+            code: 0,
+            ticket: "g".repeat(64),
+        }),
+    ] {
+        let hold = f.hold_cloud_preview(cx, answer);
+        hold.release();
+        let refused = tree(cx);
+        assert!(
+            refused.contains("couldn’t match this receipt") && refused.contains("Access active")
+        );
+        assert!(!refused.contains("Share exit code") && !refused.contains("Exit code "));
+        assert!(!refused.contains(&CLOUD_ID[..8]) && f.shares().is_empty());
+    }
+    f.calls(&[Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_only_the_latest_paste_can_supply_a_preview_and_ticket(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    let first = f.hold_cloud_preview(
+        cx,
+        Some(CloudPreview {
+            code: 5,
+            ticket: "d".repeat(64),
+        }),
+    );
+    let replacement = "e".repeat(64);
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        cloud_json().replace(CLOUD_ID, &replacement),
+    ));
+    let second = f.hold_cloud_preview(
+        cx,
+        Some(CloudPreview {
+            code: 0,
+            ticket: "f".repeat(64),
+        }),
+    );
+    second.release();
+    let latest = tree(cx);
+    assert!(latest.contains("Receipt eeeeeeee… · Exit code 0 · Revision 2"));
+    first.release();
+    let stable = tree(cx);
+    assert!(stable.contains("Receipt eeeeeeee… · Exit code 0 · Revision 2"));
+    assert!(!stable.contains("Exit code 5") && !stable.contains(&"f".repeat(8)));
+    assert!(f.shares().is_empty());
+    click(cx, "chatgpt-cloud-share");
+    assert_eq!(
+        f.shares(),
+        [(
+            focused().focus.unwrap(),
+            f.port.borrow().expires.get(),
+            replacement,
+            "f".repeat(64)
+        )]
+    );
+    f.calls(&[Request::Status]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_late_previews_cannot_survive_a_new_revision_or_disconnect(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    let answer = Some(CloudPreview {
+        code: 10,
+        ticket: "d".repeat(64),
+    });
+    let old = f.hold_cloud_preview(cx, answer.clone());
+    f.publish(cx, with_task(3, "builder", false));
+    old.release();
+    let newer = tree(cx);
+    assert!(newer.contains("Smithers Cloud · Revision 3") && !newer.contains("Share exit code"));
+    assert!(!newer.contains("Exit code 10"));
+    let pending = f.hold_cloud_preview(cx, answer);
+    click(cx, "chatgpt-disconnect");
+    pending.release();
+    let off = tree(cx);
+    assert!(off.contains("Access off") && !off.contains("Smithers Cloud"));
+    assert!(!off.contains("Exit code 10") && f.shares().is_empty());
+    f.calls(&[Request::Status, Request::Close]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_preview_is_discarded_on_turn_change_close_and_replacement_grant(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    click(cx, "chatgpt-cloud-paste");
+    let point = cx.debug_bounds("chatgpt-cloud-share").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    // A click can arrive before Studio observes the host update.
+    f.port.borrow_mut().model = with_task(3, "builder", false);
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    f.publish(cx, with_task(3, "builder", false));
+    assert!(!tree(cx).contains("Share exit code"));
+    f.page.update(cx, |p, _| assert!(p.chatgpt.cloud.is_none()));
+    click(cx, "chatgpt-cloud-paste");
+    press(cx, "escape");
+    f.page.update(cx, |p, _| {
+        assert!(p.sheet.is_none() && p.chatgpt.cloud.is_none())
+    });
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(!tree(cx).contains("Share exit code"));
+    click(cx, "chatgpt-cloud-paste");
+    f.port
+        .borrow()
+        .expires
+        .set(SystemTime::now() + Duration::from_secs(600));
+    click(cx, "chatgpt-refresh");
+    let changed = tree(cx);
+    assert!(changed.contains("Access unknown") && !changed.contains("Smithers Cloud"));
+    f.page.update(cx, |p, _| assert!(p.chatgpt.cloud.is_none()));
+    assert!(f.shares().is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_preview_lasts_only_for_the_exact_sealed_candidate_and_live_host(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    let altered = |sealed| {
+        let mut model = with_task(2, "builder", false);
+        let mut task = model.task("t1").unwrap().clone();
+        task.rev += 1;
+        task.decision = None;
+        if sealed {
+            task.candidate.as_mut().unwrap().tree = "a".repeat(40);
+            task.phase = Phase::Review;
+        } else {
+            task.candidate = None;
+            task.proofs.clear();
+            task.phase = Phase::Working;
+        }
+        let row = serde_json::to_value(&task).unwrap();
+        model
+            .apply(HostFrame::Delta {
+                epoch: "e1".into(),
+                from: "c2".into(),
+                to: "c3".into(),
+                changes: vec![studio_wire::Change {
+                    table: "task".into(),
+                    id: task.id,
+                    rev: task.rev,
+                    row: Some(row.as_object().unwrap().clone()),
+                }],
+            })
+            .unwrap();
+        model
+    };
+    click(cx, "chatgpt-cloud-paste");
+    f.publish(cx, altered(true));
+    let changed = tree(cx);
+    assert!(changed.contains("Paste Cloud result") && !changed.contains("Share exit code"));
+    f.page.update(cx, |p, _| assert!(p.chatgpt.cloud.is_none()));
+    f.publish(cx, altered(false));
+    let unsealed = tree(cx);
+    assert!(unsealed.contains("Access active") && !unsealed.contains("Smithers Cloud"));
+    f.publish(cx, with_task(2, "builder", false));
+    assert!(tree(cx).contains("Paste Cloud result"));
+    click(cx, "chatgpt-cloud-paste");
+    assert!(tree(cx).contains("Share exit code"));
+    let mut offline = with_task(2, "builder", false);
+    offline.disconnect();
+    f.publish(cx, offline);
+    assert!(!tree(cx).contains("Smithers Cloud"));
+    f.page.update(cx, |p, _| assert!(p.chatgpt.cloud.is_none()));
+    assert!(f.shares().is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_sharing_needs_a_capable_port_and_the_granted_task_in_front(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(focused()));
+    f.show_task_voice(cx);
+    assert!(!tree(cx).contains("Smithers Cloud"));
+    f.port.borrow_mut().cloud = Some(FakeCloud::default());
+    f.page.update_in(cx, |p, w, cx| {
+        p.go(None, w, cx);
+        p.show_chatgpt(w, cx);
+    });
+    let other = tree(cx);
+    assert!(other.contains("Show task") && !other.contains("Smithers Cloud"));
+    click(cx, "chatgpt-show-task");
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    let repo = tree(cx);
+    assert!(repo.contains("Access active") && !repo.contains("Smithers Cloud"));
+    assert!(f.shares().is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cloud_sharing_stays_reachable_by_keyboard_and_never_blocks_disconnect(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.cloud_sheet(cx);
+    let hold = Rc::new(HeldRead::default());
+    f.port
+        .borrow()
+        .cloud
+        .as_ref()
+        .unwrap()
+        .hold
+        .replace(Some(hold.clone()));
+    cx.simulate_resize(size(px(390.), px(544.)));
+    for _ in 0..5 {
+        press(cx, "tab"); // Back, Refresh, Disconnect, Open ChatGPT, Paste.
+    }
+    fits_narrow_sheet(cx, "chatgpt-cloud-paste");
+    press(cx, "enter");
+    press(cx, "tab");
+    fits_narrow_sheet(cx, "chatgpt-cloud-share");
+    press(cx, "enter");
+    assert!(tree(cx).contains("Sharing the exit code"));
+    assert_eq!(f.shares().len(), 1);
+    cx.simulate_resize(size(px(1280.), px(1000.)));
+    cx.run_until_parked();
+    click(cx, "chatgpt-disconnect");
+    assert!(tree(cx).contains("Access off"));
+    hold.release();
+    let off = tree(cx);
+    assert!(!off.contains("Smithers Cloud") && !off.contains("Exit code shared"));
+    f.calls(&[Request::Status, Request::Close]);
 }

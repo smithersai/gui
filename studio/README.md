@@ -154,6 +154,7 @@ If you [limit ChatGPT Voice to one task](host/CHATGPT.md#limit-access-to-one-tas
 |---|---|---|---|
 | Merge markers | The proposal | On every change | Leftover merge markers only. No project code runs |
 | **Test proposal…** | The proposal | One full run each time you confirm it in the Mac app. A file that did not load [may run once more](protocol/PROPOSAL-TESTS.md#a-file-that-bun-says-nothing-about) | Bun tests that need no packages, network or other programs, in a sandbox on this Mac |
+| [Smithers Cloud command (experimental)](host/CLOUD-CHECK.md) | Files you select from one proposal | From a source checkout, after you confirm the preview | Exit code of the selected Bun tests in your own scratch sandbox. It leaves the review unchanged |
 | [Project check](#run-a-project-check) | The proposal | On every change, after you set it up | Your command on the files you list, in Cloudflare |
 | A command in the terminal, or **Test checkout** in a layout | **Your checkout** | When you run it | Whatever that command tests. It never sees the proposal |
 

@@ -14,7 +14,7 @@ import { loadBrowser } from "./assets.ts"
 import { ProposalTestError, serveProposalTest } from "./proposal-test.ts"
 import { LOOPBACK } from "./server.ts"
 import { CONFIRMATIONS, readSettings, SettingsError } from "./settings.ts"
-import { askVoice, bridgeVoice, registration } from "./voice-client.ts"
+import { askVoice, bridgeVoice, previewCloud, registration } from "./voice-client.ts"
 import { VoiceError } from "./voice-session.ts"
 
 const STUDIO = fileURLToPath(new URL("../../", import.meta.url))
@@ -48,10 +48,19 @@ ChatGPT voice, explained in CHATGPT.md
                      let ChatGPT start, follow up and stop tasks there for up to 60 minutes
   voice-focus REPO MODEL BASE TASK REVISION
                      let ChatGPT follow up and stop only this task for up to 60 minutes
+  voice-preview-cloud TASK REVISION CONFIRMATION EXPIRES_AT
+                     print the saved exit code of that manual Cloud command and a ticket for it
+                     while voice-focus is open on exactly this task and revision, and share nothing,
+                     EXPIRES_AT is the expiresAt that voice-focus or voice-status showed you
+  voice-share-cloud TASK REVISION CONFIRMATION EXPIRES_AT TICKET
+                     let ChatGPT read the exit code that voice-preview-cloud showed you,
+                     TICKET comes from that preview and fits only that code on that same access
   voice-close        end that access and drop its connections
   voice-mcp          connect ChatGPT over standard input and output while access is open`
 /** How many words a command takes, including its own name. Every other one stands alone. */
-const WORDS: Readonly<Record<string, number>> = { mcp: 2, "voice-open": 4, "voice-focus": 6 }
+const WORDS: Readonly<Record<string, number>> = {
+  mcp: 2, "voice-open": 4, "voice-focus": 6, "voice-preview-cloud": 5, "voice-share-cloud": 6
+}
 const GPUI_PAGE = "/gpui/index.html"
 const GPUI_SERVED = "HTTP/1.1 200 "
 /** How long `pair` waits for the host to say whether it serves that page. */
@@ -172,6 +181,16 @@ async function voice(home: string, ...words: readonly string[]): Promise<void> {
   say(JSON.stringify({ active, repository, model, base, expiresAt, connect: register, focus, statusChecked }))
 }
 
+/**
+ * Prints one line with the saved Cloud exit code and its ticket, and shares nothing. `voice-share-cloud` needs that ticket,
+ * so the host shares the code that the person saw here, on the same access, or nothing.
+ */
+async function voicePreview(home: string, words: readonly string[]): Promise<void> {
+  const [task = "", revision = "", confirmation = "", expiresAt = ""] = words
+  const { code, ticket } = await previewCloud(await voiceHome(home), task, revision, confirmation, expiresAt)
+  say(JSON.stringify({ code, ticket }))
+}
+
 /** Keeps a link as it is. An update of Claude Code moves the link and later removes the old version. */
 function find(name: string): string | null {
   for (const folder of [join(homedir(), ".local/bin"), ...(process.env.PATH ?? "").split(":")]) {
@@ -290,6 +309,8 @@ export async function main(asked: Arguments | null): Promise<number> {
       case "voice-inspect": await voice(home, "inspect"); break
       case "voice-open": await voice(home, "open", ...words.slice(1)); break
       case "voice-focus": await voice(home, "focus", ...words.slice(1)); break
+      case "voice-preview-cloud": await voicePreview(home, words.slice(1)); break
+      case "voice-share-cloud": await voice(home, "share-cloud", ...words.slice(1)); break
       case "voice-close": await voice(home, "close"); break
       case "voice-mcp": await bridgeVoice(await voiceHome(home)); break
       default:
