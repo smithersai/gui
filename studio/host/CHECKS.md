@@ -6,6 +6,8 @@ You can add your own command, such as your tests. Studio never runs it on your m
 
 **Test proposal** in the Mac app is separate. It runs your Bun tests on this Mac, in a sandbox, after you confirm it. It never replaces a check from this page. See [PROPOSAL-TESTS.md](../protocol/PROPOSAL-TESTS.md).
 
+For one run in an existing Smithers Cloud scratch sandbox, [preview the selected files and confirm the upload](CLOUD-CHECK.md). That command leaves the checks on this page unchanged.
+
 ## Turn it on
 
 Add up to six entries to `checks` of one repository in your private `settings.json`.
