@@ -53,7 +53,7 @@ fn desktop_command() -> Command {
     command.args([
         "-b",
         "com.openai.codex",
-        "codex://threads/new?prompt=Use%20only%20Smithers%20Studio%20to%20check%20task%20status.%20In%2030%20words%20or%20fewer,%20name%20the%20project%20and%20what%20needs%20attention.%20Skip%20IDs.%20Change%20nothing.",
+        "codex://threads/new?prompt=Check%20task%20status%20in%20Smithers%20Studio%20once%20now.%20For%20every%20follow-up%20about%20current%20status,%20check%20Studio%20once%20again.%20Use%20only%20that%20fresh%20result.%20In%2030%20words%20or%20fewer,%20name%20the%20project%20and%20say%20what%20needs%20attention.%20Skip%20IDs.%20Change%20nothing.%20Do%20not%20wait%20or%20promise%20updates.",
     ]);
     command
 }

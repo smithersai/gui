@@ -34,16 +34,19 @@ import { CodexFailure, createCodexLoginCheck } from "../src/codex.ts"
 import type { ClientKind } from "../src/settings.ts"
 import { createClaudeMaxLoginCheck, WorkerError } from "../src/worker.ts"
 
+/** The clients that can write code. A client that can only review has no check here. */
+export type LoginClient = Extract<ClientKind, "claude-max" | "codex-chatgpt">
+
 /** What each client proved. Only Claude Code reports a plan. */
 export const VERIFIED = {
   "claude-max": "login_plan_model_effort_verified",
   "codex-chatgpt": "login_model_effort_verified"
-} as const satisfies Record<ClientKind, string>
+} as const satisfies Record<LoginClient, string>
 
 /** Everything that is ever printed. */
 export interface LoginReport {
   readonly code: string
-  readonly client: ClientKind
+  readonly client: LoginClient
   readonly model: string | null
   readonly effort: string | null
 }

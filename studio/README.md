@@ -16,6 +16,7 @@ Type a coding request, inspect the proposed change, and create a local branch wh
 | Repositories | A full Git checkout with at least one commit, and Git 2.32 or later. Submodules, Git LFS, committed symbolic links, sparse checkouts, partial clones and linked worktrees are [not supported yet](protocol/FIRST-RUN.md#repositories-that-work) |
 | Files | Models read and change only [common source files](protocol/FIRST-RUN.md#files-that-models-can-use) in the folders you approve. Build and config files such as `package.json` stay out. One request has room for 512 files and 1 MiB, so a large project needs [references](host/CONTEXT.md) |
 | Coding models | Claude Code with Claude Max, or Codex CLI 0.169.1 with ChatGPT. One is enough |
+| Optional review | [Gemini Neon](host/NEON.md) through a local Google client on macOS. Experimental, source host only |
 | Tests | Studio checks only for leftover merge markers by default. **Test proposal…** is for Bun tests that need no packages, network or other programs. For any other project, [run your own tests](#what-each-test-covers) |
 | Voice | ChatGPT Voice and dictation, also in a paired browser, are experimental and optional. You can type every request instead |
 

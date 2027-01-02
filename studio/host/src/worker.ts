@@ -145,20 +145,20 @@ export class WorkerError extends Error {
   }
 }
 
-function fail(code: WorkerErrorCode): never {
+export function fail(code: WorkerErrorCode): never {
   throw new WorkerError(code)
 }
 
 /** Drops the original error, because system errors carry private paths. */
-function sanitize(error: unknown, phase: WorkerPhase = "preflight"): WorkerError {
+export function sanitize(error: unknown, phase: WorkerPhase = "preflight"): WorkerError {
   return new WorkerError(error instanceof WorkerError ? error.code : "local_failure", phase)
 }
 
-function requireActive(signal: AbortSignal): void {
+export function requireActive(signal: AbortSignal): void {
   if (signal.aborted) fail("cancelled")
 }
 
-function requirePrompt(prompt: string): void {
+export function requirePrompt(prompt: string): void {
   if (
     typeof prompt !== "string" || prompt.trim() === "" || !prompt.isWellFormed() ||
     prompt.includes("\0") || Buffer.byteLength(prompt) > WORKER_LIMITS.promptBytes
@@ -168,7 +168,7 @@ function requirePrompt(prompt: string): void {
 }
 
 /** Waits for the host once. Cancelling ends the wait even if the host never answers. */
-async function admit(admitted: () => Promise<void>, signal: AbortSignal): Promise<void> {
+export async function admit(admitted: () => Promise<void>, signal: AbortSignal): Promise<void> {
   requireActive(signal)
   let onAbort = (): void => {}
   const cancelled = new Promise<never>((_, refuse) => {
@@ -183,11 +183,11 @@ async function admit(admitted: () => Promise<void>, signal: AbortSignal): Promis
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function parseObject(text: string, code: WorkerErrorCode): Record<string, unknown> {
+export function parseObject(text: string, code: WorkerErrorCode): Record<string, unknown> {
   let value: unknown
   try {
     value = JSON.parse(text)
@@ -199,7 +199,7 @@ function parseObject(text: string, code: WorkerErrorCode): Record<string, unknow
 
 // One bounded process
 
-interface Session {
+export interface Session {
   /** Resolved once per attempt, so an update between two launches cannot swap the program. */
   readonly program: string
   readonly root: string
@@ -235,7 +235,7 @@ function signalGroup(pid: number, name: NodeJS.Signals): void {
  * with success, after its output was read and its whole group ended. A stop is polite at first,
  * because killing a client while it renews its login could sign the person out.
  */
-async function run(session: Session, launch: Launch, signal: AbortSignal): Promise<boolean> {
+export async function run(session: Session, launch: Launch, signal: AbortSignal): Promise<boolean> {
   const cwd = await mkdtemp(join(session.root, "cwd-"))
   requireActive(signal)
   return new Promise<boolean>((done, refuse) => {
@@ -407,11 +407,11 @@ interface Config extends Target {
   readonly answerMs: number
 }
 
-const INSPECT_MS = 60_000
+export const INSPECT_MS = 60_000
 const MODEL_ID = /^claude-opus-(\d{1,3})-(\d{1,3})(?:-\d{8})?$/
 const EFFORT = /^[a-z]{1,16}$/
-const ADDRESS = /^[^\s@]+@[^\s@]+$/
-const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+export const ADDRESS = /^[^\s@]+@[^\s@]+$/
+export const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 const RECEIPT = "receipt.jsonl"
 const CATALOG_REQUEST = `${JSON.stringify({
   type: "control_request",
@@ -545,12 +545,12 @@ function readConfig(options: ClaudeMaxOptions): Config {
 }
 
 /** Route values are shown to people, so an address is refused in every one of them. */
-function isPublicText(value: string): boolean {
+export function isPublicText(value: string): boolean {
   return value.length > 0 && value.length <= WORKER_LIMITS.textLength && value.trim() === value &&
     !/[@\p{Cc}]/u.test(value)
 }
 
-function isTimeout(value: number): boolean {
+export function isTimeout(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0 && value <= WORKER_LIMITS.timeoutMs
 }
 
@@ -584,7 +584,7 @@ async function withSession<T>(config: Target, work: (session: Session) => Promis
   }
 }
 
-async function trustedProgram(path: string): Promise<string> {
+export async function trustedProgram(path: string): Promise<string> {
   // A program that is gone is only unavailable. One that others can change is a danger, so nothing stands in for it.
   const missing = (error: NodeJS.ErrnoException): never =>
     fail(error.code === "ENOENT" ? "client_unavailable" : "unsafe_program")
@@ -603,7 +603,7 @@ async function requireOwnFolder(path: string): Promise<void> {
   if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) fail("unsafe_profile")
 }
 
-async function requirePrivateState(path: string): Promise<void> {
+export async function requirePrivateState(path: string): Promise<void> {
   const info = await lstat(path).catch(() => fail("unsafe_state"))
   const own = info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0
   if (!own || (await realpath(path)) !== path) fail("unsafe_state")

@@ -484,6 +484,11 @@ test("a held message becomes a local full correction before explicit removal, re
     const held = peer.task(id).queued;
     await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, mobile: true, deviceScaleFactor: 2 });
     await tab.until("recovery is ready", `${useButton}.checkVisibility() && !${useButton}.disabled`);
+    await tab.click("Read status");
+    expect(await phrases(tab)).toEqual([
+      "This task was stopped. A follow-up is on hold. It won’t run automatically. Copy what you need before removing it.",
+    ]);
+    await tab.click("Stop speaking");
     expect(await tab.read(`[${useButton}, ${queuedButton}].every(b => b.offsetHeight >= 44) &&
       document.documentElement.scrollWidth <= innerWidth && ${useButton}.textContent === "Use in draft"`)).toBe(true);
     await tab.read(`${useButton}.focus()`);
@@ -800,7 +805,9 @@ test("attention identifies a pending decision without selecting it, and view com
     `);
     await speak(tab, "Smithers, what’s the status?");
     await tab.shows("This task needs your decision.");
-    expect(await phrases(tab)).toEqual(["This task needs your decision."]);
+    expect(await phrases(tab)).toEqual([
+      "This task needs your decision. No new merge markers. The host ran no project tests. One independent review passed.",
+    ]);
     await speak(tab, "Smithers, go back.");
     await tab.shows("Transcript to review");
     expect(await draft(tab)).toEqual(original);

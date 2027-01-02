@@ -293,6 +293,8 @@ impl App {
 
 #[gpui::test]
 fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContext) {
+    use studio_model::Requirement::{Check, Review};
+
     let place = Place::new("journey");
     let before = place.untouched();
     let mut app = App::open(place.host(0), cx);
@@ -324,17 +326,27 @@ fn a_person_takes_a_task_from_the_native_page_to_a_branch(cx: &mut TestAppContex
     app.wait_to_decide();
     app.choose("Create local branch");
     let applied = app.arrive(Phase::Applied).applied.unwrap();
-    // A screen reader learns the result and its evidence too, not only a person who sees them.
+    assert_eq!(applied.branch, task.branch);
+    // The scripted reviewer uses a different provider. The only check looks for merge markers.
+    assert!(matches!(
+        task.plan.requirements.as_slice(),
+        [Check { id, .. }, Review { route, .. }] | [Review { route, .. }, Check { id, .. }]
+            if id == "merge-markers" && route.provider != task.plan.route.provider
+    ));
+    assert_eq!((task.evidence.reviews, task.evidence.independent), (1, 1));
+    // The branch also appears in the toolbar. A screen reader needs it beside the result.
     let page = app.page();
-    for words in [
-        "Local branch created · r1",
-        &applied.branch,
-        &applied.commit,
-        "No new merge markers",
-        "Model review passed",
-    ] {
-        assert!(page.contains(words), "no {words:?} in:\n{page}");
-    }
+    let result = format!(
+        "\nLocal branch created · r1\n{}\n{}\n",
+        applied.branch, applied.commit
+    );
+    assert!(page.contains(&result), "no {result:?} in:\n{page}");
+    let evidence = "No new merge markers · Independent review passed · Host ran no tests";
+    assert!(
+        page.lines().any(|line| line == evidence),
+        "no {evidence:?} in:\n{page}"
+    );
+    assert!(!page.contains("Model review passed"), "{page}");
 
     let branch = git(
         &place.project,

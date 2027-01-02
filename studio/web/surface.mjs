@@ -78,6 +78,16 @@ const choiceOf = row => {
 }
 const sameSelection = (a, b) => a.anchor === b.anchor && a.head === b.head
 
+// Only the accepted revision has a plan. A model's presence in the picker
+// says nothing about who was requested, or who will review a correction.
+const providerNames = new Map([["google", "Google"], ["openai", "OpenAI"], ["anthropic", "Anthropic"]])
+function reviewRequest({ plan, revision }) {
+  const reviews = plan.requirements.filter(item => item.kind === "review")
+  const providers = [...new Set(reviews.map(({ route }) => providerNames.get(route.provider) ?? route.provider))]
+  return providers.length ? `Requested from ${providers.join(", ")} for r${revision}. The next reviewer may change.` :
+    `No model review requested for r${revision}. The next revision may request one.`
+}
+
 /** What a correction sends besides its words. It can change while the request stays at the same revision. */
 const carriedStamp = (task, row) => JSON.stringify([
   task.candidate?.digest ?? task.seed ?? null, (row?.sent ?? []).map(({ revision, digest }) => [revision, digest])
@@ -1908,6 +1918,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
     })
     const dialog = openSheet(`Replace request r${revision}?`, () => sizes.disconnect())
     dialog.dialog.classList.add("correction-review")
+    const requested = reviewRequest(task)
     dialog.body.append(
       node("p", "", task.phase === "stopped" ?
         `A new worker starts r${revision + 1} with the full replacement.` :
@@ -1917,7 +1928,9 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
         ["Worker", routeLabel(route)],
         ["Account", `${route.provider} · ${route.account}`],
         ["Paid by", route.payer],
-        ["Destination", route.destination]
+        ["Destination", route.destination],
+        ["Review", requested],
+        ["Review scope", "The request, any attached context and the diff."]
       ])
     )
     const carried = carriedAlong(task, trays.get(task.id), () => {
@@ -1940,7 +1953,7 @@ export function mount(root, port, speaker = null, checklist = null, spoken = nul
       dialog.close()
       const latest = tasks.get(state.id)
       if (current !== state || version !== state.version || latest?.revision !== revision ||
-          latest.plan.repo !== repo.id || latest.plan.base !== plan.base ||
+          latest.plan.repo !== repo.id || latest.plan.base !== plan.base || reviewRequest(latest) !== requested ||
           choiceOf(repos.get(state.repo)) !== repoStamp || choiceOf(routes.get(state.route)) !== routeStamp || obstacle()) {
         state.error = "The request or destination changed. Review it again."
         draw()
