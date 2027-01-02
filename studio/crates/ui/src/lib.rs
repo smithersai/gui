@@ -923,6 +923,9 @@ impl<P: Port> WorkingPage<P> {
     }
 
     fn deactivate(&mut self, window: &mut Window, cx: &mut Cx<P>) {
+        if !window.is_window_active() || !window.is_visible() {
+            self.chatgpt.leave_foreground();
+        }
         self.interrupt();
         if matches!(self.sheet, Some(Sheet::Confirm(_))) {
             self.show(None, window, cx);
