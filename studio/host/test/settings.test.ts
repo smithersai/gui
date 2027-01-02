@@ -2,7 +2,9 @@ import { afterAll, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { MAX_SETTINGS_BYTES, parseSettings, readSettings, SettingsError } from "../src/settings.ts"
+import { connectClient } from "../src/app.ts"
+import { NEON_ROUTE } from "../src/neon.ts"
+import { MAX_SETTINGS_BYTES, type ModelSettings, parseSettings, readSettings, SettingsError } from "../src/settings.ts"
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "studio-settings-")))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -243,6 +245,104 @@ test("an alternate model shares the account, the payer and the destination of th
   expect(problem(models({}, { account: "Another account" })))
     .toBe(`${at}[0] must use the same provider, account, payer and destination`)
   expect(problem(models({ alternates: ["backup", "backup"] }))).toStartWith(at)
+})
+
+// The Gemini Neon reviewer. Its program is a stand-in that no test starts.
+
+const NEON = "gemini-4-neon-xhigh"
+const NEON_NEED = "model must name a Gemini Neon model by its full id, such as gemini-4-neon-xhigh"
+const NEON_LOGIN = "client.login must be one email address for a gemini-neon client"
+const NOT_ADDRESSES = [
+  "ada", "ada@", "@example.invalid", "ada@home@example.invalid", "ada@example.invalid bob@example.invalid"
+]
+/** Aliases, other efforts, other models and ids with something around them. */
+const NOT_NEON = [
+  "neon", "gemini-neon", "gemini-neon-xhigh", "gemini-neon-latest", "gemini-4-neon", "gemini-3.5-neon", "gemini-4-neon-latest",
+  "gemini-4-neon-high", "gemini-4-neon-low", "gemini-4-neon-XHIGH", "Gemini-4-Neon-xhigh", "gemini-3.5-pro", "gemini-4-pro-xhigh",
+  "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon-xhigh", "gemini-4.-neon-xhigh", "gemini-4.5.1-neon-xhigh",
+  "gemini-1234-neon-xhigh", "gemini-0-neon-xhigh", "gemini-0.5-neon-xhigh", "gemini-04-neon-xhigh",
+  "gemini-4.05-neon-xhigh", "gemini-4.00-neon-xhigh", "gemini-4-neon-max", `google/${NEON}`, `${NEON}-preview`, `${NEON} ${NEON}`
+]
+const NEON_CONFIRMED = ["account-names-login", "plan-covers-use", "extra-usage-off", "trusted-review-only"]
+const neonClient = { kind: "gemini-neon", program: install(join(root, "tools/agy")), login: "ada@example.invalid" }
+const neonState = join(root, "neon-state")
+mkdirSync(neonState, { mode: 0o700 })
+const neon = (changes: Json = {}): Json => model({
+  id: "neon", name: "Gemini Neon", role: "review", family: "neon", model: NEON, account: "Personal Google",
+  client: neonClient, confirmed: NEON_CONFIRMED, ...changes
+})
+const withNeon = (changes: Json = {}, more: Json = {}): Json => settings({ models: [model(), neon(changes)], ...more })
+function neonIn(changes: Json = {}): ModelSettings {
+  const found = parseSettings(withNeon(changes)).models[1]
+  if (found === undefined) throw new Error("The settings lost a model")
+  return found
+}
+
+test("a confirmed Gemini Neon client connects as a reviewer that only a person can choose", () => {
+  expect(parseSettings(withNeon()).reviewer).toBeNull()
+  expect(parseSettings(withNeon({}, { reviewer: "neon" })).reviewer).toBe("neon")
+  const reviewer = neonIn()
+  expect(reviewer).toMatchObject({
+    role: "review", alternates: [], unconfirmed: [], route: { id: "neon", ...NEON_ROUTE, effort: "xhigh" }
+  })
+  expect(reviewer.client).toEqual(neonClient as never)
+  expect(connectClient(reviewer, neonState).route).toEqual(reviewer.route)
+  // The settings and the worker accept the same form of an id.
+  for (const name of [NEON, "gemini-4.0-neon-xhigh", "gemini-3.5-neon-xhigh", "gemini-12.10-neon-xhigh"]) {
+    const pinned = neonIn({ model: name })
+    expect(pinned.route.model).toBe(name)
+    expect(connectClient(pinned, neonState).route).toEqual(pinned.route)
+  }
+})
+
+test("settings refuse every other use of a Gemini Neon client", () => {
+  const { login, ...signedOut } = neonClient
+  const cases: ReadonlyArray<readonly [Json, string]> = [
+    [{ role: "build" }, "role must be review for a gemini-neon client"],
+    [{ role: "ui" }, "role must be review for a gemini-neon client"],
+    [{ family: "pro" }, "family must be neon for a gemini-neon client"],
+    [{ effort: "high" }, "effort must be xhigh for a gemini-neon client"],
+    ...NOT_NEON.map((name): readonly [Json, string] => [{ model: name }, NEON_NEED]),
+    [{ alternates: ["opus"] }, "alternates is not available for a review model"],
+    [{ payer: "google-account" }, "payer is not a known setting"],
+    [{ destination: "google" }, "destination is not a known setting"],
+    [{ client: { ...neonClient, kind: "gemini" } }, "client.kind must be one of claude-max, codex-chatgpt, gemini-neon"],
+    [{ client: signedOut }, "client.login is missing"],
+    [{ client: { ...signedOut, login: "" } }, "client.login must be plain text of at most 200 bytes"],
+    ...NOT_ADDRESSES.map((name): readonly [Json, string] => [{ client: { ...signedOut, login: name } }, NEON_LOGIN]),
+    [{ client: { ...signedOut, login, profile: "/var/empty" } }, "client.profile is not a known setting"],
+    [{ confirmed: ["single-profile"] }, `confirmed[0] must be one of ${NEON_CONFIRMED.join(", ")}`]
+  ]
+  for (const [change, message] of cases) {
+    expect([change, problem(withNeon(change))]).toEqual([change, `settings.models[1].${message}`])
+  }
+  expect(problem(settings({ models: [model({ alternates: ["neon"] }), neon()] })))
+    .toBe("settings.models[0].alternates[0] must name another build or ui model in models")
+  const agents = [{ id: "helper", name: "Helper", repository: "orchard", model: "neon", may: ["start"] }]
+  expect(problem(withNeon({}, { agents }))).toBe("settings.agents[0].model is not a build or ui model in models")
+})
+
+test("connecting Gemini Neon checks the permission again", () => {
+  const refused = (changed: ModelSettings, message: string): void => {
+    expect(() => connectClient(changed, neonState)).toThrow(`model.${message}`)
+  }
+  for (const name of NEON_CONFIRMED) {
+    const partial = neonIn({ confirmed: NEON_CONFIRMED.filter((item) => item !== name) })
+    expect(partial.unconfirmed).toEqual([name])
+    refused(partial, "confirmed must hold every confirmation of a gemini-neon client")
+  }
+  const reviewer = neonIn()
+  const { route } = reviewer
+  for (const role of ["build", "ui"] as const) refused({ ...reviewer, role }, "role must be review for a gemini-neon client")
+  refused({ ...reviewer, alternates: ["opus"] }, "alternates is not available for a gemini-neon client")
+  for (const field of ["provider", "family", "payer", "destination"] as const) {
+    refused({ ...reviewer, route: { ...route, [field]: "other" } }, `${field} must be ${NEON_ROUTE[field]} for a gemini-neon client`)
+  }
+  for (const name of NOT_ADDRESSES) {
+    refused({ ...reviewer, client: { ...neonClient, kind: "gemini-neon", login: name } }, NEON_LOGIN)
+  }
+  refused({ ...reviewer, route: { ...route, effort: "high" } }, "effort must be xhigh for a gemini-neon client")
+  for (const name of [...NOT_NEON, `${NEON}\n`]) refused({ ...reviewer, route: { ...route, model: name } }, NEON_NEED)
 })
 
 test("a file that another user could have written is refused", () => {

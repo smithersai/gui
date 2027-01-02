@@ -505,16 +505,27 @@ fn built_in_pair(id: &str) -> Row {
     row
 }
 
+fn independent_pair() -> Row {
+    let mut row = built_in_pair("a");
+    let route = &mut row.row.get_mut("plan").unwrap()["requirements"][1]["route"];
+    route["provider"] = "google".into();
+    route["id"] = "neon".into();
+    row.row.get_mut("proofs").unwrap()[1]["independent"] = true.into();
+    row.row.get_mut("evidence").unwrap()["independent"] = 1.into();
+    row
+}
+
 #[gpui::test]
 fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContext) {
-    let (f, cx) = Fixture::mount(cx, live(vec![built_in_pair("a")]));
+    let (f, cx) = Fixture::mount(cx, live(vec![independent_pair()]));
     f.page
         .update_in(cx, |p, w, cx| p.go(Some("a".into()), w, cx));
     for width in [1280., 390.] {
         cx.simulate_resize(gpui::size(px(width), px(544.)));
         let tree = accessible(cx);
-        assert!(tree.contains("No new merge markers · Model review passed"));
-        assert!(!tree.contains("Host ran no tests"));
+        assert!(
+            tree.contains("No new merge markers · Independent review passed · Host ran no tests")
+        );
         assert!(!tree.contains("Passed · 1 check") && !tree.contains("Passed 2/2"));
     }
     press(cx, "shift-f8");
@@ -523,31 +534,92 @@ fn built_in_results_name_only_the_work_actually_performed(cx: &mut TestAppContex
         f.port.borrow().actions,
         [Action::Read(
             id,
-            "This task needs review. No new merge markers. Model review passed.".into()
+            "This task needs review. No new merge markers. The host ran no project tests. Independent review passed.".into()
         )]
     );
+    f.page
+        .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
+    let tree = accessible(cx);
+    assert!(tree.contains("Requested reviewer for r1 · google / neon"));
+    assert!(tree.contains("If review runs, Studio shares the request, any attached context and the diff with each reviewer."));
+    assert!(!tree.contains("Requested reviewer for r1 · anthropic"));
     let port = f.port.borrow();
     let task = port.model.task("a").unwrap();
     let detail = review::summary(task);
-    assert!(detail.contains("1 of 1 check passed"));
-    assert!(detail.contains("1 review passed"));
-    for verdict in [None, Some(Verdict::Failed), Some(Verdict::Consistent)] {
-        let mut other = task.clone();
-        other.proofs[1].verdict = verdict;
-        assert!(!review::default_pair_passed(&other));
-        assert!(
-            !Checks::for_task(&other)
-                .sentence()
-                .contains("Model review passed")
-        );
-    }
+    assert_eq!(
+        detail,
+        "Merge marker check only · Host ran no tests · 1 review passed · 1 independent"
+    );
     let mut other = task.clone();
-    other.proofs[0].id = "private-check".into();
-    assert!(!review::default_pair_passed(&other));
+    other.evidence.independent = 0;
     assert_eq!(
         Checks::for_task(&other).sentence(),
-        " One required check passed."
+        " No new merge markers. The host ran no project tests. Independent review has no verdict."
     );
+    other.evidence.independent = 1;
+    other.proofs[0].id = "private-check".into();
+    assert!(review::marker_review(&other).is_none());
+    assert_eq!(
+        Checks::for_task(&other).sentence(),
+        " One required check passed. Independent review passed."
+    );
+    other.proofs.remove(0);
+    other.evidence.checks = 0;
+    other.evidence.passed = 0;
+    assert_eq!(
+        Checks::for_task(&other).sentence(),
+        " Independent review passed."
+    );
+}
+
+#[test]
+fn scan_and_review_verdicts_are_separate_from_each_other_and_a_held_follow_up() {
+    let model = live(vec![built_in_pair("a")]);
+    assert_eq!(
+        Summary::read(&model, Some("a")).words(),
+        "This task needs review. No new merge markers. The host ran no project tests. Shared-provider review passed."
+    );
+    let mut row = independent_pair();
+    let mut held = studio_wire::Json::Null;
+    held["id"] = "private-ticket".into();
+    held["text"] = "private follow-up".into();
+    held["held"] = true.into();
+    row.row.insert("queued".into(), held);
+    for (verdict, result) in [
+        ("failed".into(), "failed"),
+        (studio_wire::Json::Null, "has no verdict"),
+        ("consistent".into(), "has no verdict"),
+    ] {
+        let blocked = if verdict == "failed" {
+            "proof_failed"
+        } else {
+            "proof_missing"
+        };
+        row.row.insert("blocked".into(), blocked.into());
+        row.row.get_mut("proofs").unwrap()[1]["verdict"] = verdict;
+        let evidence = row.row.get_mut("evidence").unwrap();
+        evidence["reviews"] = 0.into();
+        evidence["independent"] = 0.into();
+        let model = live(vec![row.clone()]);
+        assert_eq!(
+            Summary::read(&model, Some("a")).words(),
+            format!(
+                "This task needs review. No new merge markers. The host ran no project tests. Independent review {result}. Open Evidence to inspect the results. A follow-up is on hold. It won’t run automatically. Copy what you need before removing it."
+            )
+        );
+    }
+    let mut task = model.task("a").unwrap().clone();
+    task.proofs.reverse();
+    for (verdict, scan) in [
+        (None, "The merge marker check has no result"),
+        (Some(Verdict::Failed), "Merge markers were found"),
+    ] {
+        task.proofs[1].verdict = verdict;
+        assert_eq!(
+            Checks::for_task(&task).sentence(),
+            format!(" {scan}. The host ran no project tests. Shared-provider review passed.")
+        );
+    }
 }
 
 fn marker_only_review() -> Row {
@@ -633,6 +705,7 @@ fn merge_marker_scan_alone_never_implies_a_test_run(cx: &mut TestAppContext) {
         .update_in(cx, |p, w, cx| p.inspect(workspace::View::Evidence, w, cx));
     let tree = accessible(cx);
     assert!(tree.contains("Merge marker check only · Host ran no tests"));
+    assert!(!tree.contains("Requested reviewer"));
     assert!(tree.contains("Local check") && !tree.contains("Local branch only"));
 }
 

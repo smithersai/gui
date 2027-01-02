@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { taskRow, type Proof } from "../../host/src/domain.ts";
 import { spokenStatus, StatusReader, taskStatus } from "../read-aloud.ts";
 
 const voice = (lang: string, localService: boolean): SpeechSynthesisVoice =>
@@ -21,6 +22,22 @@ class Engine extends EventTarget {
 }
 
 const overview = { kind: "overview", total: 3, running: 1, attention: 2 } as const;
+const holdNotice = " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it.";
+const coverage = " No new merge markers. The host ran no project tests.";
+const marker = { id: "merge-markers", kind: "check", independent: false, verdict: "passed", log: null, failures: 0 } as const;
+const review = { ...marker, id: "private-review", kind: "review", independent: true } as const;
+
+function published(proofs: Proof[]) {
+  const spec = "0".repeat(64);
+  return taskRow({
+    id: "one", rev: 2, at: 1, revision: 1, updated: 1, text: "private request", branch: "private-branch",
+    seed: null, stopRequested: false, problem: null, note: "private note", runs: [], proofs, decision: null, applied: null,
+    plan: { repo: "orchard", base: "a".repeat(40), route: { id: "worker", provider: "first" },
+      requirements: proofs.map(({ kind, id, independent }) => kind === "check" ? { kind, id, spec } :
+        { kind, id, spec, route: { id: "reviewer", provider: independent ? "second" : "first" } }) },
+    candidate: { digest: "a".repeat(64), tree: "b".repeat(40), diff: "c".repeat(64), files: "d".repeat(64) },
+  });
+}
 
 function setup() {
   const engine = new Engine();
@@ -48,21 +65,16 @@ test("only fixed phrases and counts reach speech, including stale or unavailable
   expect(spokenStatus(task)).toBe("This task is in progress.");
   expect(spokenStatus({ ...task, queue: "queued" })).toBe("This task is in progress. A follow-up is queued.");
   expect(spokenStatus({ ...task, phase: "stopped", queue: "held" }))
-    .toBe("This task was stopped. A follow-up is on hold and needs your attention.");
+    .toBe("This task was stopped." + holdNotice);
   expect(spokenStatus({ ...task, phase: "private", queue: "held" })).toBe("Current status is unavailable.");
 });
 
 test("a verified marker-only result stays audible through a held follow-up or branch decision", () => {
-  const marker = { id: "merge-markers", kind: "check", independent: false, verdict: "passed", log: null, failures: 0 } as const;
   const evidence = { label: "verified", checks: 1, passed: 1, consistent: 0, reviews: 0, independent: 0, failures: 0 } as const;
-  const task: Parameters<typeof taskStatus>[0] = {
-    phase: "review", blocked: null, proofs: [marker], evidence,
-    candidate: { digest: "a".repeat(64), tree: "b".repeat(40), diff: "c".repeat(64), files: "d".repeat(64) },
-  };
+  const task = published([marker]);
   const say = (changes: Partial<typeof task> = {}) => spokenStatus(taskStatus({ ...task, ...changes }));
   const review = "This task needs review.";
   const decision = "This task needs your decision.";
-  const coverage = " No new merge markers. The host ran no tests.";
   const warning = review + coverage;
   expect(say()).toBe(warning);
   const rechecked = { ...marker, failures: 2 };
@@ -77,27 +89,28 @@ test("a verified marker-only result stays audible through a held follow-up or br
   expect(say({ proofs: [rechecked], evidence: { ...evidence, failures: 1 } })).toBe(review);
   const queued = { id: "follow-up", text: "private follow-up", held: false };
   const held = { ...queued, held: true };
-  const holdNotice = " A follow-up is on hold and needs your attention.";
   expect(say({ blocked: "queue_pending", queued })).toBe(warning + " A follow-up is queued.");
   expect(say({ blocked: "queue_pending", queued: held })).toBe(warning + holdNotice);
   expect(say({ blocked: "queue_pending" })).toBe(review);
-  expect(spokenStatus({ kind: "task", phase: "review", blocked: "private reason", queue: "held", passedMarkersOnly: true }))
+  expect(spokenStatus({ kind: "task", phase: "review", blocked: "private reason", queue: "held",
+    results: [{ kind: "marker", verdict: "passed" }] }))
     .toBe(review + holdNotice);
   expect(say({ blocked: "busy", queued: held })).toBe("Earlier work is still running." + holdNotice);
   expect(say({ phase: "deciding" })).toBe(decision + coverage);
-  expect(say({ phase: "deciding", proofs: [{ ...marker, id: "tests" }] })).toBe(decision);
+  expect(say({ phase: "deciding", proofs: [{ ...marker, id: "tests" }] })).toBe(decision + " One required check passed.");
   expect(say({ candidate: null })).toBe(review);
-  expect(say({ proofs: [{ ...marker, id: "private-check" }] })).toBe(review);
+  expect(say({ proofs: [{ ...marker, id: "private-check" }] })).toBe(review + " One required check passed.");
   expect(say({ proofs: [{ ...marker, kind: "review" }] })).toBe(review);
   expect(say({
     proofs: [marker, { ...marker, id: "reviewer", kind: "review", independent: true }],
     evidence: { ...evidence, reviews: 1, independent: 1 },
-  })).toBe(review);
-  expect(say({ proofs: [marker, { ...marker, id: "tests" }], evidence: { ...evidence, checks: 2, passed: 2 } })).toBe(review);
+  })).toBe(warning + " One independent review passed.");
+  expect(say({ proofs: [marker, { ...marker, id: "tests" }], evidence: { ...evidence, checks: 2, passed: 2 } }))
+    .toBe(review + " 2 required checks passed.");
   expect(say({
     proofs: [{ ...marker, verdict: "consistent" }],
     evidence: { ...evidence, label: "consistent", passed: 0, consistent: 1 },
-  })).toBe(review);
+  })).toBe(review + " One required check passed with limited coverage.");
   for (const mismatch of [
     { checks: 2 }, { passed: 0 }, { consistent: 1 }, { reviews: 1 }, { independent: 1 }, { failures: 1 },
   ]) {
@@ -109,10 +122,46 @@ test("a verified marker-only result stays audible through a held follow-up or br
   expect(say({
     blocked: "proof_failed", proofs: [{ ...marker, verdict: "failed", failures: 1 }],
     evidence: { ...evidence, label: "failed", passed: 0, failures: 1 },
-  })).toBe("Required evidence failed.");
+  })).toBe("The merge marker check failed. The host ran no project tests. Open Evidence to recheck.");
   expect(say({ blocked: "busy" })).toBe("Earlier work is still running.");
   expect(say({ phase: "unknown" })).toBe("The outcome of this task is unknown.");
   expect(spokenStatus({ kind: "pending" })).toBe("Waiting for the host to confirm.");
+});
+
+test("status distinguishes independent and shared reviews from scans and project checks", () => {
+  const failed = { ...review, verdict: "failed", failures: 1 } as const;
+  const missing = { ...review, id: "missing", verdict: null } as const;
+  const shared = { ...review, id: "shared", independent: false } as const;
+  const check = { ...marker, id: "private-command" };
+  const say = (proofs: Proof[]) => spokenStatus(taskStatus(published(proofs)));
+  const inspect = " Open Evidence to recheck.";
+  const success = "This task needs review." + coverage;
+  expect(say([review])).toBe("This task needs review. One independent review passed. No project checks were required.");
+  expect(say([review, marker])).toBe(success + " One independent review passed.");
+  expect(say([marker, shared])).toBe(success + " One review by the worker’s provider passed.");
+  expect(say([marker, { ...review, failures: 2 }])).toBe(success + " One independent review passed.");
+  expect(say([marker, failed])).toBe("One independent review failed." + coverage + inspect);
+  expect(say([marker, missing])).toBe("One independent review has no result." + coverage + inspect);
+  expect(say([{ ...check, verdict: "failed", failures: 1 }, failed, missing, shared]))
+    .toBe("One required check failed. One independent review failed. One independent review has no result." +
+      " One review by the worker’s provider passed." + inspect);
+  expect(say([{ ...check, verdict: null }, { ...shared, verdict: "failed", failures: 1 }]))
+    .toBe("One review by the worker’s provider failed. One required check has no result." + inspect);
+  expect(say([marker, check, review, { ...review, id: "another" }]))
+    .toBe("This task needs review. 2 required checks passed. 2 independent reviews passed.");
+  const queued = { id: "q", text: "private held message", held: true };
+  const held = published([marker, missing]);
+  expect(spokenStatus(taskStatus({ ...held, queued })))
+    .toBe("One independent review has no result." + coverage + " Open Evidence for details." + holdNotice);
+  expect(spokenStatus(taskStatus({ ...held, phase: "checking", blocked: "busy" })))
+    .toBe("Checking the changes. One independent review has no result yet." + coverage);
+  const passed = published([marker, review]);
+  expect(spokenStatus(taskStatus({ ...passed, phase: "deciding" })))
+    .toBe("This task needs your decision." + coverage + " One independent review passed.");
+  expect(spokenStatus(taskStatus({ ...passed, evidence: { ...passed.evidence, independent: 0 } })))
+    .toBe("This task needs review.");
+  expect(spokenStatus(taskStatus({ ...passed, phase: "unknown" })))
+    .toBe("The outcome of this task is unknown.");
 });
 
 test("recaps speak only bounded counts and use the existing interruptible local reader", () => {

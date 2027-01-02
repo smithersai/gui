@@ -1,4 +1,13 @@
-import type { TaskRow } from "../host/src/domain.ts";
+import { evidence, type Proof, type TaskRow } from "../host/src/domain.ts";
+
+type Result = { kind: "marker" | "check" | "independent" | "shared"; verdict: Proof["verdict"] };
+type TaskStatus = {
+  kind: "task";
+  phase: string;
+  blocked: string | null;
+  queue?: "queued" | "held";
+  results?: Result[];
+};
 
 // Status output is separate from microphone permission and dictation. Only
 // phrases from this vocabulary and validated counts may reach the browser.
@@ -6,21 +15,64 @@ type Status =
   | { kind: "unpaired" | "connecting" | "offline" | "missing" | "pending" }
   | { kind: "overview"; total: number; attention: number; running: number }
   | { kind: "recap"; counts: { files: number; added: number; removed: number } | null }
-  | { kind: "task"; phase: string; blocked: string | null; queue?: "queued" | "held"; passedMarkersOnly?: boolean };
+  | TaskStatus;
 
-export function taskStatus(task: Pick<TaskRow, "phase" | "blocked" | "candidate" | "proofs" | "evidence" | "queued">): Status {
-  const { phase, blocked, candidate, proofs, evidence, queued } = task;
-  const [proof] = proofs;
-  const passedMarkersOnly = (phase === "review" || phase === "deciding") && candidate != null &&
-    proofs.length === 1 && proof?.kind === "check" && proof.id === "merge-markers" &&
-    proof.verdict === "passed" && evidence.label === "verified" &&
-    evidence.checks === 1 && evidence.passed === 1 && evidence.consistent === 0 &&
-    evidence.reviews === 0 && evidence.independent === 0 &&
-    // A successful recheck retains failures from earlier attempts.
-    Number.isSafeInteger(proof.failures) && proof.failures >= 0 && evidence.failures === proof.failures;
-  const status: Status = { kind: "task", phase, blocked, passedMarkersOnly };
+// Keep the host's current verdicts separate from failure counts, which
+// include earlier attempts. Neither names nor log contents enter speech.
+function currentResults(task: TaskRow): Result[] | undefined {
+  const expected = evidence(task);
+  for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
+    if (expected[key] !== task.evidence[key]) return;
+  }
+  const results: Result[] = [];
+  for (const proof of task.proofs) {
+    const { verdict } = proof;
+    if (!Number.isSafeInteger(proof.failures) || proof.failures < 0) return;
+    if (proof.kind === "check") {
+      const marker = expected.checks === 1 && proof.id === "merge-markers" && verdict !== "consistent";
+      results.push({ kind: marker ? "marker" : "check", verdict });
+    } else if (proof.kind === "review" && verdict !== "consistent") {
+      results.push({ kind: proof.independent ? "independent" : "shared", verdict });
+    } else return;
+  }
+  return results;
+}
+
+export function taskStatus(task: TaskRow): Status {
+  const { phase, blocked, candidate, queued } = task;
+  const status: Status = { kind: "task", phase, blocked };
+  if (candidate && (phase === "review" || phase === "deciding" || phase === "checking")) {
+    status.results = currentResults(task);
+  }
   if (queued) status.queue = queued.held ? "held" : "queued";
   return status;
+}
+
+function spokenResults({ results = [], phase }: TaskStatus): string {
+  const pending = phase === "checking" ? " yet" : "";
+  const parts: string[] = [];
+  // Lead with what needs attention, even if other checks or reviews passed.
+  for (const verdict of ["failed", null, "consistent", "passed"] as const) {
+    const group = results.filter(result => result.verdict === verdict);
+    if (group.some(result => result.kind === "marker")) {
+      parts.push(verdict === "passed" ? "No new merge markers." :
+        verdict === "failed" ? "The merge marker check failed." : `The merge marker check has no result${pending}.`);
+      parts.push("The host ran no project tests.");
+    }
+    for (const kind of ["check", "independent", "shared"] as const) {
+      const count = group.filter(result => result.kind === kind).length;
+      if (!count) continue;
+      const noun = kind === "check" ? "required check" : kind === "independent" ? "independent review" : "review";
+      const subject = (count === 1 ? `One ${noun}` : `${count} ${noun}s`) +
+        (kind === "shared" ? " by the worker’s provider" : "");
+      const outcome = verdict === null ? `${count === 1 ? "has" : "have"} no result${pending}` :
+        verdict === "consistent" ? "passed with limited coverage" : verdict;
+      parts.push(`${subject} ${outcome}.`);
+    }
+  }
+  if (results.length && results.every(result => result.kind === "independent" || result.kind === "shared"))
+    parts.push("No project checks were required.");
+  return parts.join(" ");
 }
 
 const UNAVAILABLE = "Current status is unavailable.";
@@ -52,38 +104,44 @@ export function spokenStatus(status: Status): string {
       return `${needs} your attention.${active}`;
     }
     case "task": {
-      if (status.queue === "queued" || status.queue === "held") {
-        const { queue, ...task } = status;
-        // Announce the queue separately. Its block leaves the review result intact.
-        if (task.phase === "review" && task.blocked === "queue_pending") task.blocked = null;
-        const phase = spokenStatus(task);
-        if (phase === UNAVAILABLE) return phase;
-        return phase + (queue === "held" ? " A follow-up is on hold and needs your attention." :
-          " A follow-up is queued.");
-      }
-      // This page cannot know about tests that a person ran in the Mac app, so it speaks for the host alone.
-      const coverage = status.blocked === null && status.passedMarkersOnly === true ?
-        " No new merge markers. The host ran no tests." : "";
-      switch (status.phase) {
-        case "starting": return "This task is starting.";
-        case "working": return "This task is in progress.";
-        case "checking": return "Checking the changes.";
-        case "review":
-          if (status.blocked === "proof_failed") return "Required evidence failed.";
-          if (status.blocked === "proof_missing") return "Required evidence is incomplete.";
-          if (status.blocked === "busy") return "Earlier work is still running.";
-          return "This task needs review." + coverage;
-        case "deciding": return "This task needs your decision." + coverage;
-        case "applying": return "Creating a local branch.";
-        case "applied": return "A local branch was created.";
-        case "stopping": return "Waiting for this task to stop.";
-        case "stopped": return "This task was stopped.";
-        case "failed": return "This task was interrupted.";
-        case "unknown": return "The outcome of this task is unknown.";
-      }
+      const message = spokenTask(status);
+      if (message === UNAVAILABLE) return message;
+      if (status.queue === "held") return message +
+        " A follow-up is on hold. It won’t run automatically. Copy what you need before removing it.";
+      return status.queue === "queued" ? message + " A follow-up is queued." : message;
     }
   }
   return UNAVAILABLE;
+}
+
+function spokenTask(status: TaskStatus): string {
+  const { phase, blocked, queue } = status;
+  switch (phase) {
+    case "starting": return "This task is starting.";
+    case "working": return "This task is in progress.";
+    case "checking": return ["Checking the changes.", spokenResults(status)].join(" ").trimEnd();
+    case "review":
+    case "deciding": {
+      if (blocked === "proof_failed" || blocked === "proof_missing") {
+        const failed = blocked === "proof_failed";
+        if (!status.results?.some(result => result.verdict === (failed ? "failed" : null)))
+          return failed ? "Required evidence failed." : "Required evidence is incomplete.";
+        // A queued message disables Recheck until the person removes it.
+        return spokenResults(status) + (queue ? " Open Evidence for details." : " Open Evidence to recheck.");
+      }
+      if (blocked === "busy") return "Earlier work is still running.";
+      const need = phase === "review" ? "This task needs review." : "This task needs your decision.";
+      if (blocked !== null && !(blocked === "queue_pending" && queue)) return need;
+      return [need, spokenResults(status)].join(" ").trimEnd();
+    }
+    case "applying": return "Creating a local branch.";
+    case "applied": return "A local branch was created.";
+    case "stopping": return "Waiting for this task to stop.";
+    case "stopped": return "This task was stopped.";
+    case "failed": return "This task was interrupted.";
+    case "unknown": return "The outcome of this task is unknown.";
+    default: return UNAVAILABLE;
+  }
 }
 
 type Engine = Pick<SpeechSynthesis, "getVoices" | "speak" | "cancel" | "paused" | "pending" | "speaking" |

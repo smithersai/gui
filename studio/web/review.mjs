@@ -219,25 +219,37 @@ const counted = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`
 // Only current verdicts describe this change. The failure counter also
 // includes earlier attempts, and a limited pass does not say which limit.
 function reviewResult(task) {
-  const { checks, passed = 0, consistent = 0, reviews } = task.evidence
-  const failed = task.proofs.filter(p => p.verdict === "failed")
-  if (failed.length) {
-    const count = failed.filter(p => p.kind === "check").length
-    const text = [count && counted(count, "check"), failed.length > count && counted(failed.length - count, "review")]
-    return { tone: "failed", text: text.filter(Boolean).join(" and ") + " failed" }
+  const { checks, passed = 0, consistent = 0 } = task.evidence
+  const parts = []
+  const marker = checks === 1 && task.proofs.find(p => p.kind === "check" && p.id === "merge-markers")
+  const reviews = task.proofs.filter(p => p.kind === "review")
+  const failed = task.proofs.some(p => p.verdict === "failed")
+  const missing = task.proofs.some(p => p.verdict === null)
+  for (const verdict of ["failed", null, "passed"]) {
+    if (marker && marker.verdict === verdict) {
+      parts.push(verdict === "passed" ? "No new merge markers" :
+        verdict === "failed" ? "Merge marker check failed" : "Merge marker result missing")
+      // Tests that a person ran in the Mac app are not in this row.
+      parts.push("Host ran no project tests")
+    } else if (verdict === "passed") {
+      if (!checks) parts.push("No required checks")
+      if (passed + consistent) parts.push(counted(passed + consistent, "check") + " passed")
+      if (consistent && checks === 1) parts[parts.length - 1] += " with limited coverage"
+      else if (consistent) parts.push(`${consistent} with limited coverage`)
+    } else {
+      const count = task.proofs.filter(p => p.kind === "check" && p.verdict === verdict).length
+      if (count) parts.push(verdict ? `${counted(count, "check")} failed` : `${counted(count, "check result")} missing`)
+    }
+    for (const independent of [true, false]) {
+      const count = reviews.filter(p => p.verdict === verdict && p.independent === independent).length
+      if (!count) continue
+      const kind = independent ? "Independent review" : "Shared provider review"
+      const name = count === 1 ? kind : counted(count, kind.toLowerCase())
+      parts.push(`${name} ${verdict ?? (count === 1 ? "has no result" : "have no result")}`)
+    }
   }
-  if (passed + consistent < checks || task.proofs.some(p => p.verdict === null))
-    return { tone: "missing", text: "Missing results" }
-
-  const markers = checks === 1 && task.proofs.some(p => p.kind === "check" && p.id === "merge-markers")
-  const parts = [!checks ? "No required checks" : markers && !consistent ?
-    "No new merge markers" : counted(checks, "check") + " passed"]
-  if (consistent && checks === 1) parts[0] += " with limited coverage"
-  else if (consistent) parts.push(`${consistent} with limited coverage`)
-  if (reviews) parts.push(reviews === 1 ? "Review passed" : counted(reviews, "review") + " passed")
-  // Tests that a person ran in the Mac app are not in this row, so this speaks for the host alone.
-  else if (markers && !consistent) parts.push("Host ran no tests")
-  return { tone: consistent ? "limited" : checks ? "passed" : "unchecked", text: parts.join(" · ") }
+  const tone = failed ? "failed" : missing ? "missing" : consistent ? "limited" : checks ? "passed" : "unchecked"
+  return { tone, text: parts.join(" · ") }
 }
 
 function verdictOf(proof) {
@@ -257,10 +269,10 @@ function evidenceText(task) {
   const requiredReviews = task.plan.requirements.filter(r => r.kind === "review").length
   const marker = e.checks === 1 && task.proofs.find(p => p.kind === "check" && p.id === "merge-markers")
   return [
-    marker ? `Merge marker check only · ${verdictOf(marker)} · Host ran no tests` :
+    marker ? `Merge marker check only · ${verdictOf(marker)} · Host ran no project tests` :
     e.checks ? `${e.passed + (e.consistent || 0)} of ${counted(e.checks, "required check")} passed` : "Unchecked · No required checks",
     e.consistent ? (marker ? limited : `${e.consistent} with limited coverage. ${limited}`) : "",
-    requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed · ${e.independent} independent` :
+    requiredReviews ? `${e.reviews} of ${requiredReviews} reviews passed` + (e.reviews ? ` · ${e.independent} independent` : "") :
       "No independent review required",
     e.failures ? `${e.failures} recorded failure${e.failures === 1 ? "" : "s"}` : ""
   ].filter(Boolean).join(" · ")
@@ -1931,7 +1943,7 @@ export function createReview(article, port, actions) {
         node("div", "meta", `${kind} · r${task.revision}${proof.failures ? ` · ${proof.failures} recorded failures` : ""}`))
       const details = node("details", "", node("summary", "", "Definition and inputs"),
         facts([["Definition", requirement.spec], ["Candidate", task.candidate.digest],
-          ["Route", requirement.route?.id], ["Provider", requirement.route?.provider], ["Log", proof.log]]))
+          ["Requested route", requirement.route?.id], ["Requested provider", requirement.route?.provider], ["Log", proof.log]]))
       record.append(details)
       if (proof.log) {
         const key = `${proof.id}/${proof.kind}/${proof.log}/${proof.verdict}`

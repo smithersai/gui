@@ -133,7 +133,8 @@ const correction = `(async () => {
   const repo = { id: "orchard", name: "Orchard", base: "${commit}", branch: "main", where: "This Mac", ready: true }
   const route = { id: "second", name: "Designer", role: "ui", provider: "openai", model: "second-1",
     effort: "high", account: "Fixture", payer: "chatgpt-subscription", destination: "Studio", ready: true }
-  let view = { status: "online", repos: [repo], routes: [route], tasks: [${JSON.stringify(stopped)}],
+  const unused = { ...route, id: "another", role: "review", provider: "unused-provider" }
+  let view = { status: "online", repos: [repo], routes: [route, unused], tasks: [${JSON.stringify(stopped)}],
     trays: [${JSON.stringify({ id: "demo", rev: 2, sent, queued: null })}],
     voice: { state: "off", reason: null, partial: "", seconds: 0 } }
   let deliver
@@ -164,12 +165,16 @@ test("a correction names what goes along, and nothing leaves once that is no lon
     await tab.shows("Connect host");
     await tab.read(correction);
     const submissions = () => tab.read("correctionFixture.submissions");
+    const review = () => tab.read(`[...document.querySelectorAll("dialog[open] .sheet-body > .facts dd")]
+      .slice(-2).map(item => item.innerText)`);
+    const scope = "The request, any attached context and the diff.";
 
     const narrow = `One file\n${refer("src/a.ts", commit)}`;
     await tab.click("Two files");
     await tab.click("Edit request");
     await tab.type("#request", narrow);
     await tab.click("Review correction");
+    expect(await review()).toEqual(["No model review requested for r3. The next revision may request one.", scope]);
     const names = ["r1", "src/a.ts, Log", "r2", `${sent[1]!.names.join(", ")} and 2 more`];
     expect(await carried(tab)).toEqual({
       title: "Goes along with this correction", first: true, names,
@@ -207,6 +212,19 @@ test("a correction names what goes along, and nothing leaves once that is no lon
       expect(await tab.read(value)).toBe(narrow);
     }
 
+    // The host can request a reviewer that is no longer in the picker. Changing that
+    // information under an open confirmation must send nothing and keep the draft.
+    await tab.click("Review correction");
+    const plan = { ...stopped.plan, requirements: [
+      { kind: "review", id: "check", spec: "f".repeat(64), route: { id: "neon", provider: "google" } },
+    ] };
+    const tasks = [{ ...stopped, rev: 3, seed: "d".repeat(64), plan }];
+    await tab.read(`correctionFixture.show(${JSON.stringify({ tasks })})`);
+    await tab.click("Send correction");
+    await tab.shows("The request or destination changed. Review it again.");
+    expect(await submissions()).toEqual([]);
+    expect(await tab.read(value)).toBe(narrow);
+
     // A phone shows the same, with the longest name on lines of its own. The press sends the words alone.
     await tab.read(`correctionFixture.show(${JSON.stringify({ trays: [{ ...row, rev: 4, sent }] })})`);
     await tab.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 2 });
@@ -214,6 +232,8 @@ test("a correction names what goes along, and nothing leaves once that is no lon
     await tab.read("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
     await tab.click("Review correction");
     expect((await carried(tab))?.names).toEqual(names);
+    expect(await review()).toEqual(["Requested from Google for r3. The next reviewer may change.", scope]);
+    expect(await tab.read('document.querySelector("dialog[open]").innerText')).not.toContain("unused-provider");
     expect(await tab.read(`(() => {
       const body = document.querySelector("dialog[open] .sheet-body")
       return body.scrollWidth <= body.clientWidth
@@ -274,6 +294,8 @@ test("a paired browser corrects a task with context from the Mac app and sees wh
     await tab.type("#request", narrow);
     await tab.click("Review correction");
     const named = await carried(tab);
+    await tab.shows("Requested from OpenAI for r1. The next reviewer may change.");
+    await tab.shows("The request, any attached context and the diff.");
     expect(named?.names).toEqual(["r1", "src/other.ts, Review notes"]);
     expect(named?.lines[0]).toContain(wordsOnly);
     expect(named?.lines.slice(1)).toEqual([
