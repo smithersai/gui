@@ -1032,6 +1032,7 @@ impl<P: Port> WorkingPage<P> {
                 .child(icon(Glyph::Branch).size(px(14.)).text_color(rgb(DIM)))
                 .child(
                     small()
+                        .debug_selector(|| "header-branch".into())
                         .min_w_0()
                         .truncate()
                         .font_family("Geist Mono")
@@ -1090,11 +1091,17 @@ impl<P: Port> WorkingPage<P> {
                 .child(select.child(icon(Glyph::ChevronDown).size(px(12.)).text_color(rgb(DIM))));
         }
         let mut second = row().pl(px(11.)).pr(px(10.)).pb(px(5.)).gap(px(4.));
+        // Size the controls before the branch. A zero flex basis keeps even a very long
+        // branch out of their shrink calculation. The terminal stays beside the context
+        // and the rest of the space still belongs to the window's drag area.
+        let mut middle = row().h_full().gap(px(2.)).flex_1();
+        let mut minimum = 16.;
         if narrow {
             second = second.child(context);
         } else {
             claimed += 4. + context_room + 2.;
-            line = line.child(context.ml(px(4.)));
+            minimum += 4. + context_room.min(96.) + 2.;
+            middle = middle.child(context.ml(px(4.)).overflow_hidden());
         }
         #[cfg(unix)]
         if self.terminal.available() {
@@ -1112,7 +1119,8 @@ impl<P: Port> WorkingPage<P> {
                 second = second.child(toggle);
             } else {
                 claimed += TOOL_ROOM;
-                line = line.child(toggle);
+                minimum += TOOL_ROOM;
+                middle = middle.child(toggle);
             }
         }
         let route = self.here.draft.chosen(model);
@@ -1152,7 +1160,11 @@ impl<P: Port> WorkingPage<P> {
         } else {
             250.
         }) + 2.;
-        line = line.child(drag_area().min_w(px(16.)).flex_1());
+        line = line.child(
+            middle
+                .min_w(px(minimum))
+                .child(drag_area().min_w(px(16.)).flex_1()),
+        );
         claimed += 16. + 2.;
         let compact_switcher = width < px(1000.);
         claimed += self.surface_switcher_room(compact_switcher);
@@ -1246,6 +1258,7 @@ impl<P: Port> WorkingPage<P> {
                             )
                         }),
                     )
+                    .debug_selector(|| "header-stop".into())
                     .flex_row_reverse()
                     .gap(px(5.))
                     .child(icon(Glyph::Stop).size(px(13.)).text_color(rgb(RED)))
