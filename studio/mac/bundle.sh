@@ -1,13 +1,17 @@
 #!/bin/bash
 # Builds "Smithers Studio.app" for this Mac from the checkout that contains this file.
 #
-#   mac/bundle.sh OUTPUT_FOLDER [--sign IDENTITY] [--sqlite /PATH/TO/libsqlite3.dylib]
+#   mac/bundle.sh OUTPUT_FOLDER [--development | --sign IDENTITY] [--sqlite /PATH/TO/libsqlite3.dylib]
 #
 # The app holds everything it needs, so it runs on a Mac without Bun, Rust or this checkout. Without
 # --sign it gets an ad hoc signature, which this Mac accepts and other Macs refuse. Nothing is uploaded.
 #
 # The app needs macOS 27, because the SQLite of macOS 26 can lose data. --sqlite copies the library that
 # you name into the app, and that app also runs on macOS 26. The script never looks for one by itself.
+#
+# --development builds "Smithers Studio Development.app" for work on this Mac. It needs the Command Line Tools
+# but not Xcode, because GPUI then compiles its Metal shaders when the app runs. That app is a debug build
+# with an ad hoc signature, so --sign is refused. It can stand beside the usual app in the same folder.
 #
 # STUDIO_GPUI_WEB=1 also builds the optional GPUI page for the browser. Only then are the tools that
 # web/build-gpui.sh names needed. The usual page is always in the app.
@@ -18,7 +22,7 @@ set -euo pipefail
 # The first can send `cd` to another folder. The second moves Cargo's output, so an old program would be used.
 unset CDPATH CARGO_BUILD_TARGET
 usage() {
-  echo "Usage: mac/bundle.sh OUTPUT_FOLDER [--sign IDENTITY] [--sqlite /PATH/TO/libsqlite3.dylib]" >&2
+  echo "Usage: mac/bundle.sh OUTPUT_FOLDER [--development | --sign IDENTITY] [--sqlite /PATH/TO/libsqlite3.dylib]" >&2
   exit 2
 }
 fail() { echo "$1" >&2; exit 1; }
@@ -26,16 +30,25 @@ fail() { echo "$1" >&2; exit 1; }
 output="$1"; shift
 # An option or an empty variable in the first place is a mistake and not a folder. ./-name still works.
 [[ -n "$output" && "$output" != -* ]] || usage
-identity=-; sqlite=
+identity=-; sqlite=; development=; signed=
 while [[ $# -gt 0 ]]; do
+  # The only option without a value.
+  if [[ "$1" == --development ]]; then
+    [[ -z "$development" ]] || usage
+    development=1; shift; continue
+  fi
   [[ $# -ge 2 ]] || usage
   case "$1" in
-    --sign) [[ -n "$2" && "$2" != -?* ]] || usage; identity="$2" ;;
+    --sign) [[ -n "$2" && "$2" != -?* ]] || usage; identity="$2"; signed=1 ;;
     --sqlite) [[ "$2" == /* ]] || usage; sqlite="$2" ;;
     *) usage ;;
   esac
   shift 2
 done
+# Checked after the loop, so the order of the two options does not matter.
+[[ -z "$development" || -z "$signed" ]] || usage
+title="Smithers Studio"
+[[ -z "$development" ]] || title="Smithers Studio Development"
 gpui="${STUDIO_GPUI_WEB:-0}"
 [[ "$gpui" == [01] ]] || fail "STUDIO_GPUI_WEB must be 1 or 0."
 if [[ -n "$sqlite" ]]; then
@@ -47,7 +60,7 @@ if [[ -n "$sqlite" ]]; then
 fi
 studio="$(cd "$(dirname "$0")/.." && pwd)"
 # The real path, so a link that changes during the build cannot send the app to another place.
-mkdir -p "$output"; output="$(cd -P "$output" && pwd -P)"; app="$output/Smithers Studio.app"
+mkdir -p "$output"; output="$(cd -P "$output" && pwd -P)"; app="$output/$title.app"
 [[ ! -e "$app" && ! -L "$app" ]] || fail "Remove $app first."
 
 # The pinned runtime is copied as it is, so the host runs on exactly the version that the tests use.
@@ -112,6 +125,13 @@ loads_sqlite() {
 
 cd "$studio"
 cp mac/Info.plist "$contents/"
+if [[ -n "$development" ]]; then
+  # The names match the folder of the app, so the Dock shows them. The identifier differs too, because macOS
+  # may otherwise bring a running release app to the front and not open this one.
+  plutil -replace CFBundleName -string "$title" "$contents/Info.plist"
+  plutil -replace CFBundleDisplayName -string "$title" "$contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string sh.smithers.studio.development "$contents/Info.plist"
+fi
 program="$inside/host/src/main.js"
 if [[ -n "$sqlite" ]]; then
   oldest=26.0
@@ -138,7 +158,15 @@ if [[ "$gpui" == 1 ]]; then
   CARGO_TARGET_DIR="$target" /bin/bash web/build-gpui.sh "$inside/web/gpui-dist" >/dev/null &
   wait $!
 fi
-cargo build --locked --release -p studio-app --target-dir "$target" &
+if [[ -n "$development" ]]; then
+  # With this feature the build does not need the `metal` tool, which only Xcode has. The app also keeps its
+  # data in a default folder of its own, because Finder and the Dock do not pass --home.
+  built="$target/debug/smithers-studio"
+  cargo build --locked --features development-bundle -p studio-app --target-dir "$target" &
+else
+  built="$target/release/smithers-studio"
+  cargo build --locked --release -p studio-app --target-dir "$target" &
+fi
 native=$!
 # Three files for the host and one for the browser client. The program only loads one of the two others beside
 # it: `cli.js`, or `surfaces.js` when the app starts `main.js surfaces`. That runner is a process of its own
@@ -163,7 +191,7 @@ done
 wait "$web" || { cat "$work/web.log" >&2; exit 1; }
 wait "$helper"; wait "$native"
 
-cp "$target/release/smithers-studio" "$contents/MacOS/"
+cp "$built" "$contents/MacOS/"
 cp "$bun" "$contents/Helpers/bun"
 cp web/{index.html,style.css,surface.mjs,review.mjs,diff.mjs} "$inside/web/"
 cp protocol/problems.json "$inside/protocol/"

@@ -118,6 +118,31 @@ The automated tests do not cover these. They need a signed app and a person at a
 
 The recognition language follows the user's default language in macOS. A language without local support reports `unsupported`.
 
+## Try a local change
+
+Use the usual release build for daily work and for any app that you share. To check a change on your own Mac, add `--development`. Run this from `studio` with the host dependencies installed, Rust 1.100, Bun 1.4.1 and Apple’s Command Line Tools. The example builds into a new private folder.
+
+```sh
+output="$(mktemp -d)"
+mac/bundle.sh "$output" --development
+open -n "$output/Smithers Studio Development.app" --args --home "$output/work"
+```
+
+The name and bundle identifier distinguish the two apps in macOS. The development app also keeps its own data in `~/Library/Application Support/Smithers Studio Development`, so your usual settings and tasks stay separate. Finder and the Dock do not pass `--home`, so the app always uses that folder when you open it there. The example passes an absolute `--home` to start with an empty folder instead.
+
+The command line and MCP do not know which app you opened. Without `--home` they use the data of the usual app, so name the folder in every command that is meant for the development app. This example chooses a repository for its default folder. If you opened the app with another `--home`, pass that same path.
+
+```sh
+bun host/src/main.ts init --repo /path/to/repository \
+  --home "$HOME/Library/Application Support/Smithers Studio Development"
+```
+
+- You do not need a microphone to build or open the app.
+- The app compiles its Metal shaders when it runs, so the build does not need the Metal compiler from Xcode.
+- The app is always signed ad hoc. The script refuses `--sign` together with `--development`, even `--sign -`.
+- Cargo builds without optimization into `target/debug`. If that program is missing the script stops, and it never takes the one in `target/release`.
+- On macOS 27 the example works as it is and uses the system's SQLite. On macOS 26 that SQLite is too old, so also pass `--sqlite` with a newer library as the next section describes. The two options work in either order.
+
 ## Build the app for macOS 26
 
 The host refuses SQLite before 3.51.3, because earlier versions can [corrupt a write-ahead log](https://www.sqlite.org/wal.html). macOS 26 has an earlier one, so the usual app needs macOS 27. To support macOS 26, name a newer library and the app carries a copy. Run this from `studio` with Bun 1.4.1 on your `PATH`.
