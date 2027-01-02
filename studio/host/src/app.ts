@@ -123,7 +123,11 @@ export interface Studio {
   readonly refresh: () => Promise<void>
   /** Resolves when no command, launch, inspection or refresh is in progress. */
   readonly idle: () => Promise<void>
-  /** False when some work ignored its stop. The next host then reports that work as unknown. */
+  /**
+   * False when some work ignored its stop. The next host then reports that work as unknown.
+   * `session.json` is gone before this returns its promise. If a file in `run/` cannot be removed, the host still
+   * stops completely and the promise then rejects.
+   */
   readonly close: () => Promise<boolean>
 }
 
@@ -811,6 +815,20 @@ async function assemble(
     },
     close: () => (closing ??= (async () => {
       closed = true
+      const problems: unknown[] = []
+      const remove = (path: string): void => {
+        try {
+          unlinkSync(path)
+        } catch (error) {
+          const code = codeOf(error)
+          if (code === "ENOENT") return
+          monitor.fault("stop", code)
+          problems.push(error)
+        }
+      }
+      // The Mac app takes a connection that ends while this file exists for a crash and starts the host again.
+      // So the file goes first and before any await, while every connection is still open.
+      remove(join(run, SESSION_FILE))
       clearTimeout(timer)
       clearTimeout(settle)
       timer = undefined
@@ -823,12 +841,11 @@ async function assemble(
       await server.stop()
       const ended = await workspace.close()
       await Promise.allSettled([...pending, ...connected])
-      monitor.record("host.stopped", { clean: ended })
-      for (const path of [join(run, SESSION_FILE), ...agents.values()]) {
-        if (existsSync(path)) unlinkSync(path)
-      }
+      for (const path of agents.values()) remove(path)
+      monitor.record("host.stopped", { clean: ended && problems.length === 0 })
       if (ended) store.close()
       lease.close()
+      if (problems.length > 0) throw problems[0]
       return ended
     })())
   }
