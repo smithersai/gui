@@ -1579,6 +1579,88 @@ fn stale_voice_buttons_cannot_select_or_allow_a_replacement_payer(cx: &mut TestA
 }
 
 #[gpui::test]
+fn returning_to_work_tracks_external_grants_only_after_the_first_check(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount_with(cx, with_task(2, "builder", false));
+    cx.deactivate_window();
+    cx.update(|w, _| w.activate_window());
+    assert!(!tree(cx).contains("Disconnect ChatGPT"));
+    f.calls(&[]);
+
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    assert!(tree(cx).contains("Access off"));
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    cx.run_until_parked();
+    cx.simulate_input("Still typing");
+    cx.deactivate_window();
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    f.port.borrow().active.replace(Some(focused()));
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    f.calls(&[Request::Status]);
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    let active = tree(cx);
+    assert!(
+        active.contains("ChatGPT Voice · 60 min left") && active.contains("Disconnect ChatGPT")
+    );
+    assert!(active.contains("Access to task t1 only"));
+    f.calls(&[Request::Status, Request::Status]);
+
+    cx.deactivate_window();
+    f.port.borrow().active.take();
+    cx.update(|w, _| w.activate_window());
+    let ended = tree(cx);
+    assert!(ended.contains("ChatGPT Voice · Access off"));
+    assert!(!ended.contains("min left") && !ended.contains("Disconnect ChatGPT"));
+    f.page.update_in(cx, |p, w, cx| {
+        assert!(p.sheet.is_none() && p.key.is_none() && p.editor.focused(w, cx));
+        assert_eq!(p.editor.text(cx), "Still typing");
+        assert!(p.chatgpt.timer.is_none());
+    });
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+    assert_eq!(f.port.borrow().launches.get(), 0);
+}
+
+#[gpui::test]
+fn a_slow_composer_check_cannot_hide_a_later_revocation(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    let hold = f.hold_return(cx);
+    cx.deactivate_window();
+    f.port.borrow().active.take();
+    cx.update(|w, _| w.activate_window());
+    assert!(tree(cx).contains("Disconnect ChatGPT"));
+    f.calls(&[Request::Status, Request::Status]);
+    hold.release();
+    let off = tree(cx);
+    assert!(off.contains("ChatGPT Voice · Access off") && !off.contains("Disconnect ChatGPT"));
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+}
+
+#[gpui::test]
+fn a_failed_composer_check_keeps_disconnect_until_confirmed_off(cx: &mut TestAppContext) {
+    let (f, cx) = Fixture::mount(cx, Door::Person);
+    f.port.borrow().active.replace(Some(target()));
+    f.page.update_in(cx, |p, w, cx| p.show_chatgpt(w, cx));
+    cx.run_until_parked();
+    f.page.update_in(cx, |p, w, cx| p.show(None, w, cx));
+    f.port.borrow_mut().fail = true;
+    cx.deactivate_window();
+    cx.update(|w, _| w.activate_window());
+    let uncertain = tree(cx);
+    assert!(uncertain.contains("Disconnect ChatGPT"));
+    assert!(!uncertain.contains("min left") && !uncertain.contains("Access off"));
+    f.port.borrow_mut().fail = false;
+    f.port.borrow().active.take();
+    cx.deactivate_window();
+    cx.update(|w, _| w.activate_window());
+    assert!(!tree(cx).contains("Disconnect ChatGPT"));
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
+}
+
+#[gpui::test]
 fn a_hidden_voice_sheet_checks_once_when_studio_is_active_and_visible(cx: &mut TestAppContext) {
     let (f, cx) = Fixture::mount(cx, Door::Person);
     cx.deactivate_window();
@@ -1740,7 +1822,7 @@ fn returning_inspects_once_in_place_without_opening_chatgpt(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert_eq!(f.port.borrow().launches.get(), 0);
-    f.calls(&[Request::Status, Request::Status]);
+    f.calls(&[Request::Status, Request::Status, Request::Status]);
 }
 
 #[cfg(debug_assertions)]

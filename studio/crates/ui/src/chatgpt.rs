@@ -150,6 +150,8 @@ impl Choice {
 enum Inspection {
     Initial,
     Refresh,
+    Composer,
+    ComposerStale,
     Discard,
     Reopen,
 }
@@ -230,15 +232,23 @@ impl Panel {
             self.choice = None;
         }
         if changed || self.stale_grant(model) {
-            if matches!(
-                self.inspection,
-                Some(Inspection::Initial | Inspection::Refresh | Inspection::Reopen)
-            ) {
+            if self
+                .inspection
+                .is_some_and(|read| read != Inspection::Discard)
+            {
                 self.inspection = Some(Inspection::Discard);
                 self.replace(State::Unknown);
             } else if matches!(self.state, State::Known(_) | State::AwaitingForeground) {
                 self.replace(State::Unknown);
             }
+        }
+    }
+
+    pub(super) fn leave_foreground(&mut self) {
+        // A second trip away can change access again before the first read
+        // returns. Wait for its slot, then inspect the latest foreground.
+        if self.inspection == Some(Inspection::Composer) {
+            self.inspection = Some(Inspection::ComposerStale);
         }
     }
 
@@ -385,14 +395,30 @@ impl<P: Port> WorkingPage<P> {
     }
 
     pub(super) fn refresh_chatgpt_on_return(&mut self, w: &mut Window, cx: &mut Cx<P>) {
-        if !matches!(self.sheet, Some(Sheet::ChatGpt)) || self.chatgpt.inspection.is_some() {
+        if self.chatgpt.inspection.is_some() {
             return;
         }
         self.chatgpt.check_host(self.port.borrow().model());
-        if matches!(self.chatgpt.state, State::AwaitingForeground) || self.chatgpt.active() {
-            self.voice_access(Request::Status, w, cx);
-        } else {
-            cx.notify();
+        match self.sheet {
+            Some(Sheet::ChatGpt) => {
+                if matches!(self.chatgpt.state, State::AwaitingForeground) || self.chatgpt.active()
+                {
+                    self.voice_access(Request::Status, w, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            // A terminal can open or close access while Studio is away. Only
+            // inspect after the person has checked access on this live host.
+            None if self.local_draft.is_none()
+                && self.chatgpt.epoch.is_some()
+                && self.chatgpt.epoch.as_deref() == epoch(self.port.borrow().model())
+                && matches!(self.chatgpt.state, State::Known(_) | State::Unknown)
+                && (self.chatgpt.grant().is_none() || self.chatgpt.active()) =>
+            {
+                self.start_voice_access(Request::Status, w, cx);
+            }
+            _ => {}
         }
     }
 
@@ -403,8 +429,13 @@ impl<P: Port> WorkingPage<P> {
             None => matches!(request, Request::Close),
             Some(_) => false,
         };
-        if !offered
-            || matches!(self.chatgpt.state, State::Pending(_))
+        if offered {
+            self.start_voice_access(request, w, cx);
+        }
+    }
+
+    fn start_voice_access(&mut self, request: Request, w: &mut Window, cx: &mut Cx<P>) {
+        if matches!(self.chatgpt.state, State::Pending(_))
             || !w.is_window_active()
             || !w.is_visible()
         {
@@ -443,7 +474,9 @@ impl<P: Port> WorkingPage<P> {
             Request::Open(_, life) => Some(*life),
             Request::Status | Request::Close => None,
         };
-        if !changing && self.chatgpt.active() {
+        if !changing && self.sheet.is_none() {
+            self.chatgpt.inspection = Some(Inspection::Composer);
+        } else if !changing && self.chatgpt.active() {
             // Preserve the grant, timer, scroll position and Disconnect during
             // both manual and activation-triggered inspections.
             self.chatgpt.inspection = Some(Inspection::Refresh);
@@ -471,7 +504,22 @@ impl<P: Port> WorkingPage<P> {
                 if !changing {
                     match page.chatgpt.inspection.take() {
                         Some(Inspection::Discard) | None => return,
-                        _ if !matches!(page.sheet, Some(Sheet::ChatGpt)) => {
+                        Some(Inspection::ComposerStale) => {
+                            page.refresh_chatgpt_on_return(w, cx);
+                            return;
+                        }
+                        Some(Inspection::Composer) if page.chatgpt.grant().is_none() => {
+                            // A confirmed off state can reveal a new grant.
+                            // Unknown access still needs explicit scope review.
+                            if matches!(page.chatgpt.state, State::Unknown)
+                                && answer.as_ref().is_some_and(|s| s.grant.is_some())
+                            {
+                                return;
+                            }
+                        }
+                        Some(Inspection::Initial | Inspection::Refresh | Inspection::Reopen)
+                            if !matches!(page.sheet, Some(Sheet::ChatGpt)) =>
+                        {
                             page.chatgpt.replace(State::Unknown);
                             return;
                         }
@@ -479,7 +527,7 @@ impl<P: Port> WorkingPage<P> {
                             page.inspect_chatgpt_on_entry(w, cx);
                             return;
                         }
-                        Some(Inspection::Refresh) => {
+                        Some(Inspection::Refresh | Inspection::Composer) => {
                             page.chatgpt.check_host(page.port.borrow().model());
                             if !page.chatgpt.active() {
                                 return;
@@ -566,11 +614,7 @@ impl<P: Port> WorkingPage<P> {
                 String::new(),
                 "Check access or set up experimental voice chat in the ChatGPT desktop app.",
             ),
-            _ if panel.ended => (
-                INK,
-                "Access off".into(),
-                "Disconnected. Open to allow access again.",
-            ),
+            (State::Known(_), None) => (INK, "Access off".into(), "Open to allow access."),
             _ => (
                 INK,
                 String::new(),
